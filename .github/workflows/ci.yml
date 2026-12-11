@@ -66,7 +66,7 @@ jobs:
           archive="$install_dir/chrome-linux64.zip"
           trap 'rm -f -- "$archive"' EXIT
           url="https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip"
-          curl --fail --silent --show-error --location --retry 3 --output "$archive" "$url"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 --output "$archive" "$url"
           printf '%s  %s\n' "$CHROME_SHA256" "$archive" | sha256sum --check --strict
           unzip -q "$archive" -d "$install_dir"
           chrome="$install_dir/chrome-linux64/chrome"
@@ -75,7 +75,9 @@ jobs:
           sudo install -D -o root -g root -m 4755 "$install_dir/chrome-linux64/chrome_sandbox" "$sandbox"
           version="$("$chrome" --version)"
           printf '%s\n' "$version"
-          if [[ "${version##* }" != "$CHROME_VERSION" ]]; then
+          # `--version` 的输出末尾带空格，按空白切词取最后一个字段。
+          read -r -a version_words <<< "$version"
+          if [[ "${version_words[-1]}" != "$CHROME_VERSION" ]]; then
             printf 'Chrome 版本不符，预期 %s\n' "$CHROME_VERSION" >&2
             exit 1
           fi
