@@ -65,7 +65,7 @@ Pick a script or a feature, claim the issue, and fix things one class at a time.
 
 ## License
 
-GPL-3.0-only. See [LICENSE](LICENSE). The test fonts are under OFL-1.1; they are downloaded by script and not stored in the repo.
+MPL-2.0. See [LICENSE](LICENSE). The test fonts are under OFL-1.1; they are downloaded by script and not stored in the repo.
 
 ## 中文简介
 
