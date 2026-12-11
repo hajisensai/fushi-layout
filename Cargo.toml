@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fl_tree", "crates/fl_conformance", "crates/fl_text", "crates/fl_kinsoku"]
+members = ["crates/fl_tree", "crates/fl_conformance"]
 
 [workspace.package]
 version = "0.1.0"
