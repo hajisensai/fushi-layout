@@ -1,0 +1,27 @@
+[package]
+name = "fl_kinsoku"
+description = "简体中文断行格子的候选排版与对照工具。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+fl_text = { path = "../fl_text" }
+fl_tree = { path = "../fl_tree" }
+icu_locale_core = "~2.1.0"
+icu_segmenter = { version = "~2.1.0", default-features = false, features = ["compiled_data"] }
+rustybuzz = "0.20.1"
+scraper = { version = "0.24", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+tiny-skia = "0.11.4"
+toml.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+skia-safe = { version = "=0.90.0", default-features = false, features = ["binary-cache", "pdf"] }
+
+[lints]
+workspace = true

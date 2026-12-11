@@ -4,7 +4,7 @@
 //
 // 用法：
 //   node conformance/reference/extract.mjs [--chrome <可执行文件>] [--out <目录>]
-//        [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
+//        [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal] [--glyph-background] [--glyph-coverage]
 //        <用例.html | 目录> ...
 // 输出：<out>/<case_id 去掉 .html>/<variant>.json 与 .png。
 // 退出码：0 全部成功；1 有用例失败（含字体回退到锁定字体之外）；2 用法错误。
@@ -13,15 +13,16 @@
 // - 页面里任何文字用到了非 @font-face 锁定字体（CSS.getPlatformFontsForNode 的 isCustomFont=false）；
 // - 字体没加载完。
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const corpusRoot = resolve(here, '..', 'corpus');
+const palettes = JSON.parse(readFileSync(resolve(here, '..', 'themes.json'), 'utf8'));
 
-/** @returns {{chrome: string, out: string, viewport: string, dpr: number, fontSize: number, lineHeight: string, inputs: string[]}} */
+/** @returns {{chrome: string, out: string, viewport: string, dpr: number, fontSize: number, lineHeight: string, glyphBackground: boolean, glyphCoverage: boolean, writingMode: string, theme: string, uiScale: number, inputs: string[]}} */
 function parseArgs(argv) {
   const opt = {
     chrome: process.env.CHROME ?? defaultChrome(),
@@ -30,6 +31,11 @@ function parseArgs(argv) {
     dpr: 2,
     fontSize: 16,
     lineHeight: 'normal',
+    glyphBackground: false,
+    glyphCoverage: false,
+    writingMode: 'horizontal-tb',
+    theme: 'light',
+    uiScale: 1,
     inputs: [],
   };
   for (let i = 0; i < argv.length; i++) {
@@ -44,11 +50,20 @@ function parseArgs(argv) {
     else if (a === '--dpr') opt.dpr = Number(next());
     else if (a === '--font-size') opt.fontSize = Number(next());
     else if (a === '--line-height') opt.lineHeight = next();
+    else if (a === '--glyph-background') opt.glyphBackground = true;
+    else if (a === '--glyph-coverage') opt.glyphCoverage = true;
+    else if (a === '--writing-mode') opt.writingMode = next();
+    else if (a === '--theme') opt.theme = next();
+    else if (a === '--ui-scale') opt.uiScale = Number(next());
     else if (a.startsWith('--')) usage(`未知参数 ${a}`);
     else opt.inputs.push(resolve(a));
   }
   if (!/^\d+x\d+$/.test(opt.viewport)) usage('--viewport 形如 360x640');
   if (!(opt.dpr > 0) || !(opt.fontSize > 0)) usage('--dpr / --font-size 必须是正数');
+  if (!['horizontal-tb', 'vertical-rl'].includes(opt.writingMode)) usage('不支持的矩阵书写方向');
+  if (!Object.hasOwn(palettes, opt.theme)) usage('不支持的矩阵主题');
+  if (!(opt.uiScale > 0) || !Number.isFinite(opt.uiScale)) usage('--ui-scale 必须是有限正数');
+  if (!/^(normal|\d+(\.\d+)?)$/.test(opt.lineHeight)) usage('--line-height 必须为 normal 或非负倍率');
   if (opt.inputs.length === 0) opt.inputs.push(join(corpusRoot, 'smoke'));
   if (!opt.chrome || !existsSync(opt.chrome)) usage(`找不到 Chromium：${opt.chrome}（用 --chrome 或 CHROME 指定）`);
   return opt;
@@ -234,7 +249,21 @@ async function main() {
   const opt = parseArgs(process.argv.slice(2));
   const cases = collectCases(opt.inputs);
   const [vw, vh] = opt.viewport.split('x').map(Number);
-  const variant = `w${vw}-h${vh}-dpr${opt.dpr}-f${opt.fontSize}-lh${opt.lineHeight}`;
+  const id = `w${vw}-h${vh}-dpr${opt.dpr}-f${opt.fontSize}-lh${opt.lineHeight}`;
+  const variant = opt.writingMode === 'horizontal-tb' && opt.theme === 'light' && opt.uiScale === 1
+    ? id : `${id}-${opt.writingMode}-${opt.theme}-scale${opt.uiScale}`;
+  const palette = palettes[opt.theme];
+  const color = ([r, g, b, a]) => `rgba(${r},${g},${b},${a / 255})`;
+  const sheet = `html{font-size:${opt.fontSize * opt.uiScale}px;line-height:${opt.lineHeight};`
+    + `color:${color(palette.ink)};background-color:${color(palette.paper)}}`
+    + `[data-fl-matrix-writing-mode]{writing-mode:${opt.writingMode}}`;
+  const installEnvironment = `(() => {
+    if (document.head.querySelector('style[data-fl-reference-environment]')) return;
+    const style = document.createElement('style');
+    style.setAttribute('data-fl-reference-environment', '');
+    style.textContent = ${JSON.stringify(sheet)};
+    document.head.prepend(style);
+  })()`;
   const { proc, wsUrl, profile } = await launch(opt.chrome);
   let failures = 0;
   try {
@@ -250,15 +279,17 @@ async function main() {
         await cdp.send('DOM.enable', {}, sid);
         await cdp.send('CSS.enable', {}, sid);
         await cdp.send('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: opt.dpr, mobile: false }, sid);
-        // 矩阵里的基准字号与行高作为用户样式表注入（用例自己的样式优先级更高）。
+        // 用例可以通过自身样式覆盖矩阵默认值。
         await cdp.send(
           'Page.addScriptToEvaluateOnNewDocument',
-          { source: `document.addEventListener('DOMContentLoaded',()=>{const s=document.createElement('style');s.textContent='html{font-size:${opt.fontSize}px;line-height:${opt.lineHeight}}';document.head.prepend(s);});` },
+          { source: `document.addEventListener('DOMContentLoaded',()=>{${installEnvironment}});` },
           sid,
         );
         const loaded = cdp.once('Page.loadEventFired', sid);
         await cdp.send('Page.navigate', { url: pathToFileURL(file).href }, sid);
         await loaded;
+        const environment = await cdp.send('Runtime.evaluate', { expression: installEnvironment }, sid);
+        if (environment.exceptionDetails) throw new Error('无法应用矩阵环境样式');
         const fontState = await cdp.send(
           'Runtime.evaluate',
           { expression: `document.fonts.ready.then(() => [...document.fonts].filter(f => f.status === 'error').map(f => f.family))`, awaitPromise: true, returnByValue: true },
@@ -279,10 +310,46 @@ async function main() {
           root: JSON.parse(tree.result.value),
         };
         const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sid);
+        let background;
+        let coverage;
+        if (opt.glyphBackground) {
+          // 只移除字形填充，保留布局、装饰线和背景。
+          const hidden = await cdp.send('Runtime.evaluate', {
+            expression: `(() => {
+              const style = document.createElement('style');
+              style.textContent = '* { -webkit-text-fill-color: transparent !important; }';
+              document.head.append(style);
+            })()`,
+          }, sid);
+          if (hidden.exceptionDetails) throw new Error('无法生成去除字形填充的截图');
+          background = await cdp.send('Page.captureScreenshot', { format: 'png' }, sid);
+        }
+        if (opt.glyphCoverage) {
+          // 单独采集不透明字形的覆盖率。此诊断用于仅含正文文本的语料。
+          await cdp.send('Emulation.setDefaultBackgroundColorOverride', {
+            color: { r: 0, g: 0, b: 0, a: 0 },
+          }, sid);
+          const isolated = await cdp.send('Runtime.evaluate', {
+            expression: `(() => {
+              const style = document.createElement('style');
+              style.textContent = '* { background: transparent !important; border-color: transparent !important; -webkit-text-fill-color: #000 !important; text-shadow: none !important; text-decoration-color: transparent !important; box-shadow: none !important; }';
+              document.head.append(style);
+            })()`,
+          }, sid);
+          if (isolated.exceptionDetails) throw new Error('无法生成字形覆盖率图');
+          // 保留视口右侧与底部各一个设备像素，判断被视口裁掉的字形是否紧邻最后一行。
+          const padding = 1 / opt.dpr;
+          coverage = await cdp.send('Page.captureScreenshot', {
+            format: 'png', captureBeyondViewport: true,
+            clip: { x: 0, y: 0, width: vw + padding, height: vh + padding, scale: 1 },
+          }, sid);
+        }
         const outBase = join(opt.out, caseId.replace(/\.html$/, ''), variant);
         mkdirSync(dirname(outBase), { recursive: true });
         writeFileSync(`${outBase}.json`, JSON.stringify(dump, null, 2) + '\n');
         writeFileSync(`${outBase}.png`, Buffer.from(shot.data, 'base64'));
+        if (background) writeFileSync(`${outBase}-glyph-background.png`, Buffer.from(background.data, 'base64'));
+        if (coverage) writeFileSync(`${outBase}-glyph-coverage.png`, Buffer.from(coverage.data, 'base64'));
         await cdp.send('Target.closeTarget', { targetId });
         console.log(`✓ ${caseId} → ${relative(process.cwd(), outBase)}.json`);
       } catch (e) {

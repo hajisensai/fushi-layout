@@ -23,6 +23,16 @@
 
 比对：`cargo run -p fl_conformance -- diff <参考.json> <被测.json>`，输出全部不一致（JSON），退出码 0 = 通过。
 
+### 简体中文断行候选引擎
+
+先用 `node conformance/fonts/fetch_fonts.mjs` 下载锁定字体，再运行 `node conformance/reference/check_kinsoku.mjs`。此命令让 Rust 被测端独立解析语料并输出布局树和 PNG，运行核心组合与两两覆盖。结果写入 `conformance/out/kinsoku-results.json`。加 `--core` 可只查核心组合并另存核心报告。
+
+L2 结合两张辅助参考截图来识别字形边缘。一张移除字形填充，一张在透明底上绘制不透明字形，确认像素是否被字形部分覆盖。覆盖率图还在视口右侧与底部各取一个设备像素，用于识别被视口裁掉的字形边缘。L3 对被测端生成的测试页与参考页逐像素比较。报告记录各层差异和格子通过数。
+
+加 `--flutter` 时，测试程序将 Rust 输出的字形路径交给启用了 Impeller 的 Flutter 测试进程绘制，报告写入 `conformance/out/kinsoku-flutter-results.json`。如果 Flutter 未加入 PATH，可用 `FLUTTER` 指定可执行文件。此测试进程验证绘制命令，Fushi 的产品页面接入另行验证。
+
+Windows 候选端用原生 Skia 字体度量取得竖排字形的墨迹上缘，并按 CSS 字号乘设备像素比选择全覆盖字色的合成精度。绘制仍由测试指定的渲染器执行。 [竖排字形原点](https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/platform/fonts/opentype/open_type_vertical_data.cc) · [Skia 字形蒙版尺寸上限](https://skia.googlesource.com/skia/+/fffef10476400601a867fb75f005c495414e1f84/src/core/SkScalerContext.cpp)
+
 ## 参考端
 
 `conformance/reference/extract.mjs`：只用 Node 内置模块，直连 Chrome DevTools Protocol 驱动无头 Chromium（Chrome / Edge），输出 L1 JSON 和 L2 PNG。
@@ -37,7 +47,9 @@
 
 ## 矩阵
 
-`conformance/matrix.toml`：视口 × 设备像素比 × 基准字号 × 行高 × 横竖排 × 主题 × UI 缩放。`[[core]]` 组合每个用例必跑，其余维度用两两覆盖（pairwise）生成。现阶段提取器支持视口、设备像素比、基准字号、行高四个维度；横竖排与主题由用例自身决定，作为矩阵维度注入的方式待定（见 issue）。
+`conformance/matrix.toml`：视口 × 设备像素比 × 基准字号 × 行高 × 横竖排 × 主题 × UI 缩放。`[[core]]` 组合每个用例必跑，其余维度用两两覆盖（pairwise）生成。
+
+简体中文断行候选端用 `data-fl-matrix-writing-mode` 让语料选择受矩阵书写方向控制的块。主题使用 `conformance/themes.json` 的纸色与字色，UI 缩放乘到根字号上，CSS 像素与设备像素比仍按各自维度解释。
 
 ## 语料
 

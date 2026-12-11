@@ -1,0 +1,16 @@
+[package]
+name = "fl_text"
+description = "排版引擎候选文本组件：断行机会与行宽约束。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+icu_locale_core = "~2.1.0"
+icu_segmenter = { version = "~2.1.0", default-features = false, features = ["compiled_data"] }
+
+[lints]
+workspace = true

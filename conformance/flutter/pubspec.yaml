@@ -1,0 +1,10 @@
+name: fl_render_conformance
+description: 读取 Rust 绘制命令并用 Flutter 渲染对照截图。
+publish_to: none
+
+environment:
+  sdk: ^3.10.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
