@@ -2,7 +2,7 @@
 
 **A native HTML/CSS layout engine in Rust, built for text in every script, and checked against real browsers automatically.**
 
-It takes HTML and CSS and lays them out: line breaking, shaping, bidi, vertical writing, ruby. The result is a display list that any renderer can paint, so an app can show rich text without embedding a WebView.
+It takes HTML and CSS and lays them out: line breaking, shaping, bidi, vertical writing, ruby. It does not paint. The output is a display list of positioned glyph runs and rectangles, and the host app draws it with its own renderer, so it can show rich text without embedding a WebView. This repository ships no painter.
 
 ## Why
 
@@ -35,7 +35,7 @@ Fonts are pinned and hash-checked. A test that falls back to a system font fails
 
 ## Status
 
-**Early prototype.** The pipeline runs end to end: HTML5 parsing (html5ever), style cascade with custom properties, ICU4X segmentation, bidi, HarfBuzz-style shaping (rustybuzz), block and inline layout, ruby, vertical text orientation and hyphenation. It currently passes 216 of the 282 checks tracked in [conformance/ratchet.json](conformance/ratchet.json). The script engine for dictionary JS is still in progress. The open issues list what comes next.
+**Early prototype.** The pipeline runs end to end: HTML5 parsing (html5ever), style cascade with custom properties, ICU4X segmentation, bidi, HarfBuzz-style shaping (rustybuzz), block and inline layout, ruby, vertical text orientation and hyphenation. It currently passes 216 of the 282 checks tracked in [conformance/ratchet.json](conformance/ratchet.json). The display list only covers rects, borders, glyph runs and text decorations so far, and the layout code still builds the conformance dump (`fl_tree`) itself instead of producing it as a separate export. The script engine for dictionary JS is still in progress. The open issues list what comes next.
 
 ## Quick start
 
