@@ -173,6 +173,24 @@ pub enum LengthOrAuto {
     Percent(f64),
 }
 
+/// 行内轴的最大内容尺寸。百分比留到布局时按包含块的同行内轴尺寸解析。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MaxSize {
+    None,
+    Px(f64),
+    Percent(f64),
+}
+
+impl MaxSize {
+    pub fn clamp(self, size: f64, containing: f64) -> f64 {
+        match self {
+            Self::None => size,
+            Self::Px(px) => size.min(px),
+            Self::Percent(p) => size.min(containing * p / 100.0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextCombineUpright {
     None,
@@ -214,6 +232,7 @@ pub struct ComputedStyle {
     pub text_line_through: bool,
     pub width: LengthOrAuto,
     pub height: LengthOrAuto,
+    pub max_inline_size: MaxSize,
     pub margin: [f64; 4],       // top, right, bottom, left
     pub padding: [f64; 4],      // top, right, bottom, left
     pub border_width: [f64; 4], // top, right, bottom, left
@@ -260,6 +279,7 @@ impl ComputedStyle {
             text_line_through: false,
             width: LengthOrAuto::Auto,
             height: LengthOrAuto::Auto,
+            max_inline_size: MaxSize::None,
             margin: [0.0; 4],
             padding: [0.0; 4],
             border_width: [0.0; 4],
@@ -306,6 +326,7 @@ impl ComputedStyle {
             text_line_through: false,
             width: LengthOrAuto::Auto,
             height: LengthOrAuto::Auto,
+            max_inline_size: MaxSize::None,
             margin: [0.0; 4],
             padding: [0.0; 4],
             border_width: [0.0; 4],
@@ -882,6 +903,21 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
         "background" | "background-color" => {
             if let Some(c) = parse_color(val) {
                 style.background_color = c;
+            }
+        }
+        "max-inline-size" => {
+            if val.eq_ignore_ascii_case("none") {
+                style.max_inline_size = MaxSize::None;
+            } else {
+                match parse_length_or_auto(val, em, root_fs) {
+                    Some(LengthOrAuto::Px(px)) if px.is_finite() && px >= 0.0 => {
+                        style.max_inline_size = MaxSize::Px(px);
+                    }
+                    Some(LengthOrAuto::Percent(p)) if p.is_finite() && p >= 0.0 => {
+                        style.max_inline_size = MaxSize::Percent(p);
+                    }
+                    _ => {}
+                }
             }
         }
         "width" => {
