@@ -6,6 +6,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
+import { painterFeatures } from '../../../crates/fl_engine/scripts/painter.mjs';
 import { formatVariantId } from '../../reference/matrix_inject.mjs';
 import { defaultManifest, loadCases, parseStringArray, wptDir } from './wpt_manifest.mjs';
 
@@ -20,11 +21,12 @@ function requireValue(ok, message) {
 }
 
 function options(args) {
-  const opt = { cases: [], out: join(repo, 'target/wpt-evidence') };
+  const opt = { cases: [], painter: "tiny-skia", out: join(repo, 'target/wpt-evidence') };
   for (let i = 0; i < args.length; i += 2) {
     const key = args[i], value = args[i + 1];
     requireValue(value && !value.startsWith('--'), key + ' 缺少参数');
     if (key === '--case') opt.cases.push(value);
+    else if (key === '--painter') { painterFeatures(value); opt.painter=value; }
     else if (key === '--chrome') opt.chrome = resolve(value);
     else if (key === '--out') opt.out = resolve(value);
     else throw new Error('未知参数 ' + key);
@@ -198,7 +200,7 @@ function markdown(summary) {
 }
 
 function main(args) {
-  const { out, cases, chrome } = options(args);
+  const { out, cases, chrome, painter } = options(args);
   const selected = selectCases(loadCases(), cases);
   const pages = [...new Set(selected.flatMap(c => [c.test, c.reference]))];
   const files = pages.map(p => join(wptDir, p));
@@ -216,7 +218,7 @@ function main(args) {
   requireValue(variants.length && new Set(variants.map(v => v.id)).size === variants.length, '空矩阵或重复组合');
   const hyphens = join(dirname(chrome), 'hyphen-data');
   const inputs = {
-    platform: process.platform, arch: process.arch, node: process.version,
+    painter, platform: process.platform, arch: process.arch, node: process.version,
     chrome: run(chrome, ['--version']).stdout.trim(), cases, variants,
     hashes: { matrix: sha256(matrix), manifest: sha256(defaultManifest), engine: sha256(engine),
       differ: sha256(differ), extractor: sha256(extractor),
@@ -236,11 +238,13 @@ function main(args) {
       const stem = caseId.slice(0, -5);
       const paths = { chrome: join(chromeRoot, stem, id), engine: join(out, 'engine', stem, id) };
       const args = [join(wptDir, page), '--case-id', caseId, ...flags,
-        '--out', paths.engine + '.json', '--png-out', paths.engine + '.png'];
+        '--out', paths.engine + '.json', '--painter', painter, '--png-out', paths.engine + '.png'];
       if (existsSync(hyphens)) args.push('--hyphen-data', hyphens);
       run(engine, args);
       const l1 = compareLayout(differ, paths.chrome, paths.engine, paths.engine + '.l1.json', caseId, variant);
-      frames.set(page, { ...paths, l1 });
+      // 两页自比都失败时还要分别比较每一个页面，避免同一失败数量掩盖不同的原因。
+      const samePage = compareFrames(differ, paths.chrome, paths.engine, paths.engine + '.same-page', variant);
+      frames.set(page, { ...paths, l1: { ...l1, exact: samePage } });
     }
     for (const c of selected) {
       const test = frames.get(c.test), reference = frames.get(c.reference);
@@ -256,11 +260,13 @@ function main(args) {
   }
   requireValue(rows.length === variants.length * selected.length, '缺少证据');
   const summary = summarize(rows);
-  const table = markdown(summary);
+  const pageCount = rows.length * 2;
+  const exactCount = rows.flatMap(row => [row.test, row.reference]).filter(p => p.exact.failedPixels === 0).length;
+  const table = markdown(summary) + '\n绘制端为 ' + painter + '。两端同一页 PNG 逐像素一致 ' + exactCount + '/' + pageCount + '。\n';
   writeFileSync(join(out, 'report.md'), table);
-  json(join(out, 'report.json'), { complete: true, summary, rows });
+  json(join(out, 'report.json'), { complete: true, painter, exactCount, pageCount, summary, rows });
   console.log(table);
-  return rows.some(r => r.test.mismatches || r.reference.mismatches ||
+  return exactCount !== pageCount || rows.some(r => r.test.mismatches || r.reference.mismatches ||
     r.chrome.failedPixels || r.engine.failedPixels) ? 1 : 0;
 }
 

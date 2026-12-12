@@ -116,7 +116,7 @@ jobs:
       - name: 验证 WPT 子集 L3 像素完全相等（360x640@2 与 WPT 默认 800x600@1 双视口）
         run: |
           node --check conformance/fonts/fetch_fonts.mjs
-          node --test conformance/corpus/wpt/collect_evidence.test.mjs
+          node --test conformance/corpus/wpt/collect_evidence.test.mjs conformance/corpus/wpt/isolate_reftests.test.mjs
           node --check conformance/corpus/wpt/wpt_manifest.mjs
           node --check conformance/corpus/wpt/verify_reftests.mjs
           node --check conformance/corpus/wpt/check_upstream.mjs

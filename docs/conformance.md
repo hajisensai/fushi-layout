@@ -52,10 +52,11 @@
 
 引擎在每个选定的矩阵组合上绘制 WPT 清单的全部测试页与参考页，直接比较每个像素。参考端的已知失败登记不改变引擎判定。
 
-排查时需分别检查两页与浏览器的 L1，以及浏览器自行绘制的两页是否相同。Windows Chrome 158 本地出现过两种冲突，尚未变更用例或仲裁规则。
+排查时需分别检查两页与浏览器的 L1，以及浏览器自行绘制的两页是否相同。Windows Chrome 158 本地观察到下列冲突。原始矩阵与隔离复核分别计分，保留全部失败项。
 
 - [available-size-001](../conformance/corpus/wpt/css-writing-modes/available-size-001.html) 的参考页使用固定白色边框。深色与纸色背景下，白色边框和透出的画布颜色不同。
 - [font-face-unicode-range-2](../conformance/corpus/wpt/css-fonts/font-face-unicode-range-2.html) 的测试页限制字体范围，参考页用独立 span 切换字体。指定数值行高后，行盒可能采用不同字体度量。两页单独对齐浏览器并不能保证彼此像素全等。
+- [着重号字号裁定（2026-12-12）](wpt-emphasis-decision.md)保留 Chromium 逐页一致的字号处理，记录四项原始失败。另见 [WPT 隔离复核](../conformance/corpus/wpt/isolate_reftests.md)。
 
 ## 参考端
 
