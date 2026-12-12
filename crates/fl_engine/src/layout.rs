@@ -4496,65 +4496,97 @@ impl<'a> LayoutContext<'a> {
                     local_y = ceil_layout_unit(local_y);
                 }
                 prev_owner = Some(chunk_owner);
-
-                let chunk_style = self.style(chunk_owner).clone();
-                let is_whole = c_start == 0 && c_end == n;
-                let mut abs_glyphs: Vec<PositionedGlyph> = Vec::new();
-                let mut gy = local_y;
-                for g in &shaped.glyphs {
-                    if !is_whole
-                        && !find_sub_item_for_byte(&sub.local_ranges, g.cluster_byte)
-                            .is_some_and(|p| p >= c_start && p < c_end)
-                    {
-                        continue;
-                    }
-                    let adv = g.inline_advance(shape_vert);
-                    abs_glyphs.push(PositionedGlyph {
-                        glyph_id: g.glyph_id,
-                        x: snap_layout_unit(baseline_x + g.x_offset),
-                        y: snap_layout_unit(gy + g.y_offset),
-                        x_advance: g.x_advance,
-                        y_advance: g.y_advance,
-                    });
-                    gy += adv;
-                }
-                if !abs_glyphs.is_empty() {
-                    self.display_items.push(DisplayItem::GlyphRun {
-                        font_family: shaped.font_family.clone(),
-                        font_size: chunk_style.font_size,
-                        font_weight: chunk_style.font_weight,
-                        color: chunk_style.color,
-                        baseline_y: baseline_x,
-                        glyphs: abs_glyphs,
-                    });
-                }
-                for (&li, &adv) in sub.item_indices[c_start..c_end]
-                    .iter()
-                    .zip(advs[c_start..c_end].iter())
-                {
-                    let it = &col_items[li];
-                    if let InlinePayload::Text {
-                        text_node_id,
-                        cluster_idx,
-                        ..
-                    } = it.payload
-                    {
-                        let y0 = floor_layout_unit(local_y);
-                        let y1 = ceil_layout_unit(local_y + adv);
-                        let rect = Rect {
-                            x: text_x,
-                            y: y0,
-                            width: box_w,
-                            height: snap_layout_unit((y1 - y0).max(0.0)),
-                        };
-                        if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
-                            tc.rects[cluster_idx].push(rect);
-                        }
-                        record_inline_bound(inline_elem_bounds, it.owner_elem, rect);
-                        local_y += adv;
-                    }
-                }
+                local_y = self.place_vertical_owner_chunk(
+                    col_items,
+                    &sub,
+                    &shaped,
+                    &advs,
+                    c_start..c_end,
+                    chunk_owner,
+                    shape_vert,
+                    text_x,
+                    box_w,
+                    baseline_x,
+                    local_y,
+                    inline_elem_bounds,
+                );
                 c_start = c_end;
+            }
+        }
+        local_y
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_vertical_owner_chunk(
+        &mut self,
+        col_items: &[InlineItem],
+        sub: &StyledFontSubrun,
+        shaped: &crate::text::ShapedRun,
+        advs: &[f64],
+        chunk: std::ops::Range<usize>,
+        chunk_owner: NodeId,
+        shape_vert: bool,
+        text_x: f64,
+        box_w: f64,
+        baseline_x: f64,
+        mut local_y: f64,
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+    ) -> f64 {
+        let chunk_style = self.style(chunk_owner).clone();
+        let is_whole = chunk.start == 0 && chunk.end == sub.item_indices.len();
+        let mut abs_glyphs: Vec<PositionedGlyph> = Vec::new();
+        let mut gy = local_y;
+        for g in &shaped.glyphs {
+            if !is_whole
+                && !find_sub_item_for_byte(&sub.local_ranges, g.cluster_byte)
+                    .is_some_and(|p| chunk.contains(&p))
+            {
+                continue;
+            }
+            let adv = g.inline_advance(shape_vert);
+            abs_glyphs.push(PositionedGlyph {
+                glyph_id: g.glyph_id,
+                x: snap_layout_unit(baseline_x + g.x_offset),
+                y: snap_layout_unit(gy + g.y_offset),
+                x_advance: g.x_advance,
+                y_advance: g.y_advance,
+            });
+            gy += adv;
+        }
+        if !abs_glyphs.is_empty() {
+            self.display_items.push(DisplayItem::GlyphRun {
+                font_family: shaped.font_family.clone(),
+                font_size: chunk_style.font_size,
+                font_weight: chunk_style.font_weight,
+                color: chunk_style.color,
+                baseline_y: baseline_x,
+                glyphs: abs_glyphs,
+            });
+        }
+        for (&li, &adv) in sub.item_indices[chunk.clone()]
+            .iter()
+            .zip(advs[chunk].iter())
+        {
+            let it = &col_items[li];
+            if let InlinePayload::Text {
+                text_node_id,
+                cluster_idx,
+                ..
+            } = it.payload
+            {
+                let y0 = floor_layout_unit(local_y);
+                let y1 = ceil_layout_unit(local_y + adv);
+                let rect = Rect {
+                    x: text_x,
+                    y: y0,
+                    width: box_w,
+                    height: snap_layout_unit((y1 - y0).max(0.0)),
+                };
+                if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
+                    tc.rects[cluster_idx].push(rect);
+                }
+                record_inline_bound(inline_elem_bounds, it.owner_elem, rect);
+                local_y += adv;
             }
         }
         local_y
