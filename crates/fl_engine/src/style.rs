@@ -37,6 +37,17 @@ pub enum WritingMode {
     VerticalLr,
 }
 
+impl WritingMode {
+    /// 块轴起、止边在物理边数组（上、右、下、左）中的下标。
+    fn block_sides(self) -> (usize, usize) {
+        match self {
+            Self::HorizontalTb => (0, 2),
+            Self::VerticalRl => (1, 3),
+            Self::VerticalLr => (3, 1),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
     Start,
@@ -957,22 +968,12 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
         }
         "margin-block-start" => {
             if let Some(px) = parse_length_px(val, em, root_fs) {
-                let idx = match style.writing_mode {
-                    WritingMode::HorizontalTb => 0,
-                    WritingMode::VerticalRl => 1,
-                    WritingMode::VerticalLr => 3,
-                };
-                style.margin[idx] = px;
+                style.margin[style.writing_mode.block_sides().0] = px;
             }
         }
         "margin-block-end" => {
             if let Some(px) = parse_length_px(val, em, root_fs) {
-                let idx = match style.writing_mode {
-                    WritingMode::HorizontalTb => 2,
-                    WritingMode::VerticalRl => 3,
-                    WritingMode::VerticalLr => 1,
-                };
-                style.margin[idx] = px;
+                style.margin[style.writing_mode.block_sides().1] = px;
             }
         }
         "margin-inline-start" => {
@@ -1039,11 +1040,14 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 }
             }
         }
-        "border-top" | "border-right" | "border-bottom" | "border-left" => {
+        "border-top" | "border-right" | "border-bottom" | "border-left" | "border-block-start"
+        | "border-block-end" => {
             let side = match key {
                 "border-top" => 0,
                 "border-right" => 1,
                 "border-bottom" => 2,
+                "border-block-start" => style.writing_mode.block_sides().0,
+                "border-block-end" => style.writing_mode.block_sides().1,
                 _ => 3,
             };
             for token in val.split_ascii_whitespace() {
@@ -1661,6 +1665,23 @@ fn unquote(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logical_borders_follow_the_block_axis() {
+        for (mode, expected) in [
+            (WritingMode::HorizontalTb, [2.0, 0.0, 3.0, 0.0]),
+            (WritingMode::VerticalRl, [0.0, 2.0, 0.0, 3.0]),
+            (WritingMode::VerticalLr, [0.0, 3.0, 0.0, 2.0]),
+        ] {
+            let mut style = ComputedStyle::root_default(16.0, LineHeight::Normal);
+            style.writing_mode = mode;
+            style.direction = Direction::Rtl;
+            apply_declaration(&mut style, "border-block-start", "2px solid", 16.0);
+            apply_declaration(&mut style, "border-block-end", "3px solid #123456", 16.0);
+            assert_eq!(style.border_width, expected);
+            assert_eq!(style.border_color, [0x12, 0x34, 0x56, 255]);
+        }
+    }
 
     #[test]
     fn var_preserves_nested_functions_and_siblings() {
