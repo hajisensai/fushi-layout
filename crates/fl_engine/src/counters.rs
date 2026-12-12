@@ -75,8 +75,13 @@ pub(super) fn resolve(dom: &DomTree, root: NodeId, styles: &mut BTreeMap<NodeId,
         }
         update(stack, &style.counters);
         let mut generated = std::mem::take(&mut style.generated);
-        stack.push(Scope::new());
-        for current in [Pseudo::Before, Pseudo::After] {
+        let mut children = Scope::new();
+        if style.display == Display::ListItem {
+            // HTML 有序列表的隐式计数器也能被 ::marker 与子级的 counter(list-item) 引用。
+            children.insert("list-item".to_owned(), style.marker_ordinal);
+        }
+        stack.push(children);
+        for current in [Pseudo::Marker, Pseudo::Before, Pseudo::After] {
             if current == Pseudo::After {
                 for &child in &dom.node(id).children {
                     visit(dom, child, styles, stack);

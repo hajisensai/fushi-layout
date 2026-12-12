@@ -82,3 +82,23 @@ fn counter_scope_skips_hidden_and_restores_outer_value() {
     );
     assert_eq!(section.children[3].texts[0].clusters[0].rects[0].x, 40.);
 }
+
+#[test]
+fn fractional_tracks_carry_remainder_forward_and_keep_the_first_origin() {
+    for (tracks, widths) in [
+        ("repeat(3, 1fr)", [33.328125, 33.328125, 33.328125]),
+        ("repeat(3, auto)", [33.328125, 33.328125, 33.34375]),
+        ("1fr 2fr 3fr", [16.65625, 33.34375, 50.]),
+    ] {
+        let result = render(
+            &format!("section{{grid-template-columns:{tracks}}}"),
+            "<div></div><div></div><div></div>",
+            100.,
+        );
+        let grid = &result.layout_dump.root.children[1].children[0];
+        for (i, &w) in widths.iter().enumerate() {
+            assert_eq!(grid.children[i].rect.width, w, "{tracks} 第 {} 轨", i + 1);
+            assert_eq!(grid.children[i].rect.x, widths[..i].iter().sum::<f64>());
+        }
+    }
+}

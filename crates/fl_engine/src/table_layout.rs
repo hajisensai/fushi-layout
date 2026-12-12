@@ -64,7 +64,7 @@ fn vertical(a: [f64; 4]) -> f64 {
 }
 
 impl LayoutContext<'_> {
-    fn table_children(&self, id: NodeId) -> Vec<(NodeId, Role)> {
+    pub(super) fn table_children(&self, id: NodeId) -> Vec<(NodeId, Role)> {
         self.dom
             .node(id)
             .children

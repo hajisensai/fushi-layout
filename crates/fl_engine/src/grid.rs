@@ -45,21 +45,40 @@ fn sizes(columns: &[Column], available: f64) -> Vec<f64> {
             let n = flex.len();
             flex.retain(|&i| unit * columns[i].factor >= widths[i]);
             if flex.len() == n {
+                // Blink 的 fr 份额以 1/64 px 为单位用单精度计算。每条轨道先取整数部分，
+                // 再把小数余量留给下一条参与分配的轨道；不能四舍五入累计网格线。
+                // https://chromium.googlesource.com/chromium/src/+/158.0.8127.88/third_party/blink/renderer/core/layout/grid/grid_track_sizing_algorithm.cc
+                let fraction = (space * 64.) as f32 / weight as f32;
+                let mut carry = 0_f32;
                 for &i in &flex {
-                    widths[i] = unit * columns[i].factor;
+                    let share = fraction * columns[i].factor as f32 + carry;
+                    if share.is_finite() {
+                        let raw = (share + f32::EPSILON).floor();
+                        let width = f64::from(raw) / 64.;
+                        if width >= widths[i] {
+                            widths[i] = width;
+                            carry = (share - raw).max(0.);
+                        }
+                    } else {
+                        widths[i] = floor_layout_unit(unit * columns[i].factor);
+                    }
                 }
                 break;
             }
         }
     } else if free > 0. {
-        let auto = columns.iter().filter(|c| c.auto).count();
+        // auto 轨道在剩余轨道之间均分尚未分配的整数 LayoutUnit。
+        let mut auto = columns.iter().filter(|c| c.auto).count();
         for (size, col) in widths.iter_mut().zip(columns) {
             if col.auto {
-                *size += free / auto as f64;
+                let share = floor_layout_unit(free / auto as f64);
+                *size += share;
+                free -= share;
+                auto -= 1;
             }
         }
     }
-    // 量化的是网格线位置，余数不能在每一列独立舍弃。
+    // 内在轨道增长可能留下分数，按其网格线量化。fr 轨道此时已经是整数 LayoutUnit。
     let mut offset = 0.;
     for w in &mut widths {
         let start = snap_layout_unit(offset);

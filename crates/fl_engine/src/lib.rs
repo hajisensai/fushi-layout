@@ -16,10 +16,13 @@ pub mod images;
 mod inline_svg;
 pub mod layout;
 pub mod pipeline;
+mod rotated_surface;
 pub mod ruby;
 pub mod style;
 pub mod text;
 pub mod vertical_orientation;
+#[cfg(all(windows, feature = "windows-skia"))]
+mod windows_face;
 pub mod woff;
 
 use std::fs;

@@ -66,7 +66,12 @@ fn collect(group: &usvg::Group, viewport: Rect, rects: &mut BTreeMap<NodeId, Rec
     for node in group.children() {
         // 取不含描边的对象边界，保留 SVG 浮点精度；不能再次取整为 HTML 的 LayoutUnit。
         if let Ok(id) = node.id().parse::<NodeId>() {
-            let bbox = node.abs_bounding_box();
+            // getBoundingClientRect 变换本地包围盒的四角。旋转后不能再取曲线
+            // 的紧包围盒，否则倾斜边缘在目标坐标中的投影会丢失一段。
+            let bbox = node
+                .bounding_box()
+                .transform(node.abs_transform())
+                .unwrap_or_else(|| node.abs_bounding_box());
             rects.insert(
                 id,
                 Rect {

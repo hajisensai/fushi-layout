@@ -385,12 +385,17 @@ pub struct ComputedStyle {
     pub(crate) clear: FloatSide,
     pub(crate) flow_root: bool,
     pub position: Position,
+    pub(crate) z_index: Option<i32>,
     /// 物理上、右、下、左，None 表示 auto。
     pub inset: [Option<LengthPercentage>; 4],
     pub table: TableStyle,
     pub box_sizing: BoxSizing,
+    pub(crate) object_fit_contain: bool,
     pub list_style_type: ListStyleType,
     pub list_style_position: ListStylePosition,
+    pub(crate) marker_string: Option<String>,
+    pub(crate) marker_ordinal: i32,
+    marker_override: bool,
     pub white_space: WhiteSpace,
     pub(crate) baseline_shift: f64,
     pub(crate) align_middle: bool,
@@ -398,7 +403,7 @@ pub struct ComputedStyle {
     pub(crate) align_bottom: bool,
     pub(crate) align_text_bottom: bool,
     pub(crate) vertical_padding: [Option<LengthPercentage>; 2],
-    generated: Vec<(Pseudo, String, ComputedStyle)>,
+    generated: Vec<(Pseudo, generated::Text, ComputedStyle)>,
     counters: counters::Counters,
     counter_content: Option<String>,
     pub direction: Direction,
@@ -457,6 +462,7 @@ pub struct ComputedStyle {
     pub border_color: [u8; 4],
     border_paint: [CascadedColor; 4],
     background_paint: CascadedColor,
+    text_fill: CascadedColor,
     pub gap: f64,
     pub row_gap: f64,
     pub(crate) grid: grid_style::Grid,
@@ -483,6 +489,7 @@ pub struct ComputedStyle {
     pub container_inline_size: bool,
     pub transform_origin: [LengthPercentage; 2],
     pub transforms: Vec<TransformOp>,
+    pub(crate) rotated_surface: Option<Box<crate::rotated_surface::Sequence>>,
     pub custom_props: BTreeMap<String, String>,
 }
 
@@ -494,11 +501,16 @@ impl ComputedStyle {
             clear: FloatSide::None,
             flow_root: false,
             position: Position::Static,
+            z_index: None,
             inset: [const { None }; 4],
             table: TableStyle::default(),
             box_sizing: BoxSizing::ContentBox,
+            object_fit_contain: false,
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
+            marker_string: None,
+            marker_ordinal: 1,
+            marker_override: false,
             white_space: WhiteSpace::Normal,
             baseline_shift: 0.,
             align_middle: false,
@@ -543,6 +555,7 @@ impl ComputedStyle {
             background_color: [0, 0, 0, 0],
             gradient: None,
             background_paint: CascadedColor::Absolute([0; 4]),
+            text_fill: CascadedColor::Current,
             border_paint: [CascadedColor::Current; 4],
             decoration: decoration::Decoration::default(),
             text_underline: false,
@@ -590,6 +603,7 @@ impl ComputedStyle {
                 LengthPercentage::Percent(50.0),
             ],
             transforms: Vec::new(),
+            rotated_surface: None,
             custom_props: BTreeMap::new(),
         }
     }
@@ -601,11 +615,16 @@ impl ComputedStyle {
             clear: FloatSide::None,
             flow_root: false,
             position: Position::Static,
+            z_index: None,
             inset: [const { None }; 4],
             table: parent.table.inherited(),
             box_sizing: BoxSizing::ContentBox,
+            object_fit_contain: false,
             list_style_type: parent.list_style_type,
             list_style_position: parent.list_style_position,
+            marker_string: parent.marker_string.clone(),
+            marker_ordinal: 1,
+            marker_override: false,
             white_space: parent.white_space,
             baseline_shift: 0.,
             align_middle: false,
@@ -650,6 +669,7 @@ impl ComputedStyle {
             background_color: [0, 0, 0, 0],
             gradient: None,
             background_paint: CascadedColor::Absolute([0; 4]),
+            text_fill: parent.text_fill,
             border_paint: [CascadedColor::Current; 4],
             decoration: parent.decoration.inherited(),
             text_underline: false,
@@ -697,6 +717,7 @@ impl ComputedStyle {
                 LengthPercentage::Percent(50.0),
             ],
             transforms: Vec::new(),
+            rotated_surface: None,
             custom_props: parent.custom_props.clone(),
         }
     }
@@ -761,6 +782,7 @@ enum AttrMatch {
 
 #[derive(Debug, Clone)]
 enum PseudoClass {
+    Link,
     Nth(nth::Nth),
     Focus,
     Root,
@@ -1040,6 +1062,7 @@ impl StyleEngine {
                 &mut styles,
                 None,
             );
+            generated::number_items(dom, &mut styles);
             if styles.values().any(|s| {
                 s.generated
                     .iter()
@@ -1059,7 +1082,7 @@ impl StyleEngine {
         root_font_size: f64,
         out: &mut BTreeMap<NodeId, ComputedStyle>,
         pseudo: Option<Pseudo>,
-    ) -> Option<(String, ComputedStyle)> {
+    ) -> Option<(generated::Text, ComputedStyle)> {
         let CascadeTree {
             dom,
             viewport_w,
@@ -1189,6 +1212,14 @@ impl StyleEngine {
                     style.dark_scheme = dark;
                 }
             }
+        }
+        // HTML 链接默认颜色跟随元素的 color-scheme，作者显式颜色仍按后续正常级联覆盖。
+        if pseudo.is_none() && is_hyperlink(dom, id) {
+            style.color = if style.dark_scheme {
+                [158, 158, 255, 255]
+            } else {
+                [0, 0, 238, 255]
+            };
         }
         if pseudo.is_none() && dom.tag_name(id) == Some("button") {
             button::Button::init(
@@ -1323,6 +1354,15 @@ impl StyleEngine {
         let first = style.border_width.iter().position(|w| *w > 0.).unwrap_or(0);
         style.border_color = style.border_paint[first].resolve(style.color);
         style.background_color = style.background_paint.resolve(style.color);
+        // CSS Display §2.7：绝对/固定定位会把行内外部显示类型块化。这里在级联
+        // 结束后统一处理，伪元素和普通元素的 transform 判定才与实际定位盒一致。
+        if style.position.out_of_flow() {
+            style.display = match style.display {
+                Display::Inline | Display::InlineBlock => Display::Block,
+                Display::InlineFlex => Display::Flex,
+                other => other,
+            };
+        }
         if let LengthOrAuto::Px(ref mut v) = style.width {
             *v = quantize(*v);
         }
@@ -1360,7 +1400,7 @@ impl StyleEngine {
                     Some("img" | "br" | "input" | "iframe" | "video")
                 )
             {
-                // ::marker 先于 ::before，展开时两者均插到首位，故最后处理 marker。
+                // ::marker 样式和内容均在排版时解析，不向文档树添加节点。
                 for kind in [Pseudo::Before, Pseudo::After, Pseudo::Marker] {
                     if kind == Pseudo::Marker && style.display != Display::ListItem {
                         continue;
@@ -1373,15 +1413,6 @@ impl StyleEngine {
                         if let Some((text, computed)) =
                             self.compute_node(tree, id, &style, cur_root_fs, out, Some(kind))
                         {
-                            if kind == Pseudo::Marker {
-                                // 指定 marker 内容（含空字符串）替代原生标记，而非叠加。
-                                style.list_style_type = ListStyleType::None;
-                                if text.is_empty()
-                                    || style.list_style_position == ListStylePosition::Outside
-                                {
-                                    continue;
-                                }
-                            }
                             style.generated.push((kind, text, computed));
                         }
                     }
@@ -1401,11 +1432,25 @@ impl StyleEngine {
             style.overflow_wrap = OverflowWrap::Anywhere;
         }
         if pseudo.is_some() {
-            let (_, _, value) = decl_stream.iter().rev().find(|(_, k, _)| *k == "content")?;
-            let raw = resolve_vars(value, &style.custom_props);
-            let text = if pseudo == Some(Pseudo::Marker) && raw.trim().eq_ignore_ascii_case("none")
-            {
-                String::new()
+            let value = decl_stream
+                .iter()
+                .rev()
+                .find(|(_, k, _)| *k == "content")
+                .map(|(_, _, v)| *v);
+            let raw = resolve_vars(value.unwrap_or("normal"), &style.custom_props);
+            let text = if pseudo == Some(Pseudo::Marker) {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "normal" | "initial" | "unset" => generated::Text::default(),
+                    "none" => {
+                        style.marker_override = true;
+                        generated::Text::default()
+                    }
+                    _ => {
+                        let content = generated::text(&raw, dom, id, |_| 0)?;
+                        style.marker_override = true;
+                        content
+                    }
+                }
             } else {
                 generated::text(&raw, dom, id, |_| 0)?
             };
@@ -1546,7 +1591,7 @@ small { font-size: smaller; }
 sup { font-size: smaller; vertical-align: super; }
 sub { font-size: smaller; vertical-align: sub; }
 pre { white-space: pre; }
-u { text-decoration: underline; }
+a:any-link, u { text-decoration: underline; }
 s, del { text-decoration: line-through; }
 ruby, table { text-indent: 0; }
 ruby { display: ruby; }
@@ -1683,6 +1728,14 @@ fn apply_display_declaration(
                 "grid" | "inline-grid" | "block grid" | "inline grid"
             );
         }
+        "object-fit" => {
+            style.object_fit_contain = match val.to_ascii_lowercase().as_str() {
+                "contain" => true,
+                "inherit" => parent.object_fit_contain,
+                "fill" | "initial" | "unset" => false,
+                _ => style.object_fit_contain,
+            };
+        }
         "box-sizing" => {
             style.box_sizing = match val.to_ascii_lowercase().as_str() {
                 "border-box" => BoxSizing::BorderBox,
@@ -1690,21 +1743,29 @@ fn apply_display_declaration(
                 _ => style.box_sizing,
             };
         }
-        "list-style" => {
-            let lower = val.to_ascii_lowercase();
-            for tok in split_top_level_ws(&lower) {
-                if let Some(t) = parse_list_style_type(tok) {
-                    style.list_style_type = t;
-                } else if let Some(p) = parse_list_style_position(tok) {
-                    style.list_style_position = p;
-                }
-            }
-        }
-        "list-style-type" => {
-            if let Some(t) = parse_list_style_type(val) {
-                style.list_style_type = t;
-            } else if val.eq_ignore_ascii_case("inherit") {
+        "list-style" | "list-style-type" => {
+            if val.eq_ignore_ascii_case("inherit") {
                 style.list_style_type = parent.list_style_type;
+                style.marker_string.clone_from(&parent.marker_string);
+                if key == "list-style" {
+                    style.list_style_position = parent.list_style_position;
+                }
+            } else {
+                for token in split_top_level_ws(val) {
+                    if let Some(t) = parse_list_style_type(token) {
+                        style.list_style_type = t;
+                        style.marker_string = None;
+                    } else if token.starts_with(['\'', '"']) {
+                        if let Some(text) = generated::literal(token) {
+                            style.marker_string = Some(text);
+                            style.list_style_type = ListStyleType::None;
+                        }
+                    } else if key == "list-style" {
+                        if let Some(p) = parse_list_style_position(token) {
+                            style.list_style_position = p;
+                        }
+                    }
+                }
             }
         }
         "list-style-position" => {
@@ -2086,6 +2147,11 @@ impl CascadedColor {
 }
 
 impl ComputedStyle {
+    /// 文字填色独立于 color；透明字形仍参与排版，后代和伪元素的 currentColor 也不变。
+    pub(crate) fn glyph_color(&self) -> [u8; 4] {
+        self.text_fill.resolve(self.color)
+    }
+
     /// 每条边最终用于绘制的颜色，依次为上、右、下、左。
     pub fn border_colors(&self) -> [[u8; 4]; 4] {
         self.border_paint.map(|color| color.resolve(self.color))
@@ -2106,8 +2172,24 @@ fn apply_color_declaration(
                 "inherit" | "currentcolor" | "unset"
             ) {
                 style.color = parent.color;
+            } else if val.eq_ignore_ascii_case("LinkText") {
+                style.color = if style.dark_scheme {
+                    [158, 158, 255, 255]
+                } else {
+                    [0, 102, 204, 255]
+                };
             } else if let Some(c) = parse_color(val) {
                 style.color = c;
+            }
+        }
+        "-webkit-text-fill-color" => {
+            let value = match val.to_ascii_lowercase().as_str() {
+                "initial" => Some(CascadedColor::Current),
+                "inherit" | "unset" => Some(parent.text_fill),
+                _ => CascadedColor::parse(val),
+            };
+            if let Some(color) = value {
+                style.text_fill = color;
             }
         }
         "background" | "background-color" => {
@@ -2769,9 +2851,11 @@ fn apply_transform(style: &mut ComputedStyle, val: &str, ctx: LengthContext) {
     let trimmed = val.trim();
     if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("initial") {
         style.transforms.clear();
+        style.rotated_surface = None;
         return;
     }
     let mut ops: Vec<TransformOp> = Vec::new();
+    let mut rotations = Vec::new();
     for tok in split_top_level_ws(trimmed) {
         let Some(open) = tok.find('(') else {
             return;
@@ -2782,6 +2866,12 @@ fn apply_transform(style: &mut ComputedStyle, val: &str, ctx: LengthContext) {
         let name = tok[..open].trim().to_ascii_lowercase();
         let inner = &tok[open + 1..tok.len() - 1];
         match name.as_str() {
+            "rotate" | "rotatez" => {
+                let Some(angle) = crate::rotated_surface::angle(inner) else {
+                    return;
+                };
+                rotations.push((ops.len(), angle));
+            }
             "translatex" => {
                 let Some(x) = parse_length_percentage(inner, ctx) else {
                     return;
@@ -2847,7 +2937,14 @@ fn apply_transform(style: &mut ComputedStyle, val: &str, ctx: LengthContext) {
             _ => return,
         }
     }
-    if !ops.is_empty() {
+    if !rotations.is_empty() {
+        // 旋转只在支持的独立表面上接管完整变换序列。其余盒沿用整个声明无效
+        // 时的上一条合法声明，不能只应用列表中的平移和缩放。
+        style.rotated_surface = Some(Box::new(crate::rotated_surface::Sequence::new(
+            ops, rotations,
+        )));
+    } else if !ops.is_empty() {
+        style.rotated_surface = None;
         style.transforms = ops;
     }
 }
@@ -3512,6 +3609,9 @@ fn parse_simple_selector(token: &str) -> SimpleSelector {
                     }
                 } else {
                     match name.as_str() {
+                        "link" | "any-link" | "-webkit-any-link" => {
+                            s.pseudos.push(PseudoClass::Link)
+                        }
                         "root" => s.pseudos.push(PseudoClass::Root),
                         "first-child" => s.pseudos.push(PseudoClass::FirstChild),
                         "last-child" => s.pseudos.push(PseudoClass::LastChild),
@@ -3654,6 +3754,11 @@ fn matches_relative(dom: &DomTree, anchor: NodeId, sel: &Selector) -> bool {
     false
 }
 
+fn is_hyperlink(dom: &DomTree, id: NodeId) -> bool {
+    // 离线布局没有浏览历史；仅判断 HTML 元素和属性，不请求链接目标。
+    matches!(dom.tag_name(id), Some("a" | "area" | "link")) && dom.attr(id, "href").is_some()
+}
+
 fn matches_selector(dom: &DomTree, id: NodeId, sel: &Selector) -> bool {
     let Some((_, last)) = sel.parts.last() else {
         return false;
@@ -3781,6 +3886,7 @@ fn matches_simple(dom: &DomTree, id: NodeId, s: &SimpleSelector) -> bool {
     }
     for pseudo in &s.pseudos {
         let ok = match pseudo {
+            PseudoClass::Link => is_hyperlink(dom, id),
             PseudoClass::Root => dom.document_element() == Some(id),
             PseudoClass::Nth(expr) => expr.matches(dom, id),
             PseudoClass::FirstChild => prev_element_sibling(dom, id).is_none(),

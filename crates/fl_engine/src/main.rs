@@ -33,11 +33,25 @@ type Painter = fn(
     &fl_engine::fonts::FontRegistry,
 ) -> Result<tiny_skia::Pixmap, String>;
 
-fn select_painter(name: &str) -> Result<Painter, String> {
+type FrameBuilder = fn(
+    fl_engine::dom::ParsedDocument,
+    &Path,
+    &RenderOptions,
+    &pipeline::Axes<'_>,
+) -> Result<
+    (
+        fl_engine::layout::LayoutOutput,
+        fl_engine::fonts::FontRegistry,
+        fl_engine::frame::Frame,
+    ),
+    String,
+>;
+
+fn select_painter(name: &str) -> Result<(FrameBuilder, Painter), String> {
     match name {
-        "tiny-skia" => Ok(painter::draw),
+        "tiny-skia" => Ok((pipeline::render_parsed_frame, painter::draw)),
         #[cfg(all(windows, feature = "windows-skia"))]
-        "windows-skia" => Ok(skia_painter::draw),
+        "windows-skia" => Ok((pipeline::render_parsed_frame_windows, skia_painter::draw)),
         #[cfg(not(all(windows, feature = "windows-skia")))]
         "windows-skia" => Err("windows-skia 需要 Windows 和 --features windows-skia 构建".into()),
         _ => Err(format!(
@@ -199,7 +213,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     if painter_name.is_some() && (png_path.is_none() || count_steps) {
         return Err("--painter 只用于 --png-out".into());
     }
-    let draw = select_painter(painter_name.unwrap_or("tiny-skia"))?;
+    let (build_frame, draw) = select_painter(painter_name.unwrap_or("tiny-skia"))?;
     let path = Path::new(html_path.ok_or_else(|| USAGE.to_owned())?);
     let resolved_case_id = case_id.unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
     let opts = RenderOptions {
@@ -247,7 +261,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         host_rows::restore(&mut dom.dom, paths)?;
     }
     let mut output = if png_path.is_some() || frame_path.is_some() {
-        let (output, fonts, frame) = pipeline::render_parsed_frame(dom, base, &opts, &axes)?;
+        let (output, fonts, frame) = build_frame(dom, base, &opts, &axes)?;
         if let Some(path) = frame_path {
             if let Some(dir) = Path::new(path)
                 .parent()

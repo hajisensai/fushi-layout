@@ -236,3 +236,167 @@ fn line_end_compression_distinguishes_closing_brackets_from_stops() {
         }
     }
 }
+
+#[test]
+fn horizontal_paint_rounds_after_block_positioning_but_keeps_l1_fractional() {
+    fn positions(padding: f64) -> (f64, f64, f64) {
+        let frame = render(
+            &format!("body{{padding-top:{padding}px}} span{{text-decoration:underline;text-underline-offset:3px;text-decoration-skip-ink:none}}"),
+            "<span>XX</span>",
+        );
+        let top = frame.layout_dump.root.children[1].children[0].texts[0].clusters[0].rects[0].y;
+        let mut line = None;
+        let mut decoration = None;
+        for item in frame.display_list.items {
+            match item {
+                DisplayItem::TextDecoration { y, .. } => decoration = Some(y),
+                DisplayItem::GlyphRun {
+                    baseline_y, glyphs, ..
+                } => {
+                    assert_eq!(baseline_y, glyphs[0].y);
+                    line = Some(baseline_y);
+                }
+                _ => {}
+            }
+        }
+        (top, line.unwrap(), decoration.unwrap())
+    }
+    let (start, base, under) = positions(0.);
+    assert_eq!(under - base, 3.);
+    for (shift, rounded) in [(0.25, 0.), (0.5, 1.), (0.75, 1.)] {
+        assert_eq!(
+            positions(shift),
+            (start + shift, base + rounded, under + rounded)
+        );
+    }
+}
+
+#[test]
+fn pre_wrap_and_italic_boundaries_start_at_the_measured_fragment_edge() {
+    let css = "body{font-size:18.4px;white-space:pre-wrap}";
+    for (sample, index) in [("  X", 2), ("<i>XX</i>X", 0)] {
+        let frame = render(css, sample);
+        let body = &frame.layout_dump.root.children[1];
+        let start = body.texts[0].clusters[index].rects[0].x;
+        let ink = frame
+            .display_list
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::GlyphRun { glyphs, .. } => Some(glyphs.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .next_back()
+            .unwrap();
+        assert_eq!(ink.x, start, "{sample}");
+    }
+}
+
+#[test]
+#[ignore = "需要锁定 Noto Serif 字体"]
+fn variable_width_advances_retain_the_font_backends_float_precision() {
+    let frame = render(
+        r#"@font-face {font-family:serif-test;src:url("../../conformance/fonts/files/NotoSerif.ttf")}
+        body{font-family:serif-test;font-size:33px}"#,
+        "Noël",
+    );
+    let glyphs = frame
+        .display_list
+        .items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::GlyphRun { glyphs, .. } => Some(glyphs.as_slice()),
+            _ => None,
+        })
+        .unwrap();
+    // 用原始字形的设计单位独立验证单精度→16.16 的转换顺序。前面几字的
+    // 尾数在一个 Skia 子像素边界相加；直接用双精度截断会少两个定点单位。
+    let units = [763.0, 577.0, 535.0];
+    let pen: f64 = units
+        .into_iter()
+        .map(|adv| {
+            let px = (adv * 33.0 / 1000.0) as f32;
+            f64::from((px * 65536.0).trunc()) / 65536.0
+        })
+        .sum();
+    assert_eq!(glyphs[3].x, pen);
+}
+
+#[test]
+fn line_origin_rounds_without_losing_a_fractional_vertical_alignment() {
+    for (align, delta) in [
+        ("super", 6.328125),
+        ("sub", -4.1875),
+        ("6.625px", 6.625),
+        ("-6.3125px", -6.3125),
+    ] {
+        let frame = render(
+            &format!("body{{padding-top:0.625px}}span{{vertical-align:{align}}}"),
+            "X<span>X</span>",
+        );
+        let bases: Vec<_> = frame
+            .display_list
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::GlyphRun { baseline_y, .. } => Some(*baseline_y),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bases.len(), 2);
+        assert_eq!(bases[0] - bases[1], delta, "{align}");
+    }
+}
+
+#[test]
+fn out_of_flow_child_does_not_reset_the_text_pen() {
+    // 用固定字体和非整数的字间距让每个片段边界都产生非零余数。
+    let origins = |body: &str| {
+        let frame = render(
+            "p{letter-spacing:0.113px;text-transform:capitalize}b{position:absolute}",
+            body,
+        );
+        frame
+            .display_list
+            .items
+            .iter()
+            .flat_map(|item| match item {
+                DisplayItem::GlyphRun { glyphs, .. } => glyphs.as_slice(),
+                _ => &[],
+            })
+            .map(|g| (g.glyph_id, g.x, g.y))
+            .collect::<Vec<_>>()
+    };
+    let expected = origins("<p>sunlight</p>");
+    assert_eq!(expected.len(), 8);
+    assert_eq!(origins("<p>s<b></b>un<!-- gap -->light</p>"), expected);
+}
+
+#[test]
+#[ignore = "需要锁定可变 Noto Serif 字体"]
+fn variation_mark_anchor_precision_is_retained_without_changing_advance() {
+    let css = r#"@font-face{font-family:serif-var;src:url("../../conformance/fonts/files/NotoSerif.ttf")}
+            body{font-family:serif-var;font-size:20px;font-weight:700}"#;
+    for letter in ["а", "е"] {
+        let accent = render(css, &format!("{letter}\u{301}"));
+        let bare = render(css, letter);
+        let advance = |out: &LayoutOutput| {
+            out.layout_dump.root.children[1].texts[0].clusters[0].rects[0].width
+        };
+        assert_eq!(advance(&accent), advance(&bare));
+        let glyphs = accent
+            .display_list
+            .items
+            .iter()
+            .find_map(|v| match v {
+                DisplayItem::GlyphRun { glyphs, .. } => Some(glyphs),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(glyphs.len(), 2);
+        let local_units = (glyphs[1].x - glyphs[0].x) * 1000. / 20.;
+        assert!((local_units - local_units.round()).abs() > 0.2);
+        assert_eq!(glyphs[1].x_advance, 0.);
+    }
+}

@@ -24,7 +24,12 @@ impl LayoutContext<'_> {
         let Some(font) = pick_font_for_cluster(self.fonts, &style.font_family, mark) else {
             return;
         };
-        let size = style.font_size * 0.5;
+        // Blink SimpleFontData::CreateScaledFontData 先将派生字号舍入到 CSS 整像素，
+        // 再由该字号确定字体度量、墨迹中心和最终轮廓。不能只取整绘制坐标。
+        let size = (style.font_size * 0.5).round();
+        if size <= 0.0 {
+            return;
+        }
         let lang = self.dom.effective_lang(item.owner_elem);
         let shaped = shape_run(
             mark,
@@ -47,6 +52,53 @@ impl LayoutContext<'_> {
             return;
         }
         let fm = font.metrics(size);
+        if vertical && shaped.glyphs.len() == 1 {
+            // 着重号按字形墨迹的中心对齐到字素中点，不能把它当成普通的竖排文字，
+            // 也不能用整字身的中点代替实际墨迹中心。
+            let glyph = &shaped.glyphs[0];
+            if let Some(face) = font.rustybuzz_face(style.font_weight) {
+                if let Some(ink) =
+                    face.glyph_bounding_box(rustybuzz::ttf_parser::GlyphId(glyph.glyph_id))
+                {
+                    let scale =
+                        crate::fonts::cached_font_size(size) / f64::from(face.units_per_em());
+                    let ink_x = ((f64::from(ink.x_min) * scale).floor()
+                        + (f64::from(ink.x_max) * scale).ceil())
+                        / 2.;
+                    let ink_y = ((f64::from(ink.y_min) * scale).floor()
+                        + (f64::from(ink.y_max) * scale).ceil())
+                        / 2.;
+                    // 先由正文中央基线收缩到字面边界，再按着重号自己的字母基线
+                    // 向外定位。正文半行距与符号升降部不能合并取整。
+                    let leading = ((rect.width - style.font_size) / 2.).floor();
+                    let baseline = if style.emphasis_left {
+                        rect.x + leading - (fm.typo_ascent + 1.)
+                    } else {
+                        rect.x + rect.width - leading + (fm.typo_descent + 1.)
+                    };
+                    let anchor = baseline + (fm.ascent - fm.descent) / 2.;
+                    let y = rect.y + rect.height / 2. + ink_y;
+                    let run = DisplayItem::GlyphRun {
+                        font_family: shaped.font_family,
+                        font_size: size,
+                        font_weight: style.font_weight,
+                        color: style.emphasis_color.unwrap_or(style.color),
+                        baseline_y: y,
+                        glyphs: vec![PositionedGlyph {
+                            glyph_id: glyph.glyph_id,
+                            x: anchor - ink_x,
+                            y,
+                            x_advance: 0.,
+                            y_advance: 0.,
+                        }],
+                    };
+                    #[cfg(all(windows, feature = "windows-skia"))]
+                    self.display_items.register_vertical_mark([ink_x, -ink_y]);
+                    self.display_items.push((item.paint_owner(), run));
+                    return;
+                }
+            }
+        }
         // 与同一侧的 ruby 共享字面间距，但每个符号独立居中，不拉伸基文。
         let (mut x, mut y) = if vertical {
             let (left, width) = vertical_rl_rt_horizontal_span(

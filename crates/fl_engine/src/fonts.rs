@@ -297,6 +297,7 @@ fn normalize_family(family: &str) -> String {
 }
 
 /// Blink 字体缓存把有效字号截断到百分之一 CSS px。行盒度量和整形须命中同一个尺寸。
-pub(crate) fn cached_font_size(px: f64) -> f64 {
+/// 输入与返回值均为 CSS px；在乘以设备像素比以前只换算一次。
+pub fn cached_font_size(px: f64) -> f64 {
     f64::from((px as f32 * 100.0).floor()) / 100.0
 }

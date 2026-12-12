@@ -220,3 +220,95 @@ fn large_gradient_tiles_keep_continuous_device_coordinates() {
     assert_eq!(bottom, 600.);
     assert!(last >= 254);
 }
+
+#[cfg(all(windows, feature = "windows-skia"))]
+#[test]
+fn isolated_scrolling_is_specific_to_the_native_frame() {
+    use fl_engine::pipeline::render_parsed_frame_windows;
+    let frame = |overflow: &str, dpr: f64, h: u32| {
+        let html=format!("<!doctype html><style>body{{margin:0}} section{{overflow:{overflow};height:20px}} div{{height:{h}px}}</style><section><div></div></section>");
+        let mut opts = options();
+        opts.device_pixel_ratio = dpr;
+        let dom = DomTree::parse_document(&html);
+        let (out, _, native) =
+            render_parsed_frame_windows(dom, Path::new("."), &opts, &Axes::default()).unwrap();
+        let (expected, _, portable) = render_frame(
+            DomTree::parse(&html),
+            Path::new("."),
+            &opts,
+            &Axes::default(),
+        )
+        .unwrap();
+        assert_eq!(out.layout_dump, expected.layout_dump);
+        let isolated = |f: &Frame| {
+            f.commands
+                .iter()
+                .any(|op| matches!(op,Command::Push{opacity,clip:None} if *opacity==1.))
+        };
+        assert!(!isolated(&portable));
+        isolated(&native)
+    };
+    assert!(frame("auto", 2., 40));
+    assert!(!frame("hidden", 2., 40));
+    assert!(!frame("auto", 2., 20));
+    assert!(!frame("auto", 1., 40));
+}
+
+#[test]
+fn positioned_box_paints_after_flow_siblings_even_when_it_comes_first() {
+    let html = r#"<!doctype html><style>body{margin:0}div{width:50px;height:50px;background:blue}span{position:absolute;left:0;top:0;width:30px;height:30px;background:red}</style><span></span><div></div>"#;
+    let (_, _, frame) = render_frame(
+        DomTree::parse(html),
+        Path::new("."),
+        &options(),
+        &Axes::default(),
+    )
+    .unwrap();
+    let fills = frame
+        .commands
+        .iter()
+        .filter_map(|item| match item {
+            Command::Box {
+                color,
+                widths: None,
+                ..
+            } => Some(*color),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(fills.ends_with(&[[0, 0, 255, 255], [255, 0, 0, 255]]));
+}
+
+#[test]
+fn z_index_orders_nested_positioned_items_and_keeps_normal_content() {
+    let html = r#"<!doctype html><style>
+        body{margin:0} section{position:relative;z-index:0;background:#010101}
+        div{width:25px;height:25px}
+        .abs{position:absolute;top:0;left:0}
+        </style><section>
+        <div class=abs style="z-index:2;background:#050505"></div>
+        <article><div class=abs style="z-index:-1;background:#020202"></div></article>
+        <div style="z-index:4;background:#030303"></div>
+        <div class=abs style="background:#040404"></div>
+        </section>"#;
+    let (_, _, frame) = render_frame(
+        DomTree::parse(html),
+        Path::new("."),
+        &options(),
+        &Axes::default(),
+    )
+    .unwrap();
+    let fills: Vec<_> = frame
+        .commands
+        .iter()
+        .filter_map(|op| match op {
+            Command::Box {
+                color,
+                widths: None,
+                ..
+            } if color[0] < 10 => Some(color[0]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills, [1, 2, 3, 4, 5]);
+}

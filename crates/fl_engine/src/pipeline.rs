@@ -3,7 +3,7 @@ use crate::dom::ParsedDocument;
 use crate::{
     dom::DomTree,
     fonts::FontRegistry,
-    frame::{Frame, Scene},
+    frame::{Frame, RasterMode, Scene},
     hyphenation::HyphenationRegistry,
     layout::{layout_scene, LayoutConfig, LayoutOutput},
     style::{load_document_styles, AdoptedSheet, MatrixInjection},
@@ -105,7 +105,7 @@ pub fn render_parsed_dom(
     opts: &RenderOptions,
     axes: &Axes<'_>,
 ) -> Result<(LayoutOutput, FontRegistry), String> {
-    layout(document, base_dir, opts, axes).map(|(out, fonts, _)| (out, fonts))
+    layout(document, base_dir, opts, axes, RasterMode::Portable).map(|(out, fonts, _)| (out, fonts))
 }
 
 /// 在同一份 DOM、字体注册表与排版结果上构造可跨端验证的帧。
@@ -125,7 +125,28 @@ pub fn render_parsed_frame(
     opts: &RenderOptions,
     axes: &Axes<'_>,
 ) -> Result<(LayoutOutput, FontRegistry, Frame), String> {
-    let (out, fonts, scene) = layout(document, base_dir, opts, axes)?;
+    render_with_mode(document, base_dir, opts, axes, RasterMode::Portable)
+}
+
+/// Windows 原生对照专用入口。即使编译时启用 Windows Skia，普通帧仍固定用跨端实现。
+#[cfg(all(windows, feature = "windows-skia"))]
+pub fn render_parsed_frame_windows(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+) -> Result<(LayoutOutput, FontRegistry, Frame), String> {
+    render_with_mode(document, base_dir, opts, axes, RasterMode::Windows)
+}
+
+fn render_with_mode(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    mode: RasterMode,
+) -> Result<(LayoutOutput, FontRegistry, Frame), String> {
+    let (out, fonts, scene) = layout(document, base_dir, opts, axes, mode)?;
     let frame = scene.frame(
         [opts.viewport_width, opts.viewport_height],
         opts.device_pixel_ratio,
@@ -154,6 +175,7 @@ fn layout(
     base_dir: &Path,
     opts: &RenderOptions,
     axes: &Axes<'_>,
+    raster: RasterMode,
 ) -> Result<(LayoutOutput, FontRegistry, Scene), String> {
     if !valid_line_height(&opts.line_height)
         || axes.short_mode().is_none()
@@ -202,6 +224,6 @@ fn layout(
         viewport_height: opts.viewport_height,
         device_pixel_ratio: opts.device_pixel_ratio,
     };
-    let (output, scene) = layout_scene(&dom, &styles, &font_registry, &hyphenation, &cfg)?;
+    let (output, scene) = layout_scene(&dom, &styles, &font_registry, &hyphenation, &cfg, raster)?;
     Ok((output, font_registry, scene))
 }

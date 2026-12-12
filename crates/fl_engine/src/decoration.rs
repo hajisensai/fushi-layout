@@ -38,13 +38,32 @@ enum Position {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) enum SkipInk {
+    #[default]
+    Auto,
+    None,
+    All,
+}
+
+impl SkipInk {
+    /// CSS Text Decoration 4 的自动避让保持东亚字形下方的线连续。
+    /// 对齐 Blink unicode::CanTextDecorationSkipInk；按整形簇原始字符判定，
+    /// 不能按段落语言或字体族排除同段的拉丁字形。
+    pub(crate) fn excludes(self, ch: char) -> bool {
+        self == Self::Auto
+            && (crate::text::is_cjk_expansion_char(ch)
+                || matches!(ch, '/' | '\\' | '_' | '\u{D7B0}'..='\u{D7FF}' | '\u{10080}'..='\u{100FF}' | '\u{30000}'..='\u{323AF}'))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Decoration {
     pub pattern: Pattern,
     color: Option<CascadedColor>,
     thickness: Thickness,
     position: Position,
     offset: Offset,
-    pub skip_none: bool,
+    pub skip: SkipInk,
 }
 
 impl Decoration {
@@ -52,7 +71,7 @@ impl Decoration {
         Self {
             position: self.position,
             offset: self.offset,
-            skip_none: self.skip_none,
+            skip: self.skip,
             ..Self::default()
         }
     }
@@ -80,7 +99,8 @@ impl Decoration {
             Offset::Auto => match self.position {
                 Position::Under => under,
                 Position::FromFont => from_font.unwrap_or(width / 2.).round(),
-                Position::Auto => (width / 2.).round(),
+                // 默认下划线至少离开基线半个笔宽，并向远离墨迹的一侧取整。
+                Position::Auto => (width / 2.).ceil(),
             },
             Offset::Percent(ratio) => under + size * ratio,
             Offset::Px(px) => under + px,
@@ -188,12 +208,13 @@ pub(super) fn apply(
             };
         }
         "text-decoration-skip-ink" => {
-            d.skip_none = if reset {
-                basis.skip_none
+            d.skip = if reset {
+                basis.skip
             } else {
                 match val {
-                    "auto" | "all" => false,
-                    "none" => true,
+                    "auto" => SkipInk::Auto,
+                    "all" => SkipInk::All,
+                    "none" => SkipInk::None,
                     _ => return,
                 }
             }

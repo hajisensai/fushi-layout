@@ -173,8 +173,13 @@ impl Button {
                 (false, true) => ([217, 217, 217, 112], [118, 118, 118, 77]),
                 (true, true) => (gray(54), gray(54)),
             };
-            scene.box_item(inset(0.5), [[2.; 2]; 4], None, fill);
-            scene.box_item(rect, [[2.5; 2]; 4], Some([1.; 4]), border);
+            // 原生主题在空间不足以放下两侧圆角和笔画时退为实心矩形。
+            if rect.width < 5. || rect.height < 5. {
+                scene.box_item(rect, [[0.; 2]; 4], None, fill);
+            } else {
+                scene.box_item(inset(0.5), [[2.; 2]; 4], None, fill);
+                scene.box_item(rect, [[2.5; 2]; 4], Some([1.; 4]), border);
+            }
         }
         if self.focus {
             if self.dark {

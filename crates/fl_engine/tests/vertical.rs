@@ -1,24 +1,299 @@
 //! 竖排逻辑尺寸、纵中横与标点挤压的机制回归。
 
+use fl_engine::display_list::DisplayItem;
+use fl_engine::layout::LayoutOutput;
 use fl_engine::style::MatrixInjection;
 use fl_engine::{render_html, RenderOptions};
 use fl_tree::BoxNode;
 use std::path::Path;
 
-fn body(html: &str) -> BoxNode {
-    let opts = RenderOptions {
+fn render(html: &str) -> LayoutOutput {
+    render_at_dpr(html, 2.0)
+}
+
+fn options(dpr: f64) -> RenderOptions {
+    RenderOptions {
         case_id: "unit/vertical.html".to_owned(),
         viewport_width: 360.0,
         viewport_height: 640.0,
-        device_pixel_ratio: 2.0,
+        device_pixel_ratio: dpr,
         font_size_px: 16.0,
         line_height: "normal".to_owned(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
-    };
+    }
+}
+
+fn render_at_dpr(html: &str, dpr: f64) -> LayoutOutput {
+    let opts = options(dpr);
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
-    let mut output = render_html(html, &base, &opts).unwrap();
-    output.layout_dump.root.children.remove(1)
+    render_html(html, &base, &opts).unwrap()
+}
+
+fn first_glyph_x(output: &LayoutOutput) -> f64 {
+    output
+        .display_list
+        .items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::GlyphRun { glyphs, .. } => glyphs.first().map(|g| g.x),
+            _ => None,
+        })
+        .expect("测试文本应产生字形")
+}
+
+#[test]
+#[ignore = "需先运行 node conformance/fonts/fetch_fonts.mjs"]
+fn vertical_scroll_snaps_the_initial_offset_only_when_painting() {
+    let page = |width: f64, dpr: f64| {
+        render_at_dpr(
+            &format!(
+                r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+            <style>html {{writing-mode:vertical-rl}} body {{margin:0;width:{width}px;font-family:var(--fl-font-japanese);font-size:32px}}</style>
+            <body>春花秋月</body>"#
+            ),
+            dpr,
+        )
+    };
+    for (width, dpr, delta) in [
+        (360., 1.5, 0.),
+        (361., 1.5, -0.5),
+        (362., 1.5, 0.),
+        (363.25, 1.25, -0.25),
+        (365., 1.25, 0.25),
+    ] {
+        let base = page(width, 1.);
+        let actual = page(width, dpr);
+        assert_eq!(actual.layout_dump.root, base.layout_dump.root);
+        assert!(((first_glyph_x(&actual) - first_glyph_x(&base)) * dpr - delta).abs() < 1e-6);
+    }
+}
+
+#[test]
+#[ignore = "需先运行 node conformance/fonts/fetch_fonts.mjs"]
+fn upright_origin_keeps_the_shaped_horizontal_offset() {
+    let output = render(
+        r#"<!doctype html><html lang="ko"><link rel="stylesheet" href="fonts.css">
+        <style>body {margin:0;writing-mode:vertical-rl;font-family:var(--fl-font-hangul);font-size:14px}</style>
+        <body>겨울</body>"#,
+    );
+    let rect = output.layout_dump.root.children[1].texts[0].clusters[0].rects[0];
+    // 锁定字体谚文字宽为 0.92em。半字宽 6.44 不能提前舍入成 6.4375。
+    let offset = rect.x + rect.width / 2. - first_glyph_x(&output);
+    assert!((offset - 6.44).abs() <= 1. / 65536.);
+}
+
+fn body(html: &str) -> BoxNode {
+    render(html).layout_dump.root.children.remove(1)
+}
+
+#[test]
+#[ignore = "需先运行 node conformance/fonts/fetch_fonts.mjs"]
+fn text_combine_uses_the_centered_alphabetic_baseline() {
+    let output = render(
+        r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body {margin:0;writing-mode:vertical-rl;font-family:var(--fl-font-japanese);font-size:20px}
+        span {text-combine-upright:all}</style><body><span>345</span></body>"#,
+    );
+    let digits = output
+        .display_list
+        .items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::GlyphRun { glyphs, .. } => Some(glyphs),
+            _ => None,
+        })
+        .unwrap();
+    // 20px 的锁定字体升部 23、降部 6，组合盒中基线为 (20 + 23 - 6) / 2。
+    assert_eq!(digits.len(), 3);
+    assert!(digits.iter().all(|g| g.y == 18.5));
+    assert!(digits.windows(2).all(|pair| pair[0].x < pair[1].x));
+}
+
+#[test]
+#[ignore = "需先运行 node conformance/fonts/fetch_fonts.mjs"]
+fn ruby_and_body_share_vertical_glyph_origin() {
+    let output = render(
+        r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body {margin:0;writing-mode:vertical-rl;font-family:var(--fl-font-japanese);font-size:16px}</style>
+        <body>田<ruby>田<rt>日</rt></ruby></body>"#,
+    );
+    let positions: Vec<_> = output
+        .display_list
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::GlyphRun {
+                font_size: 16.,
+                glyphs,
+                ..
+            } => Some(glyphs),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(positions.len(), 2);
+    assert_eq!(positions[0].x, positions[1].x);
+    assert!((positions[1].y - positions[0].y - 16.).abs() < 1e-6);
+}
+
+#[test]
+#[ignore = "需先运行 node conformance/fonts/fetch_fonts.mjs"]
+fn emphasis_rounds_the_derived_font_size_in_both_directions() {
+    for mode in ["vertical-rl", "horizontal-tb"] {
+        let output = render(&format!(
+            r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+            <style>body {{writing-mode:{mode};font-family:var(--fl-font-japanese);font-size:15px}}
+            span {{text-emphasis:filled sesame}}</style><body><span>春</span></body>"#
+        ));
+        assert!(output
+            .display_list
+            .items
+            .iter()
+            .any(|cmd| { matches!(cmd, DisplayItem::GlyphRun { font_size: 8., .. }) }));
+    }
+}
+
+#[test]
+#[ignore = "需先运行 node conformance/fonts/fetch_fonts.mjs"]
+fn orthogonal_ruby_does_not_snap_again_with_its_column() {
+    let page = |padding: f64| {
+        render(&format!(
+            r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body {{margin:0;font-family:var(--fl-font-japanese);font-size:14px}}
+        div {{writing-mode:vertical-rl;line-height:2;height:180px;padding-top:{padding}px}}</style>
+        <body><div>森<ruby>山水<rt>さんすい</rt></ruby>川</div></body>"#
+        ))
+    };
+    let base = page(0.);
+    let y_positions = |output: &LayoutOutput| -> Vec<f64> {
+        output
+            .display_list
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::GlyphRun { glyphs, .. } => Some(glyphs),
+                _ => None,
+            })
+            .flatten()
+            .map(|glyph| glyph.y)
+            .collect()
+    };
+    let before = y_positions(&base);
+    assert_eq!(before.len(), 8);
+    for padding in [0.375_f64, 0.625] {
+        let shifted = page(padding);
+        let after = y_positions(&shifted);
+        assert_eq!(after.len(), before.len());
+        for (a, b) in after.iter().zip(&before) {
+            assert!((a - b - padding.round()).abs() < 1e-6);
+        }
+        let ruby_y = |output: &LayoutOutput| {
+            output.layout_dump.root.children[1].children[0].children[0]
+                .rect
+                .y
+        };
+        assert_eq!(ruby_y(&shifted) - ruby_y(&base), padding);
+    }
+}
+
+#[test]
+#[ignore = "需先运行 node conformance/fonts/fetch_fonts.mjs"]
+fn vertical_ruby_snaps_the_shared_base_origin_not_the_selection() {
+    let output = render(
+        r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body {margin:0;writing-mode:vertical-rl;line-height:3;font-family:var(--fl-font-japanese);font-size:17.5px}</style>
+        <body>田<ruby>田田<rt>たた</rt></ruby></body>"#,
+    );
+    let y: Vec<_> = output
+        .display_list
+        .items
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DisplayItem::GlyphRun {
+                font_size: 17.5,
+                glyphs,
+                ..
+            } => Some(glyphs),
+            _ => None,
+        })
+        .flatten()
+        .map(|glyph| glyph.y)
+        .collect();
+    assert_eq!(y.len(), 3);
+    assert!((y[1] - y[0] - 18.).abs() < 1e-6);
+    assert!((y[2] - y[1] - 17.5).abs() < 1e-6);
+    assert_eq!(output.layout_dump.root.children[1].children[0].rect.y, 17.5);
+}
+
+#[cfg(all(windows, feature = "windows-skia"))]
+#[test]
+#[ignore = "需先运行 node conformance/fonts/fetch_fonts.mjs"]
+fn native_emphasis_measures_ink_without_changing_portable_frames() {
+    use fl_engine::dom::DomTree;
+    use fl_engine::frame::{Command, Frame};
+    use fl_engine::pipeline::{render_frame, render_parsed_frame_windows, Axes};
+    let source = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body {margin:0;writing-mode:vertical-rl;font-family:var(--fl-font-japanese);font-size:20px}
+        span {text-emphasis:filled sesame}</style><body><span>秋</span></body>"#;
+    let opts = options(2.);
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let axes = Axes::default();
+    let portable = || render_frame(DomTree::parse(source), &base, &opts, &axes).unwrap();
+    let (first, _, before) = portable();
+    let (second, _, native) =
+        render_parsed_frame_windows(DomTree::parse(source).into(), &base, &opts, &axes).unwrap();
+    let (_, _, after) = portable();
+    assert_eq!(before, after);
+    assert_eq!(first.layout_dump.root, second.layout_dump.root);
+    assert_eq!(first.display_list, second.display_list);
+    let y = |frame: &Frame, size: f64| {
+        frame
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                Command::GlyphRun {
+                    font_size, glyphs, ..
+                } if *font_size == size => Some(glyphs[0].y),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(y(&native, 20.), y(&before, 20.));
+    // 10px 芝麻点的设计轮廓覆盖 8 行，Windows 实际着墨 7 行。
+    assert_eq!(y(&native, 10.), y(&before, 10.) - 0.5);
+}
+
+#[test]
+#[ignore = "需先运行 node conformance/fonts/fetch_fonts.mjs"]
+fn vertical_emphasis_tracks_ink_center_without_advancing_text() {
+    let output = render(
+        r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>body {margin:0;writing-mode:vertical-rl;font-family:var(--fl-font-japanese);font-size:16px}
+        span {text-emphasis:filled sesame}</style><body><span>春秋</span></body>"#,
+    );
+    let marks: Vec<_> = output
+        .display_list
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::GlyphRun {
+                font_size: 8.,
+                glyphs,
+                ..
+            } => glyphs.first(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(marks.len(), 2);
+    let clusters = &output.layout_dump.root.children[1].children[0].texts[0].clusters;
+    // 8px 的芝麻点墨迹范围 x=[1,7]，y=[-6,0]。点中心与对应字素的行进轴中心重合。
+    for (mark, cluster) in marks.iter().zip(clusters) {
+        let rect = cluster.rects[0];
+        assert_eq!(rect.height, 16.);
+        assert_eq!(mark.y - 3., rect.y + rect.height / 2.);
+        assert!(mark.x + 4. > rect.x + rect.width);
+    }
 }
 
 #[test]

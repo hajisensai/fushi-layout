@@ -3,14 +3,14 @@ use fl_engine::{render_html, style::MatrixInjection, RenderOptions};
 use fl_tree::Cluster;
 use std::path::Path;
 
-fn clusters(face: &str, text: &str, width: u32) -> Vec<Cluster> {
+fn render(face: &str, text: &str, width: u32) -> fl_engine::layout::LayoutOutput {
     let html = format!(
         r#"<!DOCTYPE html><html lang="ar" dir="rtl"><style>
     @font-face{{font-family:test;src:url("{face}")}}
     body{{font-size:16px;line-height:1;font-family:test;margin:0;width:{width}px}}
     </style><body>{text}</body>"#
     );
-    let mut out = render_html(
+    render_html(
         &html,
         Path::new(env!("CARGO_MANIFEST_DIR")),
         &RenderOptions {
@@ -24,8 +24,14 @@ fn clusters(face: &str, text: &str, width: u32) -> Vec<Cluster> {
             hyphen_data_dir: None,
         },
     )
-    .unwrap();
-    out.layout_dump.root.children[1].texts.remove(0).clusters
+    .unwrap()
+}
+
+fn clusters(face: &str, text: &str, width: u32) -> Vec<Cluster> {
+    render(face, text, width).layout_dump.root.children[1]
+        .texts
+        .remove(0)
+        .clusters
 }
 
 #[test]
@@ -56,4 +62,53 @@ fn common_punctuation_keeps_script_across_bidi_and_line_boundaries() {
     let joined = clusters(face, "word: \u{200d}ب\u{200d}", 220);
     let standalone = clusters(face, "س: \u{200d}ب\u{200d}", 220);
     assert!((width(&joined, "ب\u{200d}") - width(&standalone, "ب\u{200d}")).abs() <= 1. / 64.);
+}
+
+#[test]
+fn paint_preserves_subpixel_advances_within_a_run() {
+    use fl_engine::display_list::DisplayItem;
+    let out = render(
+        "tests/corpus/assets/ahem.woff",
+        r#"<span style="font-size:16.1px">abc</span>"#,
+        100,
+    );
+    let run = out
+        .display_list
+        .items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::GlyphRun { glyphs, .. } => Some(glyphs),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(run.len(), 3);
+    // 文字的前进宽度不是 1/64px 的整数倍。相邻字形之间不能引入额外的取整。
+    assert_ne!((run[0].x_advance * 64.).fract(), 0.);
+    for pair in run.windows(2) {
+        assert_eq!(pair[0].x + pair[0].x_advance, pair[1].x);
+    }
+}
+
+#[test]
+#[ignore = "需要锁定的 Noto Naskh Arabic 字体"]
+fn connected_letters_in_different_colors_paint_in_visual_order() {
+    use fl_engine::display_list::DisplayItem;
+    let out = render(
+        "../../conformance/fonts/files/NotoNaskhArabic.ttf",
+        r#"<span style="color:red">م</span><span style="color:blue">ر</span>حبا"#,
+        220,
+    );
+    let colors: Vec<_> = out
+        .display_list
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::GlyphRun { color, .. } => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        colors,
+        [[17, 17, 17, 255], [0, 0, 255, 255], [255, 0, 0, 255]]
+    );
 }

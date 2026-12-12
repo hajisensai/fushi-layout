@@ -65,3 +65,93 @@ fn rowspan_zero_stops_at_group_boundary() {
     assert_eq!(cells[3].x, 0.);
     assert_eq!(cells[3].y, 20.);
 }
+
+/// 合并边框以网格线段为单位。两行两列共 12 段，即使是非整数 DPR 也只有一份共享边。
+#[test]
+fn collapsed_border_is_owned_by_grid() {
+    use fl_engine::{
+        dom::DomTree,
+        frame::Command,
+        pipeline::{render_frame, Axes},
+    };
+    let html = r#"<style>body{margin:0}table{border-collapse:collapse}td{padding:0;border:1px solid #123456;width:12px;height:10px}</style><table><tr><td></td><td></td></tr><tr><td></td><td></td></tr></table>"#;
+    let options = RenderOptions {
+        case_id: "shared-edge".into(),
+        viewport_width: 360.,
+        viewport_height: 640.,
+        device_pixel_ratio: 1.5,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+    };
+    let (_, _, frame) = render_frame(
+        DomTree::parse(html),
+        Path::new("."),
+        &options,
+        &Axes::default(),
+    )
+    .unwrap();
+    let borders: Vec<_> = frame
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            Command::Box {
+                rect,
+                widths: None,
+                color: [18, 52, 86, 255],
+                ..
+            } => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(borders.len(), 12);
+    let intersect = borders
+        .iter()
+        .filter(|r| r.x <= 13. && r.x + r.width > 13. && r.y < 4. && r.y + r.height > 4.)
+        .count();
+    assert_eq!(intersect, 1);
+}
+
+#[test]
+fn row_group_background_uses_cell_fragments() {
+    use fl_engine::{
+        dom::DomTree,
+        frame::Command,
+        pipeline::{render_frame, Axes},
+    };
+    let html = r#"<style>body{margin:0}table{border-spacing:4px 2px}thead{background-color:#123456}td{padding:0;width:10px;height:6px}</style>
+        <table><thead><tr><td></td><td></td></tr></thead></table>"#;
+    let options = RenderOptions {
+        case_id: "table-group".into(),
+        viewport_width: 360.,
+        viewport_height: 640.,
+        device_pixel_ratio: 1.5,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+    };
+    let (_, _, frame) = render_frame(
+        DomTree::parse(html),
+        Path::new("."),
+        &options,
+        &Axes::default(),
+    )
+    .unwrap();
+    let fills: Vec<_> = frame
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            Command::Box {
+                rect,
+                widths: None,
+                color: [18, 52, 86, 255],
+                ..
+            } => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills.len(), 2);
+    assert_eq!((fills[0].x, fills[0].width, fills[1].x), (4., 10., 18.));
+}

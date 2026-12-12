@@ -198,3 +198,72 @@ fn ruby_layout_unit_remainder_does_not_widen_last_glyph() {
     assert_eq!(last.x, 35.421875);
     assert_eq!(last.x + last.width, 50.);
 }
+
+/// 选择框具有 1/64 px 边界，但绘制笔尖必须保留完整的整形精度。
+/// 使用仓库内的等宽字体，不需要下载对照字体或启用 Skia。
+#[test]
+fn horizontal_annotation_keeps_glyph_precision() {
+    let html = r#"<!doctype html><style>
+        @font-face { font-family: LocalAhem; src: url('ahem.woff') format('woff'); }
+        body { font-family: LocalAhem; }
+        rt { font-size: 8.8px; }
+        </style><body><ruby>X<rt>ab</rt></ruby></body>"#;
+    let frame = render_html(
+        html,
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/assets"),
+        &options(),
+    )
+    .unwrap();
+    let glyphs = frame
+        .display_list
+        .items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::GlyphRun { glyphs, .. } if glyphs.len() == 2 => Some(glyphs),
+            _ => None,
+        })
+        .expect("注音应有两个字形");
+    let next = glyphs[0].x + glyphs[0].x_advance;
+    assert!((next * 64.0 - (next * 64.0).round()).abs() > 1e-5);
+    assert!((glyphs[1].x - next).abs() < 1e-9);
+    let rt = &frame.layout_dump.root.children[1].children[0].children[0];
+    let edge = rt.texts[0].clusters[1].rects[0].x;
+    assert_eq!(edge, (next * 64.0).floor() / 64.0);
+}
+
+#[test]
+fn ruby_preserves_independent_paint_fragments() {
+    let html = r#"<!doctype html><style>
+        @font-face { font-family: LocalAhem; src: url('ahem.woff') format('woff'); }
+        body { font-family: LocalAhem; font-size: 17.6px; }
+        .accent { color: #a63434; }
+        </style><body><ruby>X<span class="accent">Y</span><rt>a<span class="accent">b</span>cd</rt></ruby></body>"#;
+    let frame = render_html(
+        html,
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/assets"),
+        &options(),
+    )
+    .unwrap();
+    let mut accent_sizes = Vec::new();
+    for item in &frame.display_list.items {
+        if let DisplayItem::GlyphRun {
+            font_size,
+            glyphs,
+            color: [166, 52, 52, 255],
+            ..
+        } = item
+        {
+            assert_eq!(glyphs.len(), 1);
+            let origin = glyphs[0].x;
+            assert_eq!(
+                origin * 64.0,
+                (origin * 64.0).round(),
+                "新文字片段从自己的布局边界开始"
+            );
+            accent_sizes.push(*font_size);
+        }
+    }
+    assert_eq!(accent_sizes.len(), 2);
+    assert!(accent_sizes.iter().any(|size| *size > 10.0));
+    assert!(accent_sizes.iter().any(|size| *size < 10.0));
+}

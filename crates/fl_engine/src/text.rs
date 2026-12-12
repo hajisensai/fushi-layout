@@ -1572,6 +1572,86 @@ fn pair_fraction(face: &rustybuzz::Face<'_>, left: u16, right: u16, advance: i32
     None
 }
 
+/// 还原可变字体中 MarkToBase 锚点的小数设计单位。只有两个锚点的
+/// 整数差和整形器返回的相对位置都吻合时才采用，避免把未启用的
+/// 文字/语言查找表误套到当前字形。此处不改字符前进量。
+fn mark_fraction(
+    face: &rustybuzz::Face<'_>,
+    base: u16,
+    mark: u16,
+    relative: [i32; 2],
+) -> Option<[f64; 2]> {
+    use rustybuzz::ttf_parser::{
+        gpos::{Device, PositioningSubtable},
+        GlyphId,
+    };
+    let tables = face.tables();
+    let gpos = tables.gpos?;
+    let gdef = tables.gdef?;
+    let delta = |device: Option<Device<'_>>| -> Option<f32> {
+        match device {
+            Some(Device::Variation(v)) => gdef.glyph_variation_delta(
+                v.outer_index,
+                v.inner_index,
+                face.variation_coordinates(),
+            ),
+            None => Some(0.),
+            _ => None,
+        }
+    };
+    for feature in gpos.features {
+        if feature.tag != Tag::from_bytes(b"mark") {
+            continue;
+        }
+        for index in feature.lookup_indices {
+            let Some(lookup) = gpos.lookups.get(index) else {
+                continue;
+            };
+            for table in lookup.subtables.into_iter::<PositioningSubtable>() {
+                let PositioningSubtable::MarkToBase(t) = table else {
+                    continue;
+                };
+                let Some((class, m)) = t
+                    .mark_coverage
+                    .get(GlyphId(mark))
+                    .and_then(|i| t.marks.get(i))
+                else {
+                    continue;
+                };
+                let Some(b) = t
+                    .base_coverage
+                    .get(GlyphId(base))
+                    .and_then(|row| t.anchors.get(row, class))
+                else {
+                    continue;
+                };
+                let mut correction = [0.; 2];
+                let base_adjust = [delta(b.x_device)?, delta(b.y_device)?];
+                let mark_adjust = [delta(m.x_device)?, delta(m.y_device)?];
+                let origin = [
+                    i32::from(b.x) - i32::from(m.x),
+                    i32::from(b.y) - i32::from(m.y),
+                ];
+                let mut matches = true;
+                for axis in 0..2 {
+                    let da = base_adjust[axis];
+                    let db = mark_adjust[axis];
+                    let rounded = da.round() - db.round();
+                    if origin[axis] + rounded as i32 != relative[axis] {
+                        matches = false;
+                        break;
+                    }
+                    correction[axis] = f64::from(da - db - rounded);
+                }
+                if matches {
+                    return Some(correction);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn shape_script(
     text: &str,
     font: &LoadedFont,
@@ -1592,11 +1672,23 @@ fn shape_script(
     // Blink 字体缓存用百分之一 CSS px 为精度截断有效字号。只影响字体整形，
     // 不改变盒模型的 em 基准和行高。例如 17.5px × 1.15 以 20.12px 整形。
     let size = crate::fonts::cached_font_size(opts.font_size);
+    // 字距和词距从计算样式进入 ShapeResultSpacing 时，先转为 16.16 CSS 像素。
+    // 负字距向零截断；累加后再量化会改变后续字形的设备像素相位。
+    let text_unit = |px: f32| f64::from(px * 65536.0).trunc() / 65536.0;
+    let letter_spacing = text_unit(opts.letter_spacing as f32);
+    let word_spacing = text_unit(opts.word_spacing as f32);
     // HarfBuzz 以 16.16 有符号定点像素返回字形度量，先逐字截断再累加。
     // 例如 17.5px 下恰落在 1/64 边界的游标，在放大后会暴露过早舍入的偏差。
-    let scaled =
-        |units: i32| -> f64 { (f64::from(units) * size * 65536.0 / upem).trunc() / 65536.0 };
+    let scaled = |units: i32| -> f64 {
+        // 字体后端以单精度返回 CSS 像素。先还原这个精度再转为定点，
+        // 否则临近整数的尾数截断后会让绘制笔尖跨过设备子像素边界。
+        let pixels = (f64::from(units) * size / upem) as f32;
+        text_unit(pixels)
+    };
 
+    // GPOS 锚点和附标偏移按字体的 em 缩放到最近的 16.16 定点，
+    // 与字体后端返回的字形前进量分开处理。负偏移也不能直接向零截断。
+    let offset = |units: i32| (f64::from(units) * size * 65536.0 / upem).round() / 65536.0;
     let mut buffer = UnicodeBuffer::new();
     buffer.push_str(text);
     // U+200D 等连接字符可能被归入相邻的 Script 段。保留两侧上下文供
@@ -1659,7 +1751,20 @@ fn shape_script(
             .any(|f| f.tag == Tag::from_bytes(b"kern") && f.value == 0);
     for (idx, (info, pos)) in infos.iter().zip(positions.iter()).enumerate() {
         let cluster_byte = info.cluster as usize;
-        let mut x_adv = scaled(pos.x_advance);
+        // 字体后端返回的标称前进先截断到 16.16，GPOS 字距则单独缩放、舍入后
+        // 累加。在设计单位合并再缩放会让子像素相位临界点跨越一档。
+        // 非默认变体轴的字距保留下方的插值余量；拆分其整数分量会额外舍入一次。
+        let mut x_adv = if !opts.vertical && !variable_kerning && pos.x_advance > 0 {
+            match face
+                .glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(info.glyph_id as u16))
+                .map(i32::from)
+            {
+                Some(base) if base != pos.x_advance => scaled(base) + offset(pos.x_advance - base),
+                _ => scaled(pos.x_advance),
+            }
+        } else {
+            scaled(pos.x_advance)
+        };
         if variable_kerning && idx + 1 < infos.len() {
             if let Some(fraction) = pair_fraction(
                 &face,
@@ -1671,19 +1776,44 @@ fn shape_script(
             }
         }
         let mut y_adv = scaled(pos.y_advance);
-        let x_off = scaled(pos.x_offset);
-        let y_off = scaled(pos.y_offset);
+        let mut x_off = offset(pos.x_offset);
+        let mut y_off = offset(pos.y_offset);
+        // 同簇、紧随基字且无前进量的附标可直接重建两锚点的相对位置。
+        if !opts.rtl
+            && !opts.vertical
+            && idx > 0
+            && pos.x_advance == 0
+            && positions[idx - 1].x_advance > 0
+            && info.cluster == infos[idx - 1].cluster
+            && face.is_variable()
+            && face.variation_coordinates().iter().any(|v| v.get() != 0)
+        {
+            let prev = positions[idx - 1];
+            let relative = [
+                pos.x_offset + prev.x_advance - prev.x_offset,
+                pos.y_offset - prev.y_offset,
+            ];
+            if let Some([dx, dy]) = mark_fraction(
+                &face,
+                infos[idx - 1].glyph_id as u16,
+                info.glyph_id as u16,
+                relative,
+            ) {
+                x_off += dx * size / upem;
+                y_off += dy * size / upem;
+            }
+        }
 
         if opts.vertical {
             let mut v_adv = -y_adv;
             if v_adv > 0.0 {
-                v_adv += opts.letter_spacing;
+                v_adv += letter_spacing;
                 if text[cluster_byte..]
                     .chars()
                     .next()
                     .is_some_and(is_word_separator)
                 {
-                    v_adv += opts.word_spacing;
+                    v_adv += word_spacing;
                 }
             }
             y_adv = -v_adv;
@@ -1691,13 +1821,13 @@ fn shape_script(
         } else {
             // 仅在有前进宽度的基字形上叠加字距 / 词距（避免附加组合符号被拉开）。
             if x_adv > 0.0 {
-                x_adv += opts.letter_spacing;
+                x_adv += letter_spacing;
                 if text[cluster_byte..]
                     .chars()
                     .next()
                     .is_some_and(is_word_separator)
                 {
-                    x_adv += opts.word_spacing;
+                    x_adv += word_spacing;
                 }
             }
             total_advance += x_adv;

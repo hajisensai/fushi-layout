@@ -26,6 +26,18 @@ pub(super) fn apply(
     val: &str,
     ctx: LengthContext,
 ) -> bool {
+    if key == "z-index" {
+        match val.to_ascii_lowercase().as_str() {
+            "auto" | "initial" | "unset" => style.z_index = None,
+            "inherit" => style.z_index = parent.z_index,
+            _ => {
+                if let Ok(index) = val.parse::<i32>() {
+                    style.z_index = Some(index);
+                }
+            }
+        }
+        return true;
+    }
     if key == "position" {
         style.position = match val.to_ascii_lowercase().as_str() {
             "static" | "initial" | "unset" => Position::Static,

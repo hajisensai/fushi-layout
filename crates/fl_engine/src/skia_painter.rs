@@ -10,11 +10,8 @@ use fl_engine::{
     style::inset_radii,
 };
 use skia_safe::{
-    font::Edging,
-    font_arguments::{variation_position::Coordinate, VariationPosition},
-    images, surfaces, AlphaType, Canvas, Color, ColorType, Data, Font, FontArguments, FontHinting,
-    FontMgr, FourByteTag, ImageInfo, Matrix, Paint, PixelGeometry, Point, RRect, Rect,
-    SurfaceProps, Typeface,
+    font::Edging, images, surfaces, AlphaType, Canvas, Color, ColorType, Data, Font, FontHinting,
+    FontMgr, ImageInfo, Matrix, Paint, PixelGeometry, Point, RRect, Rect, SurfaceProps, Typeface,
 };
 use std::collections::BTreeMap;
 use tiny_skia::Pixmap;
@@ -36,6 +33,79 @@ fn shape(r: Bounds, radii: Radii, dpr: f64) -> RRect {
     result
 }
 
+#[path = "skia_border.rs"]
+mod skia_border;
+#[path = "skia_controls.rs"]
+mod skia_controls;
+
+/// 原生控件的填充和居中描边共用路径。普通 CSS 边框与背景共用的是外缘，
+/// 不符合此关系，仍由 draw_box 分别画内外轮廓。
+/// https://github.com/chromium/chromium/blob/main/ui/native_theme/native_theme_base.cc#L810-L850
+fn draw_centered_stroke(canvas: &Canvas, dpr: f64, pair: &[Command]) -> Result<bool, String> {
+    let [Command::Box {
+        rect: middle,
+        radii: corners,
+        widths: None,
+        color: fill,
+    }, Command::Box {
+        rect: outer,
+        radii,
+        widths: Some(widths),
+        color: edge,
+    }, ..] = pair
+    else {
+        return Ok(false);
+    };
+    let w = widths[0];
+    if w <= 0. || *widths != [w; 4] || outer.width <= w || outer.height <= w {
+        return Ok(false);
+    }
+    let half = w * 0.5;
+    let center = Bounds {
+        x: outer.x + half,
+        y: outer.y + half,
+        width: outer.width - w,
+        height: outer.height - w,
+    };
+    if center != *middle
+        || corners.iter().flatten().any(|&r| r <= 0.)
+        || inset_radii(*radii, [half; 4]) != *corners
+    {
+        return Ok(false);
+    }
+    // 原生控件仅在其整像素绘制区域内出墨。这里的硬裁剪必须同时覆盖填充和描边；
+    // 对裁剪边缘再做一次抗锯齿会在非整数 DPR 下引入一圈多余的覆盖率。
+    let bounds = Rect::new(
+        (outer.x * dpr) as f32,
+        (outer.y * dpr) as f32,
+        ((outer.x + outer.width) * dpr) as f32,
+        ((outer.y + outer.height) * dpr) as f32,
+    );
+    skia_controls::paint(canvas, bounds, |canvas| {
+        let save = canvas.save();
+        canvas.scale((dpr as f32, dpr as f32));
+        let rect = Rect::from_xywh(
+            outer.x as f32,
+            outer.y as f32,
+            outer.width as f32,
+            outer.height as f32,
+        );
+        canvas.clip_rect(rect, None, false);
+        let outline = shape(center, *corners, 1.);
+        let mut brush = ink(*fill);
+        brush.set_anti_alias(true);
+        canvas.draw_rrect(outline, &brush);
+        let mut stroke = ink(*edge);
+        stroke
+            .set_style(skia_safe::paint::Style::Stroke)
+            .set_stroke_width(w as f32)
+            .set_anti_alias(true);
+        canvas.draw_rrect(outline, &stroke);
+        canvas.restore_to_count(save);
+    })?;
+    Ok(true)
+}
+
 fn draw_box(
     canvas: &Canvas,
     dpr: f64,
@@ -51,6 +121,33 @@ fn draw_box(
     let mut paint = ink(color);
     paint.set_anti_alias(true);
     if let Some([t, r, b, l]) = widths {
+        // 没有闭合的直角实线框按边依次绘制。相同不透明颜色的相邻边在转角处交叠，
+        // 两次设备像素覆盖与对整块 L 形路径一次填色不同。透明框仍统一合成。
+        if radii == [[0.; 2]; 4] && [t, r, b, l].contains(&0.) && color[3] == 255 {
+            let Bounds {
+                x,
+                y,
+                width: w,
+                height: h,
+            } = rect;
+            for (x, y, width, height) in [
+                (x, y, w, t),
+                (x, y + h - b, w, b),
+                (x, y, l, h),
+                (x + w - r, y, r, h),
+            ] {
+                if width > 0. && height > 0. {
+                    let edge = Rect::new(
+                        (x * dpr) as f32,
+                        (y * dpr) as f32,
+                        ((x + width) * dpr) as f32,
+                        ((y + height) * dpr) as f32,
+                    );
+                    canvas.draw_rect(edge, &paint);
+                }
+            }
+            return;
+        }
         let inner = Bounds {
             x: rect.x + l,
             y: rect.y + t,
@@ -58,6 +155,45 @@ fn draw_box(
             height: rect.height - t - b,
         };
         if inner.width > 0. && inner.height > 0. {
+            // 直角等宽边框沿半宽处描边。两重曲线相减在分数设备像素的
+            // 内边缘会采用不同的覆盖率舍入，尤其是 1.5 倍设备缩放。
+            if radii == [[0.; 2]; 4] && [t, r, b, l] == [t; 4] && t > 0. {
+                let half = t / 2.;
+                let mid = Rect::new(
+                    ((rect.x + half) * dpr) as f32,
+                    ((rect.y + half) * dpr) as f32,
+                    ((rect.x + rect.width - half) * dpr) as f32,
+                    ((rect.y + rect.height - half) * dpr) as f32,
+                );
+                paint
+                    .set_style(skia_safe::paint::Style::Stroke)
+                    .set_stroke_width((t * dpr) as f32);
+                canvas.draw_rect(mid, &paint);
+                return;
+            }
+            // Blink GraphicsContext::FillDRRect 对圆弧半径未受约束、四边等宽的
+            // 简单圆角同样使用中线描边。宽度为一个设备像素时会进入 Skia 的细线栅格器。
+            // https://chromium.googlesource.com/chromium/src/+/158.0.8127.88/third_party/blink/renderer/platform/graphics/graphics_context.cc
+            if [t, r, b, l] == [t; 4]
+                && t > 0.
+                && radii
+                    .iter()
+                    .all(|&[rx, ry]| rx == ry && (rx == 0. || rx >= t))
+            {
+                let half = t * 0.5;
+                let center = Bounds {
+                    x: rect.x + half,
+                    y: rect.y + half,
+                    width: rect.width - t,
+                    height: rect.height - t,
+                };
+                let outline = shape(center, inset_radii(radii, [half; 4]), dpr);
+                paint
+                    .set_style(skia_safe::paint::Style::Stroke)
+                    .set_stroke_width((t * dpr) as f32);
+                canvas.draw_rrect(outline, &paint);
+                return;
+            }
             canvas.draw_drrect(
                 outer,
                 shape(inner, inset_radii(radii, [t, r, b, l]), dpr),
@@ -69,7 +205,16 @@ fn draw_box(
     canvas.draw_rrect(outer, &paint);
 }
 
-fn draw_image(canvas: &Canvas, dpr: f64, rect: Bounds, src: &str) -> Result<(), String> {
+#[path = "skia_svg.rs"]
+mod skia_svg;
+
+fn draw_image(
+    canvas: &Canvas,
+    dpr: f64,
+    rect: Bounds,
+    src: &str,
+    patterns: &mut skia_svg::PatternCache,
+) -> Result<(), String> {
     let x = (rect.x * dpr).round();
     let y = (rect.y * dpr).round();
     let w = ((rect.x + rect.width) * dpr - x).round() as u32;
@@ -78,13 +223,31 @@ fn draw_image(canvas: &Canvas, dpr: f64, rect: Bounds, src: &str) -> Result<(), 
         return Ok(());
     }
     // 与默认路径共用带外部引用限制和解码预算的图像加载器。
-    let pixels = Image::from_data_url(src)?.rasterize(w, h)?;
-    let info = ImageInfo::new(
-        (w as i32, h as i32),
-        ColorType::RGBA8888,
-        AlphaType::Premul,
-        None,
-    );
+    let source = Image::from_data_url(src)?;
+    if let Some(tree) = source.vector_tree([w, h], [rect.width, rect.height])? {
+        if patterns.draw(canvas, &tree, rect, dpr).is_some()
+            || skia_svg::draw(canvas, &tree, rect, dpr)?
+        {
+            return Ok(());
+        }
+    }
+    // Skia 的原生 N32 位图可走整数预乘 source-over。传递 RGBA8888 需要在合成时
+    // 换序并重新量化，会使低透明度阴影在深色背景上的首级覆盖率丢失。
+    let dims = (w as i32, h as i32);
+    let (pixels, info) = if let Some(bitmap) = source.native_png(w, h) {
+        let mut pixels = bitmap.clone();
+        if ColorType::N32 == ColorType::BGRA8888 {
+            for p in pixels.data_mut().chunks_exact_mut(4) {
+                p.swap(0, 2);
+            }
+        }
+        (pixels, ImageInfo::new_n32(dims, AlphaType::Premul, None))
+    } else {
+        (
+            source.rasterize(w, h)?,
+            ImageInfo::new(dims, ColorType::RGBA8888, AlphaType::Premul, None),
+        )
+    };
     let image =
         images::raster_from_data(&info, Data::new_copy(pixels.data()), info.min_row_bytes())
             .ok_or("Skia 无法创建图像")?;
@@ -92,29 +255,9 @@ fn draw_image(canvas: &Canvas, dpr: f64, rect: Bounds, src: &str) -> Result<(), 
     Ok(())
 }
 
-fn weighted(face: &Typeface, index: u32, weight: u16) -> Result<Typeface, String> {
-    let wght = FourByteTag::from_chars('w', 'g', 'h', 't');
-    let Some(axis) = face
-        .variation_design_parameters()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|a| a.tag == wght)
-    else {
-        return Ok(face.clone());
-    };
-    let value = f32::from(weight).clamp(axis.min, axis.max);
-    if value == axis.def {
-        return Ok(face.clone());
-    }
-    let coordinates = [Coordinate { axis: wght, value }];
-    let mut args = FontArguments::new();
-    args.set_collection_index(index as usize);
-    let args = args.set_variation_design_position(VariationPosition {
-        coordinates: &coordinates,
-    });
-    face.clone_with_arguments(&args)
-        .ok_or_else(|| format!("Skia 无法实例化字重 {weight}"))
-}
+#[path = "windows_face.rs"]
+mod windows_face;
+use windows_face::weighted;
 
 /// 仅校准直立竖排。布局中通过字形轮廓估算的整数像素顶边，在 Windows 下应换成
 /// DirectWrite 对 CSS 字号的实际墨迹边界。vmtx 边距已计入布局，这里不再添加。
@@ -154,6 +297,10 @@ fn align_vertical_ink(
     }
 }
 
+fn device_phase(x: f64) -> f32 {
+    ((4. * x + 0.5).floor() * 0.25) as f32
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_glyphs(
     canvas: &Canvas,
@@ -169,10 +316,21 @@ fn draw_glyphs(
     if glyphs.is_empty() || color[3] == 0 || size == 0. {
         return Ok(());
     }
+    // 横排绘制与整形使用同一份缓存字号，保留 CSS 尺寸和设备像素之间的换算次序。
+    let horizontal = linear[1] == 0. && glyphs.iter().all(|g| g.y_advance == 0.);
+    let size = if horizontal {
+        fl_engine::fonts::cached_font_size(size)
+    } else {
+        size
+    };
     let mut font = Font::new(face.clone(), (size * dpr) as f32);
     font.set_subpixel(true)
         .set_hinting(FontHinting::Normal)
         .set_edging(Edging::SubpixelAntiAlias);
+    // 正常水平轴使用 Skia 的四分之一像素字形缓存相位。在 f64 中先取相位，
+    // 避免把视口绝对坐标先转 f32 后，接近 1/8 像素的笔尖被进位到下一相位。
+    // 变换文字在应用矩阵后才能确定设备像素位置，留给 Skia 处理。
+    let phase = horizontal && linear == [1., 0., 0., 1.];
     let count = face.count_glyphs();
     let mut ids = Vec::with_capacity(glyphs.len());
     let mut positions = Vec::with_capacity(glyphs.len());
@@ -181,7 +339,16 @@ fn draw_glyphs(
             return Err("字形编号越界".into());
         }
         ids.push(glyph.glyph_id);
-        positions.push(Point::new((glyph.x * dpr) as f32, (glyph.y * dpr) as f32));
+        let x = glyph.x * dpr;
+        let x = if phase { device_phase(x) } else { x as f32 };
+        let y = glyph.y * dpr;
+        // 侧转文字的字形局部 x 轴对应视口 y 轴，也要在转 f32 之前确定缓存相位。
+        let y = if linear == [0., 1., -1., 0.] {
+            device_phase(y)
+        } else {
+            y as f32
+        };
+        positions.push(Point::new(x, y));
     }
     let [a, b, c, d] = linear.map(|k| k as f32);
     // 竖排直立 run 经 TTB 整形，水平前进量为零。侧转的拉丁文字仍是横排整形。
@@ -193,7 +360,17 @@ fn draw_glyphs(
         align_vertical_ink(face, source, weight, size, &ids, &mut positions, dpr);
     }
     let save = canvas.save();
-    if b == 0. && d == 1. && a > 0. {
+    if b == 0. && c == 0. && d == 1. && a > 0. && a < 1. {
+        // 横向压缩在 CSS 坐标中进行，再整体映射到设备像素。把 DPR 提前
+        // 乘进字号会改变 DirectWrite 对纵中横缩放字形的栅格化。
+        font.set_size(size as f32);
+        let scale_x = a * dpr as f32;
+        for p in &mut positions {
+            p.x /= scale_x;
+            p.y /= dpr as f32;
+        }
+        canvas.scale((scale_x, dpr as f32));
+    } else if b == 0. && d == 1. && a > 0. {
         font.set_scale_x(a).set_skew_x(c);
     } else {
         // 字形原点已经包含偏移和变换。逆映射后再施加画布变换，只让字形本身缩放、旋转。
@@ -222,8 +399,9 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
     }
     let dims = (w as i32, h as i32);
     let info = ImageInfo::new_n32(dims, AlphaType::Opaque, None);
-    let props =
-        SurfaceProps::new_with_text_properties(Default::default(), PixelGeometry::RGBH, 1., 0.);
+    let commands = frame.commands.as_slice();
+    let geometry = PixelGeometry::RGBH;
+    let props = SurfaceProps::new_with_text_properties(Default::default(), geometry, 1., 0.);
     let mut surface = surfaces::raster(&info, None, Some(&props)).ok_or("Skia 无法创建画布")?;
     let canvas = surface.canvas();
     canvas.clear(Color::WHITE);
@@ -242,15 +420,21 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 .ok_or_else(|| format!("Skia 无法读取字体 {}", key.family))
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let mut patterns = skia_svg::PatternCache::default();
     let mut instances = BTreeMap::new();
     let mut saves = Vec::new();
     let mut consumed = None;
-    for (index, command) in frame.commands.iter().enumerate() {
-        if consumed == Some(index) {
+    let mut next_index = 0;
+    for (index, command) in commands.iter().enumerate() {
+        if index < next_index || consumed == Some(index) {
             continue;
         }
         match command {
             Command::Push { opacity, clip } => {
+                if skia_border::draw(canvas, dpr, &commands[index..])? {
+                    next_index = index + 12;
+                    continue;
+                }
                 if pixels * (saves.len() as u64 + 2) > 128 * 1024 * 1024 {
                     return Err("图层内存预算不足".into());
                 }
@@ -258,7 +442,7 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 if let Some(c) = clip {
                     canvas.clip_rrect(shape(c.rect, c.radii, dpr), None, true);
                 }
-                if *opacity < 1. {
+                if *opacity < 1. || clip.is_none() {
                     canvas.save_layer_alpha_f(None, opacity.clamp(0., 1.) as f32);
                 }
             }
@@ -271,16 +455,72 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 widths,
                 color,
             } => {
+                // 不透明实线边框逐边内缩半个边宽，缺边的宽度为零，不阻止其余边收缩。
+                // 先填满圆角再描边会在外弧叠加两次抗锯齿覆盖，漏出错误的背景色。
+                // https://chromium.googlesource.com/chromium/src/+/158.0.8127.88/third_party/blink/renderer/core/paint/box_painter_base.cc
+                if widths.is_none() && *radii != [[0.; 2]; 4] {
+                    if let Some(Command::Box {
+                        rect: outer,
+                        radii: corners,
+                        widths: Some(stroke),
+                        color: edge,
+                    }) = commands.get(index + 1)
+                    {
+                        if outer == rect
+                            && corners == radii
+                            && edge[3] == 255
+                            && stroke.iter().all(|v| *v >= 0.)
+                            && stroke.iter().any(|v| *v > 0.)
+                        {
+                            // 缺边的圆角需要独立裁剪侧边斜接，交给后续边框命令绘制。
+                            let complete = !stroke.contains(&0.);
+                            let middle = stroke.map(|v| v * 0.5);
+                            let [t, r, b, l] = middle;
+                            let inside = Bounds {
+                                x: rect.x + l,
+                                y: rect.y + t,
+                                width: rect.width - l - r,
+                                height: rect.height - t - b,
+                            };
+                            let limits = Rect::new(
+                                (rect.x * dpr) as f32,
+                                (rect.y * dpr) as f32,
+                                ((rect.x + rect.width) * dpr) as f32,
+                                ((rect.y + rect.height) * dpr) as f32,
+                            );
+                            skia_controls::paint(canvas, limits, |target| {
+                                let save = target.save();
+                                target.scale((dpr as f32, dpr as f32));
+                                skia_border::fill(
+                                    target,
+                                    inside,
+                                    inset_radii(*radii, middle),
+                                    *color,
+                                );
+                                if complete {
+                                    draw_box(target, 1., *outer, *corners, Some(*stroke), *edge);
+                                }
+                                target.restore_to_count(save);
+                            })?;
+                            if complete {
+                                consumed = Some(index + 1);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 // 同一外框不透明填充后紧接另一不透明填充或边框，不能在两次
                 // source-over 之间透出被完全覆盖的颜色。边框环和内沿各自保持独立的几何。
                 if widths.is_none() && *radii == [[0.; 2]; 4] {
                     if let Some((offset, stroke, ink)) =
-                        crate::painter::next_cover(&frame.commands[index + 1..], rect)
+                        crate::painter::next_cover(&commands[index + 1..], rect)
                     {
                         let Some([t, r, b, l]) = stroke else {
                             continue;
                         };
-                        if color[3] == 255 {
+                        // 直角等宽描边的外沿和内沿都与其下的背景进行 source-over。
+                        // 先画边框再填内侧会在非整数 DPR 下把画布颜色混入内沿。
+                        if color[3] == 255 && [t, r, b, l] != [t; 4] {
                             consumed = Some(index + 1 + offset);
                             let inside = Bounds {
                                 x: rect.x + l,
@@ -294,13 +534,48 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                         }
                     }
                 }
-                draw_box(canvas, dpr, *rect, *radii, *widths, *color)
+                if draw_centered_stroke(canvas, dpr, &commands[index..])? {
+                    consumed = Some(index + 1);
+                } else if *radii != [[0.; 2]; 4] {
+                    if let Some(sides) = widths {
+                        if sides.contains(&0.)
+                            && color[3] == 255
+                            && rect.width > sides[1] + sides[3]
+                            && rect.height > sides[0] + sides[2]
+                        {
+                            skia_border::partial(canvas, dpr, *rect, *radii, *sides, *color)?;
+                            continue;
+                        }
+                    }
+                    // 纯色圆角填充（含实心圆）和描边使用同一分块局部原点，再作曲线细分。
+                    // 曲线抗锯齿的采样核横跨边缘，覆盖率可落到几何外沿的相邻像素。
+                    // 与整幅画布直接绘制一致，分块暂存区也要读回这圈采样余量。
+                    let limits = Rect::new(
+                        (rect.x * dpr) as f32 - 1.,
+                        (rect.y * dpr) as f32 - 1.,
+                        ((rect.x + rect.width) * dpr) as f32 + 1.,
+                        ((rect.y + rect.height) * dpr) as f32 + 1.,
+                    );
+                    skia_controls::paint(canvas, limits, |target| {
+                        let save = target.save();
+                        target.scale((dpr as f32, dpr as f32));
+                        if widths.is_none() {
+                            skia_border::fill(target, *rect, *radii, *color);
+                        } else {
+                            draw_box(target, 1., *rect, *radii, *widths, *color);
+                        }
+                        target.restore_to_count(save);
+                    })?;
+                } else {
+                    draw_box(canvas, dpr, *rect, *radii, *widths, *color)
+                }
             }
             Command::Image { resource, rect } => draw_image(
                 canvas,
                 dpr,
                 *rect,
                 frame.images.get(*resource).ok_or("图片索引越界")?,
+                &mut patterns,
             )?,
             Command::GlyphRun {
                 font,
@@ -372,6 +647,158 @@ mod tests {
     }
 
     #[test]
+    fn rounded_fill_crossing_tile_preserves_sampling_fringe() {
+        // 该区域下沿跨过首块。用整张首块独立光栅化，核对分块复制时边界外的抗锯齿像素。
+        let rect = Bounds {
+            x: 36.,
+            y: 117.,
+            width: 19.,
+            height: 19.,
+        };
+        let radii = [[3.57; 2]; 4];
+        let color = [201, 59, 43, 255];
+        let mut frame = sample(vec![Command::Box {
+            rect,
+            radii,
+            widths: None,
+            color,
+        }]);
+        frame.viewport = [100., 150.];
+        frame.dpr = 2.;
+        let image = draw(&frame, &FontRegistry::new()).unwrap();
+        let info = ImageInfo::new_n32((256, 256), AlphaType::Opaque, None);
+        let mut target = surfaces::raster(&info, None, None).unwrap();
+        let canvas = target.canvas();
+        canvas.clear(Color::WHITE);
+        canvas.scale((2., 2.));
+        skia_border::fill(canvas, rect, radii, color);
+        let rgba = ImageInfo::new((200, 300), ColorType::RGBA8888, AlphaType::Premul, None);
+        let mut expected = vec![0; rgba.compute_min_byte_size()];
+        assert!(canvas.read_pixels(&rgba, &mut expected, rgba.min_row_bytes(), (0, 0)));
+        let stride = rgba.min_row_bytes();
+        for y in 0..255 {
+            let row = y * stride..(y + 1) * stride;
+            assert!(
+                image.data()[row.clone()] == expected[row],
+                "第 {y} 行与整块绘制不一致"
+            );
+        }
+        // 采样核确实越过了矩形左边，不能让全空白的样本误过。
+        assert!((234..255).any(|y| image.pixel(71, y).unwrap().red() < 255));
+    }
+
+    #[test]
+    fn open_opaque_border_paints_each_side_up_to_the_corner() {
+        let color = [29, 51, 93, 255];
+        let rect = Bounds {
+            x: 2.,
+            y: 2.,
+            width: 9.,
+            height: 10.,
+        };
+        let ring = sample(vec![fill(rect, color, Some([1., 1., 0., 0.]))]);
+        let sides = sample(vec![
+            fill(Bounds { height: 1., ..rect }, color, None),
+            fill(
+                Bounds {
+                    x: 10.,
+                    width: 1.,
+                    ..rect
+                },
+                color,
+                None,
+            ),
+        ]);
+        let fonts = FontRegistry::new();
+        assert_eq!(
+            draw(&ring, &fonts).unwrap().data(),
+            draw(&sides, &fonts).unwrap().data()
+        );
+    }
+
+    #[test]
+    fn rounded_open_border_leaves_missing_edge_clear() {
+        let mut frame = sample(vec![Command::Box {
+            rect: Bounds {
+                x: 2.,
+                y: 2.,
+                width: 16.,
+                height: 16.,
+            },
+            radii: [[0., 0.], [4., 4.], [4., 4.], [0., 0.]],
+            widths: Some([2., 2., 2., 0.]),
+            color: [0, 0, 0, 255],
+        }]);
+        for dpr in [1., 1.5, 2., 3.] {
+            frame.dpr = dpr;
+            let img = draw(&frame, &FontRegistry::new()).unwrap();
+            let red = |x: f64, y: f64| img.pixel((x * dpr) as u32, (y * dpr) as u32).unwrap().red();
+            assert_eq!(red(2., 10.), 255);
+            assert_eq!(red(10., 10.), 255);
+            assert_eq!(red(10., 3.), 0);
+            assert_eq!(red(17., 10.), 0);
+            assert_eq!(red(10., 17.), 0);
+        }
+    }
+
+    #[test]
+    fn fractional_stroke_and_fill_composite_over_the_backdrop_once() {
+        let viewport = Bounds {
+            x: 0.,
+            y: 0.,
+            width: 20.,
+            height: 20.,
+        };
+        let part = Bounds {
+            x: 3.,
+            y: 2.,
+            width: 10.,
+            height: 14.,
+        };
+        let frame = sample(vec![
+            fill(viewport, [18, 18, 18, 255], None),
+            Command::Push {
+                opacity: 1.,
+                clip: None,
+            },
+            fill(part, [107, 107, 107, 255], None),
+            fill(part, [255; 4], Some([2.; 4])),
+            Command::Pop,
+        ]);
+        let image = draw(&frame, &FontRegistry::new()).unwrap();
+        // 两侧外沿分别落在 4.5 和 19.5 个设备像素，中间依次为边框、填充、边框。
+        let row = [3, 4, 5, 11, 18, 19, 20].map(|x| image.pixel(x, 12).unwrap().red());
+        assert_eq!(row, [18, 158, 255, 107, 255, 158, 18]);
+    }
+
+    #[test]
+    fn phase_is_quantized_before_device_coordinate_narrowing() {
+        // 保留远离画布原点处的 16.16 尾数；等距临界点向正方向取整。
+        for n in [-4096., -123., 0., 256., 3840.] {
+            let boundary = n + 0.125;
+            assert_eq!(device_phase(boundary - 1. / 65536.), n as f32);
+            assert_eq!(device_phase(boundary), n as f32 + 0.25);
+            assert_eq!(device_phase(boundary + 1. / 65536.), n as f32 + 0.25);
+        }
+    }
+
+    #[test]
+    fn horizontal_cache_quantization_precedes_device_scaling() {
+        let (fonts, mut frame) = document("<!doctype html><style>@font-face{font-family:Probe;src:url(tests/corpus/assets/ahem.woff)}body{font-family:Probe;font-size:20.125px}</style>WW");
+        let expected = draw(&frame, &fonts).unwrap();
+        let mut found = false;
+        for cmd in &mut frame.commands {
+            if let Command::GlyphRun { font_size, .. } = cmd {
+                assert!((*font_size - 20.125).abs() < 0.0001);
+                *font_size = 20.12;
+                found = true;
+            }
+        }
+        assert!(found);
+        assert_eq!(expected.data(), draw(&frame, &fonts).unwrap().data());
+    }
+
+    #[test]
     fn fractional_edges_have_one_coverage() {
         let rect = Bounds {
             x: 2.,
@@ -395,6 +822,104 @@ mod tests {
         let expected = draw(&single, &registry).unwrap();
         assert_eq!(expected.data(), draw(&overlap, &registry).unwrap().data());
         assert_eq!(expected.data(), draw(&bordered, &registry).unwrap().data());
+    }
+
+    #[test]
+    fn shadow_resources_follow_the_selected_painter_and_leave_portable_frames_unchanged() {
+        let html="<!doctype html><style>body{margin:24px;background:#121212}div{width:104px;height:90px;box-shadow:0 1px 3px rgba(0,0,0,.25);border-radius:10px}</style><div></div>";
+        let opts = RenderOptions {
+            case_id: "shadow.html".into(),
+            viewport_width: 160.,
+            viewport_height: 140.,
+            device_pixel_ratio: 3.,
+            font_size_px: 16.,
+            line_height: "normal".into(),
+            matrix_injection: MatrixInjection::Layer,
+            hyphen_data_dir: None,
+        };
+        let run = |name: &str| {
+            let (build, paint) = crate::select_painter(name).unwrap();
+            let (_, fonts, frame) = build(
+                DomTree::parse_document(html),
+                Path::new("."),
+                &opts,
+                &pipeline::Axes::default(),
+            )
+            .unwrap();
+            let output = paint(&frame, &fonts).unwrap();
+            (frame, output)
+        };
+        let before = run("tiny-skia");
+        let (native, image) = run("windows-skia");
+        let after = run("tiny-skia");
+        assert_eq!(before.0, after.0);
+        assert_eq!(before.1.data(), after.1.data());
+        assert!(native
+            .images
+            .iter()
+            .any(|v| v.starts_with("data:image/png;base64,")));
+        // 对照 Chrome 158：从阴影外沿跨到左边框，最淡的覆盖也应降低背景亮度。
+        let red: Vec<_> = (60..72)
+            .map(|x| image.pixel(x, 180).unwrap().red())
+            .collect();
+        assert_eq!(red, [18, 18, 18, 17, 17, 17, 17, 17, 17, 16, 16, 15]);
+    }
+
+    #[test]
+    fn native_png_composites_low_coverage_without_swapping_channels() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let rect = Bounds {
+            x: 0.,
+            y: 0.,
+            width: 20.,
+            height: 20.,
+        };
+        let mut bitmap = Pixmap::new(30, 30).unwrap();
+        let samples = [
+            [0, 0, 0, 0],
+            [0, 0, 0, 1],
+            [0, 0, 1, 8],
+            [3, 1, 0, 14],
+            [15, 0, 0, 31],
+            [0, 79, 0, 113],
+            [207, 7, 122, 255],
+        ];
+        for (dst, src) in bitmap
+            .data_mut()
+            .chunks_exact_mut(4)
+            .zip(samples.iter().cycle())
+        {
+            dst.copy_from_slice(src);
+        }
+        let url = format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(bitmap.encode_png().unwrap())
+        );
+        let src = Image::from_data_url(&url).unwrap();
+        // 两种解码路径送进 Skia 的通道数据相同，差异发生在 source-over。
+        assert_eq!(
+            src.native_png(30, 30).unwrap().data(),
+            src.rasterize(30, 30).unwrap().data()
+        );
+        for background in [[18, 18, 18, 255], [244, 236, 216, 255], [255; 4]] {
+            let mut f = sample(vec![
+                fill(rect, background, None),
+                Command::Image { resource: 0, rect },
+            ]);
+            f.images.push(url.clone());
+            let output = draw(&f, &FontRegistry::new()).unwrap();
+            for (pixel, premul) in output.data().chunks_exact(4).zip(samples) {
+                for c in 0..3 {
+                    let under = (u16::from(background[c]) * (256 - u16::from(premul[3]))) >> 8;
+                    assert_eq!(
+                        pixel[c],
+                        premul[c] + under as u8,
+                        "底色 {background:?}，预乘像素 {premul:?}，通道 {c}"
+                    );
+                }
+                assert_eq!(pixel[3], 255);
+            }
+        }
     }
 
     #[test]

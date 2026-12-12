@@ -167,3 +167,28 @@ fn emphasis_overflow_reserves_only_the_missing_space() {
         [(0., 20.), (20., 30.), (50., 30.), (80., 40.), (120., 60.)]
     );
 }
+
+#[test]
+fn hyperlinks_use_the_element_scheme_without_following_urls() {
+    let map = computed(
+        r#"<style>
+        #b:link {color:inherit}
+        div{color-scheme:dark;}
+        section{color:green}
+        a:any-link.plain {text-decoration:none;color:red}
+        a:visited {color:#911}
+    </style>
+    <section><a id=a href="entry://word">a</a><a id=b href='#'>b</a><a id=c>c</a></section>
+    <div><a id=d href="sound://test">d</a><a id=e href="" class=plain>e</a></div>
+    <p id=f style="color:LinkText">text</p>"#,
+    );
+    assert_eq!(map["a"].color, [0, 0, 238, 255]);
+    assert!(map["a"].text_underline);
+    assert_eq!(map["b"].color, [0, 128, 0, 255]);
+    assert_eq!(map["c"].color, map["b"].color);
+    assert!(!map["c"].text_underline);
+    assert_eq!(map["d"].color, [158, 158, 255, 255]);
+    assert_eq!(map["e"].color, [255, 0, 0, 255]);
+    assert!(!map["e"].text_underline);
+    assert_eq!(map["f"].color, [0, 102, 204, 255]);
+}

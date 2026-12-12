@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     fragments::Rect,
-    frame::{Radii, Scene},
+    frame::{Radii, RasterMode, Scene},
     images::MAX_PIXELS,
 };
 use tiny_skia::Pixmap;
@@ -228,12 +228,135 @@ struct Tile {
     cast: Shape,
     bounds: [f64; 4],
     diameter: usize,
+    #[cfg(all(windows, feature = "windows-skia"))]
+    sigma: f64,
     inset: bool,
     color: [u8; 4],
 }
 
+#[cfg(all(windows, feature = "windows-skia"))]
+use crate::frame::tiles;
+
+#[cfg(all(windows, feature = "windows-skia"))]
+use crate::fragments::Rect as Bounds;
+#[cfg(all(windows, feature = "windows-skia"))]
+use crate::frame::skia_contour;
+
 impl Tile {
-    fn render(&self, dpr: f64) -> Result<Option<(Rect, Pixmap)>, String> {
+    /// Windows 对照构建让 Skia 在透明图层上直接生成蒙版，保留小半径的
+    /// 高斯核、圆角的亚像素覆盖与同一套预乘取整。输出仍是跨端的标准 PNG。
+    #[cfg(all(windows, feature = "windows-skia"))]
+    fn native_shadow(&self, image: &mut Pixmap) -> Result<(), String> {
+        use skia_safe::{surfaces, AlphaType, ColorType, ImageInfo};
+
+        let bounds = self.bounds.map(|v| v as i32);
+        let [x0, y0, _, _] = bounds;
+        let stride = image.width() as usize * 4;
+        let tiled = !self.inset && self.hole.radii != [[0.; 2]; 4];
+        // 在整条阴影带上直接裁圆角会改变远端曲线的浮点投影及抗锯齿覆盖。
+        let dims = if tiled {
+            (tiles::SIDE, tiles::SIDE)
+        } else {
+            (image.width() as i32, image.height() as i32)
+        };
+        let info = ImageInfo::new_n32(dims, AlphaType::Premul, None);
+        let mut surface = surfaces::raster(&info, None, None).ok_or("无法分配阴影图层")?;
+        let mut draw = |origin: [i32; 2], [l, t, r, b]: [i32; 4]| -> Result<(), String> {
+            let canvas = surface.canvas();
+            let save = canvas.save();
+            self.draw_native_shadow(canvas, origin.map(f64::from));
+            canvas.restore_to_count(save);
+            let rgba = ImageInfo::new((r - l, b - t), ColorType::RGBA8888, AlphaType::Premul, None);
+            let off = (t - y0) as usize * stride + (l - x0) as usize * 4;
+            if !canvas.read_pixels(
+                &rgba,
+                &mut image.data_mut()[off..],
+                stride,
+                (l - origin[0], t - origin[1]),
+            ) {
+                return Err("无法读回阴影蒙版".into());
+            }
+            Ok(())
+        };
+        if !tiled {
+            return draw([x0, y0], bounds);
+        }
+        for (origin, region) in tiles::regions(bounds) {
+            draw(origin, region)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(windows, feature = "windows-skia"))]
+    fn draw_native_shadow(&self, canvas: &skia_safe::Canvas, [x, y]: [f64; 2]) {
+        use skia_safe::{BlurStyle, ClipOp, Color, MaskFilter, Paint, Point, RRect, Rect};
+        let rounded = |s: Shape| {
+            let [l, t, r, b] = s.bounds;
+            let bounds = Rect::new(
+                (l - x) as f32,
+                (t - y) as f32,
+                (r - x) as f32,
+                (b - y) as f32,
+            );
+            let mut shape = RRect::default();
+            shape.set_rect_radii(
+                bounds,
+                &s.radii.map(|[a, b]| Point::new(a as f32, b as f32)),
+            );
+            shape
+        };
+        canvas.clear(Color::TRANSPARENT);
+        let mut paint = Paint::default();
+        let [r, g, b, a] = self.color;
+        paint
+            .set_color(Color::from_argb(a, r, g, b))
+            .set_anti_alias(true);
+        if self.sigma > 0. {
+            paint.set_mask_filter(MaskFilter::blur(
+                BlurStyle::Normal,
+                self.sigma as f32,
+                false,
+            ));
+        }
+        if self.inset {
+            canvas.clip_rrect(rounded(self.hole), ClipOp::Intersect, true);
+            // 用比卷积窗口更宽的外框构成反向蒙版。外沿不能参与内轮廓的模糊。
+            let [l, t, r, b] = self.cast.bounds;
+            let margin = 3. * self.sigma + 2.;
+            let [left, top, right, bottom] = self.hole.bounds;
+            let outer = Rect::new(
+                (l.min(left) - x - margin) as f32,
+                (t.min(top) - y - margin) as f32,
+                (r.max(right) - x + margin) as f32,
+                (b.max(bottom) - y + margin) as f32,
+            );
+            if l < r && t < b {
+                canvas.draw_drrect(RRect::new_rect(outer), rounded(self.cast), &paint);
+            } else {
+                canvas.draw_rect(outer, &paint);
+            }
+        } else {
+            let [left, top, right, bottom] = self.hole.bounds;
+            let rect = Bounds {
+                x: left - x,
+                y: top - y,
+                width: right - left,
+                height: bottom - top,
+            };
+            // 以分块局部坐标细分圆锥曲线，与边框阴影的轮廓裁剪同一数值路径。
+            let contour = (self.hole.radii != [[0.; 2]; 4])
+                .then(|| skia_contour::contour(canvas, rect, self.hole.radii, true))
+                .flatten();
+            if let Some(path) = contour {
+                canvas.clip_path(&path, ClipOp::Difference, true);
+            } else {
+                canvas.clip_rrect(rounded(self.hole), ClipOp::Difference, true);
+            }
+            canvas.draw_rrect(rounded(self.cast), &paint);
+        }
+    }
+
+    fn render(&self, dpr: f64, mode: RasterMode) -> Result<Option<(Rect, Pixmap)>, String> {
         let [x, y, r, b] = self.bounds;
         if x >= r || y >= b {
             return Ok(None);
@@ -247,10 +370,40 @@ impl Tile {
         {
             return Err("阴影采样区超出图片像素上限".into());
         }
+        let rect = Rect {
+            x: x / dpr,
+            y: y / dpr,
+            width: (r - x) / dpr,
+            height: (b - y) / dpr,
+        };
+        let mut image = Pixmap::new(width, height).ok_or("无法分配阴影图片")?;
+        match mode {
+            RasterMode::Portable => {}
+            #[cfg(all(windows, feature = "windows-skia"))]
+            RasterMode::Windows => {
+                // 对表面分配和底层蒙版同时设限，失败时不静默切换绘制端。
+                let [l, t, r, b] = self.cast.bounds;
+                let [x0, y0, x1, y1] = self.hole.bounds;
+                let pad = 6. * self.sigma + 4.;
+                let area = (x1.max(r) - x0.min(l) + pad) * (y1.max(b) - y0.min(t) + pad);
+                if area > MAX_PIXELS as f64
+                    || self
+                        .cast
+                        .bounds
+                        .iter()
+                        .chain(&self.hole.bounds)
+                        .any(|v| !v.is_finite() || v.abs() >= 1_000_000.)
+                {
+                    return Err("Skia 阴影轮廓超出采样预算".into());
+                }
+                self.native_shadow(&mut image)?;
+                let visible = image.pixels().iter().any(|p| p.alpha() != 0);
+                return Ok(visible.then_some((rect, image)));
+            }
+        }
         let mut mask = self.cast.mask([x - halo as f64, y - halo as f64], w, h);
         blur(&mut mask, w, h, self.diameter);
         let clip = self.hole.mask([x, y], width as usize, height as usize);
-        let mut image = Pixmap::new(width, height).ok_or("无法分配阴影图片")?;
         // 先将阴影色预乘，再用相同的覆盖率缩放四个通道。先量化 alpha 后
         // 重新乘颜色会使深色背景上的极淡阴影反而出现亮边。
         let mut premul = self.color;
@@ -274,12 +427,6 @@ impl Tile {
             }
             visible |= p[3] != 0;
         }
-        let rect = Rect {
-            x: x / dpr,
-            y: y / dpr,
-            width: (r - x) / dpr,
-            height: (b - y) / dpr,
-        };
         Ok(visible.then_some((rect, image)))
     }
 }
@@ -292,6 +439,7 @@ impl Shadow {
         color: [u8; 4],
         dpr: f64,
         viewport: [f64; 2],
+        mode: RasterMode,
     ) -> Result<Option<(Rect, Pixmap)>, String> {
         let [ox, oy, blur, spread] = self.lengths.map(|v| v * dpr);
         // 三次均值卷积的等效窗口约为 3·sqrt(2π)·σ / 4。
@@ -304,7 +452,11 @@ impl Shadow {
             radii: hole.radii.map(|rr| rr.map(|v| v * dpr)),
         };
         let cast = hole.source([ox, oy], if self.inset { -spread } else { spread });
-        let halo = 3. * (diameter / 2.).floor();
+        let halo = match mode {
+            RasterMode::Portable => 3. * (diameter / 2.).floor(),
+            #[cfg(all(windows, feature = "windows-skia"))]
+            RasterMode::Windows => (3. * (diameter / 2.).floor()).max((1.5 * blur).ceil()),
+        };
         let [l, t, r, b] = hole.bounds;
         let [sl, st, sr, sb] = cast.bounds;
         if !self.inset && (sl >= sr || st >= sb) {
@@ -344,10 +496,12 @@ impl Shadow {
             cast,
             bounds,
             diameter: diameter as usize,
+            #[cfg(all(windows, feature = "windows-skia"))]
+            sigma: blur / 2.,
             inset: self.inset,
             color,
         }
-        .render(dpr)
+        .render(dpr, mode)
     }
 }
 
@@ -380,7 +534,9 @@ pub(crate) fn enqueue(scene: &mut Scene, style: &ComputedStyle, rect: Rect, inse
             continue;
         }
         for &band in bands {
-            scene.raster(move |dpr, viewport| shadow.tile(hole, band, color, dpr, viewport));
+            scene.raster_with_mode(move |dpr, viewport, mode| {
+                shadow.tile(hole, band, color, dpr, viewport, mode)
+            });
         }
     }
 }
@@ -532,7 +688,14 @@ mod tests {
             color: super::CascadedColor::Absolute(color),
         };
         let (region, expected) = shadow
-            .tile(hole, super::Band::Whole, color, f.dpr, f.viewport)
+            .tile(
+                hole,
+                super::Band::Whole,
+                color,
+                f.dpr,
+                f.viewport,
+                super::RasterMode::Portable,
+            )
             .unwrap()
             .unwrap();
         let mut stitched = vec![0; expected.pixels().len()];

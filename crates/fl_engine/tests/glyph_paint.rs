@@ -96,3 +96,37 @@ fn broken_soft_hyphen_paints_once_at_the_first_line_end() {
     assert_eq!(b[2], (40., b[0].1));
     assert_eq!(b[3], (0., b[0].1 + 20.));
 }
+
+#[test]
+fn inline_padding_follows_the_snapped_border_box() {
+    let page = render(r#"<span style="padding-top:0.25px">A</span>B"#);
+    let ys = page
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            Command::GlyphRun { glyphs, .. } => Some(glyphs[0].y),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ys.len(), 2);
+    assert_eq!(ys[0] - ys[1], 0.25);
+}
+
+#[test]
+fn horizontal_emphasis_shares_the_line_origin() {
+    let ys = |padding: f64| {
+        let page = render(&format!(
+            r#"<div style="padding-top:{padding}px"><span style="text-emphasis:'X'">A</span></div>"#
+        ));
+        page.commands
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                Command::GlyphRun { glyphs, .. } => Some(glyphs[0].y),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let initial = ys(0.);
+    assert_eq!(initial.len(), 2);
+    assert_eq!(initial, ys(0.25));
+}
