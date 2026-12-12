@@ -17,3 +17,13 @@ test('遗漏、重复、矩阵不匹配不能生成成功报告', () => {
   assert.throws(()=>markdown(variants,[...rows,rows[0]]));
   assert.throws(()=>markdown(variants,[...rows,{...rows[0],variant:'c'}]));
 });
+
+test('绘制端与像素统计可追踪，缺项或判定与计数冲突时报错', () => {
+  const frames = rows.map(r => ({...r,level:'L2',failedPixels:r.pass ? 0 : 15}));
+  const text = markdown(variants,[...rows,...frames],'windows-skia');
+  assert.match(text,/windows-skia/);
+  assert.match(text,/合计 15/);
+  assert.throws(() => markdown(variants,rows,'windows-skia'));
+  frames[0].failedPixels = 1;
+  assert.throws(() => markdown(variants,frames,'windows-skia'));
+});

@@ -19,6 +19,20 @@ node crates/fl_engine/scripts/conformance.mjs --chrome <chrome> --full --jobs 4 
 - 输出目录由 `--results` 的父目录决定。汇总表在 `engine-summary.md`，逐项结果在 `engine-checks.json`，含各层、组别、用例、组合、像素差和引擎错误。L1 按格子的统计沿用 `fl-conformance batch`，不把交互步和引擎回归重复计入格子。`engine-batch-report.json` 可查明细。
 - 退出码 0 表示选定范围通过，1 表示有差异，2 表示工具、输入或引擎出错。只有宿主、全部矩阵和三层检查均满足[切换门槛](../../GOVERNANCE.md)才能替换 WebView。
 
+### Windows 字形与像素对照
+
+默认绘制端是跨平台的 `tiny-skia`。在 Windows 上还可以显式选择 `windows-skia`。它按 `fl-display/1` 提供的字形编号与坐标绘制，使用同一份字体、变体轴和 DPR，不重新排版。两个绘制端都要用同一套 L2 标准。
+
+```powershell
+cargo build --locked --release -p fl_engine -p fl_conformance --features fl_engine/windows-skia
+node crates/fl_engine/scripts/conformance.mjs --chrome "$env:CHROME" --full --painter windows-skia --jobs 3 --results conformance/out/windows/results.json
+node crates/fl_engine/scripts/conformance.mjs --chrome "$env:CHROME" --full --painter tiny-skia --skip-extract --jobs 3 --results conformance/out/portable/results.json
+```
+
+`windows-skia` 额外依赖固定版本的 skia-safe。需要兼容的 Windows Rust 工具链与对应的预编译包，缺包时构建失败，不在本机编译整个 Skia。批量工具会启用所选 feature，单独调用可执行程序时需同时给 `--png-out` 和 `--painter windows-skia`。两个后端的结果分别写入各自的目录，切换时不能混用旧帧。词典宿主工具的 `--painter` 也会启用像素对照。真实词典仅供本机验证。
+
+报告中的整页通过数与失败像素总数分别衡量通过门槛和剩余差异规模。WPT 两页不等时，用[双端采集工具](../../conformance/corpus/wpt/collect_evidence.md)检查两页各自的几何和浏览器自比。
+
 ### 单页重放
 
 ```sh

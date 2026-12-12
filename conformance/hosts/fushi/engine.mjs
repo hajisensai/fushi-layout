@@ -5,6 +5,7 @@
 //    Chromium 自带的 hyphen-data），fl-conformance diff 比对参考 L1。
 // 结果写 <work>/results.local.json（本机文件，含 case 编号；对外报告由 report.mjs 脱敏汇总）。
 
+import { painterFeatures } from '../../../crates/fl_engine/scripts/painter.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
@@ -14,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { Cdp, launch, resolveCaseId } from '../../reference/extract.mjs';
 import { contentDiff, contentRoots, findCause } from './classify.mjs';
 import { resolveExecutable } from './proc.mjs';
+import { validateGroups } from './offline.mjs';
 import { HOSTS, MATRIX, isOfflineSnapshot, loadJobs, variantOf } from './snapshot.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -26,7 +28,7 @@ const repo = resolve(here, '..', '..', '..');
  *   snapshot: boolean, reference: boolean, referenceError?: string, referenceFallbackFonts?: string[],
  *   fidelity: 'exact' | 'table-rowgroup' | 'mismatch' | null, fidelityKinds: Record<string, number>,
  *   engineExit: number | null, engineError?: string,
- *   pixels?: { pass: boolean, failedPixels: number | null },
+ *   pixels?: { painter: string, pass: boolean, failedPixels: number | null },
  *   pass: boolean | null, mismatchCount: number, mismatches: SlimMismatch[],
  *   cause?: import('./classify.mjs').Cause | null, content?: import('./classify.mjs').ContentDiff
  * }} CaseResult
@@ -136,13 +138,13 @@ export function isRowGroupOnly(mismatches, hoisted, maxDelta = ROWGROUP_MAX_DELT
 
 /**
  * engine 步骤：用本仓库的 fl_engine / fl_conformance。
- * @param {{ work: string, only: string[], chrome: string, concurrency: number, pixels?: boolean, offline?: boolean }} opt
+ * @param {{ work: string, only: string[], chrome: string, concurrency: number, pixels?: boolean, painter?: string, offline?: boolean }} opt
  * @returns {Promise<number>} 工具级失败数（参考端进程崩溃、diff 出错）；引擎渲染失败属于基线结果，不计入
  */
 export async function runEngine(opt) {
   if (!opt.chrome || !existsSync(opt.chrome)) throw new Error('engine 需要 --chrome（参考端）');
   const exe = process.platform === 'win32' ? '.exe' : '';
-  const b = spawnSync(resolveExecutable('cargo'), ['build', '--release', '-q', '-p', 'fl_engine', '-p', 'fl_conformance'], {
+  const b = spawnSync(resolveExecutable('cargo'), ['build', '--locked', '--release', '-q', '-p', 'fl_engine', '-p', 'fl_conformance', ...painterFeatures(opt.painter)], {
     cwd: repo,
     stdio: 'inherit',
   });
@@ -174,8 +176,24 @@ export async function runEngine(opt) {
     const refErrors = {};
     /** @type {Record<string, string[]>} */
     const refFallback = {};
-    for (let i = 0; i < files.length; i += 100) {
-      const batch = files.slice(i, i + 100);
+    // 结构清单逐页校验，不能把一页的路径应用于其它页面。
+    const replay = new Map();
+    if (opt.offline) {
+      for (const j of hostJobs) {
+        const info = JSON.parse(readFileSync(join(opt.work, 'features', hostKey, j.id + '.json'), 'utf8'));
+        const paths = info.stable?.parserFixes;
+        if (!paths?.length) continue;
+        if (!info.stable.offline || !Array.isArray(paths) || paths.some((p) => typeof p !== 'string' || p.includes(','))) {
+          throw new Error('宿主行组清单格式无效');
+        }
+        const groups = validateGroups(paths.join(',')).join(',');
+        replay.set(join(snapDir, j.id + '.html'), groups);
+      }
+    }
+    for (let i = 0; i < files.length;) {
+      const groups = replay.get(files[i]);
+      const batch = [files[i++]];
+      while (!groups && batch.length < 100 && i < files.length && !replay.has(files[i])) batch.push(files[i++]);
       const r = spawnSync(
         process.execPath,
         [
@@ -184,6 +202,7 @@ export async function runEngine(opt) {
           '--font-size', String(MATRIX.fontSize), '--line-height', MATRIX.lineHeight,
           '--writing-mode', MATRIX.writingMode, '--theme', MATRIX.theme, '--ui-scale', String(MATRIX.uiScale),
           '--concurrency', String(opt.concurrency), '--timeout', '60000',
+          ...(groups ? ['--host-row-groups', groups] : []),
           ...batch,
         ],
         { encoding: 'utf8', maxBuffer: 64 << 20 },
@@ -200,7 +219,7 @@ export async function runEngine(opt) {
           refFallback[m[1]] = fallbackFontsOf(m[2]);
         }
       }
-      console.log(`[engine] ${hostKey} 参考端 ${Math.min(i + 100, files.length)}/${files.length}`);
+      console.log(`[engine] ${hostKey} 参考端 ${i}/${files.length}`);
     }
 
     await pool(hostJobs, Math.max(1, availableParallelism() - 1), async (j) => {
@@ -226,7 +245,8 @@ export async function runEngine(opt) {
       const stable = existsSync(featuresFile) ? JSON.parse(readFileSync(featuresFile, 'utf8')).stable : null;
       if (!existsSync(live) || !stable) throw new Error('缺少活页对照或快照特征，请重跑 snapshot');
       // 快照里解析器补出的 <tbody> 在 Fushi 真实 DOM 里没有，摘掉（子节点上提）后再比。
-      const fixes = stable.parserFixes ?? [];
+      const rowGroups = replay.get(snap);
+      const fixes = rowGroups ? [] : stable.parserFixes ?? [];
       let refForFidelity = ref;
       /** @type {string[]} */
       const hoisted = [];
@@ -256,11 +276,12 @@ export async function runEngine(opt) {
         '--font-size', String(MATRIX.fontSize), '--line-height', MATRIX.lineHeight,
         '--matrix-injection', 'layer', '--out', act,
       ];
+      if (rowGroups) args.push('--host-row-groups', rowGroups);
       if (stable.restoredAnchors) args.push('--restore-nested-anchors', String(stable.restoredAnchors));
       if (existsSync(hyphenData)) args.push('--hyphen-data', hyphenData);
       // 像素守卫按目录和文件名校验用例 + 变体；使用同一参考文件的相对路径。
       const frame = join(opt.work, 'frames', hostKey, relative(refDir, ref).replace(/\.json$/, '.png'));
-      if (opt.pixels && res.fidelity === 'exact') res.pixels = { pass: false, failedPixels: null };
+      if (opt.pixels && res.fidelity === 'exact') res.pixels = { painter: opt.painter ?? 'tiny-skia', pass: false, failedPixels: null };
       const e = await run(engine, args, 180000);
       res.engineExit = e.timedOut ? -1 : e.code;
       if (e.code !== 0) {
@@ -270,12 +291,12 @@ export async function runEngine(opt) {
       }
       if (res.pixels) {
         // 绘制失败不能抹掉可用的 L1 结果。独立渲染到同一份 L1 输入旁的副本。
-        const paint = await run(engine, [...args.map((arg) => arg === act ? frame + '.json' : arg), '--png-out', frame], 180000);
+        const paint = await run(engine, [...args.map((arg) => arg === act ? frame + '.json' : arg), '--painter', opt.painter ?? 'tiny-skia', '--png-out', frame], 180000);
         if (paint.code === 0) {
           const check = await run(differ, ['pixel-diff', ref.replace(/\.json$/, '.png'), frame, '--layout', ref], 180000);
           if (check.code !== 0 && check.code !== 1) throw new Error('宿主 L2 比对工具出错');
           const pixels = JSON.parse(check.stdout);
-          res.pixels = { pass: check.code === 0, failedPixels: pixels.failed_pixels };
+          res.pixels = { painter: opt.painter ?? 'tiny-skia', pass: check.code === 0, failedPixels: pixels.failed_pixels };
         }
       }
       const d = await run(differ, ['diff', ref, act], 180000);

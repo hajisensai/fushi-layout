@@ -43,7 +43,16 @@ fn axes_are_applied_before_author_css() {
             ..
         })
     ));
-    assert!(frame.commands.iter().any(|cmd|matches!(cmd,Command::Box{color:[122,75,30,255],rect,..} if rect.height==35. && rect.width==17.5)));
+    // Chrome 158：布局保留半像素，背景两端分别在 CSS 像素上对齐。
+    let geometry = &out.layout_dump.root.children[1].children[0].rect;
+    assert_eq!(
+        (geometry.x, geometry.width, geometry.height),
+        (342.5, 17.5, 35.)
+    );
+    assert!(frame.commands.iter().any(|cmd| matches!(
+        cmd,Command::Box{color:[122,75,30,255],rect,..}
+        if (rect.x,rect.width,rect.height)==(343.,17.,35.)
+    )));
     for bad in [
         Axes {
             scale: 0.,
@@ -150,4 +159,64 @@ fn rejects_invalid_matrix_before_injection() {
             fl_engine::pipeline::render("<p>x", Path::new("."), &opts, &Axes::default()).is_err()
         );
     }
+}
+
+// 渐变随元素定位、按视口裁剪。覆盖背景简写清空图像及保留独立背景色声明。
+#[test]
+fn gradient_is_clipped_to_viewport_without_rescaling() {
+    let html = r#"<!doctype html><style>body{margin:0}
+        div{width:200px;height:20px;margin-left:-100px;background:linear-gradient(to right,black,white)}
+        .plain{background:green}</style><div></div><div class="plain"></div>"#;
+    let (_, _, frame) = render_frame(
+        DomTree::parse(html),
+        Path::new("."),
+        &options(),
+        &Axes::default(),
+    )
+    .unwrap();
+    assert_eq!(frame.images.len(), 1);
+    let image = fl_engine::images::Image::from_data_url(&frame.images[0])
+        .unwrap()
+        .rasterize(200, 40)
+        .unwrap();
+    let bytes = image.data();
+    assert!((126..=130).contains(&bytes[0]));
+    assert!(bytes[199 * 4] >= 254);
+    assert!(frame.commands.iter().any(|cmd| matches!(
+        cmd,
+        Command::Box {
+            color: [0, 128, 0, 255],
+            ..
+        }
+    )));
+}
+
+#[test]
+fn large_gradient_tiles_keep_continuous_device_coordinates() {
+    let mut opts = options();
+    opts.viewport_width = 700.;
+    opts.viewport_height = 600.;
+    let (_,_,frame)=render_frame(DomTree::parse("<!doctype html><style>body{margin:0}div{height:600px;background-image:linear-gradient(black, white)}</style><div></div>"),Path::new("."),&opts,&Axes::default()).unwrap();
+    let mut bottom = 0.;
+    let mut last = 0;
+    let mut tiles = 0;
+    for cmd in frame.commands {
+        let Command::Image { rect, resource } = cmd else {
+            continue;
+        };
+        assert_eq!(rect.y, bottom);
+        assert_eq!(rect.width, 700.);
+        bottom += rect.height;
+        let im = fl_engine::images::Image::from_data_url(&frame.images[resource])
+            .unwrap()
+            .rasterize(1400, (rect.height * 2.) as u32)
+            .unwrap();
+        let data = im.data();
+        assert!(data[0].abs_diff(last) <= 1);
+        last = data[data.len() - 4];
+        tiles += 1;
+    }
+    assert!(tiles > 1);
+    assert_eq!(bottom, 600.);
+    assert!(last >= 254);
 }

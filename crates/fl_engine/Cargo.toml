@@ -12,7 +12,15 @@ publish = false
 name = "fl-engine"
 path = "src/main.rs"
 
+[features]
+windows-skia = ["dep:skia-safe"]
+
+# 独立可选的 Windows 对照后端。禁止找不到预编译库时隐式编译整个 Skia。
+[target.'cfg(windows)'.dependencies]
+skia-safe = { version = "=0.158.0", features = ["no-compile"], optional = true }
+
 [dependencies]
+base64 = "0.22"
 sha2 = "0.10"
 fl_script = { path = "../fl_script" }
 tiny-skia = "0.11"

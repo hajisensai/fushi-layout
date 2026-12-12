@@ -363,6 +363,22 @@ impl LayoutContext<'_> {
             let weights = Vec::from(&*rows);
             grow(rows, h - gy * (count - 1) as f64, &weights);
         }
+        // CSS Tables：使用高度不能低于网格自然高度。定位时的百分比已在
+        // 包含块坐标系里解析到内容区；非定位表格按其包含块的确定高度解析。
+        let edges = vertical(t.edges);
+        let target = self.height_override.get(&id).copied().or_else(|| {
+            self.resolve_length_raw(style.height, self.containing_block_definite_height(id))
+                .map(|h| Self::to_content_size(h, edges, style.box_sizing))
+        });
+        if let Some(height) = target {
+            if heights.is_empty() {
+                y += height;
+            } else {
+                let weights = heights.clone();
+                let cells = (height - gy * (heights.len() + 1) as f64).max(0.);
+                grow(&mut heights, cells, &weights);
+            }
+        }
         let mut positions = vec![y];
         for &h in &heights {
             positions.push(positions.last().unwrap() + h + gy);

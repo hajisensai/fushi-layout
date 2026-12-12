@@ -23,6 +23,7 @@
 //   --queries <M>           正常查词的查询数，默认 50
 //   --seed <n>              抽样种子，默认 20261211
 //   --offline               仅执行受信宿主脚本，禁止词典脚本、联网和 iframe
+//   --painter <name>        tiny-skia（默认）或 windows-skia，同时启用 --pixels
 //   --pixels                engine / all 同时验证 CPU 绘制的 L2（只统计完全保真的页面）
 //   --concurrency <n>       并发页数，默认 4
 //   --only <id,...>         只处理这些 case（调试用）
@@ -49,7 +50,7 @@ const repo = resolve(here, '..', '..', '..');
 
 /**
  * @typedef {{
- *   cmd: string, offline: boolean, pixels: boolean, packages: string, fushiRepo: string, articleRepo: string, data: string, lib: string, chrome: string,
+ *   cmd: string, offline: boolean, pixels: boolean, painter: string, packages: string, fushiRepo: string, articleRepo: string, data: string, lib: string, chrome: string,
  *   work: string, perDict: number, queries: number, seed: number, concurrency: number,
  *   only: string[], reportOut: string, maxTerms: number,
  *   onlyDicts: string[], queryJaDict: string, queryEnDict: string
@@ -71,6 +72,7 @@ export function parseArgs(argv) {
     cmd,
     offline: false,
     pixels: false,
+    painter: 'tiny-skia',
     packages: '',
     fushiRepo: process.env.FUSHI_REPO ?? '',
     articleRepo: process.env.FUSHI_ARTICLE_REPO ?? '',
@@ -95,6 +97,7 @@ export function parseArgs(argv) {
     if (a === '--fushi-repo') opt.fushiRepo = resolve(next());
     else if (a === '--article-repo') opt.articleRepo = resolve(next());
     else if (a === '--offline') opt.offline = true;
+    else if (a === '--painter') { opt.painter = next(); opt.pixels = true; }
     else if (a === '--pixels') opt.pixels = true;
     else if (a === '--packages') opt.packages = resolve(next());
     else if (a === '--data') opt.data = resolve(next());

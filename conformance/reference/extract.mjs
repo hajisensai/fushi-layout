@@ -25,7 +25,7 @@
 // - 页面尝试发起 http/https 外网请求（load 前后、每个交互步骤后均检查，直到写出参考答案前）；
 // - 交互步骤声明非法、找不到目标元素或目标类型不符。
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -439,6 +439,7 @@ export async function navigateAndWaitLoad(cdp, sid, url) {
  *   vw: number,
  *   vh: number,
  *   dpr: number,
+ *   hostRowGroups?: string,
  * }} ExtractContext
  */
 
@@ -628,7 +629,23 @@ export async function extractCase(cdp, file, caseId, ctx) {
         .catch(() => {});
     });
 
+    // 仅显式传入结构清单的离线宿主快照启用。常规语料和 WPT 保持原提取流程。
+    if (ctx.hostRowGroups !== undefined) {
+      const { isOfflineSnapshot, validateGroups } = await import('../hosts/fushi/offline.mjs');
+      validateGroups(ctx.hostRowGroups);
+      if (!caseId.startsWith('external/') || !isOfflineSnapshot(readFileSync(file, 'utf8'))) {
+        throw new Error('结构回放仅适用于离线宿主快照');
+      }
+      await cdp.send('Network.enable', {}, sid);
+      await cdp.send('Network.emulateNetworkConditions', {
+        offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0,
+      }, sid);
+    }
     await navigateAndWaitLoad(cdp, sid, pathToFileURL(file).href);
+    if (ctx.hostRowGroups !== undefined) {
+      const { restoreExpression } = await import('../hosts/fushi/offline.mjs');
+      await evaluateOrThrow(cdp, sid, restoreExpression(ctx.hostRowGroups), '恢复宿主直接行');
+    }
     if (preloadError) throw preloadError;
     assertNoBlockedRequests(blockedUrls, 'load 前');
 
@@ -652,7 +669,11 @@ export async function extractCase(cdp, file, caseId, ctx) {
 }
 
 async function main() {
-  const opt = parseArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const groupFlag = argv.indexOf('--host-row-groups');
+  const hostRowGroups = groupFlag < 0 ? undefined : argv.splice(groupFlag, 2)[1];
+  if (groupFlag >= 0 && !hostRowGroups) usage('--host-row-groups 缺少清单');
+  const opt = parseArgs(argv);
   /** @type {string[]} */
   let cases = [];
   try {
@@ -661,6 +682,7 @@ async function main() {
     usage(e instanceof Error ? e.message : String(e));
   }
   if (cases.length === 0) usage('没有找到任何 .html 用例');
+  if (hostRowGroups !== undefined && cases.length !== 1) usage('行组清单需要唯一的离线宿主快照');
   const { vw, vh, variant } = matrixVariant(opt);
   const injectScript = buildMatrixInjectScript(opt);
   const { proc, transport, profile } = await launch(opt.chrome, opt.timeout);
@@ -673,7 +695,7 @@ async function main() {
     const { product } = await cdp.send('Browser.getVersion');
     const engine = `chromium/${product.split('/')[1] ?? product}`;
     /** @type {ExtractContext} */
-    const ctx = { engine, variant, injectScript, out: opt.out, vw, vh, dpr: opt.dpr };
+    const ctx = { engine, variant, injectScript, out: opt.out, vw, vh, dpr: opt.dpr, hostRowGroups };
 
     let nextIndex = 0;
     const worker = async () => {

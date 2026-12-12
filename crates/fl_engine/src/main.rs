@@ -2,9 +2,9 @@
 //! 或运行 `line-breaks` 子命令批量导出断行点供探针与 Chromium 比对。
 //!
 //! ```text
-//! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>] [--png-out <帧.png>] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
+//! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
 //!           [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-//!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--hyphen-data <目录>]
+//!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>]
 //! fl-engine line-breaks [--input <cases.tsv>]
 //! ```
 //!
@@ -25,11 +25,31 @@ use fl_engine::RenderOptions;
 mod layers;
 mod painter;
 mod scripted;
+#[cfg(all(windows, feature = "windows-skia"))]
+mod skia_painter;
+
+type Painter = fn(
+    &fl_engine::frame::Frame,
+    &fl_engine::fonts::FontRegistry,
+) -> Result<tiny_skia::Pixmap, String>;
+
+fn select_painter(name: &str) -> Result<Painter, String> {
+    match name {
+        "tiny-skia" => Ok(painter::draw),
+        #[cfg(all(windows, feature = "windows-skia"))]
+        "windows-skia" => Ok(skia_painter::draw),
+        #[cfg(not(all(windows, feature = "windows-skia")))]
+        "windows-skia" => Err("windows-skia 需要 Windows 和 --features windows-skia 构建".into()),
+        _ => Err(format!(
+            "未知绘制端 {name}，仅支持 tiny-skia 或 windows-skia"
+        )),
+    }
+}
 
 const USAGE: &str = "用法：
-  fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>] [--png-out <帧.png>] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
+  fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
             [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--hyphen-data <目录>]
+            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>]
   fl-engine --batch-jsonl  (标准输入逐行传入渲染 argv 数组，须带 --out 或 --step-count)
   fl-engine line-breaks [--input <cases.tsv>] [--with-white-space]";
 
@@ -93,10 +113,12 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     let mut step: Option<usize> = None;
     let mut count_steps = false;
     let mut frame_path: Option<&str> = None;
+    let mut painter_name = None;
     let mut png_path: Option<&str> = None;
     let mut dl_out_path: Option<&str> = None;
     let mut axes = pipeline::Axes::default();
     let mut restore_anchors = None;
+    let mut row_groups = None;
     let mut vw: f64 = 360.0;
     let mut vh: f64 = 640.0;
     let mut dpr: f64 = 2.0;
@@ -122,8 +144,10 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
             "--step" => step = Some(next(&mut i)?.parse().map_err(|_| "脚本步号非法")?),
             "--step-count" => count_steps = true,
             "--frame-out" => frame_path = Some(next(&mut i)?),
+            "--painter" => painter_name = Some(next(&mut i)?),
             "--png-out" => png_path = Some(next(&mut i)?),
             "--display-list-out" => dl_out_path = Some(next(&mut i)?),
+            "--host-row-groups" => row_groups = Some(next(&mut i)?),
             "--restore-nested-anchors" => {
                 restore_anchors = Some(
                     next(&mut i)?
@@ -172,6 +196,10 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         i += 1;
     }
 
+    if painter_name.is_some() && (png_path.is_none() || count_steps) {
+        return Err("--painter 只用于 --png-out".into());
+    }
+    let draw = select_painter(painter_name.unwrap_or("tiny-skia"))?;
     let path = Path::new(html_path.ok_or_else(|| USAGE.to_owned())?);
     let resolved_case_id = case_id.unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
     let opts = RenderOptions {
@@ -187,7 +215,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
 
     if ((step.is_some() || count_steps) && !scripts)
         || (step.is_some() && count_steps)
-        || (scripts && restore_anchors.is_some())
+        || (scripts && (restore_anchors.is_some() || row_groups.is_some()))
     {
         return Err(USAGE.into());
     }
@@ -210,11 +238,14 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         html
     };
     let base = path.parent().unwrap_or(Path::new("."));
-    let dom = if let Some(count) = restore_anchors {
+    let mut dom = if let Some(count) = restore_anchors {
         parse_host_snapshot(&html, count)?
     } else {
         fl_engine::dom::DomTree::parse_document(&html)
     };
+    if let Some(paths) = row_groups {
+        host_rows::restore(&mut dom.dom, paths)?;
+    }
     let mut output = if png_path.is_some() || frame_path.is_some() {
         let (output, fonts, frame) = pipeline::render_parsed_frame(dom, base, &opts, &axes)?;
         if let Some(path) = frame_path {
@@ -228,7 +259,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
                 .map_err(|e| e.to_string())?;
         }
         if let Some(p) = png_path {
-            let image = painter::draw(&frame, &fonts)?;
+            let image = draw(&frame, &fonts)?;
             if let Some(parent) = Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()) {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
@@ -381,6 +412,8 @@ fn run_line_breaks(argv: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+mod host_rows;
+
 /// Fushi 宿主专用快照编解码。普通 HTML 的同名自定义标签不受影响。
 fn parse_host_snapshot(
     html: &str,
@@ -407,7 +440,16 @@ fn parse_host_snapshot(
 
 #[cfg(test)]
 mod batch_tests {
-    use super::batch_render;
+    use super::{batch_render, select_painter};
+    #[test]
+    fn painter_selection_never_falls_back() {
+        assert!(select_painter("tiny-skia").is_ok());
+        assert!(select_painter("unknown").is_err());
+        assert_eq!(
+            select_painter("windows-skia").is_ok(),
+            cfg!(all(windows, feature = "windows-skia"))
+        );
+    }
 
     #[test]
     fn no_dump_on_stdout_and_errors_keep_order() {

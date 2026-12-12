@@ -1303,14 +1303,13 @@ fn classify_han_punct(
     opts: ShapeOptions<'_>,
 ) -> HanPunctType {
     let kind = match ch {
-        '「' | '『' | '（' | '〔' | '［' | '｛' | '〈' | '《' | '【' | '〝' | '‘' | '“' => {
+        '「' | '『' | '（' | '〔' | '［' | '｛' | '｟' | '〈' | '《' | '【' | '〝' | '‘' | '“' => {
             HanPunctType::Open
         }
-        '」' | '』' | '）' | '〕' | '］' | '｝' | '〉' | '》' | '】' | '〞' | '〟' | '’' | '”' => {
-            HanPunctType::Close
-        }
+        '」' | '』' | '）' | '〕' | '］' | '｝' | '｠' | '〉' | '》' | '】' | '〞' | '〟' | '’'
+        | '”' => HanPunctType::Close,
         '、' | '。' | '，' | '．' => HanPunctType::Dot,
-        '：' | '；' => HanPunctType::Colon,
+        '：' | '；' | '・' => HanPunctType::Colon,
         _ => return HanPunctType::Other,
     };
     // 仅对字体中真正为全宽字形的标点启用 CJK 挤压（避免拉丁字体比例弯引号被误挤）。

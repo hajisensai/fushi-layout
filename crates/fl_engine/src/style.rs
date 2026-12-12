@@ -14,20 +14,28 @@ use std::path::{Path, PathBuf};
 #[path = "table_style.rs"]
 mod table_style;
 pub use table_style::{Role as TableRole, TableStyle};
+#[path = "button.rs"]
+mod button;
 #[path = "columns.rs"]
 mod columns;
 #[path = "counters.rs"]
 mod counters;
 #[path = "effects.rs"]
 mod effects;
+#[path = "gradient.rs"]
+pub(crate) mod gradient;
 #[path = "grid_style.rs"]
 pub(crate) mod grid_style;
 #[path = "media.rs"]
 mod media;
+#[path = "nth.rs"]
+mod nth;
 #[path = "position_style.rs"]
 mod position_style;
 #[path = "quirks.rs"]
 mod quirks;
+#[path = "shadow.rs"]
+pub(crate) mod shadow;
 pub use effects::{inset_radii, Overflow};
 pub use position_style::Position;
 
@@ -43,6 +51,8 @@ use font_units::FontUnits;
 #[path = "css_colors.rs"]
 mod css_colors;
 use css_colors::parse_color;
+#[path = "decoration.rs"]
+pub(crate) mod decoration;
 #[path = "emphasis_style.rs"]
 mod emphasis_style;
 #[path = "generated.rs"]
@@ -385,6 +395,7 @@ pub struct ComputedStyle {
     pub(crate) baseline_shift: f64,
     pub(crate) align_middle: bool,
     pub(crate) align_top: bool,
+    pub(crate) align_bottom: bool,
     pub(crate) align_text_bottom: bool,
     pub(crate) vertical_padding: [Option<LengthPercentage>; 2],
     generated: Vec<(Pseudo, String, ComputedStyle)>,
@@ -395,6 +406,9 @@ pub struct ComputedStyle {
     pub font_family: Vec<String>,
     pub font_size: f64,
     pub font_weight: u16,
+    /// 合成斜体在字形局部坐标系中的切变系数。单独继承，避免把合成开关当作样式。
+    pub(crate) font_skew: f64,
+    pub(crate) synthesize_style: bool,
     // 保留独立的计算值，子元素继承后再算出实际用于整形的字号、字重和断行策略。
     font_size_adjust: Option<f64>,
     weight_axis: Option<u16>,
@@ -414,10 +428,15 @@ pub struct ComputedStyle {
     pub(crate) emphasis_color: Option<[u8; 4]>,
     pub(crate) emphasis_under: bool,
     pub(crate) emphasis_left: bool,
+    pub(crate) text_indent: LengthPercentage,
     pub letter_spacing: f64,
     pub word_spacing: f64,
     pub color: [u8; 4],
+    dark_scheme: bool,
+    pub(crate) button: Option<button::Button>,
     pub background_color: [u8; 4],
+    pub(crate) gradient: Option<gradient::Gradient>,
+    pub(crate) decoration: decoration::Decoration,
     pub text_underline: bool,
     pub text_overline: bool,
     pub text_line_through: bool,
@@ -434,7 +453,10 @@ pub struct ComputedStyle {
     pub border_width: [f64; 4], // top, right, bottom, left（量化后的计算宽度）
     border_raw_width: [f64; 4], // 未受 border-style:none 归零前的声明宽度
     border_style_visible: [bool; 4],
+    /// 兼容旧调用方，取首条可见边的颜色。绘制多色边框请用 border_colors()。
     pub border_color: [u8; 4],
+    border_paint: [CascadedColor; 4],
+    background_paint: CascadedColor,
     pub gap: f64,
     pub row_gap: f64,
     pub(crate) grid: grid_style::Grid,
@@ -452,6 +474,7 @@ pub struct ComputedStyle {
     pub flex_basis: LengthOrAuto,
     pub order: i32,
     pub opacity: f64,
+    pub(crate) shadows: Vec<shadow::Shadow>,
     pub border_radius: [[LengthPercentage; 2]; 4],
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
@@ -480,6 +503,7 @@ impl ComputedStyle {
             baseline_shift: 0.,
             align_middle: false,
             align_top: false,
+            align_bottom: false,
             align_text_bottom: false,
             vertical_padding: [None, None],
             generated: Vec::new(),
@@ -490,6 +514,8 @@ impl ComputedStyle {
             font_family: Vec::new(),
             font_size: base_font_size,
             font_weight: 400,
+            font_skew: 0.,
+            synthesize_style: true,
             font_size_adjust: None,
             weight_axis: None,
             legacy_break_word: false,
@@ -508,10 +534,17 @@ impl ComputedStyle {
             emphasis_color: None,
             emphasis_under: false,
             emphasis_left: false,
+            text_indent: LengthPercentage::ZERO,
             letter_spacing: 0.0,
             word_spacing: 0.0,
             color: [0, 0, 0, 255],
+            dark_scheme: false,
+            button: None,
             background_color: [0, 0, 0, 0],
+            gradient: None,
+            background_paint: CascadedColor::Absolute([0; 4]),
+            border_paint: [CascadedColor::Current; 4],
+            decoration: decoration::Decoration::default(),
             text_underline: false,
             text_overline: false,
             text_line_through: false,
@@ -546,6 +579,7 @@ impl ComputedStyle {
             flex_basis: LengthOrAuto::Auto,
             order: 0,
             opacity: 1.0,
+            shadows: Vec::new(),
             border_radius: effects::SQUARE,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
@@ -576,6 +610,7 @@ impl ComputedStyle {
             baseline_shift: 0.,
             align_middle: false,
             align_top: false,
+            align_bottom: false,
             align_text_bottom: false,
             vertical_padding: [None, None],
             generated: Vec::new(),
@@ -586,6 +621,8 @@ impl ComputedStyle {
             font_family: parent.font_family.clone(),
             font_size: parent.font_size,
             font_weight: parent.font_weight,
+            font_skew: parent.font_skew,
+            synthesize_style: parent.synthesize_style,
             font_size_adjust: parent.font_size_adjust,
             weight_axis: parent.weight_axis,
             legacy_break_word: parent.legacy_break_word,
@@ -604,10 +641,17 @@ impl ComputedStyle {
             emphasis_color: parent.emphasis_color,
             emphasis_under: parent.emphasis_under,
             emphasis_left: parent.emphasis_left,
+            text_indent: parent.text_indent.clone(),
             letter_spacing: parent.letter_spacing,
             word_spacing: parent.word_spacing,
             color: parent.color,
+            dark_scheme: parent.dark_scheme,
+            button: None,
             background_color: [0, 0, 0, 0],
+            gradient: None,
+            background_paint: CascadedColor::Absolute([0; 4]),
+            border_paint: [CascadedColor::Current; 4],
+            decoration: parent.decoration.inherited(),
             text_underline: false,
             text_overline: false,
             text_line_through: false,
@@ -642,6 +686,7 @@ impl ComputedStyle {
             flex_basis: LengthOrAuto::Auto,
             order: 0,
             opacity: 1.0,
+            shadows: Vec::new(),
             border_radius: effects::SQUARE,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
@@ -716,6 +761,8 @@ enum AttrMatch {
 
 #[derive(Debug, Clone)]
 enum PseudoClass {
+    Nth(nth::Nth),
+    Focus,
     Root,
     FirstChild,
     LastChild,
@@ -729,7 +776,8 @@ enum PseudoClass {
     Where(Vec<Selector>),
     Is(Vec<Selector>),
     Not(Vec<Selector>),
-    /// 静态无交互渲染下恒为假的交互状态伪类（`:hover` / `:active` / `:focus` 等）。
+    Has(Vec<Selector>),
+    /// 静态无交互渲染下恒为假的交互状态伪类（`:hover` / `:active` / `:focus-within` 等）。
     Never,
 }
 
@@ -1131,6 +1179,27 @@ impl StyleEngine {
         }
 
         // 第二遍：先应用 `font-size`、`writing-mode`、`direction`，使后续 `em` 与逻辑属性基于最终值计算。
+        // 主题属性先于 UA 控件颜色求值，普通作者色仍按原有级联顺序处理。
+        for &(_, key, raw) in &decl_stream {
+            if key == "color-scheme" {
+                if let Some(dark) = button::scheme(
+                    &resolve_vars(raw, &style.custom_props),
+                    parent_style.dark_scheme,
+                ) {
+                    style.dark_scheme = dark;
+                }
+            }
+        }
+        if pseudo.is_none() && dom.tag_name(id) == Some("button") {
+            button::Button::init(
+                &mut style,
+                dom,
+                id,
+                decl_stream.iter().filter_map(|&((band, ..), key, val)| {
+                    matches!(band, 1..=4).then_some((key, val))
+                }),
+            );
+        }
         let parent_fs = parent_style.font_size;
         let early_ctx = LengthContext {
             em: parent_fs,
@@ -1205,8 +1274,7 @@ impl StyleEngine {
 
         // 第三遍：先用字体度量换算 ch/ex，再求值边距、宽度和数学表达式。
         let mut units = None;
-        style.border_color = style.color;
-        for &(_, k, raw_v) in &decl_stream {
+        for &((band, ..), k, raw_v) in &decl_stream {
             if !matches!(
                 k,
                 "font-size"
@@ -1225,6 +1293,11 @@ impl StyleEngine {
                     resolved = metrics.resolve(&resolved);
                 }
                 apply_declaration(&mut style, parent_style, k, &resolved, len_ctx);
+                if band == 0 && k == "border" {
+                    if let Some(button) = style.button {
+                        button.border(&mut style);
+                    }
+                }
             }
         }
 
@@ -1247,6 +1320,9 @@ impl StyleEngine {
             };
             style.border_width[i] = quantize(w);
         }
+        let first = style.border_width.iter().position(|w| *w > 0.).unwrap_or(0);
+        style.border_color = style.border_paint[first].resolve(style.color);
+        style.background_color = style.background_paint.resolve(style.color);
         if let LengthOrAuto::Px(ref mut v) = style.width {
             *v = quantize(*v);
         }
@@ -1284,7 +1360,11 @@ impl StyleEngine {
                     Some("img" | "br" | "input" | "iframe" | "video")
                 )
             {
-                for kind in [Pseudo::Before, Pseudo::After] {
+                // ::marker 先于 ::before，展开时两者均插到首位，故最后处理 marker。
+                for kind in [Pseudo::Before, Pseudo::After, Pseudo::Marker] {
+                    if kind == Pseudo::Marker && style.display != Display::ListItem {
+                        continue;
+                    }
                     if self
                         .rules
                         .iter()
@@ -1293,6 +1373,15 @@ impl StyleEngine {
                         if let Some((text, computed)) =
                             self.compute_node(tree, id, &style, cur_root_fs, out, Some(kind))
                         {
+                            if kind == Pseudo::Marker {
+                                // 指定 marker 内容（含空字符串）替代原生标记，而非叠加。
+                                style.list_style_type = ListStyleType::None;
+                                if text.is_empty()
+                                    || style.list_style_position == ListStylePosition::Outside
+                                {
+                                    continue;
+                                }
+                            }
                             style.generated.push((kind, text, computed));
                         }
                     }
@@ -1314,7 +1403,12 @@ impl StyleEngine {
         if pseudo.is_some() {
             let (_, _, value) = decl_stream.iter().rev().find(|(_, k, _)| *k == "content")?;
             let raw = resolve_vars(value, &style.custom_props);
-            let text = generated::text(&raw, dom, id, |_| 0)?;
+            let text = if pseudo == Some(Pseudo::Marker) && raw.trim().eq_ignore_ascii_case("none")
+            {
+                String::new()
+            } else {
+                generated::text(&raw, dom, id, |_| 0)?
+            };
             if raw.to_ascii_lowercase().contains("counter(") {
                 style.counter_content = Some(raw);
             }
@@ -1439,19 +1533,22 @@ th { font-weight: 700; text-align: center; }
 details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed; list-style-position: inside; }
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 /* HTML §15.3.10 Form controls 与 Chromium html.css：表单控件把 letter-spacing / word-spacing /
-   text-transform / text-indent 重置为初始值，不从祖先继承（引擎尚未实现 text-indent，先照 html.css 写上）。 */
+   text-transform / text-indent 重置为初始值，不从祖先继承。 */
 button { display: inline-block; box-sizing: border-box; padding: 1px 6px; border: 2px outset; text-align: center; text-indent: 0; letter-spacing: normal; word-spacing: normal; text-transform: none; font-size: 13.333333px; font-weight: 400; line-height: normal; }
 body { margin: 8px; }
 p { margin-block-start: 1em; margin-block-end: 1em; }
 h1 { font-size: 2em; font-weight: 700; margin-block-start: 0.67em; margin-block-end: 0.67em; }
 h2 { font-size: 1.5em; font-weight: 700; margin-block-start: 0.83em; margin-block-end: 0.83em; }
 b, strong { font-weight: 700; }
+i, em, address, cite, dfn, var { font-style: italic; }
+button { font-style: normal; }
 small { font-size: smaller; }
 sup { font-size: smaller; vertical-align: super; }
 sub { font-size: smaller; vertical-align: sub; }
 pre { white-space: pre; }
 u { text-decoration: underline; }
 s, del { text-decoration: line-through; }
+ruby, table { text-indent: 0; }
 ruby { display: ruby; }
 ruby > rt { display: ruby-text; font-size: 50%; }
 "#;
@@ -1512,15 +1609,17 @@ fn apply_declaration(
         || apply_display_declaration(style, parent, key, val)
         || apply_writing_and_font_declaration(style, parent, key, val, ctx)
         || apply_text_declaration(style, parent, key, val, ctx)
+        || gradient::apply(style, parent, key, val, ctx)
         || apply_color_declaration(style, parent, key, val)
         || position_style::apply(style, parent, key, val, ctx)
         || apply_sizing_declaration(style, key, val, ctx)
         || apply_margin_padding_declaration(style, key, val, ctx)
-        || apply_border_declaration(style, key, val, ctx)
+        || apply_border_declaration(style, parent, key, val, ctx)
         || counters::apply(style, key, val)
         || columns::apply(style, parent, key, val, ctx)
         || apply_flex_declaration(style, key, val, ctx)
         || effects::apply(style, parent, key, val, ctx)
+        || shadow::apply(style, parent, key, val, ctx)
         || apply_transform_declaration(style, key, val, ctx)
 }
 
@@ -1621,6 +1720,38 @@ fn apply_display_declaration(
 }
 
 /// 书写模式、方向与字体（CSS Writing Modes 4、CSS Fonts 4、CSS Inline 3 `line-height`）。返回 `key` 是否属于本类。
+fn parse_font_skew(value: &str, inherited: f64) -> Option<f64> {
+    let lower = value.to_ascii_lowercase();
+    let mut words = lower.split_ascii_whitespace();
+    let result = match (words.next()?, words.next()) {
+        ("normal" | "initial", None) => 0.,
+        ("inherit" | "unset", None) => inherited,
+        // Blink 对缺少斜体面的字体使用四分之一 em 的合成倾斜。
+        ("italic" | "oblique", None) => 0.25,
+        ("oblique", Some(raw)) => {
+            let degrees = if raw == "0" {
+                0.
+            } else {
+                let (number, factor) = [
+                    ("deg", 1.),
+                    ("grad", 0.9),
+                    ("rad", 180. / std::f64::consts::PI),
+                    ("turn", 360.),
+                ]
+                .into_iter()
+                .find_map(|(unit, k)| raw.strip_suffix(unit).map(|v| (v, k)))?;
+                number.parse::<f64>().ok()? * factor
+            };
+            if !(-90.0..=90.0).contains(&degrees) {
+                return None;
+            }
+            degrees.clamp(-89., 89.).to_radians().tan()
+        }
+        _ => return None,
+    };
+    words.next().is_none().then_some(result)
+}
+
 fn apply_writing_and_font_declaration(
     style: &mut ComputedStyle,
     parent: &ComputedStyle,
@@ -1659,6 +1790,37 @@ fn apply_writing_and_font_declaration(
             if !stack.is_empty() {
                 style.font_family = stack;
             }
+        }
+        "font-style" => {
+            if let Some(skew) = parse_font_skew(val, parent.font_skew) {
+                style.font_skew = skew;
+            }
+        }
+        "font-synthesis-style" => {
+            style.synthesize_style = match val.to_ascii_lowercase().as_str() {
+                "none" => false,
+                "auto" | "initial" => true,
+                "inherit" | "unset" => parent.synthesize_style,
+                _ => return true,
+            };
+        }
+        "font-synthesis" => {
+            let lower = val.to_ascii_lowercase();
+            let parts: Vec<_> = lower.split_ascii_whitespace().collect();
+            style.synthesize_style = match &parts[..] {
+                ["none"] => false,
+                ["inherit" | "unset"] => parent.synthesize_style,
+                ["initial"] => true,
+                keys if !keys.is_empty()
+                    && keys.iter().enumerate().all(|(i, k)| {
+                        matches!(*k, "style" | "weight" | "small-caps" | "position")
+                            && !keys[..i].contains(k)
+                    }) =>
+                {
+                    keys.contains(&"style")
+                }
+                _ => return true,
+            };
         }
         "font-weight" => {
             if val.eq_ignore_ascii_case("inherit") {
@@ -1729,6 +1891,8 @@ fn apply_text_declaration(
             };
         }
         "vertical-align" => {
+            style.align_bottom = val.eq_ignore_ascii_case("bottom")
+                || val.eq_ignore_ascii_case("inherit") && parent.align_bottom;
             style.align_top = val.eq_ignore_ascii_case("top")
                 || val.eq_ignore_ascii_case("inherit") && parent.align_top;
             style.align_text_bottom = val.eq_ignore_ascii_case("text-bottom")
@@ -1737,7 +1901,9 @@ fn apply_text_declaration(
                 || val.eq_ignore_ascii_case("inherit") && parent.align_middle;
             // 上下标随父字号缩放，正偏移表示基线上移。行盒会容纳偏移后的上下边。
             let shift = match val.to_ascii_lowercase().as_str() {
-                "top" | "text-bottom" | "middle" | "baseline" | "initial" | "unset" => 0.,
+                "top" | "bottom" | "text-bottom" | "middle" | "baseline" | "initial" | "unset" => {
+                    0.
+                }
                 "super" => parent.font_size / 3. + 1.,
                 "sub" => -parent.font_size / 5. - 1.,
                 "inherit" => parent.baseline_shift,
@@ -1846,6 +2012,15 @@ fn apply_text_declaration(
         | "text-emphasis-position" => {
             emphasis_style::apply(style, parent, key, val);
         }
+        "text-indent" => {
+            if val.eq_ignore_ascii_case("initial") {
+                style.text_indent = LengthPercentage::ZERO;
+            } else if val.eq_ignore_ascii_case("inherit") || val.eq_ignore_ascii_case("unset") {
+                style.text_indent = parent.text_indent.clone();
+            } else if let Some(indent) = parse_length_percentage(val, ctx) {
+                style.text_indent = indent;
+            }
+        }
         "letter-spacing" => {
             if val.eq_ignore_ascii_case("normal") || val.eq_ignore_ascii_case("initial") {
                 style.letter_spacing = 0.0;
@@ -1864,50 +2039,15 @@ fn apply_text_declaration(
                 style.word_spacing = px;
             }
         }
-        "text-decoration" | "text-decoration-line" => {
-            // 装饰线是一个整体值。重复关键字使整条声明无效；有效声明替换此前的全部线型。
-            let lower = val.to_ascii_lowercase();
-            let mut lines = 0u8;
-            for token in lower.split_ascii_whitespace() {
-                let flag = match token {
-                    "underline" => 1,
-                    "overline" => 2,
-                    "line-through" => 4,
-                    "blink" => 8,
-                    "none" => 16,
-                    "initial" | "unset" if lower == token => 16,
-                    _ if key == "text-decoration"
-                        && (parse_color(token).is_some()
-                            || matches!(
-                                token,
-                                "currentcolor"
-                                    | "solid"
-                                    | "dotted"
-                                    | "dashed"
-                                    | "wavy"
-                                    | "double"
-                                    | "auto"
-                                    | "from-font"
-                            )
-                            || token
-                                .strip_suffix("px")
-                                .is_some_and(|x| x.parse::<f64>().is_ok_and(|n| n >= 0.))) =>
-                    {
-                        continue
-                    }
-                    _ => return true,
-                };
-                if lines & flag != 0 {
-                    return true;
-                }
-                lines |= flag;
-            }
-            if (lines & 16) != 0 && lines != 16 {
-                return true;
-            }
-            style.text_underline = lines & 1 != 0;
-            style.text_overline = lines & 2 != 0;
-            style.text_line_through = lines & 4 != 0;
+        "text-decoration"
+        | "text-decoration-line"
+        | "text-decoration-color"
+        | "text-decoration-style"
+        | "text-decoration-thickness"
+        | "text-underline-position"
+        | "text-underline-offset"
+        | "text-decoration-skip-ink" => {
+            decoration::apply(style, parent, key, val, ctx);
         }
         "hyphens" | "-webkit-hyphens" => {
             style.hyphens = match val.to_ascii_lowercase().as_str() {
@@ -1922,11 +2062,33 @@ fn apply_text_declaration(
     true
 }
 
-fn resolve_color(val: &str, current: [u8; 4]) -> Option<[u8; 4]> {
-    if val.eq_ignore_ascii_case("currentcolor") {
-        Some(current)
-    } else {
-        parse_color(val)
+/// CSS Color 4：currentColor 在使用值阶段才解析。显式继承时把关键字传给子元素。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CascadedColor {
+    Current,
+    Absolute([u8; 4]),
+}
+
+impl CascadedColor {
+    fn parse(token: &str) -> Option<Self> {
+        if token.eq_ignore_ascii_case("currentcolor") {
+            Some(Self::Current)
+        } else {
+            parse_color(token).map(Self::Absolute)
+        }
+    }
+    fn resolve(self, current: [u8; 4]) -> [u8; 4] {
+        match self {
+            Self::Current => current,
+            Self::Absolute(c) => c,
+        }
+    }
+}
+
+impl ComputedStyle {
+    /// 每条边最终用于绘制的颜色，依次为上、右、下、左。
+    pub fn border_colors(&self) -> [[u8; 4]; 4] {
+        self.border_paint.map(|color| color.resolve(self.color))
     }
 }
 
@@ -1950,22 +2112,22 @@ fn apply_color_declaration(
         }
         "background" | "background-color" => {
             let color = match val.to_ascii_lowercase().as_str() {
-                "inherit" => Some(parent.background_color),
-                "initial" | "unset" => Some([0; 4]),
-                "none" if key == "background" => Some([0; 4]),
+                "inherit" => Some(parent.background_paint),
+                "initial" | "unset" => Some(CascadedColor::Absolute([0; 4])),
+                "none" if key == "background" => Some(CascadedColor::Absolute([0; 4])),
                 _ if key == "background" => {
                     // 颜色只能出现在末层，不能把 url 或渐变参数里的颜色当成底色。
                     let layers = split_top_level(val, b',');
                     layers.last().and_then(|layer| {
                         split_top_level_ws(layer)
                             .into_iter()
-                            .find_map(|v| resolve_color(v, style.color))
+                            .find_map(CascadedColor::parse)
                     })
                 }
-                _ => resolve_color(val, style.color),
+                _ => CascadedColor::parse(val),
             };
             if let Some(c) = color {
-                style.background_color = c;
+                style.background_paint = c;
             }
         }
         _ => return false,
@@ -2208,109 +2370,167 @@ fn apply_margin_padding_declaration(
     true
 }
 
-/// 边框宽度 / 样式 / 颜色简写与逐边属性（CSS Backgrounds 3、CSS Logical 1）。返回 `key` 是否属于本类。
+/// 将物理与逻辑边名按声明指定的顺序映射到上、右、下、左。
+fn border_sides(name: &str, style: &ComputedStyle) -> Option<([usize; 4], usize)> {
+    let wm = style.writing_mode;
+    let bs = block_start_idx(wm);
+    let be = block_end_idx(wm);
+    let (is, ie) = match wm {
+        WritingMode::HorizontalTb => (
+            inline_start_idx(wm, style.direction),
+            inline_end_idx(wm, style.direction),
+        ),
+        _ if style.direction == Direction::Rtl => (2, 0),
+        _ => (0, 2),
+    };
+    let side = match name {
+        "border" => return Some(([0, 1, 2, 3], 4)),
+        "border-block" => return Some(([bs, be, 0, 0], 2)),
+        "border-inline" => return Some(([is, ie, 0, 0], 2)),
+        "border-top" => 0,
+        "border-right" => 1,
+        "border-bottom" => 2,
+        "border-left" => 3,
+        "border-block-start" => bs,
+        "border-block-end" => be,
+        "border-inline-start" => is,
+        "border-inline-end" => ie,
+        _ => return None,
+    };
+    Some(([side; 4], 1))
+}
+
+#[derive(Clone, Copy, Default)]
+struct Border {
+    width: Option<f64>,
+    visible: Option<bool>,
+    color: Option<CascadedColor>,
+}
+
+impl Border {
+    fn parse(value: &str, ctx: LengthContext) -> Option<Self> {
+        let mut edge = Self::default();
+        let tokens = split_top_level_ws(value);
+        if tokens.is_empty() {
+            return None;
+        }
+        for tok in tokens {
+            if let Some(visible) = parse_border_style_visible(tok) {
+                edge.visible.replace(visible).is_none().then_some(())?;
+            } else if let Some(width) = parse_border_width_token(tok, ctx) {
+                edge.width.replace(width).is_none().then_some(())?;
+            } else if let Some(c) = CascadedColor::parse(tok) {
+                edge.color.replace(c).is_none().then_some(())?;
+            } else {
+                return None;
+            }
+        }
+        // 简写必须把未出现的子属性重置为初始值。
+        edge.width.get_or_insert(3.);
+        edge.visible.get_or_insert(false);
+        edge.color.get_or_insert(CascadedColor::Current);
+        Some(edge)
+    }
+}
+
+/// 先校验完整值列表，再提交到各边。后出现的无效简写不能覆盖已有的有效长写。
 fn apply_border_declaration(
     style: &mut ComputedStyle,
+    parent: &ComputedStyle,
     key: &str,
     val: &str,
     ctx: LengthContext,
 ) -> bool {
-    match key {
-        "border" => apply_border_shorthand(style, &[0, 1, 2, 3], val, ctx),
-        "border-top" => apply_border_shorthand(style, &[0], val, ctx),
-        "border-right" => apply_border_shorthand(style, &[1], val, ctx),
-        "border-bottom" => apply_border_shorthand(style, &[2], val, ctx),
-        "border-left" => apply_border_shorthand(style, &[3], val, ctx),
-        "border-block-start" => {
-            let idx = block_start_idx(style.writing_mode);
-            apply_border_shorthand(style, &[idx], val, ctx);
-        }
-        "border-block-end" => {
-            let idx = block_end_idx(style.writing_mode);
-            apply_border_shorthand(style, &[idx], val, ctx);
-        }
-        "border-inline-start" => {
-            let idx = inline_start_idx(style.writing_mode, style.direction);
-            apply_border_shorthand(style, &[idx], val, ctx);
-        }
-        "border-inline-end" => {
-            let idx = inline_end_idx(style.writing_mode, style.direction);
-            apply_border_shorthand(style, &[idx], val, ctx);
-        }
-        "border-width" => {
-            let parts: Vec<f64> = split_top_level_ws(val)
-                .into_iter()
-                .filter_map(|t| parse_border_width_token(t, ctx))
-                .collect();
-            let edges = match parts.as_slice() {
-                [a] => Some([*a, *a, *a, *a]),
-                [v, h] => Some([*v, *h, *v, *h]),
-                [t, h, b] => Some([*t, *h, *b, *h]),
-                [t, r, b, l] => Some([*t, *r, *b, *l]),
-                _ => None,
-            };
-            if let Some(e) = edges {
-                style.border_raw_width = e;
+    if !key.starts_with("border") {
+        return false;
+    }
+    let (name, kind) = match key.rsplit_once('-') {
+        Some((name, kind @ ("style" | "width" | "color"))) => (name, kind),
+        _ => (key, "all"),
+    };
+    let Some((sides, count)) = border_sides(name, style) else {
+        return false;
+    };
+    let sides = &sides[..count];
+    if matches!(
+        val.to_ascii_lowercase().as_str(),
+        "initial" | "unset" | "inherit"
+    ) {
+        let inherit = val.eq_ignore_ascii_case("inherit");
+        for &side in sides {
+            if kind == "width" || kind == "all" {
+                style.border_raw_width[side] = if inherit {
+                    parent.border_width[side]
+                } else {
+                    3.
+                };
+            }
+            if kind == "style" || kind == "all" {
+                style.border_style_visible[side] = inherit && parent.border_style_visible[side];
+            }
+            if kind == "color" || kind == "all" {
+                style.border_paint[side] = if inherit {
+                    parent.border_paint[side]
+                } else {
+                    CascadedColor::Current
+                };
             }
         }
-        "border-top-width" => apply_border_width_side(style, 0, val, ctx),
-        "border-right-width" => apply_border_width_side(style, 1, val, ctx),
-        "border-bottom-width" => apply_border_width_side(style, 2, val, ctx),
-        "border-left-width" => apply_border_width_side(style, 3, val, ctx),
-        "border-block-start-width" => {
-            apply_border_width_side(style, block_start_idx(style.writing_mode), val, ctx);
+        return true;
+    }
+    let mut values = [Border::default(); 4];
+    let n = if kind == "all" {
+        let Some(edge) = Border::parse(val, ctx) else {
+            return true;
+        };
+        values[0] = edge;
+        1
+    } else {
+        let parts = split_top_level_ws(val);
+        if parts.is_empty() || parts.len() > count {
+            return true;
         }
-        "border-block-end-width" => {
-            apply_border_width_side(style, block_end_idx(style.writing_mode), val, ctx);
-        }
-        "border-inline-start-width" => {
-            let idx = inline_start_idx(style.writing_mode, style.direction);
-            apply_border_width_side(style, idx, val, ctx);
-        }
-        "border-inline-end-width" => {
-            let idx = inline_end_idx(style.writing_mode, style.direction);
-            apply_border_width_side(style, idx, val, ctx);
-        }
-        "border-style" => {
-            let parts: Vec<bool> = split_top_level_ws(val)
-                .into_iter()
-                .filter_map(parse_border_style_visible)
-                .collect();
-            let edges = match parts.as_slice() {
-                [a] => Some([*a, *a, *a, *a]),
-                [v, h] => Some([*v, *h, *v, *h]),
-                [t, h, b] => Some([*t, *h, *b, *h]),
-                [t, r, b, l] => Some([*t, *r, *b, *l]),
-                _ => None,
-            };
-            if let Some(e) = edges {
-                style.border_style_visible = e;
+        for (edge, tok) in values.iter_mut().zip(&parts) {
+            match kind {
+                "width" => {
+                    let Some(w) = parse_border_width_token(tok, ctx) else {
+                        return true;
+                    };
+                    edge.width = Some(w);
+                }
+                "style" => {
+                    let Some(vis) = parse_border_style_visible(tok) else {
+                        return true;
+                    };
+                    edge.visible = Some(vis);
+                }
+                _ => {
+                    let Some(color) = CascadedColor::parse(tok) else {
+                        return true;
+                    };
+                    edge.color = Some(color);
+                }
             }
         }
-        "border-top-style" => apply_border_style_side(style, 0, val),
-        "border-right-style" => apply_border_style_side(style, 1, val),
-        "border-bottom-style" => apply_border_style_side(style, 2, val),
-        "border-left-style" => apply_border_style_side(style, 3, val),
-        "border-block-start-style" => {
-            apply_border_style_side(style, block_start_idx(style.writing_mode), val);
+        parts.len()
+    };
+    let order = match n {
+        1 => [0, 0, 0, 0],
+        2 => [0, 1, 0, 1],
+        3 => [0, 1, 2, 1],
+        _ => [0, 1, 2, 3],
+    };
+    for (&i, idx) in sides.iter().zip(order) {
+        let edge = values[idx];
+        if let Some(w) = edge.width {
+            style.border_raw_width[i] = w;
         }
-        "border-block-end-style" => {
-            apply_border_style_side(style, block_end_idx(style.writing_mode), val);
+        if let Some(v) = edge.visible {
+            style.border_style_visible[i] = v;
         }
-        "border-inline-start-style" => {
-            let idx = inline_start_idx(style.writing_mode, style.direction);
-            apply_border_style_side(style, idx, val);
+        if let Some(c) = edge.color {
+            style.border_paint[i] = c;
         }
-        "border-inline-end-style" => {
-            let idx = inline_end_idx(style.writing_mode, style.direction);
-            apply_border_style_side(style, idx, val);
-        }
-        "border-color" => {
-            if let Some(c) = resolve_color(val, style.color) {
-                style.border_color = c;
-            }
-        }
-        _ => return false,
     }
     true
 }
@@ -2487,55 +2707,14 @@ fn apply_margin_side(style: &mut ComputedStyle, side: usize, raw: &str, ctx: Len
     }
 }
 
-fn apply_border_shorthand(
-    style: &mut ComputedStyle,
-    sides: &[usize],
-    val: &str,
-    ctx: LengthContext,
-) {
-    let mut visible = false;
-    let mut width: f64 = 3.0; // CSS Backgrounds 3 §3.3 初始值 medium
-    let mut saw_any = false;
-    let mut color = style.color;
-    for tok in split_top_level_ws(val) {
-        if let Some(vis) = parse_border_style_visible(tok) {
-            visible = vis;
-            saw_any = true;
-        } else if let Some(w) = parse_border_width_token(tok, ctx) {
-            width = w;
-            saw_any = true;
-        } else if let Some(c) = resolve_color(tok, style.color) {
-            color = c;
-            saw_any = true;
-        }
-    }
-    if saw_any {
-        style.border_color = color;
-        for &s in sides {
-            style.border_style_visible[s] = visible;
-            style.border_raw_width[s] = width;
-        }
-    }
-}
-
-fn apply_border_width_side(style: &mut ComputedStyle, side: usize, raw: &str, ctx: LengthContext) {
-    if let Some(w) = parse_border_width_token(raw.trim(), ctx) {
-        style.border_raw_width[side] = w;
-    }
-}
-
-fn apply_border_style_side(style: &mut ComputedStyle, side: usize, raw: &str) {
-    if let Some(vis) = parse_border_style_visible(raw.trim()) {
-        style.border_style_visible[side] = vis;
-    }
-}
-
 fn parse_border_width_token(tok: &str, ctx: LengthContext) -> Option<f64> {
     match tok.to_ascii_lowercase().as_str() {
         "thin" => Some(1.0),
         "medium" => Some(3.0),
         "thick" => Some(5.0),
-        _ => eval_length_px(tok, ctx).map(|v| v.max(0.0)),
+        _ => eval_length_px(tok, ctx)
+            .filter(|v| *v >= 0. || tok.contains('('))
+            .map(|v| v.max(0.0)),
     }
 }
 
@@ -3174,7 +3353,18 @@ fn compute_selector_specificity(parts: &[(Combinator, SimpleSelector)]) -> (u32,
         for p in &s.pseudos {
             match p {
                 PseudoClass::Where(_) => {}
-                PseudoClass::Is(list) | PseudoClass::Not(list) => {
+                PseudoClass::Nth(nth) => {
+                    let (i, c, t) = nth
+                        .filter
+                        .iter()
+                        .map(|s| s.specificity)
+                        .max()
+                        .unwrap_or_default();
+                    id_cnt += i;
+                    cls_cnt += 1 + c;
+                    tag_cnt += t;
+                }
+                PseudoClass::Is(list) | PseudoClass::Not(list) | PseudoClass::Has(list) => {
                     if let Some(max_sp) = list.iter().map(|sel| sel.specificity).max() {
                         id_cnt += max_sp.0;
                         cls_cnt += max_sp.1;
@@ -3260,15 +3450,38 @@ fn parse_simple_selector(token: &str) -> SimpleSelector {
                             let alts = parse_selector_list_forgiving(inner);
                             s.pseudos.push(PseudoClass::Is(alts));
                         }
-                        "not" => {
+                        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+                            if let Some(expr) = nth::Nth::parse(&name, inner) {
+                                s.pseudos.push(PseudoClass::Nth(expr));
+                            } else {
+                                s.unsupported = true;
+                            }
+                        }
+                        "not" | "has" => {
                             let mut alts: Vec<Selector> = Vec::new();
                             let mut bad = false;
                             for part in split_top_level(inner, b',') {
                                 let t = part.trim();
                                 if t.is_empty() {
-                                    continue;
+                                    bad = true;
+                                    break;
                                 }
-                                let sel = parse_selector(t);
+                                let mut sel = parse_selector(t);
+                                if name == "has" {
+                                    if t.ends_with(['>', '+', '~']) || contains_has(&sel) {
+                                        bad = true;
+                                        break;
+                                    }
+                                    // 首个组合器表示当前元素到第一个候选节点的关系。
+                                    if let Some((relation, _)) = sel.parts.first_mut() {
+                                        *relation = match t.as_bytes()[0] {
+                                            b'>' => Combinator::Child,
+                                            b'+' => Combinator::NextSibling,
+                                            b'~' => Combinator::SubsequentSibling,
+                                            _ => Combinator::Descendant,
+                                        };
+                                    }
+                                }
                                 if sel.parts.is_empty()
                                     || sel.parts.iter().any(|(_, sp)| sp.unsupported)
                                 {
@@ -3280,7 +3493,11 @@ fn parse_simple_selector(token: &str) -> SimpleSelector {
                             if bad || alts.is_empty() {
                                 s.unsupported = true;
                             } else {
-                                s.pseudos.push(PseudoClass::Not(alts));
+                                s.pseudos.push(if name == "has" {
+                                    PseudoClass::Has(alts)
+                                } else {
+                                    PseudoClass::Not(alts)
+                                });
                             }
                         }
                         "lang" => {
@@ -3304,8 +3521,10 @@ fn parse_simple_selector(token: &str) -> SimpleSelector {
                         "empty" => s.pseudos.push(PseudoClass::Empty),
                         "disabled" => s.pseudos.push(PseudoClass::Disabled),
                         "enabled" => s.pseudos.push(PseudoClass::Enabled),
-                        "hover" | "active" | "focus" | "focus-visible" | "focus-within"
-                        | "visited" | "target" => s.pseudos.push(PseudoClass::Never),
+                        "focus" | "focus-visible" => s.pseudos.push(PseudoClass::Focus),
+                        "hover" | "active" | "focus-within" | "visited" | "target" => {
+                            s.pseudos.push(PseudoClass::Never)
+                        }
                         _ => s.unsupported = true,
                     }
                 }
@@ -3374,6 +3593,65 @@ fn parse_attr_selector(inside: &str) -> Option<(String, AttrMatch)> {
         _ => AttrMatch::Equals(val),
     };
     Some((key, m))
+}
+
+// Selectors 4 禁止嵌套 :has()，包括经 :not() 等函数间接嵌套。
+fn contains_has(sel: &Selector) -> bool {
+    sel.parts.iter().any(|(_, simple)| {
+        simple.pseudos.iter().any(|pseudo| match pseudo {
+            PseudoClass::Nth(nth) => nth.filter.iter().any(contains_has),
+            PseudoClass::Has(_) => true,
+            PseudoClass::Not(alts) | PseudoClass::Is(alts) | PseudoClass::Where(alts) => {
+                alts.iter().any(contains_has)
+            }
+            _ => false,
+        })
+    })
+}
+
+/// 相对选择器以锚元素为起点向前匹配，不允许从锚点以外的祖先开始匹配。
+/// 每一步只访问一次候选元素，避免深层后代组合重复枚举相同子树。
+fn matches_relative(dom: &DomTree, anchor: NodeId, sel: &Selector) -> bool {
+    let mut sources = vec![anchor];
+    for (i, (relation, simple)) in sel.parts.iter().enumerate() {
+        let mut pending = Vec::new();
+        for source in sources.drain(..) {
+            match relation {
+                Combinator::Child | Combinator::Descendant => {
+                    pending.extend_from_slice(&dom.node(source).children)
+                }
+                Combinator::NextSibling => pending.extend(next_element_sibling(dom, source)),
+                Combinator::SubsequentSibling => {
+                    if let Some(parent) = dom.node(source).parent {
+                        let siblings = &dom.node(parent).children;
+                        if let Some(index) = siblings.iter().position(|&sib| sib == source) {
+                            pending.extend_from_slice(&siblings[index + 1..]);
+                        }
+                    }
+                }
+                Combinator::None => return false,
+            }
+        }
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if dom.tag_name(id).is_none() || !visited.insert(id) {
+                continue;
+            }
+            if matches_simple(dom, id, simple) {
+                if i + 1 == sel.parts.len() {
+                    return true;
+                }
+                sources.push(id);
+            }
+            if *relation == Combinator::Descendant {
+                pending.extend_from_slice(&dom.node(id).children);
+            }
+        }
+        if sources.is_empty() {
+            return false;
+        }
+    }
+    false
 }
 
 fn matches_selector(dom: &DomTree, id: NodeId, sel: &Selector) -> bool {
@@ -3504,6 +3782,7 @@ fn matches_simple(dom: &DomTree, id: NodeId, s: &SimpleSelector) -> bool {
     for pseudo in &s.pseudos {
         let ok = match pseudo {
             PseudoClass::Root => dom.document_element() == Some(id),
+            PseudoClass::Nth(expr) => expr.matches(dom, id),
             PseudoClass::FirstChild => prev_element_sibling(dom, id).is_none(),
             PseudoClass::LastChild => next_element_sibling(dom, id).is_none(),
             PseudoClass::OnlyChild => {
@@ -3542,17 +3821,18 @@ fn matches_simple(dom: &DomTree, id: NodeId, s: &SimpleSelector) -> bool {
                     NodeKind::Text(t) => t.is_empty(),
                     _ => false,
                 }),
+            PseudoClass::Focus => button::autofocus(dom, id),
             PseudoClass::Disabled => {
                 matches!(
                     tag.as_str(),
                     "button" | "input" | "select" | "textarea" | "fieldset" | "optgroup" | "option"
-                ) && attrs.contains_key("disabled")
+                ) && button::disabled(dom, id)
             }
             PseudoClass::Enabled => {
                 matches!(
                     tag.as_str(),
                     "button" | "input" | "select" | "textarea" | "fieldset" | "optgroup" | "option"
-                ) && !attrs.contains_key("disabled")
+                ) && !button::disabled(dom, id)
             }
             PseudoClass::Lang(want) => dom.effective_lang(id).is_some_and(|actual| {
                 actual == *want
@@ -3563,6 +3843,7 @@ fn matches_simple(dom: &DomTree, id: NodeId, s: &SimpleSelector) -> bool {
                 alts.iter().any(|alt| matches_selector(dom, id, alt))
             }
             PseudoClass::Not(alts) => !alts.iter().any(|alt| matches_selector(dom, id, alt)),
+            PseudoClass::Has(alts) => alts.iter().any(|sel| matches_relative(dom, id, sel)),
             PseudoClass::Never => false,
         };
         if !ok {

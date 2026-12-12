@@ -36,8 +36,10 @@ fn paint([r, g, b, a]: [u8; 4]) -> Paint<'static> {
 }
 
 fn rect(surface: &mut Pixmap, dpr: f64, [x, y, w, h]: [f64; 4], color: [u8; 4]) {
-    // 每条边独立对齐设备像素，避免两个相邻色块之间出现缝隙。
-    let px = |v: f64| (v * dpr).round() as f32;
+    if layers::fractional_rect(surface, dpr, [x, y, w, h], None, color, None) {
+        return;
+    }
+    let px = |v: f64| (v * dpr) as f32;
     if let Some(r) = Rect::from_ltrb(px(x), px(y), px(x + w), px(y + h)) {
         surface.fill_rect(r, &paint(color), Transform::identity(), None);
     }
@@ -45,6 +47,71 @@ fn rect(surface: &mut Pixmap, dpr: f64, [x, y, w, h]: [f64; 4], color: [u8; 4]) 
 
 fn bounds(r: &Bounds) -> [f64; 4] {
     [r.x, r.y, r.width, r.height]
+}
+
+/// 仅跳过完全透明的图元，不跨越变换、裁剪或分组边界。
+pub(crate) fn next_cover(
+    commands: &[Command],
+    rect: &Bounds,
+) -> Option<(usize, Option<[f64; 4]>, [u8; 4])> {
+    let (index, cmd) = commands.iter().enumerate().find(|(_, cmd)| {
+        !matches!(
+            cmd,
+            Command::GlyphRun {
+                color: [_, _, _, 0],
+                ..
+            } | Command::Box {
+                color: [_, _, _, 0],
+                ..
+            }
+        )
+    })?;
+    let Command::Box {
+        rect: cover,
+        widths,
+        color,
+        radii,
+    } = cmd
+    else {
+        return None;
+    };
+    (rect == cover && color[3] == 255 && *radii == [[0.; 2]; 4]).then_some((index, *widths, *color))
+}
+
+/// 同尺寸 PNG 无需插值；按预乘 RGBA8 做 source-over，保留低透明度阴影的整数覆盖率。
+fn image_at(surface: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
+    let sx = x.saturating_neg().max(0) as usize;
+    let sy = y.saturating_neg().max(0) as usize;
+    let dx = x.max(0) as usize;
+    let dy = y.max(0) as usize;
+    let sw = src.width() as usize;
+    let dw = surface.width() as usize;
+    let width = sw.saturating_sub(sx).min(dw.saturating_sub(dx));
+    let height = (src.height() as usize)
+        .saturating_sub(sy)
+        .min((surface.height() as usize).saturating_sub(dy));
+    if width == 0 || height == 0 {
+        return;
+    }
+    let data = surface.data_mut();
+    for row in 0..height {
+        let i = ((sy + row) * sw + sx) * 4;
+        let j = ((dy + row) * dw + dx) * 4;
+        let source = &src.data()[i..i + 4 * width];
+        let target = &mut data[j..j + 4 * width];
+        for (s, d) in source.chunks_exact(4).zip(target.chunks_exact_mut(4)) {
+            match s[3] {
+                0 => {}
+                255 => d.copy_from_slice(s),
+                alpha => {
+                    let inverse = 256 - u16::from(alpha);
+                    for c in 0..4 {
+                        d[c] = s[c] + ((u16::from(d[c]) * inverse) >> 8) as u8;
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String> {
@@ -72,7 +139,11 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 .ok_or_else(|| format!("字体摘要或索引不符 {}", key.family))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    for item in &frame.commands {
+    let mut consumed = None;
+    for (index, item) in frame.commands.iter().enumerate() {
+        if consumed == Some(index) {
+            continue;
+        }
         match item {
             Command::Push { opacity, clip } => {
                 if pixels * (stack.len() as u64 + 2) > 128 * 1024 * 1024 {
@@ -101,7 +172,30 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 widths,
                 color,
             } => {
+                if color[3] == 0 {
+                    continue;
+                }
                 if widths.is_none() && *radii == [[0.; 2]; 4] {
+                    // 相邻不透明矩形完全覆盖时，底色不应从半像素边缘透出。
+                    // 同盒的底色和不透明边框只算一次像素面积，防止外沿二次混色。
+                    if let Some((next, stroke, ink)) = next_cover(&frame.commands[index + 1..], r) {
+                        if stroke.is_none() {
+                            continue;
+                        }
+                        if color[3] == 255
+                            && layers::fractional_rect(
+                                &mut surface,
+                                dpr,
+                                bounds(r),
+                                stroke,
+                                ink,
+                                Some(*color),
+                            )
+                        {
+                            consumed = Some(index + 1 + next);
+                            continue;
+                        }
+                    }
                     rect(&mut surface, dpr, bounds(r), *color)
                 } else {
                     layers::round_rect(&mut surface, dpr, bounds(r), *radii, *widths, *color)
@@ -115,7 +209,12 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
                 );
                 if iw > 0 && ih > 0 {
                     let src = frame.images.get(*resource).ok_or("图片索引越界")?;
-                    let image = Image::from_data_url(src)?.rasterize(iw, ih)?;
+                    let image = Image::from_data_url(src)?;
+                    if let Some(bitmap) = image.native_png(iw, ih) {
+                        image_at(&mut surface, bitmap, x, y);
+                        continue;
+                    }
+                    let image = image.rasterize(iw, ih)?;
                     surface.draw_pixmap(
                         x,
                         y,
@@ -167,4 +266,84 @@ pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String
         return Err("图层栈不平衡".into());
     }
     Ok(surface)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(commands: Vec<Command>) -> Pixmap {
+        let frame = Frame {
+            schema: SCHEMA.into(),
+            viewport: [12., 12.],
+            dpr: 1.5,
+            fonts: Vec::new(),
+            images: Vec::new(),
+            commands,
+        };
+        draw(&frame, &FontRegistry::new()).unwrap()
+    }
+
+    fn shape(x: f64, width: f64, color: [u8; 4], widths: Option<[f64; 4]>) -> Command {
+        Command::Box {
+            rect: Bounds {
+                x,
+                y: 1.,
+                width,
+                height: 7.,
+            },
+            radii: [[0.; 2]; 4],
+            widths,
+            color,
+        }
+    }
+
+    #[test]
+    fn opaque_cover_removes_hidden_edge_but_respects_layer_boundaries() {
+        let base = shape(1., 7., [255, 0, 0, 255], None);
+        let front = shape(1., 7., [0, 128, 0, 255], None);
+        let single = sample(vec![front.clone()]);
+        let covered = sample(vec![
+            base.clone(),
+            shape(0., 3., [0; 4], None),
+            front.clone(),
+        ]);
+        assert_eq!(single.data(), covered.data());
+        let translucent = sample(vec![
+            base,
+            Command::Push {
+                opacity: 0.5,
+                clip: None,
+            },
+            front,
+            Command::Pop,
+        ]);
+        assert_ne!(single.data(), translucent.data());
+    }
+
+    #[test]
+    fn opaque_frame_and_fill_share_their_outer_coverage() {
+        let paint = [0, 128, 0, 255];
+        let canvas = shape(2., 6., paint, None);
+        let border = shape(2., 6., [255; 4], Some([0., 0., 0., 1.]));
+        let inset = shape(3., 5., paint, None);
+        assert_eq!(
+            sample(vec![canvas, border]).data(),
+            sample(vec![inset]).data()
+        );
+    }
+
+    #[test]
+    fn png_at_native_size_clips_negative_offsets_and_uses_premultiplied_color() {
+        let mut source = Pixmap::new(2, 1).unwrap();
+        source
+            .data_mut()
+            .copy_from_slice(&[255, 0, 0, 255, 0, 0, 1, 8]);
+        let mut target = Pixmap::new(2, 1).unwrap();
+        target.fill(Color::from_rgba8(18, 18, 18, 255));
+        image_at(&mut target, &source, -1, 0);
+        assert_eq!(target.data(), &[17, 17, 18, 255, 18, 18, 18, 255]);
+        image_at(&mut target, &source, i32::MIN, i32::MAX);
+        assert_eq!(target.data(), &[17, 17, 18, 255, 18, 18, 18, 255]);
+    }
 }

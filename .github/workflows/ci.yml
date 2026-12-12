@@ -29,6 +29,20 @@ jobs:
       - name: 覆盖守卫 CLI 自检
         run: cargo run -q -p fl_conformance -- coverage conformance
 
+  windows-painter:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Windows 原生绘制与字体轴测试
+        run: |
+          node conformance/fonts/fetch_fonts.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release -p fl_engine --features windows-skia --bin fl-engine skia_painter::tests -- --include-ignored
+
   reference:
     runs-on: ubuntu-latest
     steps:
@@ -102,6 +116,7 @@ jobs:
       - name: 验证 WPT 子集 L3 像素完全相等（360x640@2 与 WPT 默认 800x600@1 双视口）
         run: |
           node --check conformance/fonts/fetch_fonts.mjs
+          node --test conformance/corpus/wpt/collect_evidence.test.mjs
           node --check conformance/corpus/wpt/wpt_manifest.mjs
           node --check conformance/corpus/wpt/verify_reftests.mjs
           node --check conformance/corpus/wpt/check_upstream.mjs

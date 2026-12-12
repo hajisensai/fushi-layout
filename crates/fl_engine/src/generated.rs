@@ -7,11 +7,13 @@ use std::collections::BTreeMap;
 pub(super) enum Pseudo {
     Before,
     After,
+    Marker,
 }
 
 impl Pseudo {
     pub(super) fn split(selector: &str) -> (&str, Option<Self>) {
         for (suffix, pseudo) in [
+            ("::marker", Self::Marker),
             ("::before", Self::Before),
             ("::after", Self::After),
             (":before", Self::Before),
@@ -126,6 +128,7 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
                 children: Vec::new(),
                 kind: NodeKind::Element {
                     tag: match pseudo {
+                        Pseudo::Marker => "::marker",
                         Pseudo::Before => "::before",
                         Pseudo::After => "::after",
                     }
@@ -135,7 +138,7 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
             });
             let children = &mut tree.nodes[id].children;
             match pseudo {
-                Pseudo::Before => children.insert(0, elem),
+                Pseudo::Before | Pseudo::Marker => children.insert(0, elem),
                 Pseudo::After => children.push(elem),
             }
             computed.insert(elem, child_style.clone());

@@ -246,6 +246,8 @@ impl LayoutContext<'_> {
         let [at, ar, ab, al] = s.margin_auto;
         let hp = s.padding[1] + s.padding[3] + s.border_width[1] + s.border_width[3];
         let vp = s.padding[0] + s.padding[2] + s.border_width[0] + s.border_width[2];
+        // 绝对定位表格的 auto 尺寸仍按表格内在尺寸求解，不因双侧偏移而拉伸。
+        let table = s.table.role == crate::style::TableRole::Table;
         let replaced = matches!(self.dom.tag_name(id), Some("img" | "canvas" | "svg"));
         let width = self
             .resolve_length_raw(s.width, Some(cb.width))
@@ -258,7 +260,7 @@ impl LayoutContext<'_> {
                     return Some(self.intrinsic_widths(id).1);
                 }
                 let avail = (cb.width - ml - mr - hp - l.unwrap_or(0.) - r.unwrap_or(0.)).max(0.);
-                if l.is_some() && r.is_some() {
+                if !table && l.is_some() && r.is_some() {
                     return Some(avail);
                 }
                 if s.writing_mode != WritingMode::HorizontalTb {
@@ -271,7 +273,7 @@ impl LayoutContext<'_> {
             .resolve_length_raw(s.height, Some(cb.height))
             .map(|h| Self::to_content_size(h, vp, s.box_sizing))
             .or_else(|| {
-                if replaced {
+                if replaced || table {
                     None
                 } else {
                     Some((cb.height - mt - mb - vp - t? - b?).max(0.))

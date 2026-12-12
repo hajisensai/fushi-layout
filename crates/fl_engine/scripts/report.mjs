@@ -30,7 +30,7 @@ function table(rows) {
 }
 
 /** @param {Array<{id:string,core:boolean}>} variants @param {Array<object>} rows */
-export function markdown(variants,rows) {
+export function markdown(variants,rows,painter = null) {
   const ids = new Set(variants.map(v=>v.id));
   const core = new Set(variants.filter(v=>v.core).map(v=>v.id));
   const unique = new Set();
@@ -48,9 +48,16 @@ export function markdown(variants,rows) {
     if (!row.pass) failed.set(label,(failed.get(label) ?? 0)+1);
   }
   if (!samples.size || [...samples.values()].some(n=>n!==ids.size)) throw new Error('各组合覆盖的用例不完整');
-  const lines = ['# 排版引擎对照','',
+  const lines = ['# 排版引擎对照','',painter ? '绘制端为 '+painter+'。' : '本次仅比对几何。','',
     '本次共 '+ids.size+' 组矩阵，'+rows.length+' 项检查，'+rows.filter(r=>!r.pass).length+' 项不一致。CPU 绘制不能替代 Flutter 真机验收。','',
     '## 所选矩阵','',table(rows)];
+  if (painter) {
+    const frames = rows.filter(r => r.level === 'L2');
+    if (!frames.length || frames.some(r => !Number.isSafeInteger(r.failedPixels) || r.failedPixels < 0 ||
+        (r.failedPixels === 0) !== r.pass)) throw new Error('绘制端报告缺失或像素数无效');
+    lines.push('', 'L2 共 ' + frames.length + ' 帧，失败物理像素合计 ' +
+      frames.reduce((sum, frame) => sum + frame.failedPixels, 0) + '。');
+  }
   if (core.size && ids.size!==core.size) lines.push('','## 其中的核心矩阵','',table(rows.filter(r=>core.has(r.variant.replace(/-step[1-9]\d*$/,'')))));
   if (failed.size) {
     lines.push('','## 未通过用例','','| 层级与用例 | 失败组合数 |','|---|---:|');

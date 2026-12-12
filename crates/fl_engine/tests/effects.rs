@@ -102,3 +102,63 @@ fn opacity_clips_and_cascades() {
         0.25
     );
 }
+
+#[test]
+fn inherited_current_color_uses_the_childs_foreground() {
+    let a = style(
+        "background: currentColor; border:3px solid; border-left-color:purple; color:red",
+        "background-color:inherit; border:inherit; color:blue",
+    );
+    assert_eq!(a.border_width, [3.; 4]);
+    assert_eq!(a.background_color, [0, 0, 255, 255]);
+    assert_eq!(
+        a.border_colors(),
+        [
+            [0, 0, 255, 255],
+            [0, 0, 255, 255],
+            [0, 0, 255, 255],
+            [128, 0, 128, 255]
+        ]
+    );
+    let b = style(
+        "color:green",
+        "border-top:2px solid currentColor; border-bottom:2px solid red",
+    );
+    assert_eq!(b.border_color, [0, 128, 0, 255]);
+    assert_eq!(b.border_colors()[2], [255, 0, 0, 255]);
+}
+
+#[test]
+fn invalid_border_values_do_not_reset_valid_sides() {
+    let a=style("","border:2px solid black; border-color:red blue #00ff00; border-left:4px solid red blue; border-width:-1px 3px; border-color:orange invalid; border-style:solid invalid;");
+    assert_eq!(a.border_width, [2.; 4]);
+    assert_eq!(
+        a.border_colors(),
+        [
+            [255, 0, 0, 255],
+            [0, 0, 255, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255]
+        ]
+    );
+}
+
+#[test]
+fn logical_colors_map_to_physical_sides_after_writing_mode() {
+    let a=style("","border:solid; border-block-color:blue yellow; border-inline-color:red green; direction:rtl; writing-mode:vertical-rl; border-right-color:purple !important; border-block-start-color:black");
+    assert_eq!(
+        a.border_colors(),
+        [
+            [0, 128, 0, 255],
+            [128, 0, 128, 255],
+            [255, 0, 0, 255],
+            [255, 255, 0, 255]
+        ]
+    );
+    let b = style(
+        "",
+        "border:solid blue; border-inline:1px solid red; border-inline-end:initial; direction:rtl",
+    );
+    assert_eq!(b.border_width, [3., 1., 3., 0.]);
+    assert_eq!(b.border_colors()[1], [255, 0, 0, 255]);
+}

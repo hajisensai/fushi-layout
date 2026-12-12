@@ -152,6 +152,18 @@ pub fn shape_text_combine(
     font_weight: u16,
     lang: Option<&str>,
 ) -> CombinedRun {
+    shape_combined_glyphs(text, cluster_ranges, font, font_size, font_weight, lang).0
+}
+
+/// 同时保留最终的轮廓压缩比例。字形的坐标和前进量已压缩，栅格化时仍需缩放轮廓。
+pub(crate) fn shape_combined_glyphs(
+    text: &str,
+    cluster_ranges: &[(usize, usize)],
+    font: &LoadedFont,
+    font_size: f64,
+    font_weight: u16,
+    lang: Option<&str>,
+) -> (CombinedRun, f64) {
     let count = cluster_ranges.len();
     let shape = |extra_features: &[Feature]| {
         shape_run(
@@ -195,11 +207,13 @@ pub fn shape_text_combine(
         }
     }
 
+    let mut scale = 1.;
     let mut total_width = shaped.total_advance;
     let mut glyphs = shaped.glyphs;
     // 所有窄体都放不下时，从原始字形等比压缩，不损失比例字宽。
     if total_width > available && total_width > 0.0 {
         let ratio = available / total_width;
+        scale = ratio;
         for w in &mut cluster_widths {
             *w *= ratio;
         }
@@ -210,9 +224,12 @@ pub fn shape_text_combine(
         total_width = available;
     }
 
-    CombinedRun {
-        total_width,
-        cluster_widths,
-        glyphs,
-    }
+    (
+        CombinedRun {
+            total_width,
+            cluster_widths,
+            glyphs,
+        },
+        scale,
+    )
 }

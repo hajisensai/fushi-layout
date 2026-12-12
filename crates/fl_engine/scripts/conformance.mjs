@@ -2,6 +2,7 @@
 // L1 逐例几何、L2 CPU 画面、L3 引擎自绘 WPT。核心矩阵默认全跑，--full 增加两两覆盖。--jobs N 并发运行 N 个组合的引擎比对（默认 1）。
 // 退出码 0 全过，1 对照失败，2 前置条件或工具错误。用法见 ../README.md。
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { painterFeatures } from './painter.mjs';
 import { markdown } from './report.mjs';
 import { orderedJobs, parseBatch } from './ordered_jobs.mjs';
 import { spawnSync } from 'node:child_process';
@@ -25,6 +26,7 @@ function fail(msg) {
 function parseArgs(argv) {
   const opt = {
     jobs: 1,
+    painter: 'tiny-skia',
     chrome: null,
     extractor: join(repo, 'conformance', 'reference', 'extract.mjs'),
     reference: join(repo, 'conformance', 'out', 'reference'),
@@ -48,6 +50,7 @@ function parseArgs(argv) {
       if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) fail('--jobs 必须是正整数：' + value);
       opt.jobs = Number(value);
     }
+    else if (a === '--painter') opt.painter = next();
     else if (a === '--full') opt.full = true;
     else if (a === '--geometry-only') opt.geometryOnly = true;
     else if (a === '--skip-extract') opt.skipExtract = true;
@@ -124,7 +127,7 @@ function checkVariant({v, opt, groups, engine, differ, root, wpt}) {
     const args = [join(g.root,id),'--case-id',id,...common,'--matrix-injection',opt.injection,'--out',stem+'.json'];
     if (id.startsWith('dict/') && g.root === corpus) args.push('--scripts');
     if (step) args.push('--step',String(step));
-    if (!opt.geometryOnly) args.push('--png-out',stem+'.png');
+    if (!opt.geometryOnly) args.push('--painter',opt.painter,'--png-out',stem+'.png');
     if (opt.hyphenData) args.push('--hyphen-data',opt.hyphenData);
     const frame = {stem,id,variant,args};
     frames.push(frame);
@@ -200,7 +203,7 @@ async function checkAll(opt,engine,differ) {
   const root = dirname(opt.results);
   mkdirSync(root,{recursive:true});
   const report = join(root,'engine-checks.json');
-  const scope = { matrix: opt.full ? 'pairwise' : 'core', geometryOnly: Boolean(opt.geometryOnly), variants: variants.map(v => v.id) };
+  const scope = { painter:opt.geometryOnly ? null : opt.painter, matrix: opt.full ? 'pairwise' : 'core', geometryOnly: Boolean(opt.geometryOnly), variants: variants.map(v => v.id) };
   // 先使本轮报告处于未完成状态。中断时不能把旧的通过结果当成本次结果。
   const progress = (complete, summary = {}, failures = [], results = []) => {
     writeFileSync(report, JSON.stringify({scope,complete,summary,failures,results},null,2)+'\n');
@@ -262,7 +265,7 @@ async function checkAll(opt,engine,differ) {
   const batch = compare(differ, batchArgs);
   console.table(summary);
   if (failures.length) fail('引擎运行错误 ' + failures.length + ' 项，详见 engine-checks.json');
-  writeFileSync(join(root,'engine-summary.md'), markdown(variants,results));
+  writeFileSync(join(root,'engine-summary.md'), markdown(variants,results,scope.painter));
   progress(true,summary,failures,results);
   return batch.status === 0 && results.every(r => r.pass) ? 0 : 1;
 }
@@ -290,7 +293,8 @@ function matrixArgs(v) {
 async function main() {
   const opt = parseArgs(process.argv.slice(2));
   if (!existsSync(join(repo, 'conformance', 'fonts', 'files'))) fail('缺锁定字体：先跑 node conformance/fonts/fetch_fonts.mjs');
-  if (run('cargo', ['build', '--release', '-q', '-p', 'fl_engine', '-p', 'fl_conformance']).status !== 0) fail('cargo build 失败');
+  if (opt.geometryOnly && opt.painter !== 'tiny-skia') fail('--geometry-only 不执行绘制，不能指定其它绘制端');
+  if (run('cargo', ['build', '--locked', '--release', '-q', '-p', 'fl_engine', '-p', 'fl_conformance', ...painterFeatures(opt.painter)]).status !== 0) fail('cargo build 失败');
   // Windows 进程会锁定正在使用的二进制。每轮只复制一次，避免期间重新编译改变比对结果。
   const release = resolve(repo, process.env.CARGO_TARGET_DIR || 'target', 'release');
   const temp = mkdtempSync(join(release, 'fl-run-'));

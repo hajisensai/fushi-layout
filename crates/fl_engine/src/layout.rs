@@ -9,6 +9,9 @@
 //!   `text-align: start / end / left / right / center / justify`、`letter-spacing`、`word-spacing`；
 //! - 输出：同时产出平台无关 [`DisplayList`] 与符合公共契约的 L1 转储（`fl-tree/1`）。
 
+#[path = "decoration_paint.rs"]
+mod decoration_paint;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "column_layout.rs"]
@@ -26,7 +29,7 @@ use crate::fonts::{FontMetrics, FontRegistry, LoadedFont};
 use crate::frame::{Clip, Command, PaintRuns, Scene, IDENTITY, SIDEWAYS};
 use crate::hyphenation::HyphenationRegistry;
 use crate::ruby::{
-    compute_ruby_overhang, horizontal_rt_vertical_span, ruby_expansion_gap, shape_text_combine,
+    compute_ruby_overhang, horizontal_rt_vertical_span, ruby_expansion_gap, shape_combined_glyphs,
     vertical_rl_rt_horizontal_span,
 };
 #[path = "emphasis.rs"]
@@ -346,6 +349,7 @@ impl VExtent {
 #[derive(Debug, Clone, Copy)]
 struct LineGeom {
     top: f64,
+    bottom: f64,
     baseline: f64,
 }
 
@@ -491,7 +495,7 @@ pub(crate) fn layout_scene(
     ctx.vector_images = crate::inline_svg::layout(dom, styles, &mut ctx.box_rects);
     ctx.apply_visual_transforms(root_id);
 
-    let mut scene = ctx.finish_paint(root_id, doc_width, doc_height);
+    let mut scene = ctx.finish_paint(root_id, doc_width, doc_height, cfg.device_pixel_ratio);
     let display_list = DisplayList {
         width: doc_width,
         height: doc_height,
@@ -1093,10 +1097,19 @@ impl<'a> LayoutContext<'a> {
         let no_bottom_edge = pb == 0.0 && bb == 0.0;
         // CSS Multi-column Layout 1 §2：即使只容得下一栏，内外边距也不穿过列盒折叠。
         let multicol = style.columns.active();
-        let has_top_barrier = is_bfc_root || multicol || !no_top_edge;
+        // CSS Overflow：可滚动的值建立独立格式化上下文；clip 单独使用时仍折叠。
+        let scroll_container = [style.overflow_x, style.overflow_y].iter().any(|v| {
+            use crate::style::Overflow;
+            matches!(v, Overflow::Auto | Overflow::Hidden | Overflow::Scroll)
+        });
+        let has_top_barrier = is_bfc_root || multicol || scroll_container || !no_top_edge;
         // 末子元素下外边距只在本盒 `height: auto`（且无 min-height 撑高）时与本盒下外边距折叠。
-        let has_bottom_barrier =
-            is_bfc_root || multicol || !no_bottom_edge || explicit_height.is_some() || has_min_h;
+        let has_bottom_barrier = is_bfc_root
+            || multicol
+            || scroll_container
+            || !no_bottom_edge
+            || explicit_height.is_some()
+            || has_min_h;
 
         let content_x = box_x + bl + pl;
 
@@ -1223,6 +1236,7 @@ impl<'a> LayoutContext<'a> {
 
         let collapsed_through = !is_bfc_root
             && !multicol
+            && !scroll_container
             && !is_button
             && !is_details
             && no_top_edge
@@ -3341,9 +3355,9 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 布局中只暂存文字。等试排、折叠、定位和变换全部结束，再按树序画背景、边框与内容。
-    fn finish_paint(&mut self, root: NodeId, width: f64, height: f64) -> Scene {
+    fn finish_paint(&mut self, root: NodeId, width: f64, height: f64, dpr: f64) -> Scene {
         let mut runs = std::mem::take(&mut self.display_items);
-        let mut scene = Scene::default();
+        let mut scene = Scene::new(dpr);
         // CSS Backgrounds §2.11：根透明时 body 背景传播到画布。
         let canvas = if self.style(root).background_color[3] == 0 {
             self.dom
@@ -3372,11 +3386,18 @@ impl<'a> LayoutContext<'a> {
                 color,
             );
         }
-        self.paint_node(root, canvas, &mut runs, &mut scene);
+        self.paint_node(root, canvas, &mut runs, &mut scene, false);
         scene
     }
 
-    fn paint_node(&self, id: NodeId, canvas: NodeId, runs: &mut PaintRuns, scene: &mut Scene) {
+    fn paint_node(
+        &self,
+        id: NodeId,
+        canvas: NodeId,
+        runs: &mut PaintRuns,
+        scene: &mut Scene,
+        transformed: bool,
+    ) {
         if matches!(self.dom.node(id).kind, NodeKind::Text(_)) {
             scene.text(runs, id);
             return;
@@ -3388,6 +3409,13 @@ impl<'a> LayoutContext<'a> {
         if style.display == Display::None {
             return;
         }
+        // 纯整数 CSS 平移不改变元素相对 CSS 像素网格的位置。若在此改用
+        // 设备像素网格，会连同未发生平移的轴一起偏移。
+        let transformed = transformed
+            || style.transforms.iter().any(|op| {
+                use crate::style::LengthPercentage::Px;
+                !matches!(op,TransformOp::Translate(Px(x),Px(y)) if x.fract()==0. && y.fract()==0.)
+            });
         let translucent = style.opacity < 1.;
         if translucent {
             scene.commands.push(Command::Push {
@@ -3397,18 +3425,28 @@ impl<'a> LayoutContext<'a> {
         }
         let mut clipped = false;
         if let Some(&rect) = self.box_rects.get(&id) {
+            crate::style::shadow::enqueue(scene, style, rect, false);
             let radii = style.resolved_border_radii(rect.width, rect.height);
-            if id != canvas && style.background_color[3] > 0 {
+            let native_button = style.button.is_some_and(|b| b.native());
+            if !native_button && id != canvas && style.background_color[3] > 0 {
                 if let Some(parts) = self.tracks.fragments.get(&id) {
                     for &part in parts {
-                        scene.box_item(part, radii, None, style.background_color);
+                        scene.background_item(part, radii, style.background_color, transformed);
                     }
                 } else {
-                    scene.box_item(rect, radii, None, style.background_color);
+                    scene.background_item(rect, radii, style.background_color, transformed);
                 }
             }
+            if let Some(parts) = self.tracks.fragments.get(&id) {
+                for &part in parts {
+                    crate::style::gradient::enqueue(scene, style, part, radii, transformed);
+                }
+            } else {
+                crate::style::gradient::enqueue(scene, style, rect, radii, transformed);
+            }
+            crate::style::shadow::enqueue(scene, style, rect, true);
             let [t, r, b, l] = style.border_width;
-            if style.border_width.iter().any(|&w| w > 0.) {
+            if !native_button && style.border_width.iter().any(|&w| w > 0.) {
                 // 折叠边框以单元格盒的边沿为中线，绘制端的环形边框从外沿向内填充。
                 let outer =
                     if style.table.collapse && style.table.role == crate::style::TableRole::Cell {
@@ -3421,7 +3459,14 @@ impl<'a> LayoutContext<'a> {
                     } else {
                         rect
                     };
-                scene.box_item(outer, radii, Some(style.border_width), style.border_color);
+                let colors = style.border_colors();
+                let colors = style
+                    .button
+                    .map_or(colors, |button| button.edge_colors(style));
+                scene.border_item(outer, radii, style.border_width, colors, transformed);
+            }
+            if let Some(button) = style.button {
+                button.paint(scene, rect);
             }
             let inner = Rect {
                 x: rect.x + l,
@@ -3473,12 +3518,12 @@ impl<'a> LayoutContext<'a> {
                 .iter()
                 .find(|&&c| self.dom.tag_name(c) == Some("summary"))
             {
-                self.paint_node(summary, canvas, runs, scene);
+                self.paint_node(summary, canvas, runs, scene, transformed);
             }
         } else if !self.vector_images.contains_key(&id) {
             // 内联 SVG 的图形由同一张图片绘制，不能重复作为 HTML 盒绘制。
             for &child in children {
-                self.paint_node(child, canvas, runs, scene);
+                self.paint_node(child, canvas, runs, scene, transformed);
             }
         }
         if clipped {
@@ -3495,8 +3540,11 @@ impl<'a> LayoutContext<'a> {
         if self.style(root).display == Display::None {
             return;
         }
-        if let Some(rect) = self.box_rects.get_mut(&root) {
-            rect.x = snap_layout_unit(rect.x + dx);
+        // display:contents 只移动子内容，元素自身没有可平移的盒。
+        if self.style(root).display != Display::Contents {
+            if let Some(rect) = self.box_rects.get_mut(&root) {
+                rect.x = snap_layout_unit(rect.x + dx);
+            }
         }
         let children = self.dom.node(root).children.clone();
         for c in children {
@@ -3523,8 +3571,11 @@ impl<'a> LayoutContext<'a> {
         if self.style(root).display == Display::None {
             return;
         }
-        if let Some(rect) = self.box_rects.get_mut(&root) {
-            rect.y = snap_layout_unit(rect.y + dy);
+        // display:contents 只移动子内容，元素自身没有可平移的盒。
+        if self.style(root).display != Display::Contents {
+            if let Some(rect) = self.box_rects.get_mut(&root) {
+                rect.y = snap_layout_unit(rect.y + dy);
+            }
         }
         let children = self.dom.node(root).children.clone();
         for c in children {
@@ -3675,6 +3726,7 @@ impl<'a> LayoutContext<'a> {
             );
             geoms.push(LineGeom {
                 top: y,
+                bottom: y + ext.ascent + ext.descent,
                 baseline: y + ext.ascent,
             });
             y += ext.ascent + ext.descent;
@@ -3698,6 +3750,13 @@ impl<'a> LayoutContext<'a> {
                 line_edges.push((origin_x, origin_x));
                 continue;
             }
+            let indent = line_indent(&container_style, max_width, line_idx == 0);
+            let origin_x = if container_style.direction == Direction::Ltr {
+                origin_x + indent
+            } else {
+                origin_x
+            };
+            let max_width = (max_width - indent).max(0.);
             let edges = if line_items
                 .iter()
                 .any(|it| matches!(it.payload, InlinePayload::RubyColumn { .. }))
@@ -3765,6 +3824,7 @@ impl<'a> LayoutContext<'a> {
         items: &[InlineItem],
         after_item: Option<usize>,
         direction: Direction,
+        empty: Option<NodeId>,
     ) -> Option<(f64, f64)> {
         let cluster_rect = |it: &InlineItem| -> Option<Rect> {
             let InlinePayload::Text {
@@ -3781,6 +3841,26 @@ impl<'a> LayoutContext<'a> {
                 .get(cluster_idx)?
                 .last()
                 .copied()
+        };
+        // 空元素与相邻项共享的祖先不跨越盒边；其余边缘（含边距）属于间隔。
+        let outside_edges = |it: &InlineItem, elem: NodeId, side: usize| -> f64 {
+            it.edges
+                .iter()
+                .filter(|edge| {
+                    if edge.side != side {
+                        return false;
+                    }
+                    let mut ancestor = self.dom.node(elem).parent;
+                    while let Some(id) = ancestor {
+                        if id == edge.elem {
+                            return false;
+                        }
+                        ancestor = self.dom.node(id).parent;
+                    }
+                    true
+                })
+                .map(|edge| edge.advance)
+                .sum()
         };
         let next_from = match after_item.map(|i| i.min(items.len().saturating_sub(1))) {
             Some(i) => {
@@ -3801,6 +3881,14 @@ impl<'a> LayoutContext<'a> {
                         Direction::Ltr => precise_end.map_or(r.x + r.width, floor_layout_unit),
                         Direction::Rtl => r.x,
                     };
+                    let x = if let Some(elem) = empty {
+                        match direction {
+                            Direction::Ltr => x + outside_edges(&items[i], elem, 1),
+                            Direction::Rtl => x - outside_edges(&items[i], elem, 3),
+                        }
+                    } else {
+                        x
+                    };
                     return Some((x, r.y));
                 }
                 i + 1
@@ -3808,9 +3896,26 @@ impl<'a> LayoutContext<'a> {
             None => 0,
         };
         items.iter().skip(next_from).find_map(|it| {
-            cluster_rect(it).map(|r| match direction {
-                Direction::Ltr => (r.x, r.y),
-                Direction::Rtl => (r.x + r.width, r.y),
+            cluster_rect(it).map(|r| {
+                let Some(elem) = empty else {
+                    return match direction {
+                        Direction::Ltr => (r.x, r.y),
+                        Direction::Rtl => (r.x + r.width, r.y),
+                    };
+                };
+                // 行首空元素位于下一元素的起始边缘之外，不能带上后者的内边距。
+                // 从后一段的字形坐标还原基线，再按空元素自身字体计算顶边。
+                let side = if direction == Direction::Ltr { 3 } else { 1 };
+                let advance = outside_edges(it, elem, side);
+                let x = match direction {
+                    Direction::Ltr => r.x - advance,
+                    Direction::Rtl => r.x + r.width + advance,
+                };
+                let baseline = r.y + self.resolve_font_metrics(self.style(it.owner_elem)).ascent;
+                (
+                    x,
+                    baseline - self.resolve_font_metrics(self.style(elem)).ascent,
+                )
             })
         })
     }
@@ -3855,8 +3960,8 @@ impl<'a> LayoutContext<'a> {
                         let r=self.text_clusters.get(&text_node)?.rects.get(first)?.first()?;
                         Some((if direction==Direction::Rtl {r.x+r.width}else{r.x},r.y))
                     });
-                    let Some((x, y)) =
-                        leading.or_else(|| self.caret_after_item(items, after_item, direction))
+                    let Some((x, y)) = leading
+                        .or_else(|| self.caret_after_item(items, after_item, direction, None))
                     else {
                         continue;
                     };
@@ -3880,7 +3985,9 @@ impl<'a> LayoutContext<'a> {
                     if self.box_rects.contains_key(&elem) {
                         continue;
                     }
-                    let Some((x, y)) = self.caret_after_item(items, after_item, direction) else {
+                    let Some((x, y)) =
+                        self.caret_after_item(items, after_item, direction, Some(elem))
+                    else {
                         continue;
                     };
                     let m = self.resolve_font_metrics(self.style(elem));
@@ -3922,17 +4029,50 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    fn x_height(&self, parent: &ComputedStyle) -> f64 {
+        self.fonts
+            .primary_font(&parent.font_family)
+            .and_then(|font| font.rustybuzz_face(parent.font_weight))
+            .and_then(|face| {
+                Some(
+                    f64::from(face.x_height()?) * parent.font_size / f64::from(face.units_per_em()),
+                )
+            })
+            .unwrap_or(parent.font_size * 0.5)
+    }
+
     /// 行内后代跟随祖先的基线整体移动；遇到行盒的块容器停止累积。
-    fn inline_shift(&self, mut owner: NodeId, container: NodeId) -> f64 {
+    fn inline_shift(&self, mut owner: NodeId, container: NodeId, line: Option<LineGeom>) -> f64 {
         let mut shift = 0.;
         while owner != container {
             let Some(parent) = self.dom.node(owner).parent else {
                 break;
             };
             let style = self.style(owner);
-            shift += if style.align_text_bottom {
-                self.box_extent(style).descent
-                    - self.resolve_font_metrics(self.style(parent)).descent
+            // bottom 对齐的是行框底部，不是父字体的墨迹底部。先合并普通基线，
+            // 完成行高计算后再用该行的实际 descent 定位字形与祖先片段。
+            if style.align_bottom {
+                let descent = line.map_or_else(
+                    || self.box_extent(self.style(container)).descent,
+                    |g| g.bottom - g.baseline,
+                );
+                return shift + self.box_extent(style).descent - descent;
+            }
+            shift += if style.align_middle {
+                // CSS 2.1 §10.8.1：普通行内元素按行高盒中点与父基线上半个 x-height 对齐。
+                let extent = self.box_extent(style);
+                snap_layout_unit(
+                    (self.x_height(self.style(parent)) - extent.ascent + extent.descent) / 2.,
+                )
+            } else if style.align_text_bottom {
+                // 行内后代的原子盒可以使该元素的基线以下范围超过自身文字行距。
+                let mut descent = self.box_extent(style).descent;
+                for child in &self.dom.node(owner).children {
+                    if let Some(atom) = self.atomic_boxes.get(child) {
+                        descent = descent.max(atom.margin_height - atom.baseline);
+                    }
+                }
+                descent - self.resolve_font_metrics(self.style(parent)).descent
             } else {
                 style.baseline_shift
             };
@@ -3956,7 +4096,7 @@ impl<'a> LayoutContext<'a> {
             }
             if seen.insert(e) {
                 let mut metrics = self.box_extent(self.style(e));
-                let shift = self.inline_shift(e, container_id);
+                let shift = self.inline_shift(e, container_id, None);
                 metrics.ascent += shift;
                 metrics.descent -= shift;
                 ext.unite(metrics);
@@ -3975,6 +4115,7 @@ impl<'a> LayoutContext<'a> {
     ) -> VExtent {
         let mut ext = self.box_extent(container_style);
         let mut top_height: f64 = 0.;
+        let mut bottom_height: f64 = 0.;
         let mut seen: BTreeSet<NodeId> = BTreeSet::new();
         let mut used: BTreeSet<(NodeId, String)> = BTreeSet::new();
         for it in line_items {
@@ -3984,6 +4125,10 @@ impl<'a> LayoutContext<'a> {
                     if let Some(a) = self.atomic_boxes.get(elem_id) {
                         if self.style(*elem_id).align_top {
                             top_height = top_height.max(a.margin_height);
+                            continue;
+                        }
+                        if self.style(*elem_id).align_bottom {
+                            bottom_height = bottom_height.max(a.margin_height);
                             continue;
                         }
                         ext.unite(VExtent {
@@ -4017,6 +4162,7 @@ impl<'a> LayoutContext<'a> {
             self.unite_inline_ancestors(owner, container_id, &mut seen, &mut ext);
         }
         ext.descent = ext.descent.max(top_height - ext.ascent);
+        ext.ascent = ext.ascent.max(bottom_height - ext.descent);
         ext
     }
 
@@ -4087,7 +4233,15 @@ impl<'a> LayoutContext<'a> {
         };
         let rect = self.box_rects.get(&elem).copied().unwrap_or_else(zero_rect);
         let margin_height = mt + rect.height + mb;
-        let baseline = if style.align_middle {
+        let baseline = if style.align_text_bottom {
+            // text-bottom 对齐到父元素字体的下缘，原子盒使用外边距盒的下缘。
+            let parent = self
+                .dom
+                .node(elem)
+                .parent
+                .map_or(&style, |id| self.style(id));
+            margin_height - self.resolve_font_metrics(parent).descent
+        } else if style.align_middle {
             // CSS 2.1 §10.8.1：行内盒的中心对齐到父基线以上半个 x-height。
             let parent = self
                 .dom
@@ -4095,17 +4249,7 @@ impl<'a> LayoutContext<'a> {
                 .parent
                 .map(|id| self.style(id))
                 .unwrap_or(&style);
-            let x_height = self
-                .fonts
-                .primary_font(&parent.font_family)
-                .and_then(|font| font.rustybuzz_face(parent.font_weight))
-                .and_then(|face| {
-                    Some(
-                        f64::from(face.x_height()?) * parent.font_size
-                            / f64::from(face.units_per_em()),
-                    )
-                })
-                .unwrap_or(parent.font_size * 0.5);
+            let x_height = self.x_height(parent);
             floor_layout_unit((margin_height + x_height) * 0.5)
         } else {
             res.last_baseline.map_or(margin_height, |b| mt + b) + style.baseline_shift
@@ -4347,6 +4491,7 @@ impl<'a> LayoutContext<'a> {
             for line in &lines {
                 let end = trim_trailing_spaces(&items, line.range.start, line.range.end);
                 let mut lw = ctx.measure_line_inline_size(&items[line.range.start..end], false);
+                lw += line_indent(&container_style, limit, line.range.start == 0);
                 if let Some(o) = line.hyphen_owner {
                     lw += ctx.hyphen_advance(o);
                 }
@@ -4472,6 +4617,13 @@ impl<'a> LayoutContext<'a> {
             } else {
                 container_style.text_align
             };
+            let indent = line_indent(&container_style, max_height, col_idx == 0);
+            let content_y = if container_style.direction == Direction::Ltr {
+                content_y + indent
+            } else {
+                content_y
+            };
+            let max_height = (max_height - indent).max(0.);
             let col_y = if align == TextAlign::Start && container_style.direction == Direction::Ltr
             {
                 content_y
@@ -4609,13 +4761,56 @@ impl<'a> LayoutContext<'a> {
         for_min_content: bool,
     ) -> Vec<LineInfo> {
         let lang = self.dom.effective_lang(container_id);
-        let break_bytes = line_break_opportunities_with_white_space(
+        let mut break_bytes = line_break_opportunities_with_white_space(
             logical_buf,
             container_style.line_break,
             container_style.word_break,
             container_style.white_space,
             lang.as_deref(),
         );
+        // CSS Text 的 word-break 适用于行内内容。保留整个段落的字符上下文，
+        // 只按断点左侧的样式选用对应断点，不能把 span 的边界直接当成可断位置。
+        use crate::style::WordBreak;
+        for mode in [WordBreak::Normal, WordBreak::KeepAll, WordBreak::BreakAll] {
+            if mode == container_style.word_break {
+                continue;
+            }
+            let mut alternate = None;
+            for item in items {
+                if self.style(item.owner_elem).word_break != mode {
+                    continue;
+                }
+                let positions = alternate.get_or_insert_with(|| {
+                    line_break_opportunities_with_white_space(
+                        logical_buf,
+                        container_style.line_break,
+                        mode,
+                        container_style.white_space,
+                        lang.as_deref(),
+                    )
+                });
+                if positions.contains(&item.buf_end) {
+                    break_bytes.insert(item.buf_end);
+                } else {
+                    break_bytes.remove(&item.buf_end);
+                }
+            }
+        }
+        if !matches!(
+            container_style.white_space,
+            WhiteSpace::Nowrap | WhiteSpace::Pre
+        ) {
+            for pair in items.windows(2) {
+                if pair.iter().all(|item| {
+                    matches!(
+                        self.style(item.owner_elem).white_space,
+                        WhiteSpace::Nowrap | WhiteSpace::Pre
+                    )
+                }) {
+                    break_bytes.remove(&pair[0].buf_end);
+                }
+            }
+        }
         let hyphen_points = if vertical {
             BTreeMap::new()
         } else {
@@ -4637,7 +4832,6 @@ impl<'a> LayoutContext<'a> {
             }
             Some(point.owner)
         };
-        let fits = |w: f64| w <= max_inline_size + (1.0 / 64.0);
 
         let mut lines: Vec<LineInfo> = Vec::new();
         // CSS Text 3 §5：`white-space: nowrap` 禁止软断行，只按强制 `<br>` 分行。
@@ -4670,6 +4864,11 @@ impl<'a> LayoutContext<'a> {
             return lines;
         }
         let mut line_start: usize = 0;
+        // CSS Text 的原子行内盒边界有独立断行机会；UAX #14 在 U+FFFC 与标点
+        // 相邻时会漏掉它们。空行内盒边距的占位项不属于原子对象。
+        let atomic = |item: &InlineItem| {
+            matches!(item.payload, InlinePayload::Atomic { .. }) && item.shaped_text == "\u{fffc}"
+        };
 
         while line_start < items.len() {
             while line_start < items.len() && items[line_start].is_space() {
@@ -4679,6 +4878,9 @@ impl<'a> LayoutContext<'a> {
                 break;
             }
 
+            let indent = line_indent(container_style, max_inline_size, lines.is_empty());
+            let max_inline_size = (max_inline_size - indent).max(0.);
+            let fits = |w: f64| w <= max_inline_size + (1.0 / 64.0);
             let mut best: Option<(usize, Option<NodeId>)> = None;
             let mut first_overflow: Option<(usize, Option<NodeId>)> = None;
             let mut idx = line_start;
@@ -4688,9 +4890,12 @@ impl<'a> LayoutContext<'a> {
                 let hyphen = hyphen_after(line_start, idx);
                 let is_break_after = next_idx == items.len()
                     || forced
+                    || atomic(&items[idx])
+                    || atomic(&items[next_idx])
                     || (break_bytes.contains(&items[idx].buf_end)
                         && !(idx == line_start
-                            && container_style.word_break == crate::style::WordBreak::BreakAll
+                            && self.style(items[idx].owner_elem).word_break
+                                == WordBreak::BreakAll
                             && container_style.line_break != crate::style::LineBreak::Anywhere
                             && crate::text::starts_hyphenated_word(
                                 &items[idx].shaped_text,
@@ -4865,15 +5070,39 @@ impl<'a> LayoutContext<'a> {
         (if has_hyphen { "\u{2010}" } else { "-" }, primary)
     }
 
+    /// 字形局部先按基线倾斜，再应用纵中横压缩或侧写旋转。字形原点和 L1 前进量不变。
+    fn glyph_transform(
+        &self,
+        style: &ComputedStyle,
+        family: &str,
+        mut linear: crate::frame::Linear,
+    ) -> crate::frame::Linear {
+        if style.synthesize_style && style.font_skew != 0. {
+            let slanted = self
+                .fonts
+                .get(family)
+                .and_then(|font| font.rustybuzz_face(style.font_weight))
+                .is_some_and(|face| face.is_italic() || face.is_oblique());
+            if !slanted {
+                linear[2] -= linear[0] * style.font_skew;
+                linear[3] -= linear[1] * style.font_skew;
+            }
+        }
+        linear
+    }
+
     /// 行尾连字符的行进宽度。
     fn hyphen_advance(&self, owner: NodeId) -> f64 {
+        self.shaped_hyphen(owner)
+            .map_or(0., |run| run.total_advance)
+    }
+
+    fn shaped_hyphen(&self, owner: NodeId) -> Option<crate::text::ShapedRun> {
         let style = self.style(owner);
         let (text, font) = self.hyphen_text(style);
-        let Some(font) = font else {
-            return 0.0;
-        };
+        let font = font?;
         let lang = self.dom.effective_lang(owner);
-        shape_run(
+        Some(shape_run(
             text,
             font,
             ShapeOptions {
@@ -4889,8 +5118,7 @@ impl<'a> LayoutContext<'a> {
                 next_char: None,
                 extra_features: &[],
             },
-        )
-        .total_advance
+        ))
     }
     #[allow(clippy::too_many_arguments)]
     fn emit_wrapped_space_rects(
@@ -4977,6 +5205,31 @@ impl<'a> LayoutContext<'a> {
                 {
                     let m = self.resolve_font_metrics(self.style(ws.owner_elem));
                     let height = snap_layout_unit(m.ascent + m.descent);
+                    // 单独包裹在行内元素里的折行空白不产生文本矩形，但行内盒本身
+                    // 仍在上一行的逻辑光标处有零宽片段。非空片段会在定位结束时覆盖它。
+                    if previous != Some(text_node_id)
+                        && next != Some(text_node_id)
+                        && self.style(ws.owner_elem).display == Display::Inline
+                    {
+                        // 前一个文字片段的右边框和内边距也在此空元素之前。
+                        let x = if previous.is_some() {
+                            self.caret_after_item(
+                                items,
+                                trim_end.checked_sub(1),
+                                container_style.direction,
+                                Some(ws.owner_elem),
+                            )
+                            .map_or(end_x, |(x, _)| x)
+                        } else {
+                            end_x
+                        };
+                        self.box_rects.entry(ws.owner_elem).or_insert(Rect {
+                            x,
+                            y: snap_layout_unit(geoms[line_idx].baseline - m.ascent),
+                            width: 0.,
+                            height,
+                        });
+                    }
                     if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
                         if previous == Some(text_node_id) {
                             tc.rects[cluster_idx].push(Rect {
@@ -5382,7 +5635,8 @@ impl<'a> LayoutContext<'a> {
                 style.white_space,
                 self.dom.effective_lang(item.owner_elem).as_deref(),
             );
-            let available = width - self.measure_line_inline_size(&items[previous], false);
+            let indent = line_indent(style, width, previous.start == 0);
+            let available = width - indent - self.measure_line_inline_size(&items[previous], false);
             if available <= 0.0 {
                 continue;
             }
@@ -5812,8 +6066,6 @@ impl<'a> LayoutContext<'a> {
                     while i < line_items.len() && line_items[i].is_plain_text() {
                         i += 1;
                     }
-                    let prev_ch = prev_line_char(line_items, start);
-                    let next_ch = next_line_char(line_items, i);
                     let indices: Vec<usize> = (start..i).collect();
                     let subruns =
                         self.split_indexed_style_font_runs(line_items, &indices, vertical);
@@ -5826,11 +6078,15 @@ impl<'a> LayoutContext<'a> {
                             width = 0.0;
                         }
                         owner = Some(sub.owner_elem);
+                        // 与最终字形排布一致：相邻标点的压缩取决于该字体/样式子段
+                        // 的直接邻字，不能把整段首尾的上下文套到每一个子段。
+                        let first = sub.item_indices[0];
+                        let end = sub.item_indices.last().expect("子段非空") + 1;
                         width += self.measure_subrun(
                             &sub,
                             vertical,
-                            prev_ch,
-                            next_ch,
+                            prev_line_char(line_items, first),
+                            next_line_char(line_items, end),
                             &line_items[sub.item_indices[0]],
                         );
                     }
@@ -6214,12 +6470,9 @@ impl<'a> LayoutContext<'a> {
                 font_size: f64,
                 font_weight: u16,
                 color: [u8; 4],
-                text_underline: bool,
-                text_overline: bool,
-                text_line_through: bool,
                 glyphs: Vec<(PositionedGlyph, bool)>,
             },
-            Atomic(NodeId),
+            Atomic(NodeId, usize),
             Break(NodeId, NodeId, Option<usize>),
             ListMarker,
         }
@@ -6360,9 +6613,6 @@ impl<'a> LayoutContext<'a> {
                                     font_size: style.font_size,
                                     font_weight: style.font_weight,
                                     color: paint_style.color,
-                                    text_underline: paint_style.text_underline,
-                                    text_overline: paint_style.text_overline,
-                                    text_line_through: paint_style.text_line_through,
                                     glyphs: painted,
                                 },
                                 cluster_advances,
@@ -6382,7 +6632,7 @@ impl<'a> LayoutContext<'a> {
                             .map_or(0.0, |a| a.margin_width);
                         run_pieces.push(PlacedVisualPiece {
                             edges: [line_items[li].edge_width(3), line_items[li].edge_width(1)],
-                            kind: PieceKind::Atomic(elem_id),
+                            kind: PieceKind::Atomic(elem_id, li),
                             cluster_advances: Vec::new(),
                             total_advance: w,
                         });
@@ -6437,9 +6687,10 @@ impl<'a> LayoutContext<'a> {
             }
         }
 
-        let hyphen = hyphen_owner.map(|o| (o, ceil_layout_unit(self.hyphen_advance(o))));
-        if let Some((_, w)) = hyphen {
-            line_width += w;
+        let hyphen =
+            hyphen_owner.and_then(|owner| self.shaped_hyphen(owner).map(|run| (owner, run)));
+        if let Some((_, run)) = &hyphen {
+            line_width += ceil_layout_unit(run.total_advance);
         }
 
         // 4. 计算水平对齐起始 x 与两端对齐额外词距（支持 `text-align-last`）。
@@ -6478,13 +6729,15 @@ impl<'a> LayoutContext<'a> {
                 paint_pen = None;
             }
             match piece.kind {
-                PieceKind::Atomic(elem_id) => {
+                PieceKind::Atomic(elem_id, li) => {
                     let a = self.atomic_boxes.get(&elem_id).copied();
                     if let Some(a) = a {
                         // 原子盒在 (0, 0) 处按外边距盒排过一次，这里整体平移到行内位置。
                         self.shift_subtree_x(elem_id, piece_start_x);
                         let y = if self.style(elem_id).align_top {
                             geom.top
+                        } else if self.style(elem_id).align_bottom {
+                            geom.bottom - a.margin_height
                         } else {
                             geom.baseline - a.baseline
                         };
@@ -6495,8 +6748,8 @@ impl<'a> LayoutContext<'a> {
                             owner,
                             container_id,
                             [piece_start_x, piece_start_x + a.margin_width],
-                            geom.baseline,
-                            &[],
+                            geom,
+                            &line_items[li].edges,
                         );
                     }
                     cursor_x = piece_start_x + piece.total_advance + piece.edges[1];
@@ -6507,7 +6760,9 @@ impl<'a> LayoutContext<'a> {
                     let rect = Rect {
                         x: snap_layout_unit(piece_start_x),
                         y: snap_layout_unit(
-                            geom.baseline - self.inline_shift(owner, container_id) - m.ascent,
+                            geom.baseline
+                                - self.inline_shift(owner, container_id, Some(geom))
+                                - m.ascent,
                         ),
                         width: 0.0,
                         height: snap_layout_unit(m.ascent + m.descent),
@@ -6533,9 +6788,6 @@ impl<'a> LayoutContext<'a> {
                 font_size,
                 font_weight,
                 color,
-                text_underline,
-                text_overline,
-                text_line_through,
                 glyphs,
             } = piece.kind
             else {
@@ -6547,8 +6799,9 @@ impl<'a> LayoutContext<'a> {
                 .cluster_advances
                 .first()
                 .map_or(owner, |&(li, _)| line_items[li].paint_owner());
-            let baseline_y =
-                snap_layout_unit(geom.baseline - self.inline_shift(owner, container_id));
+            let baseline_y = snap_layout_unit(
+                geom.baseline - self.inline_shift(owner, container_id, Some(geom)),
+            );
             let mut abs_glyphs: Vec<PositionedGlyph> = Vec::with_capacity(glyphs.len());
             let mut gx = paint_pen
                 .filter(|&(prev, _)| prev == owner || self.can_shape_across(prev, owner))
@@ -6626,7 +6879,7 @@ impl<'a> LayoutContext<'a> {
                     it.owner_elem,
                     container_id,
                     [x0, x1],
-                    geom.baseline,
+                    geom,
                     &it.edges,
                 );
                 local_x += width;
@@ -6635,9 +6888,45 @@ impl<'a> LayoutContext<'a> {
             cursor_x = piece_start_x + piece.total_advance + expansion + piece.edges[1];
             paint_pen = (piece.edges[1] == 0.0).then_some((owner, gx));
 
+            let mut decorations = decoration_paint::Lines::default();
+            // 装饰由发起元素决定，后代声明 none 不会取消祖先的线。
+            // 分别保留每层的颜色、粗细和原始基线，不能直接把样式并入最内层。
+            let mut node = owner;
+            while let Some(source) = self.styles.get(&node) {
+                if source.text_underline || source.text_overline || source.text_line_through {
+                    let run = decoration_paint::Run {
+                        x: piece_start_x,
+                        width: piece.total_advance + expansion,
+                        glyphs: &abs_glyphs,
+                        font: self.fonts.get(&font_family),
+                        size: font_size,
+                        weight: font_weight,
+                    };
+                    let baseline = snap_layout_unit(
+                        geom.baseline - self.inline_shift(node, container_id, Some(geom)),
+                    );
+                    run.decorate(
+                        source,
+                        self.resolve_font_metrics(source),
+                        baseline,
+                        &mut decorations,
+                    );
+                }
+                if node == container_id {
+                    break;
+                }
+                let Some(parent) = self.dom.node(node).parent else {
+                    break;
+                };
+                node = parent;
+            }
+            for line in decorations.below {
+                self.display_items.push((paint_owner, line));
+            }
             if !abs_glyphs.is_empty() {
-                self.display_items.push((
+                self.display_items.push_linear(
                     paint_owner,
+                    self.glyph_transform(self.style(owner), &font_family, IDENTITY),
                     DisplayItem::GlyphRun {
                         font_family,
                         font_size,
@@ -6646,63 +6935,54 @@ impl<'a> LayoutContext<'a> {
                         baseline_y,
                         glyphs: abs_glyphs,
                     },
-                ));
+                );
             }
-            let piece_w = cursor_x - piece_start_x;
-            let fm_top = baseline_y - self.resolve_font_metrics(container_style).ascent;
-            if piece_w > 0.0 {
-                // 装饰沿普通行内后代传播；后代自己的 none 不消除祖先画的线。
-                let mut lines = [text_underline, text_overline, text_line_through];
-                let mut node = owner;
-                let mut colors = [color; 3];
-                while node != container_id {
-                    let Some(parent) = self.dom.node(node).parent else {
-                        break;
-                    };
-                    let Some(ancestor) = self.styles.get(&parent) else {
-                        break;
-                    };
-                    for (i, enabled) in [
-                        ancestor.text_underline,
-                        ancestor.text_overline,
-                        ancestor.text_line_through,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        if enabled && !lines[i] {
-                            colors[i] = ancestor.color;
-                            lines[i] = true;
-                        }
-                    }
-                    node = parent;
-                }
-                let ys = [baseline_y + 2., fm_top, baseline_y - font_size * 0.3];
-                for (i, draw) in lines.into_iter().enumerate() {
-                    if draw {
-                        self.display_items.push((
-                            paint_owner,
-                            DisplayItem::TextDecoration {
-                                x: snap_layout_unit(piece_start_x),
-                                y: snap_layout_unit(ys[i]),
-                                width: snap_layout_unit(piece_w),
-                                thickness: (font_size / 10.).round().max(1.),
-                                color: colors[i],
-                            },
-                        ));
-                    }
-                }
+            for line in decorations.above {
+                self.display_items.push((paint_owner, line));
             }
         }
 
         // 6. 行尾连字符：Blink 把它作为生成的文本片段放在断点处；
         //    断点前后两个字素簇的 `Range.getClientRects()` 都会包含它。
-        if let Some((owner, w)) = hyphen {
-            let m = self.resolve_font_metrics(self.style(owner));
+        if let Some((owner, run)) = hyphen {
+            let w = ceil_layout_unit(run.total_advance);
+            let style = self.style(owner);
+            let m = self.resolve_font_metrics(style);
+            let baseline_y = snap_layout_unit(
+                geom.baseline - self.inline_shift(owner, container_id, Some(geom)),
+            );
+            let mut x = cursor_x;
+            let glyphs = run
+                .glyphs
+                .into_iter()
+                .map(|g| {
+                    let result = PositionedGlyph {
+                        glyph_id: g.glyph_id,
+                        x: snap_layout_unit(x + g.x_offset),
+                        y: snap_layout_unit(baseline_y - g.y_offset),
+                        x_advance: g.x_advance,
+                        y_advance: g.y_advance,
+                    };
+                    x += g.x_advance;
+                    result
+                })
+                .collect();
+            self.display_items.push_linear(
+                line_items.last().map_or(owner, InlineItem::paint_owner),
+                self.glyph_transform(style, &run.font_family, IDENTITY),
+                DisplayItem::GlyphRun {
+                    font_family: run.font_family,
+                    font_size: style.font_size,
+                    font_weight: style.font_weight,
+                    color: style.color,
+                    baseline_y,
+                    glyphs,
+                },
+            );
             let rect = Rect {
                 x: snap_layout_unit(cursor_x),
                 y: snap_layout_unit(geom.baseline - m.ascent),
-                width: snap_layout_unit(self.hyphen_advance(owner)),
+                width: snap_layout_unit(run.total_advance),
                 height: snap_layout_unit(m.ascent + m.descent),
             };
             let targets = [line_items.last(), next_item];
@@ -6723,7 +7003,7 @@ impl<'a> LayoutContext<'a> {
                 owner,
                 container_id,
                 [cursor_x, cursor_x + w],
-                geom.baseline,
+                geom,
                 &[],
             );
             cursor_x += w;
@@ -6739,10 +7019,11 @@ impl<'a> LayoutContext<'a> {
         owner: NodeId,
         container_id: NodeId,
         [mut x0, mut x1]: [f64; 2],
-        baseline: f64,
+        geom: LineGeom,
         edges: &[InlineEdge],
     ) {
         let mut cur = Some(owner);
+        let mut child_bounds: Option<Rect> = None;
         while let Some(e) = cur {
             if e == container_id {
                 break;
@@ -6761,10 +7042,36 @@ impl<'a> LayoutContext<'a> {
             let bottom = style.padding[2] + style.border_width[2];
             let rect = Rect {
                 x: snap_layout_unit(x0),
-                y: snap_layout_unit(baseline - self.inline_shift(e, container_id) - m.ascent - top),
+                y: snap_layout_unit(
+                    geom.baseline - self.inline_shift(e, container_id, Some(geom)) - m.ascent - top,
+                ),
                 width: snap_layout_unit((x1 - x0).max(0.0)),
                 height: snap_layout_unit(m.ascent + m.descent + top + bottom),
             };
+            // 普通行内祖先没有独立装饰时，用子片段补足超出垂直范围的边缘。
+            // 兄弟之间带外边距时需要独立行内盒，外盒高度由自己的字体决定。
+            let rect = if let Some(child) = child_bounds.filter(|child| {
+                child.height > rect.height
+                    && style.margin[1] == 0.
+                    && style.margin[3] == 0.
+                    && style.font_size == self.style(owner).font_size
+                    && top == 0.
+                    && bottom == 0.
+                    && style.background_color[3] == 0
+                    && !has_left
+                    && !has_right
+                    && !self.dom.node(e).children.iter().any(|id| {
+                        self.styles.get(id).is_some_and(|child| {
+                            child.display == Display::Inline
+                                && (child.margin[1] != 0. || child.margin[3] != 0.)
+                        })
+                    })
+            }) {
+                union_rect(rect, child)
+            } else {
+                rect
+            };
+            child_bounds = Some(rect);
             record_inline_bound(bounds, e, rect);
             if has_left {
                 x0 -= style.margin[3];
@@ -7266,14 +7573,41 @@ impl<'a> LayoutContext<'a> {
                 let m = self.resolve_font_metrics(&style);
                 snap_layout_unit(text_x + (box_w - m.ascent + m.descent) / 2.)
             };
+            // TrueType 无 VORG 时，竖排原点由墨迹顶端和 vmtx 顶边距合成。
+            // rustybuzz 使用默认字重的 glyf 边界，绘制时换成实例化字形的像素上界。
+            // 仅替换这段边界，保留整形产生的边距、标点定位和前进量。
+            let size = crate::fonts::cached_font_size(style.font_size);
+            let vertical_face = (shape_vert && size > 0.0)
+                .then(|| font.rustybuzz_face(style.font_weight))
+                .flatten()
+                .filter(|face| face.tables().vmtx.is_some() && face.tables().vorg.is_none());
             for g in &shaped.glyphs {
                 let adv = g.inline_advance(shape_vert);
+                let vertical_origin = vertical_face
+                    .as_ref()
+                    .and_then(|face| {
+                        let id = rustybuzz::ttf_parser::GlyphId(g.glyph_id);
+                        let design = face.tables().glyf?.bbox(id)?;
+                        let instance = face.glyph_bounding_box(id)?;
+                        let scale = size / f64::from(face.units_per_em());
+                        // 在字体设计单位中先扣掉原始顶边，避免 16.16 的截断误差
+                        // 使恰好半个像素的上边距在最终绘制时落入相邻像素。
+                        let offset = (-g.y_offset / scale).round() - f64::from(design.y_max);
+                        Some((f64::from(instance.y_max) * scale).ceil() + offset * scale)
+                    })
+                    .unwrap_or(-g.y_offset);
                 abs_glyphs.push(PositionedGlyph {
                     glyph_id: g.glyph_id,
                     x: snap_layout_unit(
                         baseline_x + if shape_vert { g.x_offset } else { g.y_offset },
                     ),
-                    y: snap_layout_unit(gy + if shape_vert { -g.y_offset } else { g.x_offset }),
+                    // 原点直到乘以 DPR 后才由绘制器落到像素；提前吸附到 1/64px
+                    // 会把接近半个物理像素的 vmtx 边距推过舍入边界。
+                    y: if shape_vert {
+                        gy + vertical_origin
+                    } else {
+                        snap_layout_unit(gy + g.x_offset)
+                    },
                     x_advance: g.x_advance,
                     y_advance: g.y_advance,
                 });
@@ -7282,7 +7616,11 @@ impl<'a> LayoutContext<'a> {
             if !abs_glyphs.is_empty() {
                 self.display_items.push_linear(
                     col_items[first_li].paint_owner(),
-                    if shape_vert { IDENTITY } else { SIDEWAYS },
+                    self.glyph_transform(
+                        &style,
+                        &shaped.font_family,
+                        if shape_vert { IDENTITY } else { SIDEWAYS },
+                    ),
                     DisplayItem::GlyphRun {
                         font_family: shaped.font_family,
                         font_size: style.font_size,
@@ -7371,7 +7709,7 @@ impl<'a> LayoutContext<'a> {
             return em;
         };
         let lang = self.dom.effective_lang(*elem_id);
-        let comb = shape_text_combine(
+        let (comb, scale_x) = shape_combined_glyphs(
             &combined_text,
             &ranges,
             font,
@@ -7398,8 +7736,9 @@ impl<'a> LayoutContext<'a> {
             ggx += g.x_advance;
         }
         if !abs_glyphs.is_empty() {
-            self.display_items.push((
+            self.display_items.push_linear(
                 *elem_id,
+                self.glyph_transform(&style, &font.family, [scale_x, 0., 0., 1.]),
                 DisplayItem::GlyphRun {
                     font_family: font.family.clone(),
                     font_size: em,
@@ -7408,7 +7747,7 @@ impl<'a> LayoutContext<'a> {
                     baseline_y,
                     glyphs: abs_glyphs,
                 },
-            ));
+            );
         }
         for (ch, w) in children.iter().zip(comb.cluster_widths) {
             if let InlinePayload::Text {
@@ -7767,6 +8106,18 @@ fn apply_affine_to_rect(r: &mut Rect, sx: f64, sy: f64, tx: f64, ty: f64) {
     r.width = (x1 - x0).abs();
     r.y = y0.min(y1);
     r.height = (y1 - y0).abs();
+}
+
+/// CSS Text §8.1：段落的第一行在逻辑起点缩进，负值向外伸出。
+/// 百分比在内在尺寸测量时按零处理，具体排版时使用包含块行内尺寸。
+fn line_indent(style: &ComputedStyle, inline_size: f64, first: bool) -> f64 {
+    if !first {
+        return 0.;
+    }
+    let value = style
+        .text_indent
+        .resolve(inline_size.is_finite().then_some(inline_size));
+    (value * 64.).trunc() / 64.
 }
 
 fn compute_horizontal_start_x(

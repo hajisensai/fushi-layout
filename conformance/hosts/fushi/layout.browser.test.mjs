@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { layoutCases } from './layout_cases.mjs';
 import { MATRIX_DEFAULTS, formatVariantId } from '../../reference/matrix_inject.mjs';
 
 const cases = {
@@ -17,6 +18,7 @@ const cases = {
   "inline-empty": "<!doctype html><html><head><meta charset=\"UTF-8\"><link rel=\"stylesheet\" href=\"__FONT_CSS__\"><style>body{font-family:\"FL Ahem\";margin:0;font-size:12px;line-height:18px}body{width:165px} span{font-size:12px;line-height:18px}</style></head><body><span>AB<span style=\"margin-right:7px\"></span>C</span></body></html>",
   "mixed-flex": "<!doctype html><html><head><meta charset=\"UTF-8\"><link rel=\"stylesheet\" href=\"__FONT_CSS__\"><style>body{font-family:\"FL Ahem\";margin:0;font-size:12px;line-height:18px}article{display:inline-flex;gap:8px}span{display:block} .box{display:contents}</style></head><body><article>XX <!-- both -->YY <span>ZZ</span>    <span class=\"box\">MMM</span></article></body></html>"
 };
+Object.assign(cases, layoutCases());
 const chrome = process.env.CHROME ?? '';
 const engine = process.env.FL_ENGINE ?? '';
 const differ = join(dirname(engine), process.platform === 'win32' ? 'fl-conformance.exe' : 'fl-conformance');
@@ -29,9 +31,9 @@ function run(command, args) {
   assert.equal(r.status, 0, r.error?.message || r.stderr || r.stdout);
 }
 
-test('匿名 flex 项、超宽行的方向对齐、空行内边距与块中断均与 Chromium 一致', {
+test('原创宿主几何对照（行内断行、选择器、列表、表格和对齐）', {
   skip: (!existsSync(chrome) || !existsSync(engine)) && '需要 CHROME 与 FL_ENGINE',
-}, (t) => {
+}, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'fl-host-layout-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const input = join(dir, 'cases');
@@ -44,9 +46,11 @@ test('匿名 flex 项、超宽行的方向对齐、空行内边距与块中断�
   const [vw, vh] = MATRIX_DEFAULTS.viewport.split('x').map(Number);
   const variant = formatVariantId({ ...MATRIX_DEFAULTS, vw, vh });
   for (const name of Object.keys(cases)) {
-    const file = name + '.html';
-    const act = join(dir, name + '.json');
-    run(engine, [join(input, file), '--case-id', file, '--out', act]);
-    run(differ, ['diff', join(ref, name, variant + '.json'), act]);
+    await t.test(name, () => {
+      const file = name + '.html';
+      const act = join(dir, name + '.json');
+      run(engine, [join(input, file), '--case-id', file, '--out', act]);
+      run(differ, ['diff', join(ref, name, variant + '.json'), act]);
+    });
   }
 });

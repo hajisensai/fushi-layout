@@ -7,7 +7,7 @@ use resvg::usvg::{self, roxmltree};
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
 pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PIXELS: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 
 fn check_size(w: u32, h: u32) -> Result<(), String> {
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS {
@@ -124,6 +124,15 @@ impl Image {
         Ok(Self(source))
     }
 
+    /// 原尺寸 PNG 保留已解码的预乘通道；SVG 与缩放图片仍走栅格化。
+    pub fn native_png(&self, width: u32, height: u32) -> Option<&Pixmap> {
+        match &self.0 {
+            Source::Png(bitmap) if bitmap.width() == width && bitmap.height() == height => {
+                Some(bitmap)
+            }
+            _ => None,
+        }
+    }
     /// 输出指定物理像素大小的预乘 RGBA 画布。
     pub fn rasterize(&self, width: u32, height: u32) -> Result<Pixmap, String> {
         check_size(width, height)?;

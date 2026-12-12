@@ -35,6 +35,8 @@ import {
   resolveCaseId,
 } from '../../reference/extract.mjs';
 import { LAYER_ORDER_ATTR, MATRIX_DEFAULTS, buildMatrixInjectScript, formatVariantId } from '../../reference/matrix_inject.mjs';
+import { OFFLINE_POLICY, isOfflineSnapshot } from './offline.mjs';
+export { isOfflineSnapshot };
 import { STANDARD_COUNTER_STYLES } from './classify.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -155,17 +157,6 @@ const MEDIA_PATCH_JS = String.raw`
     );
   };
 })();`;
-
-const OFFLINE_POLICY = "default-src 'none'; connect-src 'none'; frame-src 'none'; child-src 'none'; " +
-  "base-uri 'none'; form-action 'none'; object-src 'none'; worker-src 'none'; " +
-  "img-src data: blob:; style-src 'unsafe-inline' file: data:; font-src file: data:; script-src ";
-
-/** @param {string} html 离线快照不得在策略之前包含可执行节点，且禁止远程文件共享。 */
-export function isOfflineSnapshot(html) {
-  const firstMeta = '<meta data-fl-local-only http-equiv="Content-Security-Policy" content="' + OFFLINE_POLICY + "'none'" + '">';
-  const head = /^<!DOCTYPE html><html(?: [^<>]*)?><head(?: [^<>]*)?>/i.exec(html);
-  return head !== null && html.startsWith(firstMeta, head[0].length) && !/file:\/\/[^/]/i.test(html);
-}
 
 /**
  * 宿主页面：对应 DictionaryPopupWebViewState._buildInlinePopupHtml（Windows 内联路径），
@@ -488,16 +479,22 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
  * 页面里：解析器等价化——把脚本直接挂在 <table> 下的 <tr> 包进 <tbody>（HTML 解析器重新解析时本来就会补；
  * 在 CSS 表格模型里它原本就是匿名行组）。返回补出的 <tbody> 的元素路径（与 BoxNode.path 同口径，补完后的树）。
  * @param {string} skipAttr 路径计数时跳过带这个属性的元素（与 extract.mjs 同口径）
+ * @param {boolean} [detached] 在副本中提取行组路径，不触发宿主监听器
  * @returns {string[]}
  */
-function parserNormalize(skipAttr) {
+export function parserNormalize(skipAttr, detached = false) {
+  // 离线模式在非活跃文档中模拟重新解析会创建的行组，既不影响原页面 CSS，
+  // 也不会触发 ResizeObserver 再把临时高度写入要冻结的快照。
+  const root = detached
+    ? document.implementation.createHTMLDocument('').importNode(document.documentElement, true)
+    : document.documentElement;
   const added = [];
-  for (const table of document.querySelectorAll('table')) {
+  for (const table of root.querySelectorAll('table')) {
     let run = null;
     for (const c of [...table.childNodes]) {
       if (c.nodeType === Node.ELEMENT_NODE && c.localName === 'tr') {
         if (!run) {
-          run = document.createElement('tbody');
+          run = root.ownerDocument.createElement('tbody');
           table.insertBefore(run, c);
           added.push(run);
         }
@@ -515,7 +512,7 @@ function parserNormalize(skipAttr) {
   }
   const pathOf = (el) => {
     const parts = [];
-    while (el && el !== document.documentElement) {
+    while (el && el !== root) {
       parts.unshift([...el.parentElement.children].filter((c) => !c.hasAttribute(skipAttr)).indexOf(el));
       el = el.parentElement;
     }
@@ -767,7 +764,7 @@ async function renderOne(cdp, job) {
     const tree = await evaluateString(cdp, sid, EXTRACT_JS);
     // 之后才做解析器等价化（补 <tbody>）。补出来的元素在 Fushi DOM 里没有对应，保真比对时从快照 L1 里
     // 摘掉（子节点上提）再比；补完不在活页面上重新取几何（Blink 对动态插入的行组不重算折叠边框几何）。
-    const parserFixes = await ev(`(${parserNormalize.toString()})(${JSON.stringify(LAYER_ORDER_ATTR)})`);
+    const parserFixes = await ev(`(${parserNormalize.toString()})(${JSON.stringify(LAYER_ORDER_ATTR)}, ${Boolean(job.offline)})`);
     // 记录动态链接数量；恢复后仍需与未改写的原始 DOM 逐项核对。
     const nestedAnchors = await ev(`document.querySelectorAll('a a').length`);
     const features = JSON.parse(

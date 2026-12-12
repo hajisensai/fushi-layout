@@ -220,7 +220,7 @@ export function writeReport(opt) {
   }
   const timeouts = results.filter((/** @type {any} */ r) => r.timedOut).length;
   const fixed = results.filter((/** @type {any} */ r) => r.parserFixCount > 0).length;
-  push(`旧快照中渲染 20 秒内未稳定：${timeouts} 个；含脚本生成的无 tbody 表格（快照写成显式 tbody）：${fixed} 个。`);
+  push(`旧快照中渲染 20 秒内未稳定：${timeouts} 个；含脚本生成的无 tbody 表格（离线快照在排版前恢复原始行关系）：${fixed} 个。`);
   push();
   const withFrames = results.filter((/** @type {any} */ r) => r.snapshot && r.frames > 0);
   push(
@@ -255,7 +255,10 @@ export function writeReport(opt) {
 
   const measured = results.filter((/** @type {any} */ r) => r.pixels);
   if (measured.length) {
-    push('## 引擎 CPU 绘制 L2');
+    const painters = new Set(measured.map((row) => row.pixels.painter ?? 'tiny-skia'));
+    if (painters.size !== 1) throw new Error('同一轮 L2 报告中混入了多个绘制端');
+    const painter = painters.has('windows-skia') ? 'windows-skia' : painters.has('tiny-skia') ? 'tiny-skia' : '未知';
+    push('## 引擎 CPU 绘制 L2（' + painter + '）');
     push();
     push('只比较原宿主与快照 L1 完全一致的页面。参考图来自 Chromium 快照，CPU 绘制结果不能替代 Flutter 实机验收。');
     push();
@@ -427,7 +430,8 @@ export function writeReport(opt) {
   push('- `__fushiDictionaryLanguages` 留空（Fushi 按 index.json 的语言字段填）：lang 标注退回 popup.js 的字符检测。');
   push('- 查词弹窗与阅读器内查词是同一个 DictionaryPopupWebView、同一默认尺寸（480×480），未单列宿主。');
   push('- 沙箱 iframe（带脚本的 MDX）：原页面里 iframe 内部受沙箱 CSP 限制用不了锁定字体（只影响 iframe 自报的高度）；快照把 iframe 内部定格进 srcdoc 并换成锁定字体，外层 iframe 盒的尺寸保持原页面的值。');
-  push('- 脚本直接挂在 `<table>` 下的 `<tr>`：HTML 语法表达不了，快照写成显式 `<tbody>`，Blink 在折叠边框下行 / 单元格几何差半个到一个边框。只有差异全是 `box_rect` / `cluster_rect`、全落在补出 tbody 的那一层（表格的行及其后代，不含表格自身与表格外），且每个坐标 / 尺寸差不超过 1px 时，才单列为「仅无 tbody 表格行组差异」，引擎对照以快照为准；超出的一律算失真。');
+  push('- 离线宿主的直接行会在隔离副本上记录解析器补出的行组。两端先校验数字路径、父表格和行组内容，再在样式计算前还原为直接行，按原始页面完整比对。');
+  push('- 非离线旧模式中，脚本直接挂在 `<table>` 下的 `<tr>`：HTML 语法表达不了，快照写成显式 `<tbody>`，Blink 在折叠边框下行 / 单元格几何差半个到一个边框。只有差异全是 `box_rect` / `cluster_rect`、全落在补出 tbody 的那一层（表格的行及其后代，不含表格自身与表格外），且每个坐标 / 尺寸差不超过 1px 时，才单列为「仅无 tbody 表格行组差异」，引擎对照以快照为准；超出的一律算失真。');
   push();
 
   // ---- WebKit 计划 ----
