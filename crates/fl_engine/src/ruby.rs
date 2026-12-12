@@ -112,31 +112,22 @@ pub fn vertical_rl_rt_horizontal_span(
     rt_is_empty: bool,
     under: bool,
 ) -> (f64, f64) {
-    // Blink `FontMetrics` 中央基线（`kCentralBaseline`）：em-box 上半向下取整、下半向上取整。
+    // Blink `kCentralBaseline` 下 em-box 上下半高均按 `(font_size / 2).ceil()` 对称取整，
+    // 再扣去 `<rt>` 行框外侧半行距 `rt_width / 2 - rt_em_half`，使 over/under 两侧关于中央基线完全对称。
     let central_x = base_col_x + base_font_box_width / 2.0;
     let rt_width = rt_metrics.line_height_normal;
-    if under {
-        let base_em_under = (base_font_size / 2.0).ceil();
-        let base_under_edge = central_x - base_em_under;
-        let rt_em_over = (rt_font_size / 2.0).floor();
-        let rt_over_leading = rt_width / 2.0 - rt_em_over;
-        let rt_x = base_under_edge + rt_over_leading - rt_width;
-        if rt_is_empty {
-            (rt_x + rt_width / 2.0, 0.0)
-        } else {
-            (rt_x, rt_width)
-        }
+    let base_em_half = (base_font_size / 2.0).ceil();
+    let rt_em_half = (rt_font_size / 2.0).ceil();
+    let rt_leading = rt_width / 2.0 - rt_em_half;
+    let rt_x = if under {
+        central_x - base_em_half + rt_leading - rt_width
     } else {
-        let base_em_over = (base_font_size / 2.0).floor();
-        let base_over_edge = central_x + base_em_over;
-        let rt_em_under = (rt_font_size / 2.0).ceil();
-        let rt_under_leading = rt_width / 2.0 - rt_em_under;
-        let rt_x = base_over_edge - rt_under_leading;
-        if rt_is_empty {
-            (rt_x + rt_width / 2.0, 0.0)
-        } else {
-            (rt_x, rt_width)
-        }
+        central_x + base_em_half - rt_leading
+    };
+    if rt_is_empty {
+        (rt_x + rt_width / 2.0, 0.0)
+    } else {
+        (rt_x, rt_width)
     }
 }
 
@@ -278,5 +269,50 @@ mod tests {
         assert_eq!(select(&[14.0, 10.0], 11.0), (10.0, 1.0));
         assert_eq!(select(&[22.0, 16.0, 9.0], 11.0), (9.0, 1.0));
         assert_eq!(select(&[22.0, 18.0, 16.0, 14.0], 11.0), (22.0, 0.5));
+    }
+
+    fn stub_metrics(line_height_normal: f64) -> FontMetrics {
+        FontMetrics {
+            ascent: line_height_normal * 0.8,
+            descent: line_height_normal * 0.2,
+            line_height_normal,
+            typo_ascent: line_height_normal * 0.8,
+            typo_descent: line_height_normal * 0.2,
+            line_gap: 0.0,
+        }
+    }
+
+    #[test]
+    fn vertical_rl_rt_span_is_symmetric_for_odd_and_fractional_font_sizes() {
+        // 对应 Chromium 实测：(base_fs, base_w, rt_fs, rt_w, expected_gap_from_central)
+        let cases = [
+            (12.0, 17.0, 6.0, 9.0, 4.5),
+            (13.0, 19.0, 6.5, 10.0, 6.0),
+            (14.0, 20.0, 7.0, 10.0, 6.0),
+            (14.0, 20.0, 6.2, 9.0, 6.5),
+            (15.0, 21.0, 7.5, 11.0, 6.5),
+            (16.0, 24.0, 8.0, 11.0, 6.5),
+            (17.0, 25.0, 8.5, 12.0, 8.0),
+            (18.0, 26.0, 9.0, 13.0, 7.5),
+            (19.0, 27.0, 9.5, 14.0, 8.0),
+            (20.0, 29.0, 10.0, 15.0, 7.5),
+        ];
+        for (base_fs, base_w, rt_fs, rt_w, expected_gap) in cases {
+            let base_x = 1800.0;
+            let central = base_x + base_w / 2.0;
+            let m = stub_metrics(rt_w);
+            let (over_x, over_w) =
+                vertical_rl_rt_horizontal_span(base_x, base_w, base_fs, rt_fs, m, false, false);
+            let (under_x, under_w) =
+                vertical_rl_rt_horizontal_span(base_x, base_w, base_fs, rt_fs, m, false, true);
+            assert_eq!(over_w, rt_w);
+            assert_eq!(under_w, rt_w);
+            assert_eq!(over_x - central, expected_gap, "over base_fs={base_fs}");
+            assert_eq!(
+                central - (under_x + under_w),
+                expected_gap,
+                "under base_fs={base_fs}"
+            );
+        }
     }
 }
