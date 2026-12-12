@@ -27,10 +27,10 @@ use crate::style::{
     TextSpacingTrim, TextTransform, WordBreak, WritingMode,
 };
 use crate::text::{
-    apply_text_transform, bidi_visual_runs, capitalize_cluster, ceil_layout_unit,
-    complex_break_tail, floor_layout_unit, is_vertical_upright, joins_initial_hyphen,
-    line_break_opportunities_for_lang, pick_font_for_cluster, segment_graphemes, shape_run,
-    snap_layout_unit, GraphemeSlice, ShapeOptions,
+    apply_text_transform, bidi_visual_runs, capitalize_boundaries, capitalize_cluster,
+    ceil_layout_unit, complex_break_tail, floor_layout_unit, is_vertical_upright,
+    joins_initial_hyphen, line_break_opportunities_for_lang, pick_font_for_cluster,
+    segment_graphemes, shape_run, snap_layout_unit, GraphemeSlice, ShapeOptions,
 };
 
 /// 不导出文本字素簇的标签集合（与 `crates/fl_tree` 和 `extract.mjs` 保持一致）。
@@ -3098,7 +3098,7 @@ impl<'a> LayoutContext<'a> {
                         }
                     }
                 }
-                NodeKind::Text(_) => {
+                NodeKind::Text(text) => {
                     let slices = match self.text_clusters.get_mut(&child) {
                         Some(tc) => {
                             // 每次重新排版前清空上一轮（如内在尺寸测量）留下的矩形。
@@ -3107,6 +3107,8 @@ impl<'a> LayoutContext<'a> {
                         }
                         None => continue,
                     };
+                    let boundaries = (style.text_transform == TextTransform::Capitalize)
+                        .then(|| capitalize_boundaries(text, buf.chars().next_back()));
                     for (cluster_idx, slice) in slices.iter().enumerate() {
                         let is_ws = slice
                             .text
@@ -3145,10 +3147,12 @@ impl<'a> LayoutContext<'a> {
                         }
                         *prev_was_space = false;
                         let is_shy = slice.text == "\u{00AD}";
-                        let prev_was_alnum =
-                            buf.chars().next_back().is_some_and(char::is_alphanumeric);
-                        let mut transformed = if style.text_transform == TextTransform::Capitalize {
-                            capitalize_cluster(&slice.text, prev_was_alnum, lang.as_deref())
+                        let mut transformed = if let Some(starts) = &boundaries {
+                            capitalize_cluster(
+                                &slice.text,
+                                !starts.contains(&slice.byte_start),
+                                lang.as_deref(),
+                            )
                         } else {
                             apply_text_transform(&slice.text, style.text_transform, lang.as_deref())
                         };
