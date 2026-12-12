@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fl_tree", "crates/fl_conformance", "crates/fl_engine"]
+members = ["crates/fl_tree", "crates/fl_conformance", "crates/fl_engine", "crates/fl_script"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,6 +21,9 @@ encoding_rs = "0.8"
 toml = "0.8"
 unicode-segmentation = "1"
 unicode-bidi = "0.3"
+# @font-face 的 WOFF / WOFF2 解码：两者在默认特性下都 `forbid(unsafe_code)`，不要打开 brotli-decompressor 的 `unsafe` 特性。
+miniz_oxide = "0.8"
+brotli-decompressor = "6.4"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -3,7 +3,7 @@
 **A Rust HTML/CSS layout & text engine for [Fushi](https://github.com/hajisensai/Fushi), held to a fully automatic, multi-language conformance standard.**
 Fushi 用的 Rust 排版引擎：替代应用里「我们自己生成的 HTML」与词典条目用到的 WebView（查词弹窗、歌词、Anki 模板预览、EPUB 阅读器），由全自动多语言、多词典格式对照来保证正确。
 
-> 状态：**起步阶段**。目前仓库里有的是对照框架（布局树格式、比对、守卫、参考端提取器、锁定字体、冒烟语料），引擎本体由第一批 PR 建立。
+> 当前可从 HTML 生成布局、版本化绘制帧和 CPU 截图。对照工具已经接入七维矩阵、词典脚本交互、L1、L2 和引擎 WPT 自测。仍有未通过项目，Fushi 继续使用 WebView。见 [引擎复现步骤](crates/fl_engine/README.md)、[绘制协议](docs/display.md) 和 [EPUB 宿主](conformance/hosts/reader/README.md)。
 
 ## 为什么
 
@@ -36,6 +36,8 @@ cargo test                                         # 框架自测 + 语言覆盖
 node conformance/fonts/fetch_fonts.mjs             # 下载锁定字体（校验 sha256）
 node conformance/reference/extract.mjs             # 用本机 Chrome / Edge 生成冒烟语料的参考答案
 cargo run -p fl_conformance -- diff <参考.json> <被测.json>
+node crates/fl_engine/scripts/conformance.mjs --chrome <chrome> --jobs 3    # 引擎核心对照
+node crates/fl_engine/scripts/conformance.mjs --chrome <chrome> --full --jobs 4 --results conformance/out/full/results.json
 ```
 
 ## 参与
@@ -44,4 +46,4 @@ cargo run -p fl_conformance -- diff <参考.json> <被测.json>
 
 ## 许可
 
-MPL-2.0，见 [LICENSE](LICENSE)。对照字体为 OFL-1.1（不入库，由脚本下载）。
+主仓库采用 MPL-2.0，见 [LICENSE](LICENSE)。本地整合的 [fl_script](crates/fl_script/README.md) 保留上游 GPL-3.0-only 声明，外发前还需确认分支许可。对照字体为 OFL-1.1（不入库，由脚本下载）。

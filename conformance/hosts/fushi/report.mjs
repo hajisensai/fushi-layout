@@ -148,14 +148,14 @@ export function writeReport(opt) {
   push();
   push('## 环境');
   push();
-  push(`- Fushi 弹窗资源（查词弹窗）：develop @ \`${String(prov.fushiCommit ?? '?').slice(0, 12)}\`（popup.html / popup.css / popup.js / dict-media.js / selection.js）`);
-  push(`- 翻阅整条阅读：mdx-browse 工作树 @ \`${String(prov.articleCommit ?? '?').slice(0, 12)}\`（PR #5140，\`__fushiSetArticle\`）`);
-  push('- 查词管线：Fushi 工作区的 `fushi_dictionary`（FushiDicts FFI + `buildPopupJsonFromLookup`，与 app / 无头服务端同一条链），fushidicts_ffi 由同一提交构建');
+  push(`- Fushi 弹窗资源（查词弹窗）：develop @ \`${String(prov.fushiCommit || '?').slice(0, 12)}\`（popup.html / popup.css / popup.js / dict-media.js / selection.js）`);
+  if (results.some((r) => r.host.startsWith("article-"))) push(`- 翻阅整条阅读：mdx-browse 工作树 @ \`${String(prov.articleCommit || '?').slice(0, 12)}\`（PR #5140，\`__fushiSetArticle\`）`);
+  push('- 查词管线：Fushi 工作区的 `fushi_dictionary`（FushiDicts FFI + `runLocalLookup + LookupDocument.toPopupJson`，与 app / 无头服务端同一条链），请使用与工作区匹配的 fushidicts_ffi');
   const engProv = existsSync(join(opt.work, 'engine-provenance.local.json'))
     ? JSON.parse(readFileSync(join(opt.work, 'engine-provenance.local.json'), 'utf8'))
     : {};
   push(`- 参考端：${safeToken(String(engProv.browser ?? '?'))}（实际使用的 \`--chrome\`，经 CDP Browser.getVersion 取得），\`conformance/reference/extract.mjs\`（\`--remote-debugging-pipe\`），DPR 1、16px、line-height normal`);
-  push(`- 引擎：fl_engine @ \`${String(engProv.engineCommit ?? '?').slice(0, 12)}\`，\`--matrix-injection layer\`，断字数据取参考端 Chromium 的 hyphen-data`);
+  push(`- 引擎：fl_engine @ \`${String(engProv.engineCommit || '?').slice(0, 12)}\`，\`--matrix-injection layer\`，断字数据取参考端 Chromium 的 hyphen-data`);
   push();
 
   push('## 导出规模');
@@ -172,7 +172,7 @@ export function writeReport(opt) {
   const missingMedia = entryDicts.reduce((a, d) => a + d.missingMedia, 0);
   push(`来源格式判定：Fushi 不落库来源（index.json 只有 format=3 的 Yomitan 包版本号，fushi.db 的 format_key 全是 \`yomichan\`），`);
   push('按条目形态判：glossary 为 JSON（structured-content）→ Yomitan；整段 HTML 且读音恒空 → MDX（importer.cpp 的 MDX 导入不写读音）。');
-  push(`条目引用但 Fushi 取不到的媒体（\`getMediaFile\` 返回空，Fushi 里同样是坏图 / 空样式表）：${missingMedia} 处。`);
+  push(`条目引用但 Fushi 取不到的媒体（\`FushiDicts.mediaFile\` 返回空，Fushi 里同样是坏图 / 空样式表）：${missingMedia} 处。`);
   push();
 
   // ---- 快照保真 ----
@@ -200,7 +200,7 @@ export function writeReport(opt) {
     const bad = results.filter((/** @type {any} */ r) => r.fidelity === 'mismatch');
     const nested = bad.filter((/** @type {any} */ r) => r.nestedAnchors > 0).length;
     push(`失真用例的差异类型：${Object.entries(badKinds).map(([k, n]) => `${k} ${n}`).join('，')}。`);
-    push(`其中 ${nested}/${bad.length} 个含脚本造出的嵌套 \`<a>\`（HTML 解析器会提前关闭外层 a，静态快照无法还原这种 DOM），其余原因待查。`);
+    push(`其中 ${nested}/${bad.length} 个含脚本造出的嵌套 \`<a>\`。快照用占位标签在两端恢复链接，保真仍以原始宿主 DOM 对照为准。`);
     push();
   }
   /** @type {Record<string, number>} */
@@ -208,7 +208,7 @@ export function writeReport(opt) {
   for (const r of results.filter((/** @type {any} */ r) => r.snapshot && !r.reference)) bump(refErr, safeToken(r.referenceError ?? 'missing'));
   if (Object.keys(refErr).length) {
     push(`参考端不可判（不计入引擎基线）：${Object.entries(refErr).map(([k, n]) => `${k} ${n}`).join('，')}。`);
-    push('`font-fallback` = 条目里有锁定字体（Noto Sans JP/SC/HK/KR、Naskh Arabic、Sans Thai、Serif）都不含的字符，Chromium 落到系统字体。');
+    push('`font-fallback` = 条目里有锁定字体栈（含表情、数学、符号与扩展 B 后备）未能覆盖的文字，Chromium 落到系统字体。');
     /** @type {Record<string, number>} */
     const fb = {};
     for (const r of results) for (const f of r.referenceFallbackFonts ?? []) bump(fb, safeToken(f));
@@ -220,7 +220,7 @@ export function writeReport(opt) {
   }
   const timeouts = results.filter((/** @type {any} */ r) => r.timedOut).length;
   const fixed = results.filter((/** @type {any} */ r) => r.parserFixCount > 0).length;
-  push(`渲染 20 秒内未稳定（照常定格）：${timeouts} 个；含脚本生成的无 tbody 表格（快照写成显式 tbody）：${fixed} 个。`);
+  push(`旧快照中渲染 20 秒内未稳定：${timeouts} 个；含脚本生成的无 tbody 表格（快照写成显式 tbody）：${fixed} 个。`);
   push();
   const withFrames = results.filter((/** @type {any} */ r) => r.snapshot && r.frames > 0);
   push(
@@ -252,6 +252,25 @@ export function writeReport(opt) {
     push(`| ${FORMAT_LABELS[fm]} | ${cells.join(' | ')} |`);
   }
   push();
+
+  const measured = results.filter((/** @type {any} */ r) => r.pixels);
+  if (measured.length) {
+    push('## 引擎 CPU 绘制 L2');
+    push();
+    push('只比较原宿主与快照 L1 完全一致的页面。参考图来自 Chromium 快照，CPU 绘制结果不能替代 Flutter 实机验收。');
+    push();
+    push('| 宿主 | 通过 / 总数 | 未能出图 | 失败像素数合计 |');
+    push('|---|---:|---:|---:|');
+    for (const h of hosts) {
+      const rows = measured.filter((r) => r.host === h);
+      if (!rows.length) continue;
+      const passed = rows.filter((r) => r.pixels.pass).length;
+      const missing = rows.filter((r) => r.pixels.failedPixels === null).length;
+      const failed = rows.reduce((count, r) => count + (r.pixels.failedPixels ?? 0), 0);
+      push('| ' + HOST_LABELS[h] + ' | ' + passed + '/' + rows.length + ' | ' + missing + ' | ' + failed + ' |');
+    }
+    push();
+  }
 
   // ---- 机制分布 ----
   const failing = results.filter((/** @type {any} */ r) => r.judged && !r.pass);

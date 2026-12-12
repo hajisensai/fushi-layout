@@ -2,6 +2,10 @@
 
 「完美实现」在本项目里只有一个含义：**全自动对照全部通过**。本文定义对照的三层标准、参考端、矩阵和流水线。
 
+## 引擎复现
+
+[对照脚本](../crates/fl_engine/README.md) 从 matrix.toml 读取真实组合，并执行引擎 L1、独立 CPU L2 与自绘 WPT L3。CI 将实际 L1 格子与已有 ratchet 比较。差异报告列出每项失败，任何输入或工具错误必须单独报错。CPU L2 用于发现绘制错误，不能代替切换门槛中的最终 Flutter 画面。
+
 ## 三层标准
 
 | 层 | 比什么 | 通过条件 | 为什么能严格 |
@@ -44,9 +48,20 @@
 
 修改任一常量或判据都是容差变更，按 [GOVERNANCE.md](../GOVERNANCE.md) 走。L3 用 `--exact`，要求全部像素完全相等。
 
+## 引擎自测与参考端自测
+
+引擎在每个选定的矩阵组合上绘制 WPT 清单的全部测试页与参考页，直接比较每个像素。参考端的已知失败登记不改变引擎判定。
+
+排查时需分别检查两页与浏览器的 L1，以及浏览器自行绘制的两页是否相同。Windows Chrome 158 本地出现过两种冲突，尚未变更用例或仲裁规则。
+
+- [available-size-001](../conformance/corpus/wpt/css-writing-modes/available-size-001.html) 的参考页使用固定白色边框。深色与纸色背景下，白色边框和透出的画布颜色不同。
+- [font-face-unicode-range-2](../conformance/corpus/wpt/css-fonts/font-face-unicode-range-2.html) 的测试页限制字体范围，参考页用独立 span 切换字体。指定数值行高后，行盒可能采用不同字体度量。两页单独对齐浏览器并不能保证彼此像素全等。
+
 ## 参考端
 
 `conformance/reference/extract.mjs`：只用 Node 内置模块，经 `--remote-debugging-pipe` 直连 Chrome DevTools Protocol 驱动无头 Chromium（Chrome / Edge），输出 L1 JSON 和 L2 PNG。不用 WebSocket：Node 内置 WebSocket 对压缩消息解压后单条硬限 4 MiB，大页面的 `DOM.getDocument` 与提取结果会断连；管道没有这个上限。用例并发提取，每个用例页面用 `createPageTarget` 单独开窗口：同一窗口里的后台标签页 `visibilityState` 为 hidden，不跑 `requestAnimationFrame`，等两帧的稳定等待会挂到超时。宿主工具复用其导出的 `launch`（返回 `{ proc, transport, profile }`）、`Cdp.connect(transport)` 与 `evaluateString(cdp, sid, expr, { contextId, chunkChars, awaitPromise })`。参考端共用的部分（命令行矩阵参数、用例收集与 case_id、fl-tree 提取脚本、输出写出）在 `common.mjs`，矩阵注入在 `matrix_inject.mjs`，各参考端只实现自己的浏览器驱动。脚本用例可声明交互步骤，参考端逐步执行、每步后导出一次，见 [interaction-steps.md](interaction-steps.md)。
+
+**锁定字体加载**：静态页面请求仓库的字体表时，先预热其直接引用的锁定字体文件。这个过程不向 DOM 或 document.fonts 注册新内容，作者样式表仍按原路径加载。包含脚本、iframe 或 object 的文档跳过预热。可用 conformance/reference/extract.stress.mjs 对比串行与并发的几何和截图。
 
 **确定性保护**：页面里任何文字用到非 `@font-face` 锁定字体（`CSS.getPlatformFontsForNode` 报 `isCustomFont=false`），或字体加载失败，该用例直接判失败，不产出参考答案。
 

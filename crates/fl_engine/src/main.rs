@@ -1,26 +1,37 @@
-//! `fl-engine` 命令行：渲染 HTML 用例并导出 L1 布局树（`fl-tree/1`）与可选显示列表 JSON。
+//! `fl-engine` 命令行：渲染 HTML 用例并导出 L1 布局树（`fl-tree/1`）与可选显示列表 JSON，
+//! 或运行 `line-breaks` 子命令批量导出断行点供探针与 Chromium 比对。
 //!
 //! ```text
-//! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>]
+//! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>] [--png-out <帧.png>] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
 //!           [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-//!           [--matrix-injection layer|style-element|none] [--hyphen-data <目录>]
+//!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--hyphen-data <目录>]
+//! fl-engine line-breaks [--input <cases.tsv>]
 //! ```
 //!
 //! `--matrix-injection` 必须与生成参考答案的提取器一致：main 的 `extract.mjs`（#22 合入后）用 `layer`（默认），
 //! #22 之前 main 版 `extract.mjs` 的写法是 `style-element`。`--hyphen-data` 指向 Chromium 的 `hyphen-data`
 //! 目录（`hyph-<locale>.hyb`），不给则不做 `hyphens: auto` 自动断字。
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use fl_engine::style::MatrixInjection;
-use fl_engine::{render_file, RenderOptions};
+use fl_engine::pipeline;
+use fl_engine::style::{LineBreak, MatrixInjection, WhiteSpace, WordBreak};
+use fl_engine::text::line_break_opportunities_with_white_space;
+use fl_engine::RenderOptions;
+mod layers;
+mod painter;
+mod scripted;
 
 const USAGE: &str = "用法：
-  fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>]
+  fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>] [--png-out <帧.png>] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
             [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-            [--matrix-injection layer|style-element|none] [--hyphen-data <目录>]";
+            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--hyphen-data <目录>]
+  fl-engine --batch-jsonl  (标准输入逐行传入渲染 argv 数组，须带 --out 或 --step-count)
+  fl-engine line-breaks [--input <cases.tsv>] [--with-white-space]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -38,11 +49,54 @@ fn run(argv: &[&str]) -> Result<(), String> {
     if argv.is_empty() || matches!(argv, ["-h" | "--help"]) {
         return Err(USAGE.to_owned());
     }
+    if argv[0] == "line-breaks" {
+        return run_line_breaks(&argv[1..]);
+    }
 
+    if argv == ["--batch-jsonl"] {
+        return batch_render(io::stdin().lock(), io::stdout().lock());
+    }
+    if let Some(count) = render_args(argv, false)? {
+        println!("{count}");
+    }
+    Ok(())
+}
+
+/// 一次启动处理多个互不共享 DOM、脚本运行时和样式状态的页面。每个输入恰好对应一条小响应。
+fn batch_render(reader: impl BufRead, mut out: impl Write) -> Result<(), String> {
+    let mut failed = false;
+    for (index, line) in reader.lines().enumerate() {
+        let line = line.map_err(|e| e.to_string())?;
+        let args: Vec<String> = serde_json::from_str(&line)
+            .map_err(|e| format!("第 {} 条渲染命令无效：{e}", index + 1))?;
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let row = match render_args(&argv, true) {
+            Ok(count) => serde_json::json!({"index":index,"status":0,"count":count}),
+            Err(error) => {
+                failed = true;
+                serde_json::json!({"index":index,"status":2,"error":error})
+            }
+        };
+        writeln!(out, "{row}").map_err(|e| e.to_string())?;
+    }
+    if failed {
+        return Err("批量渲染有失败项".into());
+    }
+    Ok(())
+}
+
+fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     let mut html_path: Option<&str> = None;
     let mut case_id: Option<String> = None;
     let mut out_path: Option<&str> = None;
+    let mut scripts = false;
+    let mut step: Option<usize> = None;
+    let mut count_steps = false;
+    let mut frame_path: Option<&str> = None;
+    let mut png_path: Option<&str> = None;
     let mut dl_out_path: Option<&str> = None;
+    let mut axes = pipeline::Axes::default();
+    let mut restore_anchors = None;
     let mut vw: f64 = 360.0;
     let mut vh: f64 = 640.0;
     let mut dpr: f64 = 2.0;
@@ -64,7 +118,23 @@ fn run(argv: &[&str]) -> Result<(), String> {
         match a {
             "--case-id" => case_id = Some(next(&mut i)?.to_owned()),
             "--out" => out_path = Some(next(&mut i)?),
+            "--scripts" => scripts = true,
+            "--step" => step = Some(next(&mut i)?.parse().map_err(|_| "脚本步号非法")?),
+            "--step-count" => count_steps = true,
+            "--frame-out" => frame_path = Some(next(&mut i)?),
+            "--png-out" => png_path = Some(next(&mut i)?),
             "--display-list-out" => dl_out_path = Some(next(&mut i)?),
+            "--restore-nested-anchors" => {
+                restore_anchors = Some(
+                    next(&mut i)?
+                        .parse::<std::num::NonZeroUsize>()
+                        .map_err(|_| "嵌套链接数量必须是正整数")?
+                        .get(),
+                );
+            }
+            "--writing-mode" => axes.writing_mode = next(&mut i)?,
+            "--theme" => axes.theme = next(&mut i)?,
+            "--ui-scale" => axes.scale = next(&mut i)?.parse().map_err(|_| "缩放非法")?,
             "--viewport" => {
                 let raw = next(&mut i)?;
                 let (w, h) = raw
@@ -115,7 +185,66 @@ fn run(argv: &[&str]) -> Result<(), String> {
         hyphen_data_dir,
     };
 
-    let output = render_file(path, &opts)?;
+    if ((step.is_some() || count_steps) && !scripts)
+        || (step.is_some() && count_steps)
+        || (scripts && restore_anchors.is_some())
+    {
+        return Err(USAGE.into());
+    }
+    if scripts {
+        scripted::validate_path(path)?;
+    }
+    if batch && !count_steps && out_path.is_none() {
+        return Err("批量渲染必须指定 --out".into());
+    }
+    let html = fs::read_to_string(path)
+        .map_err(|e| format!("读不到 HTML 文件 {}：{e}", path.display()))?;
+    if count_steps {
+        return scripted::step_count(&html, path).map(Some);
+    }
+    let html = if let Some(n) = step {
+        scripted::snapshot_step(&html, path, n)?
+    } else if scripts {
+        scripted::snapshot(&html, path)?
+    } else {
+        html
+    };
+    let base = path.parent().unwrap_or(Path::new("."));
+    let dom = if let Some(count) = restore_anchors {
+        parse_host_snapshot(&html, count)?
+    } else {
+        fl_engine::dom::DomTree::parse_document(&html)
+    };
+    let mut output = if png_path.is_some() || frame_path.is_some() {
+        let (output, fonts, frame) = pipeline::render_parsed_frame(dom, base, &opts, &axes)?;
+        if let Some(path) = frame_path {
+            if let Some(dir) = Path::new(path)
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+            {
+                fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            fs::write(path, serde_json::to_vec(&frame).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(p) = png_path {
+            let image = painter::draw(&frame, &fonts)?;
+            if let Some(parent) = Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            image.save_png(p).map_err(|e| format!("写不了 {p}：{e}"))?;
+        }
+        output
+    } else {
+        pipeline::render_parsed_dom(dom, base, &opts, &axes)?.0
+    };
+    if let Some(n) = step.filter(|&n| n > 0) {
+        output
+            .layout_dump
+            .meta
+            .variant
+            .push_str(&format!("-step{n}"));
+    }
     let dump_json = format!("{}\n", output.layout_dump.to_json());
 
     if let Some(p) = out_path {
@@ -142,5 +271,154 @@ fn run(argv: &[&str]) -> Result<(), String> {
         fs::write(p, format!("{dl_json}\n")).map_err(|e| format!("写不了 {p}：{e}"))?;
     }
 
+    Ok(None)
+}
+
+/// 解析 `line-breaks` 子命令并按 TSV（`lang\tline-break\tword-break\ttext` 或可选
+/// `lang\tline-break\tword-break\twhite-space\ttext`）逐行输出断行标量下标。
+fn run_line_breaks(argv: &[&str]) -> Result<(), String> {
+    let mut input_path: Option<&str> = None;
+    let mut has_white_space_col = false;
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i] {
+            "--input" => {
+                if i + 1 >= argv.len() {
+                    return Err("--input 缺少参数".to_owned());
+                }
+                i += 1;
+                input_path = Some(argv[i]);
+            }
+            "--with-white-space" => has_white_space_col = true,
+            "-h" | "--help" => return Err(USAGE.to_owned()),
+            other => return Err(format!("line-breaks 未知参数：{other}\n{USAGE}")),
+        }
+        i += 1;
+    }
+
+    let reader: Box<dyn BufRead> = match input_path {
+        Some(p) => {
+            let file = fs::File::open(p).map_err(|e| format!("读不到 {p}：{e}"))?;
+            Box::new(BufReader::new(file))
+        }
+        None => Box::new(BufReader::new(io::stdin())),
+    };
+
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    for (line_no, line) in reader.lines().enumerate() {
+        let line = line.map_err(|e| format!("读取第 {} 行失败：{e}", line_no + 1))?;
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let col_count = if has_white_space_col { 5 } else { 4 };
+        let mut fields = line.splitn(col_count, '\t');
+        let lang_raw = fields
+            .next()
+            .ok_or_else(|| format!("第 {} 行缺少 lang 列", line_no + 1))?;
+        let lb_raw = fields
+            .next()
+            .ok_or_else(|| format!("第 {} 行缺少 line-break 列", line_no + 1))?;
+        let wb_raw = fields
+            .next()
+            .ok_or_else(|| format!("第 {} 行缺少 word-break 列", line_no + 1))?;
+        let ws = if has_white_space_col {
+            let ws_raw = fields
+                .next()
+                .ok_or_else(|| format!("第 {} 行缺少 white-space 列", line_no + 1))?;
+            match ws_raw {
+                "normal" => WhiteSpace::Normal,
+                "nowrap" => WhiteSpace::Nowrap,
+                "pre" => WhiteSpace::Pre,
+                "pre-wrap" => WhiteSpace::PreWrap,
+                "pre-line" => WhiteSpace::PreLine,
+                "break-spaces" => WhiteSpace::BreakSpaces,
+                other => return Err(format!("第 {} 行未知 white-space：{other}", line_no + 1)),
+            }
+        } else {
+            WhiteSpace::Normal
+        };
+        let text = fields
+            .next()
+            .ok_or_else(|| format!("第 {} 行缺少 text 列", line_no + 1))?;
+
+        let lang = if lang_raw.is_empty() {
+            None
+        } else {
+            Some(lang_raw)
+        };
+        let lb = match lb_raw {
+            "auto" => LineBreak::Auto,
+            "normal" => LineBreak::Normal,
+            "strict" => LineBreak::Strict,
+            "loose" => LineBreak::Loose,
+            "anywhere" => LineBreak::Anywhere,
+            other => return Err(format!("第 {} 行未知 line-break：{other}", line_no + 1)),
+        };
+        let wb = match wb_raw {
+            "normal" => WordBreak::Normal,
+            "break-all" => WordBreak::BreakAll,
+            "keep-all" => WordBreak::KeepAll,
+            other => return Err(format!("第 {} 行未知 word-break：{other}", line_no + 1)),
+        };
+
+        let byte_to_char: BTreeMap<usize, usize> = text
+            .char_indices()
+            .enumerate()
+            .map(|(char_idx, (byte_idx, _))| (byte_idx, char_idx))
+            .collect();
+        let breaks = line_break_opportunities_with_white_space(text, lb, wb, ws, lang);
+        let indices: Vec<String> = breaks
+            .into_iter()
+            .filter(|&b| b > 0 && b < text.len())
+            .filter_map(|b| byte_to_char.get(&b).map(usize::to_string))
+            .collect();
+        writeln!(out, "{}", indices.join(","))
+            .map_err(|e| format!("写出第 {} 行失败：{e}", line_no + 1))?;
+    }
+    out.flush().map_err(|e| format!("刷新输出失败：{e}"))?;
     Ok(())
+}
+
+/// Fushi 宿主专用快照编解码。普通 HTML 的同名自定义标签不受影响。
+fn parse_host_snapshot(
+    html: &str,
+    expected: usize,
+) -> Result<fl_engine::dom::ParsedDocument, String> {
+    use fl_engine::dom::{DomTree, NodeKind};
+    let mut dom = DomTree::parse_document(html);
+    let mut restored = 0;
+    for node in &mut dom.dom.nodes {
+        if let NodeKind::Element { tag, .. } = &mut node.kind {
+            if tag == "fl-frozen-anchor" {
+                *tag = "a".to_owned();
+                restored += 1;
+            }
+        }
+    }
+    if restored != expected {
+        return Err(format!(
+            "嵌套链接恢复数量不符，期望 {expected}，实际 {restored}"
+        ));
+    }
+    Ok(dom)
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::batch_render;
+
+    #[test]
+    fn no_dump_on_stdout_and_errors_keep_order() {
+        let mut out = Vec::new();
+        assert!(batch_render(&b"[\"file.html\"]\n[]\n"[..], &mut out).is_err());
+        let rows = String::from_utf8(out).unwrap();
+        assert_eq!(rows.lines().count(), 2);
+        for (i, row) in rows.lines().enumerate() {
+            let value: serde_json::Value = serde_json::from_str(row).unwrap();
+            assert_eq!(value["index"], i);
+            assert_eq!(value["status"], 2);
+        }
+    }
 }

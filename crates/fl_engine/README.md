@@ -1,58 +1,35 @@
 # fl_engine
 
-fushi-layout 排版引擎原型：HTML 解析 → 级联 → 块 / 行内 / 基础 flex 布局 → `fl-tree/1` 转储与显示列表。
-对照标准见 [docs/conformance.md](../../docs/conformance.md)。
+从 HTML、样式、字体和视口生成排版片段。对照端使用 `fl-tree/1`，宿主绘制可以使用 [fl-display/1](../../docs/display.md)。旧版 `render_html`、`render_file`、`--display-list-out` 仍可用。
 
 ## 复现对照
 
-一条命令跑完「参考端提取 → 引擎渲染 → L1 比对 → 按格子汇总」，覆盖两组用例 × 三个 `[[core]]` 变体
-（360×640@2x 16px normal、390×844@3x 20px 1.5、1920×1080@1x 14px 2.0）：
-
-- **语料**：`conformance/corpus/smoke` 与 `conformance/corpus/features`，按用例的 `<meta name="fl-features">`
-  计入 ratchet 格子（与 `fl-conformance batch` 同一套映射规则）；
-- **引擎回归语料**：[tests/corpus](tests/corpus)，匿名块、外边距折叠、`<br>`、inline-block、flex 等引擎机制的最小用例，
-  不对应任何「文字/特性」格子、不计入 ratchet。参考端用 `extract.mjs --case-root crates/fl_engine/tests/corpus` 提取，
-  答案写在参考目录的 `fl_engine-regression/` 下。
+在仓库根目录准备锁定字体和带断字数据的 Chromium。CI 的 Linux Chrome for Testing 版本与校验值在 [ci.yml](../../.github/workflows/ci.yml)。不同平台的结果分开报告。
 
 ```sh
-node conformance/fonts/fetch_fonts.mjs          # 锁定字体（一次）
-npx playwright install chromium-headless-shell  # 或任一 Chromium；本机系统 Chrome / Edge 的 headless 可能直接退出
-
-node crates/fl_engine/scripts/conformance.mjs \
-  --chrome <chrome-headless-shell 可执行文件> \
-  --matrix-injection layer \
-  --results conformance/out/engine-results.json
+node conformance/fonts/fetch_fonts.mjs
+node crates/fl_engine/scripts/conformance.mjs --chrome <chrome> --jobs 3
+cargo run -p fl_conformance -- ratchet check conformance/ratchet.json conformance/out/engine-results.json
+node crates/fl_engine/scripts/conformance.mjs --chrome <chrome> --full --jobs 4 --results conformance/out/full/results.json
 ```
 
-- 退出码 0 = 全部用例 L1 0 差异；不一致的 diff 写在 `conformance/out/engine/<用例>/<变体>.diff`
-  （回归语料在 `conformance/out/engine-regression/`）。
-- `--results` 是 ratchet 格式的结果（由 `fl-conformance batch` 按 `fl-features` 汇总，列出基线全部格子），
-  `cargo run -p fl_conformance -- ratchet check|bump conformance/ratchet.json <结果>` 检查 / 抬基线。
-- 参考端默认串行提取（`--concurrency 1`）：提取器多路并发时参考答案偶发不稳定，见下文「已知问题」。
-- 冒烟用例与回归语料的严格对照也做成了测试（默认 `#[ignore]`，缺字体 / 参考答案 / 词典直接失败，不跳过）：
+- 默认读取 [matrix.toml](../../conformance/matrix.toml) 的三组核心组合。第二组是竖排深色，第三组是纸色和 1.25 倍缩放。`--full` 展开所有两两覆盖组合。未声明 `data-fl-flow="neutral"` 的页面保留作者指定的方向。
+- `--concurrency` 控制参考端，默认串行。`--jobs` 并发运行相互独立的引擎组合，按矩阵原顺序汇总。只在浏览器、字体、样例、注入方式都未变化时用 `--skip-extract` 复用参考结果。
+- `--geometry-only` 只检查 L1。完整运行对文字、词典、逐步交互和引擎回归样例逐页执行 L1 和 L2。L3 从 WPT 清单取测试页和参考页，两页都由本引擎绘制，然后逐像素比较。浏览器自身的已知失败不豁免引擎。
+- 输出目录由 `--results` 的父目录决定。汇总表在 `engine-summary.md`，逐项结果在 `engine-checks.json`，含各层、组别、用例、组合、像素差和引擎错误。L1 按格子的统计沿用 `fl-conformance batch`，不把交互步和引擎回归重复计入格子。`engine-batch-report.json` 可查明细。
+- 退出码 0 表示选定范围通过，1 表示有差异，2 表示工具、输入或引擎出错。只有宿主、全部矩阵和三层检查均满足[切换门槛](../../GOVERNANCE.md)才能替换 WebView。
 
-  ```sh
-  FL_REFERENCE_DIR=conformance/out/reference FL_MATRIX_INJECTION=layer \
-  FL_HYPHEN_DATA=<chrome 目录>/hyphen-data cargo test --release -p fl_engine -- --ignored
-  ```
+### 单页重放
 
-### 提取器版本与矩阵注入方式
+```sh
+cargo run --release -p fl_engine -- conformance/corpus/dict/mdx/jquery-entry.html --scripts --step 2 --viewport 390x844 --dpr 3 --font-size 20 --line-height 1.5 --writing-mode vertical-rl --theme dark --ui-scale 1 --out target/page.json --frame-out target/frame.json --png-out target/page.png
+```
 
-引擎要和参考端用**同一种**方式注入矩阵的基准字号 / 行高，`--matrix-injection` 选择：
+默认关闭脚本。`--scripts` 用于仓库离线词典语料，外链脚本仅从锁定资源读取。`--step-count` 读取加载完成后的交互步数，`--step N` 执行前 N 步。宿主的音频和查词动作不在测试工具中触发。脚本运行时见 [fl_script](../fl_script/README.md)。
 
-| 取值 | 对应提取器 | 注入内容 | 层叠位置 |
-|---|---|---|---|
-| `layer`（默认） | main 的 `conformance/reference/extract.mjs`（#22 合入后的写法） | adoptedStyleSheets：`@layer __fl_matrix_base { :where(html) { font-size; line-height } }` | 作者源、最先声明的层、特异性 0：用例自己的任何 `html` 规则都覆盖它 |
-| `style-element` | #22 之前 main 的 `extract.mjs` 本意（`<head>` 最前插入普通 `<style>html{…}</style>`） | 普通 `<style>`，DOM 里多出一个 `head` 子元素 | 作者源、未分层、文档顺序最早、特异性 (0,0,1) |
-| `none` | #22 之前 main 的 `extract.mjs` 在 Chromium 160 上的实际效果 | 无 | — |
+### 兼容性
 
-引擎不假设某一种：注入的样式按 CSS Cascade 5 进入级联（`@layer` 声明顺序、未分层优先、`:where()` 特异性 0、文档顺序），
-`style-element` 还会真的把 `<style>` 插到 `<head>` 首位，转储的 `head` 子树与参考端一致。
-
-#22 之前 main 的提取器用 `Page.addScriptToEvaluateOnNewDocument` 注册 `DOMContentLoaded` 监听，在 Chrome for Testing
-160.0.8195.19 的 headless shell 上该监听不触发，变体 2 / 3 实际按 16px / normal 渲染。#22 合入后 main 的提取器改用
-`@layer` 注入，对照数字以 main 的 `extract.mjs`（`layer`）为准；
-`style-element` 用在 `load` 之后经 `Runtime.evaluate` 插入同一段 `<style>` 的提取器验证过。
+正常对照采用 `--matrix-injection layer`，基准层先登记，未分层的作者样式优先于注入样式。旧版 `style-element` 和 `none` 只用于复查原来的单页结果，不能与非默认方向、主题和缩放混用。严格 Rust 测试使用同一份矩阵，需提前提取参考答案并设置 `FL_HYPHEN_DATA`，然后运行 `cargo test --release -p fl_engine -- --ignored`。
 
 ### 自动断字（`hyphens: auto`）
 
@@ -64,13 +41,24 @@ Chromium 在 Windows / Linux 上按 `lang` 读取自带组件 `hyphen-data/hyph-
 对照时引擎必须指向参考端那份 Chromium 的 `hyphen-data`；不给 `--hyphen-data` 时引擎不做自动断字，
 对应「参考端没有词典」的环境，而不是把断字差异当成通过。
 
-## 已知问题
+## 断行与排版探针
 
-- 参考端 `extract.mjs` 默认 4 路并发提取时，`smoke/japanese/vertical` 在 390×844@3x 20px 1.5 变体下偶发与
-  串行提取结果相差 3.5px（`1/1/0`、`1/1/1` 的字素簇 x 坐标），单独提取稳定，见 issue #41。对照脚本因此默认 `--concurrency 1`。
+- `scripts/line_break_probe.mjs`（断点层）：文本 × lang × `line-break` × `word-break` 矩阵，Chromium 在 `width: 0`
+  下逐标量取行位置，与 `fl-engine line-breaks` 比对。`--set dev`（开发集，调规则只看它）、`--set holdout`
+  （留出集，只在最终验证时跑）、`--set white-space`（`line-break: anywhere` × `white-space` 子矩阵）；
+  `--baseline-engine <main 构建>` 统计相对 main 的断点退步，退步边界再做定宽复测，区分断点层退步与
+  `width: 0` 才出现的排版层差异。
+- `scripts/layout_probe.mjs`（排版层）：锁定字体的用例走 extract.mjs + L1 比对（泰文、U+3000 悬挂、正交流），
+  没有锁定字体的文字（天城文、希伯来文、emoji）只比 `width: 0` 的行结构。
 
-## 已知限制
+## 验证限制
 
-- 行内非替换元素（如 `<span>`）的 margin / border / padding 既不参与行内排布，也不计入它的盒矩形。
-- flex 只实现单行 / 多行的基础算法：`order`、`align-content`、`flex-flow` 简写、基线对齐、竖排 flex 未实现。
-- 竖排里不支持 inline-block 原子盒；`hyphens: auto` 只在横排生效。
+- 静态页面在加载锁定字体表前预热页面使用的字体，避免纵中横回退布局漂移（#41）。脚本和嵌入文档不做预热。可用 `conformance/reference/extract.stress.mjs` 在独立目录比较 L1 与图片。
+- 文字与盒布局覆盖部分 CSS；多栏支持固定高度的横排等宽列，顺序填充时依据实际行高、孤行、寡行和避免断开规则分片。默认栏平衡、竖向分栏、含浮动的分片和逐页导出仍有缺口。
+- 字体栅格化、复杂 SVG、动画和完整层叠上下文等仍需分别核验。L1 通过不能替代 L2 与 L3。
+
+## 实现来源
+
+- [#59](https://github.com/hajisensai/fushi-layout/issues/59) 的断行和正交排版整合自 W1ght 的 [5b0afcb](https://github.com/W1ght/fushi-layout/commit/5b0afcb)，随后补充词典前瞻、混合文字、跨行簇和排版探针。
+- [#60](https://github.com/hajisensai/fushi-layout/issues/60) 的层叠、字体容器、弹窗布局整合自 W1ght 的 [ac49fe8](https://github.com/W1ght/fushi-layout/commit/ac49fe8)，矩阵实现共用本仓库配置。
+- 词典脚本和阅读器工具分别见 [脚本说明](../fl_script/README.md) 和 [阅读器宿主](../../conformance/hosts/reader/README.md)。这些分支基于主仓库变更许可证前的版本。合并或发布前应单独核对贡献授权，不能直接从主仓库的许可证推断。

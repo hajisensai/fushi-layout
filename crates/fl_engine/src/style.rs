@@ -1,27 +1,91 @@
 //! CSS 样式解析、自定义属性（`var(--*)`）、`@font-face` 提取、选择器级联与计算值。
 //!
-//! 覆盖冒烟语料与查词弹窗核心子集，严格遵守 CSS 级联优先级：
-//! UA 默认表 < 作者样式（`@layer` 分层规则 < 未分层规则；同层按特异度与出现顺序） < 行内 `style` 属性。
+//! 覆盖冒烟语料与查词弹窗核心子集，严格遵守 CSS 级联优先级（CSS Cascade 5 §6）：
+//! UA 普通 < 作者普通（`@layer` 分层规则 < 未分层规则；同层按特异度与出现顺序） < 行内普通
+//! < 作者 `!important`（未分层 < 后声明层 < 先声明层） < 行内 `!important` < UA `!important`。
 //!
 //! 对照矩阵的基准字号 / 行高不在引擎里写死优先级：调用方按参考端提取器实际的注入方式
 //! （[`MatrixInjection`]）把同一段 CSS 交给本模块，由层叠规则自然决定谁覆盖谁。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "table_style.rs"]
+mod table_style;
+pub use table_style::{Role as TableRole, TableStyle};
+#[path = "columns.rs"]
+mod columns;
+#[path = "counters.rs"]
+mod counters;
+#[path = "effects.rs"]
+mod effects;
+#[path = "grid_style.rs"]
+pub(crate) mod grid_style;
+#[path = "media.rs"]
+mod media;
+#[path = "position_style.rs"]
+mod position_style;
+#[path = "quirks.rs"]
+mod quirks;
+pub use effects::{inset_radii, Overflow};
+pub use position_style::Position;
+
+use crate::css_math::{eval_length_px, parse_cqw, LengthContext};
+use crate::data_url::{
+    is_data_url, is_remote_or_unsupported_scheme, parse_data_url, percent_decode_str,
+};
 use crate::dom::{DomTree, NodeId, NodeKind, StyleSource};
 use crate::fonts::FontRegistry;
+#[path = "font_units.rs"]
+mod font_units;
+use font_units::FontUnits;
+#[path = "css_colors.rs"]
+mod css_colors;
+use css_colors::parse_color;
+#[path = "emphasis_style.rs"]
+mod emphasis_style;
+#[path = "generated.rs"]
+pub(crate) mod generated;
+#[path = "supports.rs"]
+mod supports;
+use generated::Pseudo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Display {
     None,
     Block,
+    ListItem,
     Inline,
     InlineBlock,
     Flex,
+    InlineFlex,
+    Contents,
     Ruby,
     RubyText,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxSizing {
+    ContentBox,
+    BorderBox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListStyleType {
+    Disc,
+    None,
+    DisclosureClosed,
+    DisclosureOpen,
+    Circle,
+    Square,
+    Decimal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListStylePosition {
+    Outside,
+    Inside,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +127,14 @@ pub enum OverflowWrap {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RubyAlign {
+    Start,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RubyPosition {
     Over,
     Under,
@@ -81,6 +153,19 @@ pub enum LineBreak {
     Loose,
     Normal,
     Strict,
+    Anywhere,
+}
+
+/// CSS Text 3 §3 `white-space`（断行层用：决定 `line-break: anywhere` 下哪些空白悬挂、
+/// `nowrap` / `pre` 是否允许软换行）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhiteSpace {
+    Normal,
+    Nowrap,
+    Pre,
+    PreWrap,
+    PreLine,
+    BreakSpaces,
 }
 
 /// CSS Text 3 `hyphens`。
@@ -115,6 +200,7 @@ pub enum JustifyContent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlignItems {
     Auto,
+    Baseline,
     Stretch,
     FlexStart,
     FlexEnd,
@@ -124,8 +210,8 @@ pub enum AlignItems {
 /// 矩阵基准字号 / 行高注入方式：必须与生成参考答案的提取器一致。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatrixInjection {
-    /// main 的 `extract.mjs`（#22 合入后）：`adoptedStyleSheets` 注入
-    /// `@layer __fl_matrix_base { :where(html) { ... } }`（作者来源、具名层、特异度 0，不改 DOM）。
+    /// main 的 `extract.mjs`（#22 / #28 合入后）：`adoptedStyleSheets` 注入
+    /// `@layer __fl_matrix_base { :where(html) { ... } }`（作者来源、最早声明的层、特异度 0，不改 DOM）。
     Layer,
     /// #22 之前 main 版 `extract.mjs` 的写法：在 `<head>` 最前插入普通 `<style>`（作者来源、未分层、
     /// 出现顺序最早，DOM 里 `head` 多出一个子元素）。
@@ -134,7 +220,20 @@ pub enum MatrixInjection {
     None,
 }
 
+/// 经 `document.adoptedStyleSheets` 进入层叠的注入样式表。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptedSheet {
+    pub css: String,
+    /// 参考端另在 `<head>` 首位用 `<style data-fl-matrix-layer-order>@layer <名字>;</style>` 声明的层
+    /// （`docs/matrix-injection.md` §1）。引擎不改 DOM，改为在解析全部文档样式表之前先登记这个层，
+    /// 使它成为序号 0、最早声明的层。
+    pub predeclared_layer: Option<&'static str>,
+}
+
 impl MatrixInjection {
+    /// `layer` 方式的矩阵基准层名（与 `conformance/reference/matrix_inject.mjs` 的 `MATRIX_LAYER` 一致）。
+    pub const LAYER_NAME: &'static str = "__fl_matrix_base";
+
     /// 命令行取值：`layer` / `style-element` / `none`。
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
@@ -145,16 +244,33 @@ impl MatrixInjection {
         }
     }
 
-    /// 生成与提取器逐字一致的注入 CSS 文本。
+    /// 生成与提取器逐字一致的注入 CSS 文本（对齐 `conformance/reference/matrix_inject.mjs` 默认维度）。
     pub fn css(self, font_size_px: f64, line_height: &str) -> Option<String> {
         match self {
-            Self::Layer => Some(format!(
-                "@layer __fl_matrix_base {{ :where(html) {{ font-size: {font_size_px}px; line-height: {line_height}; }} }}"
-            )),
+            Self::Layer => Some(crate::pipeline::Axes::default().css(font_size_px, line_height)),
             Self::StyleElement => Some(format!(
                 "html{{font-size:{font_size_px}px;line-height:{line_height}}}"
             )),
             Self::None => None,
+        }
+    }
+
+    /// 经 `adoptedStyleSheets` 注入的部分：只有 `layer` 方式有，并带上需要预先登记的层名。
+    pub fn adopted_sheet(self, font_size_px: f64, line_height: &str) -> Option<AdoptedSheet> {
+        match self {
+            Self::Layer => self.css(font_size_px, line_height).map(|css| AdoptedSheet {
+                css,
+                predeclared_layer: Some(Self::LAYER_NAME),
+            }),
+            Self::StyleElement | Self::None => None,
+        }
+    }
+
+    /// 以 `<head>` 首位 `<style>` 元素注入的部分：只有 `style-element` 方式有。
+    pub fn head_style_element(self, font_size_px: f64, line_height: &str) -> Option<String> {
+        match self {
+            Self::StyleElement => self.css(font_size_px, line_height),
+            Self::Layer | Self::None => None,
         }
     }
 }
@@ -171,6 +287,63 @@ pub enum LengthOrAuto {
     Auto,
     Px(f64),
     Percent(f64),
+    Cqw(f64),
+}
+
+/// CSS Sizing 3 `min-width` / `min-height`。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MinSize {
+    Auto,
+    Px(f64),
+    Percent(f64),
+    Cqw(f64),
+    MinContent,
+    MaxContent,
+}
+
+/// CSS Sizing 3 `max-width` / `max-height`。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MaxSize {
+    None,
+    Px(f64),
+    Percent(f64),
+    Cqw(f64),
+    MinContent,
+    MaxContent,
+}
+
+/// CSS `<length-percentage>`（支持确定长度、百分比与含百分比的数学表达式）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum LengthPercentage {
+    Px(f64),
+    Percent(f64),
+    Expr { raw: String, ctx: LengthContext },
+}
+
+impl LengthPercentage {
+    pub const ZERO: Self = Self::Px(0.0);
+
+    /// 按参照尺寸求值为 CSS px（`percent_base` 为 `None` 时百分比按 0 处理）。
+    pub fn resolve(&self, percent_base: Option<f64>) -> f64 {
+        match self {
+            Self::Px(v) => *v,
+            Self::Percent(p) => percent_base.map_or(0.0, |b| b * p / 100.0),
+            Self::Expr { raw, ctx } => {
+                let eval_ctx = LengthContext {
+                    percent_base: Some(percent_base.unwrap_or(0.0)),
+                    ..*ctx
+                };
+                eval_length_px(raw, eval_ctx).unwrap_or(0.0)
+            }
+        }
+    }
+}
+
+/// CSS Transforms 1 单个 2D 变换操作（保留列表顺序，以支持 `translate` 与 `scale` 组合）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum TransformOp {
+    Translate(LengthPercentage, LengthPercentage),
+    Scale(f64, f64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,15 +359,46 @@ pub enum TextSpacingTrim {
     TrimStart,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FloatSide {
+    None,
+    Left,
+    Right,
+    Both,
+}
+
 /// 单个元素的计算样式（ComputedStyle）。
 #[derive(Debug, Clone)]
 pub struct ComputedStyle {
     pub display: Display,
+    pub(crate) float: FloatSide,
+    pub(crate) clear: FloatSide,
+    pub(crate) flow_root: bool,
+    pub position: Position,
+    /// 物理上、右、下、左，None 表示 auto。
+    pub inset: [Option<LengthPercentage>; 4],
+    pub table: TableStyle,
+    pub box_sizing: BoxSizing,
+    pub list_style_type: ListStyleType,
+    pub list_style_position: ListStylePosition,
+    pub white_space: WhiteSpace,
+    pub(crate) baseline_shift: f64,
+    pub(crate) align_middle: bool,
+    pub(crate) align_top: bool,
+    pub(crate) align_text_bottom: bool,
+    pub(crate) vertical_padding: [Option<LengthPercentage>; 2],
+    generated: Vec<(Pseudo, String, ComputedStyle)>,
+    counters: counters::Counters,
+    counter_content: Option<String>,
     pub direction: Direction,
     pub writing_mode: WritingMode,
     pub font_family: Vec<String>,
     pub font_size: f64,
     pub font_weight: u16,
+    // 保留独立的计算值，子元素继承后再算出实际用于整形的字号、字重和断行策略。
+    font_size_adjust: Option<f64>,
+    weight_axis: Option<u16>,
+    legacy_break_word: bool,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
     pub text_align_last: Option<TextAlign>,
@@ -203,23 +407,40 @@ pub struct ComputedStyle {
     pub overflow_wrap: OverflowWrap,
     pub line_break: LineBreak,
     pub ruby_position: RubyPosition,
+    pub ruby_align: RubyAlign,
     pub text_combine_upright: TextCombineUpright,
     pub text_spacing_trim: TextSpacingTrim,
     pub text_emphasis: Option<String>,
+    pub(crate) emphasis_color: Option<[u8; 4]>,
+    pub(crate) emphasis_under: bool,
+    pub(crate) emphasis_left: bool,
     pub letter_spacing: f64,
     pub word_spacing: f64,
     pub color: [u8; 4],
     pub background_color: [u8; 4],
     pub text_underline: bool,
+    pub text_overline: bool,
     pub text_line_through: bool,
     pub width: LengthOrAuto,
+    pub(crate) width_max_content: bool,
     pub height: LengthOrAuto,
+    pub min_width: MinSize,
+    pub max_width: MaxSize,
+    pub min_height: MinSize,
+    pub max_height: MaxSize,
     pub margin: [f64; 4],       // top, right, bottom, left
+    pub margin_auto: [bool; 4], // top, right, bottom, left 是否为 auto
     pub padding: [f64; 4],      // top, right, bottom, left
-    pub border_width: [f64; 4], // top, right, bottom, left
+    pub border_width: [f64; 4], // top, right, bottom, left（量化后的计算宽度）
+    border_raw_width: [f64; 4], // 未受 border-style:none 归零前的声明宽度
+    border_style_visible: [bool; 4],
     pub border_color: [u8; 4],
     pub gap: f64,
     pub row_gap: f64,
+    pub(crate) grid: grid_style::Grid,
+    pub(crate) columns: columns::Columns,
+    pub(crate) orphans: u32,
+    pub(crate) widows: u32,
     pub hyphens: Hyphens,
     pub flex_direction: FlexDirection,
     pub flex_wrap: bool,
@@ -229,6 +450,16 @@ pub struct ComputedStyle {
     pub flex_grow: f64,
     pub flex_shrink: f64,
     pub flex_basis: LengthOrAuto,
+    pub order: i32,
+    pub opacity: f64,
+    pub border_radius: [[LengthPercentage; 2]; 4],
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
+    /// 用于 flex 自动最小尺寸。绘制裁剪请分别查询 overflow_x 和 overflow_y。
+    pub overflow_scroll_or_clip: bool,
+    pub container_inline_size: bool,
+    pub transform_origin: [LengthPercentage; 2],
+    pub transforms: Vec<TransformOp>,
     pub custom_props: BTreeMap<String, String>,
 }
 
@@ -236,11 +467,32 @@ impl ComputedStyle {
     fn root_default(base_font_size: f64, base_line_height: LineHeight) -> Self {
         Self {
             display: Display::Block,
+            float: FloatSide::None,
+            clear: FloatSide::None,
+            flow_root: false,
+            position: Position::Static,
+            inset: [const { None }; 4],
+            table: TableStyle::default(),
+            box_sizing: BoxSizing::ContentBox,
+            list_style_type: ListStyleType::Disc,
+            list_style_position: ListStylePosition::Outside,
+            white_space: WhiteSpace::Normal,
+            baseline_shift: 0.,
+            align_middle: false,
+            align_top: false,
+            align_text_bottom: false,
+            vertical_padding: [None, None],
+            generated: Vec::new(),
+            counters: Default::default(),
+            counter_content: None,
             direction: Direction::Ltr,
             writing_mode: WritingMode::HorizontalTb,
             font_family: Vec::new(),
             font_size: base_font_size,
             font_weight: 400,
+            font_size_adjust: None,
+            weight_axis: None,
+            legacy_break_word: false,
             line_height: base_line_height,
             text_align: TextAlign::Start,
             text_align_last: None,
@@ -249,23 +501,40 @@ impl ComputedStyle {
             overflow_wrap: OverflowWrap::Normal,
             line_break: LineBreak::Auto,
             ruby_position: RubyPosition::Over,
+            ruby_align: RubyAlign::SpaceAround,
             text_combine_upright: TextCombineUpright::None,
             text_spacing_trim: TextSpacingTrim::Normal,
             text_emphasis: None,
+            emphasis_color: None,
+            emphasis_under: false,
+            emphasis_left: false,
             letter_spacing: 0.0,
             word_spacing: 0.0,
             color: [0, 0, 0, 255],
             background_color: [0, 0, 0, 0],
             text_underline: false,
+            text_overline: false,
             text_line_through: false,
             width: LengthOrAuto::Auto,
+            width_max_content: false,
             height: LengthOrAuto::Auto,
+            min_width: MinSize::Auto,
+            max_width: MaxSize::None,
+            min_height: MinSize::Auto,
+            max_height: MaxSize::None,
             margin: [0.0; 4],
+            margin_auto: [false; 4],
             padding: [0.0; 4],
             border_width: [0.0; 4],
+            border_raw_width: [3.0; 4],
+            border_style_visible: [false; 4],
             border_color: [0, 0, 0, 255],
             gap: 0.0,
             row_gap: 0.0,
+            grid: grid_style::Grid::default(),
+            columns: columns::Columns::default(),
+            orphans: 2,
+            widows: 2,
             hyphens: Hyphens::Manual,
             flex_direction: FlexDirection::Row,
             flex_wrap: false,
@@ -275,6 +544,18 @@ impl ComputedStyle {
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: LengthOrAuto::Auto,
+            order: 0,
+            opacity: 1.0,
+            border_radius: effects::SQUARE,
+            overflow_x: Overflow::Visible,
+            overflow_y: Overflow::Visible,
+            overflow_scroll_or_clip: false,
+            container_inline_size: false,
+            transform_origin: [
+                LengthPercentage::Percent(50.0),
+                LengthPercentage::Percent(50.0),
+            ],
+            transforms: Vec::new(),
             custom_props: BTreeMap::new(),
         }
     }
@@ -282,11 +563,32 @@ impl ComputedStyle {
     fn inherit_from(parent: &ComputedStyle) -> Self {
         Self {
             display: Display::Inline,
+            float: FloatSide::None,
+            clear: FloatSide::None,
+            flow_root: false,
+            position: Position::Static,
+            inset: [const { None }; 4],
+            table: parent.table.inherited(),
+            box_sizing: BoxSizing::ContentBox,
+            list_style_type: parent.list_style_type,
+            list_style_position: parent.list_style_position,
+            white_space: parent.white_space,
+            baseline_shift: 0.,
+            align_middle: false,
+            align_top: false,
+            align_text_bottom: false,
+            vertical_padding: [None, None],
+            generated: Vec::new(),
+            counters: Default::default(),
+            counter_content: None,
             direction: parent.direction,
             writing_mode: parent.writing_mode,
             font_family: parent.font_family.clone(),
             font_size: parent.font_size,
             font_weight: parent.font_weight,
+            font_size_adjust: parent.font_size_adjust,
+            weight_axis: parent.weight_axis,
+            legacy_break_word: parent.legacy_break_word,
             line_height: parent.line_height,
             text_align: parent.text_align,
             text_align_last: parent.text_align_last,
@@ -295,23 +597,40 @@ impl ComputedStyle {
             overflow_wrap: parent.overflow_wrap,
             line_break: parent.line_break,
             ruby_position: parent.ruby_position,
+            ruby_align: parent.ruby_align,
             text_combine_upright: parent.text_combine_upright,
             text_spacing_trim: parent.text_spacing_trim,
             text_emphasis: parent.text_emphasis.clone(),
+            emphasis_color: parent.emphasis_color,
+            emphasis_under: parent.emphasis_under,
+            emphasis_left: parent.emphasis_left,
             letter_spacing: parent.letter_spacing,
             word_spacing: parent.word_spacing,
             color: parent.color,
             background_color: [0, 0, 0, 0],
             text_underline: false,
+            text_overline: false,
             text_line_through: false,
             width: LengthOrAuto::Auto,
+            width_max_content: false,
             height: LengthOrAuto::Auto,
+            min_width: MinSize::Auto,
+            max_width: MaxSize::None,
+            min_height: MinSize::Auto,
+            max_height: MaxSize::None,
             margin: [0.0; 4],
+            margin_auto: [false; 4],
             padding: [0.0; 4],
             border_width: [0.0; 4],
+            border_raw_width: [3.0; 4],
+            border_style_visible: [false; 4],
             border_color: parent.color,
             gap: 0.0,
             row_gap: 0.0,
+            grid: grid_style::Grid::default(),
+            columns: columns::Columns::default(),
+            orphans: parent.orphans,
+            widows: parent.widows,
             hyphens: parent.hyphens,
             flex_direction: FlexDirection::Row,
             flex_wrap: false,
@@ -321,6 +640,18 @@ impl ComputedStyle {
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: LengthOrAuto::Auto,
+            order: 0,
+            opacity: 1.0,
+            border_radius: effects::SQUARE,
+            overflow_x: Overflow::Visible,
+            overflow_y: Overflow::Visible,
+            overflow_scroll_or_clip: false,
+            container_inline_size: false,
+            transform_origin: [
+                LengthPercentage::Percent(50.0),
+                LengthPercentage::Percent(50.0),
+            ],
+            transforms: Vec::new(),
             custom_props: parent.custom_props.clone(),
         }
     }
@@ -336,19 +667,29 @@ enum Origin {
 /// 未分层规则的层序（CSS Cascade 5：普通声明里未分层规则高于任何具名层）。
 const UNLAYERED: u32 = u32::MAX;
 
+/// 单条 CSS 声明（含是否携带 `!important`）。
+#[derive(Debug, Clone)]
+struct Declaration {
+    key: String,
+    value: String,
+    important: bool,
+}
+
 #[derive(Debug, Clone)]
 struct StyleRule {
+    media: Vec<String>,
+    pseudo: Option<Pseudo>,
     origin: Origin,
     /// 级联层序号（按层名首次出现顺序递增；未分层为 [`UNLAYERED`]）。
     layer: u32,
     order: usize,
     selector: Selector,
-    decls: Vec<(String, String)>,
+    decls: Vec<Declaration>,
 }
 
 #[derive(Debug, Clone)]
 struct Selector {
-    /// 复合选择器链（按从左到右；相邻关系为后代或直接子代）。
+    /// 复合选择器链（从左到右；相邻关系为后代、直接子代或兄弟）。
     parts: Vec<(Combinator, SimpleSelector)>,
     specificity: (u32, u32, u32),
 }
@@ -358,6 +699,38 @@ enum Combinator {
     None,
     Descendant,
     Child,
+    NextSibling,
+    SubsequentSibling,
+}
+
+#[derive(Debug, Clone)]
+enum AttrMatch {
+    Exists,
+    Equals(String),
+    Includes(String),
+    DashMatch(String),
+    Prefix(String),
+    Suffix(String),
+    Substring(String),
+}
+
+#[derive(Debug, Clone)]
+enum PseudoClass {
+    Root,
+    FirstChild,
+    LastChild,
+    OnlyChild,
+    FirstOfType,
+    LastOfType,
+    Empty,
+    Disabled,
+    Enabled,
+    Lang(String),
+    Where(Vec<Selector>),
+    Is(Vec<Selector>),
+    Not(Vec<Selector>),
+    /// 静态无交互渲染下恒为假的交互状态伪类（`:hover` / `:active` / `:focus` 等）。
+    Never,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -365,60 +738,98 @@ struct SimpleSelector {
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
-    attrs: Vec<(String, Option<String>)>,
-    root_pseudo: bool,
-    /// `:where(...)` 内的备选复合选择器（任一匹配即可，不计特异度）。
-    where_alternatives: Vec<SimpleSelector>,
+    attrs: Vec<(String, AttrMatch)>,
+    pseudos: Vec<PseudoClass>,
     unsupported: bool,
+}
+
+/// 一次级联计算里整棵树共用的输入（文档与求值 `vw` / `vh` 用的视口尺寸）。
+#[derive(Clone, Copy)]
+struct CascadeTree<'a> {
+    dom: &'a DomTree,
+    viewport_w: f64,
+    viewport_h: f64,
 }
 
 /// 已解析的样式表集合（含收集到的 `@font-face` 与规则列表）。
 pub struct StyleEngine {
+    pub(crate) quirks: bool,
     rules: Vec<StyleRule>,
+    fonts: FontRegistry,
     next_order: usize,
     layer_names: Vec<String>,
 }
 
 /// 按文档顺序解析 `<link>` 与 `<style>`，加载 `@font-face` 锁定字体并返回样式引擎。
 ///
-/// `adopted_css` 对应 `document.adoptedStyleSheets`：作者来源，出现顺序排在全部文档样式表之后
-/// （main 的提取器用它注入 `@layer` 矩阵基准层）。
+/// `adopted` 对应 `document.adoptedStyleSheets`：作者来源，出现顺序排在全部文档样式表之后；
+/// 它的 [`AdoptedSheet::predeclared_layer`] 在文档样式表之前登记为最早的层
+/// （由 [`MatrixInjection::adopted_sheet`] 给出，见 `docs/matrix-injection.md`）。
 pub fn load_document_styles(
     dom: &DomTree,
     base_dir: &Path,
-    adopted_css: Option<&str>,
+    adopted: Option<&AdoptedSheet>,
     fonts: &mut FontRegistry,
 ) -> Result<StyleEngine, String> {
     let mut engine = StyleEngine {
+        quirks: false,
         rules: Vec::new(),
+        fonts: FontRegistry::new(),
         next_order: 0,
         layer_names: Vec::new(),
     };
 
-    // 1. UA 默认样式表（对齐 Chromium html.css 核心块/行内/外边距规则）。
-    engine.parse_stylesheet(UA_STYLESHEET, Origin::Ua, UNLAYERED, base_dir, fonts)?;
+    // 1. UA 默认样式表（对齐 Chromium html.css 核心块/行内/外边距/details/button 规则）。
+    engine.parse_stylesheet(UA_STYLESHEET, Origin::Ua, UNLAYERED, base_dir, fonts);
 
-    // 2. 文档样式表，严格按文档顺序（含 main 版提取器插入到 <head> 最前的 <style>）。
+    // docs/matrix-injection.md §1：参考端在 <head> 首位声明的注入层，先于作者全部层登记。
+    if let Some(layer) = adopted.and_then(|a| a.predeclared_layer) {
+        engine.layer_index(layer);
+    }
+
+    // 2. 文档样式表，严格按文档顺序（含 style-element 方式插入到 <head> 最前的 <style>）。
     for source in dom.stylesheet_sources() {
         match source {
             StyleSource::Link(href) => {
+                if is_data_url(&href) {
+                    // RFC 2397 + HTML Living Standard §4.2.4：解码 data: 样式表（标准模式需 text/css）。
+                    if let Ok(data) = parse_data_url(&href) {
+                        if data.media_type == "text/css" {
+                            let css_text = data.decode_text();
+                            engine.parse_stylesheet(
+                                &css_text,
+                                Origin::Author,
+                                UNLAYERED,
+                                base_dir,
+                                fonts,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if is_remote_or_unsupported_scheme(&href) {
+                    // 离线确定性：不发起网络请求，按 HTML §4.2.4 视为加载失败跳过。
+                    continue;
+                }
                 let css_path = resolve_local_path(base_dir, &href);
-                let css_text = fs::read_to_string(&css_path)
-                    .map_err(|e| format!("读不到样式表 {}：{e}", css_path.display()))?;
-                let css_dir = css_path.parent().unwrap_or(base_dir);
-                engine.parse_stylesheet(&css_text, Origin::Author, UNLAYERED, css_dir, fonts)?;
+                if let Ok(css_text) = fs::read_to_string(&css_path) {
+                    let css_dir = css_path.parent().unwrap_or(base_dir);
+                    engine.parse_stylesheet(&css_text, Origin::Author, UNLAYERED, css_dir, fonts);
+                }
             }
             StyleSource::Inline(css_text) => {
-                engine.parse_stylesheet(&css_text, Origin::Author, UNLAYERED, base_dir, fonts)?;
+                engine.parse_stylesheet(&css_text, Origin::Author, UNLAYERED, base_dir, fonts);
             }
         }
     }
 
     // 3. adoptedStyleSheets（排在文档样式表之后）。
-    if let Some(css) = adopted_css {
-        engine.parse_stylesheet(css, Origin::Author, UNLAYERED, base_dir, fonts)?;
+    if let Some(sheet) = adopted {
+        engine.parse_stylesheet(&sheet.css, Origin::Author, UNLAYERED, base_dir, fonts);
     }
 
+    // 字体数据由 Arc 共享。保留同一组面以求值 ex/ch 和 font-size-adjust。
+    engine.fonts = fonts.clone();
     Ok(engine)
 }
 
@@ -439,7 +850,7 @@ impl StyleEngine {
         layer: u32,
         css_dir: &Path,
         fonts: &mut FontRegistry,
-    ) -> Result<(), String> {
+    ) {
         let cleaned = strip_css_comments(css);
         let mut i: usize = 0;
         let bytes = cleaned.as_bytes();
@@ -451,14 +862,14 @@ impl StyleEngine {
             if i >= bytes.len() {
                 break;
             }
-            // 语句式 at 规则（`@layer a, b;`、`@import ...;`）：以 `;` 结束、没有块。
+            // 语句式 at 规则（`@layer a, b;`、`@import ...;`、`@charset ...;`）：以顶层 `;` 结束、没有块。
             if bytes[i] == b'@' {
-                let semi = cleaned[i..].find(';');
-                let brace = cleaned[i..].find('{');
+                let semi = find_top_level_byte(&cleaned[i..], b';');
+                let brace = find_top_level_byte(&cleaned[i..], b'{');
                 if let Some(semi_pos) = semi {
                     if brace.is_none_or(|b| semi_pos < b) {
                         let stmt = cleaned[i..i + semi_pos].trim();
-                        if let Some(names) = stmt.strip_prefix("@layer") {
+                        if let Some(names) = strip_prefix_ci(stmt, "@layer") {
                             for name in names.split(',') {
                                 let n = name.trim();
                                 if !n.is_empty() {
@@ -471,7 +882,7 @@ impl StyleEngine {
                     }
                 }
             }
-            let Some(open) = cleaned[i..].find('{') else {
+            let Some(open) = find_top_level_byte(&cleaned[i..], b'{') else {
                 break;
             };
             let header = cleaned[i..i + open].trim();
@@ -483,23 +894,10 @@ impl StyleEngine {
             i = body_start + body_len + 1;
 
             if header.eq_ignore_ascii_case("@font-face") {
-                let decls = parse_declarations(body);
-                let mut family: Option<String> = None;
-                let mut url: Option<String> = None;
-                for (k, v) in decls {
-                    if k == "font-family" {
-                        family = Some(unquote(&v).to_owned());
-                    } else if k == "src" {
-                        url = extract_first_url(&v);
-                    }
-                }
-                if let (Some(fam), Some(u)) = (family, url) {
-                    let font_path = resolve_local_path(css_dir, &u);
-                    fonts.load_file(&fam, &font_path)?;
-                }
+                load_font_face_rule(body, css_dir, fonts);
                 continue;
             }
-            if let Some(layer_name) = header.strip_prefix("@layer") {
+            if let Some(layer_name) = strip_prefix_ci(header, "@layer") {
                 // 块式 `@layer name { ... }`：内部规则归入该层（每个匿名层各自独立）。
                 let name = layer_name.trim();
                 let idx = if name.is_empty() {
@@ -508,7 +906,22 @@ impl StyleEngine {
                 } else {
                     self.layer_index(name)
                 };
-                self.parse_stylesheet(body, origin, idx, css_dir, fonts)?;
+                self.parse_stylesheet(body, origin, idx, css_dir, fonts);
+                continue;
+            }
+            if let Some(condition) = strip_prefix_ci(header, "@media") {
+                // 视口在 compute_tree_with_viewport 时才确定；保留规则原始顺序与层。
+                let start = self.rules.len();
+                self.parse_stylesheet(body, origin, layer, css_dir, fonts);
+                for rule in &mut self.rules[start..] {
+                    rule.media.push(condition.to_ascii_lowercase());
+                }
+                continue;
+            }
+            if let Some(condition) = strip_prefix_ci(header, "@supports") {
+                if supports::enabled(condition) {
+                    self.parse_stylesheet(body, origin, layer, css_dir, fonts);
+                }
                 continue;
             }
             if header.starts_with('@') {
@@ -519,14 +932,30 @@ impl StyleEngine {
             if decls.is_empty() {
                 continue;
             }
-            for sel_str in header.split(',') {
-                let sel = parse_selector(sel_str.trim());
+            for sel_str in split_top_level(header, b',') {
+                let trimmed = sel_str.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let (base, pseudo) = Pseudo::split(trimmed);
+                let selector =
+                    if pseudo.is_some() && base.ends_with([' ', '\t', '\n', '>', '+', '~']) {
+                        format!("{base}*")
+                    } else {
+                        base.to_string()
+                    };
+                let mut sel = parse_selector(&selector);
+                if pseudo.is_some() {
+                    sel.specificity.2 += 1;
+                }
                 if sel.parts.is_empty() || sel.parts.iter().any(|(_, s)| s.unsupported) {
                     continue;
                 }
                 let order = self.next_order;
                 self.next_order += 1;
                 self.rules.push(StyleRule {
+                    media: Vec::new(),
+                    pseudo,
                     origin,
                     layer,
                     order,
@@ -535,39 +964,87 @@ impl StyleEngine {
                 });
             }
         }
-        Ok(())
     }
 
-    /// 为整棵 DOM 树计算所有元素节点的 `ComputedStyle`。
+    /// 为整棵 DOM 树计算所有元素节点的 `ComputedStyle`（传入视口尺寸以求值 `vw` / `vh` / `clamp()`）。
     ///
     /// 根元素从 CSS 初始值出发（`font-size: medium` = 16px、`line-height: normal`）；
     /// 矩阵基准值只经由注入的样式表参与层叠。
-    pub fn compute_tree(&self, dom: &DomTree) -> BTreeMap<NodeId, ComputedStyle> {
+    pub fn compute_tree_with_viewport(
+        &self,
+        dom: &DomTree,
+        viewport_w: f64,
+        viewport_h: f64,
+    ) -> BTreeMap<NodeId, ComputedStyle> {
         let mut styles: BTreeMap<NodeId, ComputedStyle> = BTreeMap::new();
         if let Some(root) = dom.document_element() {
             let root_style = ComputedStyle::root_default(INITIAL_FONT_SIZE_PX, LineHeight::Normal);
-            self.compute_node(dom, root, &root_style, INITIAL_FONT_SIZE_PX, &mut styles);
+            let tree = CascadeTree {
+                dom,
+                viewport_w,
+                viewport_h,
+            };
+            self.compute_node(
+                &tree,
+                root,
+                &root_style,
+                INITIAL_FONT_SIZE_PX,
+                &mut styles,
+                None,
+            );
+            if styles.values().any(|s| {
+                s.generated
+                    .iter()
+                    .any(|(_, _, v)| v.counter_content.is_some())
+            }) {
+                counters::resolve(dom, root, &mut styles);
+            }
         }
         styles
     }
 
     fn compute_node(
         &self,
-        dom: &DomTree,
+        tree: &CascadeTree<'_>,
         id: NodeId,
         parent_style: &ComputedStyle,
         root_font_size: f64,
         out: &mut BTreeMap<NodeId, ComputedStyle>,
-    ) {
-        let is_root = dom.document_element() == Some(id);
+        pseudo: Option<Pseudo>,
+    ) -> Option<(String, ComputedStyle)> {
+        let CascadeTree {
+            dom,
+            viewport_w,
+            viewport_h,
+        } = *tree;
+        let is_root = pseudo.is_none() && dom.document_element() == Some(id);
         let mut style = if is_root {
             parent_style.clone()
         } else {
             ComputedStyle::inherit_from(parent_style)
         };
 
+        // HTML 旧式 font 呈现提示优先级低于作者样式。字号按 UA 中号计算，
+        // 与根元素或祖先的 CSS 字号无关。伪元素只通过继承获得宿主的最终值。
+        if pseudo.is_none() && dom.tag_name(id) == Some("font") {
+            if let Some(px) = dom.attr(id, "size").and_then(legacy_font_size) {
+                style.font_size = px;
+            }
+            if let Some(color) = dom.attr(id, "color").and_then(parse_color) {
+                style.color = color;
+            }
+        }
+
+        if matches!(dom.tag_name(id), Some("img" | "svg")) {
+            for (name, dimension) in [("width", &mut style.width), ("height", &mut style.height)] {
+                if let Some(value) = dom.attr(id, name).and_then(crate::images::hint) {
+                    *dimension = value;
+                }
+            }
+        }
+
         // 处理 HTML `dir="rtl" | "ltr"` 呈现属性（优先级等同低层作者提示，会被 CSS direction 覆盖）。
-        if let Some(dir) = dom.attr(id, "dir") {
+        if let Some(dir) = dom.attr(id, "dir").filter(|_| pseudo.is_none()) {
             if dir.eq_ignore_ascii_case("rtl") {
                 style.direction = Direction::Rtl;
             } else if dir.eq_ignore_ascii_case("ltr") {
@@ -575,80 +1052,142 @@ impl StyleEngine {
             }
         }
 
-        type CascadeKey = (Origin, u32, (u32, u32, u32), usize);
-        type MatchedRule<'r> = (CascadeKey, &'r [(String, String)]);
-        let mut matched: Vec<MatchedRule<'_>> = Vec::new();
+        // CSS Cascade 5 §6：每条声明独立按 (priority_band, layer_rank, specificity, order, decl_idx) 排序。
+        // priority_band：0=UA普通, 1=作者普通, 2=行内普通, 3=作者!important, 4=行内!important, 5=UA!important。
+        type DeclKey = (u8, u32, (u32, u32, u32), usize, usize);
+        let mut decl_stream: Vec<(DeclKey, &str, &str)> = Vec::new();
         for rule in &self.rules {
-            if matches_selector(dom, id, &rule.selector) {
-                matched.push((
-                    (
-                        rule.origin,
-                        rule.layer,
-                        rule.selector.specificity,
-                        rule.order,
-                    ),
-                    &rule.decls,
-                ));
+            if rule.pseudo == pseudo
+                && rule
+                    .media
+                    .iter()
+                    .all(|q| media::matches(q, viewport_w, viewport_h))
+                && matches_selector(dom, id, &rule.selector)
+            {
+                for (di, d) in rule.decls.iter().enumerate() {
+                    let (band, layer_rank) = match (rule.origin, d.important) {
+                        (Origin::Ua, false) => (0u8, rule.layer),
+                        (Origin::Author, false) => (1u8, rule.layer),
+                        (Origin::Author, true) => (3u8, u32::MAX - rule.layer),
+                        (Origin::Ua, true) => (5u8, u32::MAX - rule.layer),
+                    };
+                    decl_stream.push((
+                        (band, layer_rank, rule.selector.specificity, rule.order, di),
+                        d.key.as_str(),
+                        d.value.as_str(),
+                    ));
+                }
             }
         }
-        // 层叠排序：来源 → 级联层 → 特异度 → 出现顺序（后者覆盖前者）。
-        matched.sort_by_key(|&(key, _)| key);
-
         let inline_decls = dom
             .attr(id, "style")
+            .filter(|_| pseudo.is_none())
             .map(parse_declarations)
             .unwrap_or_default();
+        for (di, d) in inline_decls.iter().enumerate() {
+            let band = if d.important { 4u8 } else { 2u8 };
+            decl_stream.push((
+                (band, UNLAYERED, (0, 0, 0), usize::MAX, di),
+                d.key.as_str(),
+                d.value.as_str(),
+            ));
+        }
+        if self.quirks && pseudo.is_none() {
+            let (start, end) = quirks::margins(dom, id);
+            // 排在 UA 普通声明末尾，优先级低于所有作者层，包括同值的显式 1em。
+            let key: DeclKey = (0, UNLAYERED, (0, 0, 2), usize::MAX, 0);
+            if start {
+                decl_stream.push((key, "margin-block-start", "0"));
+            }
+            if end {
+                decl_stream.push((key, "margin-block-end", "0"));
+            }
+        }
+        decl_stream.sort_by_key(|&(key, _, _)| key);
 
-        // 第一遍：收集自定义属性 `--*`（含继承与本节点声明）。
-        for (_, decls) in &matched {
-            for (k, v) in *decls {
-                if k.starts_with("--") {
-                    style.custom_props.insert(k.clone(), v.clone());
+        // 第一遍：收集本节点声明的自定义属性 `--*`，按 CSS Variables 1 §2 递归解析相互引用。
+        let mut own_raw_vars: BTreeMap<String, String> = BTreeMap::new();
+        for &(_, k, v) in &decl_stream {
+            if k.starts_with("--") {
+                own_raw_vars.insert(k.to_owned(), v.to_owned());
+            }
+        }
+        if !own_raw_vars.is_empty() {
+            let inherited_vars = style.custom_props.clone();
+            let mut resolved_cache: BTreeMap<String, String> = BTreeMap::new();
+            let keys: Vec<String> = own_raw_vars.keys().cloned().collect();
+            for key in keys {
+                let mut visiting: BTreeSet<String> = BTreeSet::new();
+                if let Some(val) = resolve_custom_prop(
+                    &key,
+                    &own_raw_vars,
+                    &inherited_vars,
+                    &mut resolved_cache,
+                    &mut visiting,
+                ) {
+                    style.custom_props.insert(key, val);
                 }
             }
         }
-        for (k, v) in &inline_decls {
-            if k.starts_with("--") {
-                style.custom_props.insert(k.clone(), v.clone());
-            }
-        }
 
-        // 第二遍：先应用 `font-size`、`writing-mode`、`direction`，使后续 `em` 与逻辑外边距基于最终书写方向计算。
+        // 第二遍：先应用 `font-size`、`writing-mode`、`direction`，使后续 `em` 与逻辑属性基于最终值计算。
         let parent_fs = parent_style.font_size;
-        let apply_early = |style: &mut ComputedStyle, k: &str, raw_v: &str| {
-            let resolved = resolve_vars(raw_v, &style.custom_props);
+        let early_ctx = LengthContext {
+            em: parent_fs,
+            root_fs: root_font_size,
+            viewport_w,
+            viewport_h,
+            percent_base: None,
+        };
+        for &(_, k, raw_v) in &decl_stream {
             match k {
                 "font-size" => {
-                    if let Some(px) = parse_font_size(&resolved, parent_fs, root_font_size) {
-                        style.font_size = px;
+                    let resolved = resolve_vars(raw_v, &style.custom_props);
+                    let resolved = if has_metric_unit(&resolved) {
+                        FontUnits::new(parent_style, &self.fonts).resolve(&resolved)
+                    } else {
+                        resolved
+                    };
+                    let t = resolved.trim();
+                    if t.eq_ignore_ascii_case("inherit") {
+                        style.font_size = parent_fs;
+                    } else if let Some(px) = parse_font_size(t, parent_fs, early_ctx) {
+                        // Blink 在计算字号时保存为 float。先收敛到同一精度，避免
+                        // 25px × 1.15em 的双精度尾差把后续边距向下截到 28.734375px。
+                        style.font_size = f64::from(px as f32);
                     }
                 }
+                "font-family"
+                | "font-weight"
+                | "font-size-adjust"
+                | "font-variation-settings"
+                | "color" => {
+                    let resolved = resolve_vars(raw_v, &style.custom_props);
+                    apply_declaration(&mut style, parent_style, k, &resolved, early_ctx);
+                }
                 "writing-mode" => {
+                    let resolved = resolve_vars(raw_v, &style.custom_props);
                     style.writing_mode = match resolved.trim().to_ascii_lowercase().as_str() {
                         "horizontal-tb" => WritingMode::HorizontalTb,
                         "vertical-rl" => WritingMode::VerticalRl,
                         "vertical-lr" => WritingMode::VerticalLr,
+                        "inherit" => parent_style.writing_mode,
                         _ => style.writing_mode,
                     };
                 }
                 "direction" => {
+                    let resolved = resolve_vars(raw_v, &style.custom_props);
                     let val = resolved.trim();
                     if val.eq_ignore_ascii_case("rtl") {
                         style.direction = Direction::Rtl;
                     } else if val.eq_ignore_ascii_case("ltr") {
                         style.direction = Direction::Ltr;
+                    } else if val.eq_ignore_ascii_case("inherit") {
+                        style.direction = parent_style.direction;
                     }
                 }
                 _ => {}
             }
-        };
-        for (_, decls) in &matched {
-            for (k, v) in *decls {
-                apply_early(&mut style, k, v);
-            }
-        }
-        for (k, v) in &inline_decls {
-            apply_early(&mut style, k, v);
         }
 
         let cur_root_fs = if is_root {
@@ -656,43 +1195,223 @@ impl StyleEngine {
         } else {
             root_font_size
         };
+        let len_ctx = LengthContext {
+            em: style.font_size,
+            root_fs: cur_root_fs,
+            viewport_w,
+            viewport_h,
+            percent_base: None,
+        };
 
-        // 第三遍：应用全部其余 CSS 声明。
-        for (_, decls) in &matched {
-            for (k, v) in *decls {
-                if !matches!(k.as_str(), "font-size" | "writing-mode" | "direction")
-                    && !k.starts_with("--")
-                {
-                    let resolved = resolve_vars(v, &style.custom_props);
-                    apply_declaration(&mut style, k, &resolved, cur_root_fs);
+        // 第三遍：先用字体度量换算 ch/ex，再求值边距、宽度和数学表达式。
+        let mut units = None;
+        style.border_color = style.color;
+        for &(_, k, raw_v) in &decl_stream {
+            if !matches!(
+                k,
+                "font-size"
+                    | "writing-mode"
+                    | "direction"
+                    | "font-family"
+                    | "font-weight"
+                    | "font-variation-settings"
+                    | "font-size-adjust"
+                    | "color"
+            ) && !k.starts_with("--")
+            {
+                let mut resolved = resolve_vars(raw_v, &style.custom_props);
+                if has_metric_unit(&resolved) {
+                    let metrics = units.get_or_insert_with(|| FontUnits::new(&style, &self.fonts));
+                    resolved = metrics.resolve(&resolved);
+                }
+                apply_declaration(&mut style, parent_style, k, &resolved, len_ctx);
+            }
+        }
+
+        style.compute_overflow();
+
+        // CSS Backgrounds 3 §3.3：border-style 为 none/hidden 时 border-width 计算值为 0；
+        // 对齐 Blink `LayoutUnit(float)`：盒模型确定长度按 1/64 CSS px 截断量化。
+        let quantize = |v: f64| (v * 64.0).trunc() / 64.0;
+        for edge in &mut style.margin {
+            *edge = quantize(*edge);
+        }
+        for edge in &mut style.padding {
+            *edge = quantize(*edge);
+        }
+        for i in 0..4 {
+            let w = if style.border_style_visible[i] {
+                style.border_raw_width[i].max(0.0)
+            } else {
+                0.0
+            };
+            style.border_width[i] = quantize(w);
+        }
+        if let LengthOrAuto::Px(ref mut v) = style.width {
+            *v = quantize(*v);
+        }
+        if let LengthOrAuto::Px(ref mut v) = style.height {
+            *v = quantize(*v);
+        }
+        if let LengthOrAuto::Px(ref mut v) = style.flex_basis {
+            *v = quantize(*v);
+        }
+        if let MinSize::Px(ref mut v) = style.min_width {
+            *v = quantize(*v);
+        }
+        if let MinSize::Px(ref mut v) = style.min_height {
+            *v = quantize(*v);
+        }
+        if let MaxSize::Px(ref mut v) = style.max_width {
+            *v = quantize(*v);
+        }
+        if let MaxSize::Px(ref mut v) = style.max_height {
+            *v = quantize(*v);
+        }
+        style.gap = quantize(style.gap);
+        style.row_gap = quantize(style.row_gap);
+
+        if pseudo.is_none() {
+            for &child in &dom.node(id).children {
+                if matches!(dom.node(child).kind, NodeKind::Element { .. }) {
+                    self.compute_node(tree, child, &style, cur_root_fs, out, None);
+                }
+            }
+            // 伪元素以宿主为继承来源，独立级联，不复制宿主的行内声明。
+            if style.display != Display::None
+                && !matches!(
+                    dom.tag_name(id),
+                    Some("img" | "br" | "input" | "iframe" | "video")
+                )
+            {
+                for kind in [Pseudo::Before, Pseudo::After] {
+                    if self
+                        .rules
+                        .iter()
+                        .any(|r| r.pseudo == Some(kind) && matches_selector(dom, id, &r.selector))
+                    {
+                        if let Some((text, computed)) =
+                            self.compute_node(tree, id, &style, cur_root_fs, out, Some(kind))
+                        {
+                            style.generated.push((kind, text, computed));
+                        }
+                    }
                 }
             }
         }
-        for (k, v) in &inline_decls {
-            if !matches!(k.as_str(), "font-size" | "writing-mode" | "direction")
-                && !k.starts_with("--")
-            {
-                let resolved = resolve_vars(v, &style.custom_props);
-                apply_declaration(&mut style, k, &resolved, cur_root_fs);
+        // 实际字号与计算值分离，不能把校正后的尺寸再应用给后代或 em。
+        if style.font_size_adjust.is_some() {
+            style.font_size = units
+                .unwrap_or_else(|| FontUnits::new(&style, &self.fonts))
+                .used_size;
+        }
+        if let Some(weight) = style.weight_axis {
+            style.font_weight = weight;
+        }
+        if style.legacy_break_word {
+            style.overflow_wrap = OverflowWrap::Anywhere;
+        }
+        if pseudo.is_some() {
+            let (_, _, value) = decl_stream.iter().rev().find(|(_, k, _)| *k == "content")?;
+            let raw = resolve_vars(value, &style.custom_props);
+            let text = generated::text(&raw, dom, id, |_| 0)?;
+            if raw.to_ascii_lowercase().contains("counter(") {
+                style.counter_content = Some(raw);
+            }
+            return Some((text, style));
+        }
+        out.insert(id, style);
+        None
+    }
+}
+
+/// CSS Fonts 4 §4.5：单点、闭区间与尾部通配符。任一项非法时整条描述符无效。
+fn parse_unicode_ranges(value: &str) -> Option<Vec<(u32, u32)>> {
+    fn scalar(text: &str) -> Option<u32> {
+        if !(1..=6).contains(&text.len()) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(text, 16)
+            .ok()
+            .filter(|&n| n <= 0x10ffff)
+    }
+    value
+        .split(',')
+        .map(|entry| {
+            let text = entry.trim();
+            let digits = text
+                .strip_prefix("U+")
+                .or_else(|| text.strip_prefix("u+"))?;
+            let (lo, hi) = if let Some((lo, hi)) = digits.split_once('-') {
+                (scalar(lo)?, scalar(hi)?)
+            } else if digits.ends_with('?') {
+                let prefix = digits.trim_end_matches('?');
+                let wild = digits.len() - prefix.len();
+                if digits.len() > 6 || wild > 5 {
+                    return None;
+                }
+                let start = if prefix.is_empty() {
+                    0
+                } else {
+                    scalar(prefix)?
+                };
+                let size = 1u32 << (wild * 4);
+                (start * size, (start + 1) * size - 1)
+            } else {
+                let cp = scalar(digits)?;
+                (cp, cp)
+            };
+            (lo <= hi && hi <= 0x10ffff).then_some((lo, hi))
+        })
+        .collect()
+}
+
+/// 按 CSS Fonts 4 §4.3 / §4.5 解析单个 `@font-face` 规则：
+/// 依次尝试 `src` 列表中的各个 `url(...)` 候选源，遇到远程 URL、文件缺失或不支持格式时跳过
+/// 并尝试下一个源；全部失败时视为该 face 不可用（不注册、不覆盖已有面、不中断文档渲染）。
+fn load_font_face_rule(body: &str, css_dir: &Path, fonts: &mut FontRegistry) {
+    let decls = parse_declarations(body);
+    let mut family: Option<String> = None;
+    let mut src_val: Option<String> = None;
+    let mut ranges = Vec::new();
+    for d in decls {
+        if d.key == "font-family" {
+            let unq = unquote(&d.value);
+            if !unq.is_empty() {
+                family = Some(unq.to_owned());
+            }
+        } else if d.key == "src" {
+            src_val = Some(d.value);
+        } else if d.key == "unicode-range" {
+            if let Some(parsed) = parse_unicode_ranges(&d.value) {
+                ranges = parsed;
             }
         }
-
-        // 对齐 Blink `LayoutUnit(float)`：盒模型外边距/内边距/边框宽度按 1/64 CSS px 截断量化。
-        for edge in &mut style.margin {
-            *edge = (*edge * 64.0).trunc() / 64.0;
-        }
-        for edge in &mut style.padding {
-            *edge = (*edge * 64.0).trunc() / 64.0;
-        }
-        for edge in &mut style.border_width {
-            *edge = (*edge * 64.0).trunc() / 64.0;
-        }
-
-        out.insert(id, style.clone());
-        for &child in &dom.node(id).children {
-            if matches!(dom.node(child).kind, NodeKind::Element { .. }) {
-                self.compute_node(dom, child, &style, cur_root_fs, out);
+    }
+    let (Some(fam), Some(src)) = (family, src_val) else {
+        return;
+    };
+    for url in extract_src_urls(&src) {
+        if is_data_url(&url) {
+            if let Ok(data) = parse_data_url(&url) {
+                if fonts
+                    .load_bytes_with_ranges(&fam, data.bytes, &ranges)
+                    .is_ok()
+                {
+                    return;
+                }
             }
+            continue;
+        }
+        if is_remote_or_unsupported_scheme(&url) {
+            continue;
+        }
+        let font_path = resolve_local_path(css_dir, &url);
+        if fonts
+            .load_file_with_ranges(&fam, &font_path, &ranges)
+            .is_ok()
+        {
+            return;
         }
     }
 }
@@ -700,37 +1419,216 @@ impl StyleEngine {
 /// CSS `font-size` 初始值 `medium`（Chromium 默认 16px）。
 const INITIAL_FONT_SIZE_PX: f64 = 16.0;
 
-/// Chromium UA 默认样式表核心子集（块级默认外边距采用逻辑属性，自动适配竖排）。
+/// Chromium UA 默认样式表核心子集（对齐 HTML Living Standard §15.3 / §15.5 与 Chromium html.css）。
 const UA_STYLESHEET: &str = r#"
 head, title, meta, link, style, script, template, noscript, rp { display: none; }
-html, body, div, p, ul, ol, li, h1, h2, h3, h4, h5, h6, section, article, main, header, footer, blockquote, pre { display: block; }
+html, body, div, p, ul, ol, h1, h2, h3, h4, h5, h6, section, article, main, header, footer, blockquote, pre, details, summary, hr, figure, figcaption, dl, dt, dd, nav, aside { display: block; }
+ul, ol { margin-block-start: 1em; margin-block-end: 1em; padding-inline-start: 40px; }
+ul { list-style-type: disc; }
+ol { list-style-type: decimal; }
+ul ul, ol ul, ul ol, ol ol { margin-block-start: 0; margin-block-end: 0; }
+li { display: list-item; }
+table { display: table; border-spacing: 2px; box-sizing: border-box; }
+caption { display: table-caption; text-align: center; }
+thead { display: table-header-group; }
+tbody { display: table-row-group; }
+tfoot { display: table-footer-group; }
+tr { display: table-row; }
+td, th { display: table-cell; padding: 1px; }
+th { font-weight: 700; text-align: center; }
+details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed; list-style-position: inside; }
+details[open] > summary:first-of-type { list-style-type: disclosure-open; }
+/* HTML §15.3.10 Form controls 与 Chromium html.css：表单控件把 letter-spacing / word-spacing /
+   text-transform / text-indent 重置为初始值，不从祖先继承（引擎尚未实现 text-indent，先照 html.css 写上）。 */
+button { display: inline-block; box-sizing: border-box; padding: 1px 6px; border: 2px outset; text-align: center; text-indent: 0; letter-spacing: normal; word-spacing: normal; text-transform: none; font-size: 13.333333px; font-weight: 400; line-height: normal; }
 body { margin: 8px; }
 p { margin-block-start: 1em; margin-block-end: 1em; }
 h1 { font-size: 2em; font-weight: 700; margin-block-start: 0.67em; margin-block-end: 0.67em; }
 h2 { font-size: 1.5em; font-weight: 700; margin-block-start: 0.83em; margin-block-end: 0.83em; }
 b, strong { font-weight: 700; }
+small { font-size: smaller; }
+sup { font-size: smaller; vertical-align: super; }
+sub { font-size: smaller; vertical-align: sub; }
+pre { white-space: pre; }
 u { text-decoration: underline; }
 s, del { text-decoration: line-through; }
 ruby { display: ruby; }
-rt { display: ruby-text; font-size: 50%; }
+ruby > rt { display: ruby-text; font-size: 50%; }
 "#;
 
-fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs: f64) {
+fn block_start_idx(wm: WritingMode) -> usize {
+    match wm {
+        WritingMode::HorizontalTb => 0,
+        WritingMode::VerticalRl => 1,
+        WritingMode::VerticalLr => 3,
+    }
+}
+
+fn block_end_idx(wm: WritingMode) -> usize {
+    match wm {
+        WritingMode::HorizontalTb => 2,
+        WritingMode::VerticalRl => 3,
+        WritingMode::VerticalLr => 1,
+    }
+}
+
+fn inline_start_idx(wm: WritingMode, dir: Direction) -> usize {
+    match wm {
+        WritingMode::HorizontalTb => {
+            if dir == Direction::Rtl {
+                1
+            } else {
+                3
+            }
+        }
+        WritingMode::VerticalRl | WritingMode::VerticalLr => 0,
+    }
+}
+
+fn inline_end_idx(wm: WritingMode, dir: Direction) -> usize {
+    match wm {
+        WritingMode::HorizontalTb => {
+            if dir == Direction::Rtl {
+                3
+            } else {
+                1
+            }
+        }
+        WritingMode::VerticalRl | WritingMode::VerticalLr => 2,
+    }
+}
+
+/// 把一条已解析 `var()` 的声明应用到计算样式上：按属性类别分派给下面的 `apply_*_declaration`，
+/// 返回引擎是否支持该属性（不支持的属性直接忽略）。
+fn apply_declaration(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    key: &str,
+    value: &str,
+    ctx: LengthContext,
+) -> bool {
     let val = value.trim();
-    let em = style.font_size;
+    table_style::apply(style, parent, key, val, ctx)
+        || apply_display_declaration(style, parent, key, val)
+        || apply_writing_and_font_declaration(style, parent, key, val, ctx)
+        || apply_text_declaration(style, parent, key, val, ctx)
+        || apply_color_declaration(style, parent, key, val)
+        || position_style::apply(style, parent, key, val, ctx)
+        || apply_sizing_declaration(style, key, val, ctx)
+        || apply_margin_padding_declaration(style, key, val, ctx)
+        || apply_border_declaration(style, key, val, ctx)
+        || counters::apply(style, key, val)
+        || columns::apply(style, parent, key, val, ctx)
+        || apply_flex_declaration(style, key, val, ctx)
+        || effects::apply(style, parent, key, val, ctx)
+        || apply_transform_declaration(style, key, val, ctx)
+}
+
+/// `display`、`box-sizing` 与列表标记（CSS Display 3、CSS Box Sizing 3、CSS Lists 3）。返回 `key` 是否属于本类。
+fn apply_display_declaration(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    key: &str,
+    val: &str,
+) -> bool {
     match key {
+        "float" | "clear" => {
+            let side = match val.to_ascii_lowercase().as_str() {
+                "left" => FloatSide::Left,
+                "right" => FloatSide::Right,
+                "inline-start" => {
+                    if style.direction == Direction::Ltr {
+                        FloatSide::Left
+                    } else {
+                        FloatSide::Right
+                    }
+                }
+                "inline-end" => {
+                    if style.direction == Direction::Ltr {
+                        FloatSide::Right
+                    } else {
+                        FloatSide::Left
+                    }
+                }
+                "none" | "initial" | "unset" => FloatSide::None,
+                "both" if key == "clear" => FloatSide::Both,
+                "inherit" if key == "clear" => parent.clear,
+                "inherit" => parent.float,
+                _ => return true,
+            };
+            if key == "clear" {
+                style.clear = side;
+            } else {
+                style.float = side;
+            }
+        }
         "display" => {
+            style.flow_root = val.eq_ignore_ascii_case("flow-root");
             style.display = match val.to_ascii_lowercase().as_str() {
                 "none" => Display::None,
-                "block" => Display::Block,
+                "block" | "flow-root" => Display::Block,
+                "list-item" => Display::ListItem,
                 "inline" => Display::Inline,
                 "inline-block" => Display::InlineBlock,
                 "flex" => Display::Flex,
+                "inline-flex" => Display::InlineFlex,
+                "grid" | "block grid" => Display::Block,
+                "inline-grid" | "inline grid" => Display::InlineBlock,
+                "contents" => Display::Contents,
                 "ruby" => Display::Ruby,
                 "ruby-text" => Display::RubyText,
-                _ => style.display,
+                _ => return true,
+            };
+            style.grid.active = matches!(
+                val.to_ascii_lowercase().as_str(),
+                "grid" | "inline-grid" | "block grid" | "inline grid"
+            );
+        }
+        "box-sizing" => {
+            style.box_sizing = match val.to_ascii_lowercase().as_str() {
+                "border-box" => BoxSizing::BorderBox,
+                "content-box" => BoxSizing::ContentBox,
+                _ => style.box_sizing,
             };
         }
+        "list-style" => {
+            let lower = val.to_ascii_lowercase();
+            for tok in split_top_level_ws(&lower) {
+                if let Some(t) = parse_list_style_type(tok) {
+                    style.list_style_type = t;
+                } else if let Some(p) = parse_list_style_position(tok) {
+                    style.list_style_position = p;
+                }
+            }
+        }
+        "list-style-type" => {
+            if let Some(t) = parse_list_style_type(val) {
+                style.list_style_type = t;
+            } else if val.eq_ignore_ascii_case("inherit") {
+                style.list_style_type = parent.list_style_type;
+            }
+        }
+        "list-style-position" => {
+            if let Some(p) = parse_list_style_position(val) {
+                style.list_style_position = p;
+            } else if val.eq_ignore_ascii_case("inherit") {
+                style.list_style_position = parent.list_style_position;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// 书写模式、方向与字体（CSS Writing Modes 4、CSS Fonts 4、CSS Inline 3 `line-height`）。返回 `key` 是否属于本类。
+fn apply_writing_and_font_declaration(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
+    match key {
         "direction" => {
             if val.eq_ignore_ascii_case("rtl") {
                 style.direction = Direction::Rtl;
@@ -746,9 +1644,15 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 _ => style.writing_mode,
             };
         }
+        // 默认整形已经按字体表执行 kerning；不支持 none 时不可向 @supports 声称支持。
+        "font-kerning" if matches!(val.to_ascii_lowercase().as_str(), "normal" | "auto") => {}
         "font-family" => {
-            let stack: Vec<String> = val
-                .split(',')
+            if val.eq_ignore_ascii_case("inherit") {
+                style.font_family = parent.font_family.clone();
+                return true;
+            }
+            let stack: Vec<String> = split_top_level(val, b',')
+                .into_iter()
                 .map(|s| unquote(s).to_owned())
                 .filter(|s| !s.is_empty())
                 .collect();
@@ -757,21 +1661,101 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
             }
         }
         "font-weight" => {
-            if val.eq_ignore_ascii_case("bold") {
+            if val.eq_ignore_ascii_case("inherit") {
+                style.font_weight = parent.font_weight;
+            } else if val.eq_ignore_ascii_case("bold") {
                 style.font_weight = 700;
             } else if val.eq_ignore_ascii_case("normal") {
                 style.font_weight = 400;
-            } else if let Ok(n) = val.parse::<u16>() {
-                style.font_weight = n.clamp(100, 900);
+            } else if let Ok(n) = val.parse::<f64>() {
+                if (1.0..=1000.0).contains(&n) {
+                    style.font_weight = n.round() as u16;
+                }
+            }
+        }
+        "font-variation-settings" => {
+            if matches!(val.to_ascii_lowercase().as_str(), "inherit" | "unset") {
+                style.weight_axis = parent.weight_axis;
+            } else if let Some(axis) = font_units::weight_axis(val) {
+                style.weight_axis = axis;
+            }
+        }
+        "font-size-adjust" => {
+            let lower = val.to_ascii_lowercase();
+            match lower.as_str() {
+                "inherit" | "unset" => style.font_size_adjust = parent.font_size_adjust,
+                "none" | "initial" => style.font_size_adjust = None,
+                s => {
+                    let value = s.strip_prefix("ex-height ").unwrap_or(s).trim();
+                    if let Ok(n) = value.parse::<f64>() {
+                        if n.is_finite() && n >= 0. {
+                            style.font_size_adjust = Some(n)
+                        }
+                    }
+                }
             }
         }
         "line-height" => {
-            if let Some(lh) = parse_line_height(val, em) {
+            if val.eq_ignore_ascii_case("inherit") {
+                style.line_height = parent.line_height;
+            } else if let Some(lh) = parse_line_height(val, ctx) {
                 style.line_height = lh;
             }
         }
+        _ => return false,
+    }
+    true
+}
+
+/// 文本排版（CSS Text 3/4、CSS Text Decoration 3、CSS Ruby 1）。返回 `key` 是否属于本类。
+fn apply_text_declaration(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
+    match key {
+        "white-space" => {
+            style.white_space = match val.to_ascii_lowercase().as_str() {
+                "normal" => WhiteSpace::Normal,
+                "nowrap" => WhiteSpace::Nowrap,
+                "pre" => WhiteSpace::Pre,
+                "pre-line" => WhiteSpace::PreLine,
+                "pre-wrap" => WhiteSpace::PreWrap,
+                "break-spaces" => WhiteSpace::BreakSpaces,
+                "inherit" => parent.white_space,
+                _ => style.white_space,
+            };
+        }
+        "vertical-align" => {
+            style.align_top = val.eq_ignore_ascii_case("top")
+                || val.eq_ignore_ascii_case("inherit") && parent.align_top;
+            style.align_text_bottom = val.eq_ignore_ascii_case("text-bottom")
+                || val.eq_ignore_ascii_case("inherit") && parent.align_text_bottom;
+            style.align_middle = val.eq_ignore_ascii_case("middle")
+                || val.eq_ignore_ascii_case("inherit") && parent.align_middle;
+            // 上下标随父字号缩放，正偏移表示基线上移。行盒会容纳偏移后的上下边。
+            let shift = match val.to_ascii_lowercase().as_str() {
+                "top" | "text-bottom" | "middle" | "baseline" | "initial" | "unset" => 0.,
+                "super" => parent.font_size / 3. + 1.,
+                "sub" => -parent.font_size / 5. - 1.,
+                "inherit" => parent.baseline_shift,
+                _ => eval_length_px(val, ctx).unwrap_or(style.baseline_shift),
+            };
+            style.baseline_shift = (shift * 64.).trunc() / 64.;
+        }
+        "text-wrap-mode" => {
+            if val.eq_ignore_ascii_case("nowrap") {
+                style.white_space = WhiteSpace::Nowrap;
+            } else if val.eq_ignore_ascii_case("wrap") {
+                style.white_space = WhiteSpace::Normal;
+            }
+        }
         "text-align" => {
-            if let Some(a) = parse_text_align(val) {
+            if val.eq_ignore_ascii_case("inherit") {
+                style.text_align = parent.text_align;
+            } else if let Some(a) = parse_text_align(val) {
                 style.text_align = a;
             }
         }
@@ -784,20 +1768,26 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
         }
         "text-transform" => {
             style.text_transform = match val.to_ascii_lowercase().as_str() {
-                "none" => TextTransform::None,
+                "none" | "initial" => TextTransform::None,
                 "uppercase" => TextTransform::Uppercase,
                 "lowercase" => TextTransform::Lowercase,
                 "capitalize" => TextTransform::Capitalize,
+                "inherit" => parent.text_transform,
                 _ => style.text_transform,
             };
         }
         "word-break" => {
-            style.word_break = match val.to_ascii_lowercase().as_str() {
-                "normal" => WordBreak::Normal,
-                "keep-all" => WordBreak::KeepAll,
-                "break-all" => WordBreak::BreakAll,
-                _ => style.word_break,
+            // CSS Text §5：旧 break-word 强制 anywhere，但不会改写 overflow-wrap 的继承值。
+            let (mode, legacy) = match val.to_ascii_lowercase().as_str() {
+                "normal" | "initial" => (WordBreak::Normal, false),
+                "break-word" => (WordBreak::Normal, true),
+                "keep-all" => (WordBreak::KeepAll, false),
+                "break-all" => (WordBreak::BreakAll, false),
+                "inherit" | "unset" => (parent.word_break, parent.legacy_break_word),
+                _ => return true,
             };
+            style.word_break = mode;
+            style.legacy_break_word = legacy;
         }
         "overflow-wrap" | "word-wrap" => {
             style.overflow_wrap = match val.to_ascii_lowercase().as_str() {
@@ -805,6 +1795,16 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 "break-word" => OverflowWrap::BreakWord,
                 "anywhere" => OverflowWrap::Anywhere,
                 _ => style.overflow_wrap,
+            };
+        }
+        "ruby-align" => {
+            style.ruby_align = match val.to_ascii_lowercase().as_str() {
+                "start" => RubyAlign::Start,
+                "center" => RubyAlign::Center,
+                "space-between" => RubyAlign::SpaceBetween,
+                "space-around" | "initial" => RubyAlign::SpaceAround,
+                "inherit" | "unset" => parent.ruby_align,
+                _ => style.ruby_align,
             };
         }
         "ruby-position" => {
@@ -821,6 +1821,7 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 "loose" => LineBreak::Loose,
                 "normal" => LineBreak::Normal,
                 "strict" => LineBreak::Strict,
+                "anywhere" => LineBreak::Anywhere,
                 _ => style.line_break,
             };
         }
@@ -839,206 +1840,74 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 _ => style.text_spacing_trim,
             };
         }
-        "text-emphasis" | "text-emphasis-style" => {
-            if val.eq_ignore_ascii_case("none") {
-                style.text_emphasis = None;
-            } else {
-                style.text_emphasis = Some(val.to_owned());
-            }
+        "text-emphasis"
+        | "text-emphasis-style"
+        | "text-emphasis-color"
+        | "text-emphasis-position" => {
+            emphasis_style::apply(style, parent, key, val);
         }
         "letter-spacing" => {
-            if val.eq_ignore_ascii_case("normal") {
+            if val.eq_ignore_ascii_case("normal") || val.eq_ignore_ascii_case("initial") {
                 style.letter_spacing = 0.0;
-            } else if let Some(px) = parse_length_px(val, em, root_fs) {
+            } else if val.eq_ignore_ascii_case("inherit") {
+                style.letter_spacing = parent.letter_spacing;
+            } else if let Some(px) = eval_length_px(val, ctx) {
                 style.letter_spacing = px;
             }
         }
         "word-spacing" => {
-            if val.eq_ignore_ascii_case("normal") {
+            if val.eq_ignore_ascii_case("normal") || val.eq_ignore_ascii_case("initial") {
                 style.word_spacing = 0.0;
-            } else if let Some(px) = parse_length_px(val, em, root_fs) {
+            } else if val.eq_ignore_ascii_case("inherit") {
+                style.word_spacing = parent.word_spacing;
+            } else if let Some(px) = eval_length_px(val, ctx) {
                 style.word_spacing = px;
             }
         }
         "text-decoration" | "text-decoration-line" => {
+            // 装饰线是一个整体值。重复关键字使整条声明无效；有效声明替换此前的全部线型。
             let lower = val.to_ascii_lowercase();
-            if lower == "none" {
-                style.text_underline = false;
-                style.text_line_through = false;
-            } else {
-                if lower.contains("underline") {
-                    style.text_underline = true;
-                }
-                if lower.contains("line-through") {
-                    style.text_line_through = true;
-                }
-            }
-        }
-        "color" => {
-            if let Some(c) = parse_color(val) {
-                style.color = c;
-            }
-        }
-        "background" | "background-color" => {
-            if let Some(c) = parse_color(val) {
-                style.background_color = c;
-            }
-        }
-        "width" => {
-            if let Some(l) = parse_length_or_auto(val, em, root_fs) {
-                style.width = l;
-            }
-        }
-        "height" => {
-            if let Some(l) = parse_length_or_auto(val, em, root_fs) {
-                style.height = l;
-            }
-        }
-        "margin" => {
-            if let Some(edges) = parse_box_edges(val, em, root_fs) {
-                style.margin = edges;
-            }
-        }
-        "margin-top" => {
-            if let Some(px) = parse_length_px(val, em, root_fs) {
-                style.margin[0] = px;
-            }
-        }
-        "margin-right" => {
-            if let Some(px) = parse_length_px(val, em, root_fs) {
-                style.margin[1] = px;
-            }
-        }
-        "margin-bottom" => {
-            if let Some(px) = parse_length_px(val, em, root_fs) {
-                style.margin[2] = px;
-            }
-        }
-        "margin-left" => {
-            if let Some(px) = parse_length_px(val, em, root_fs) {
-                style.margin[3] = px;
-            }
-        }
-        "margin-block-start" => {
-            if let Some(px) = parse_length_px(val, em, root_fs) {
-                let idx = match style.writing_mode {
-                    WritingMode::HorizontalTb => 0,
-                    WritingMode::VerticalRl => 1,
-                    WritingMode::VerticalLr => 3,
-                };
-                style.margin[idx] = px;
-            }
-        }
-        "margin-block-end" => {
-            if let Some(px) = parse_length_px(val, em, root_fs) {
-                let idx = match style.writing_mode {
-                    WritingMode::HorizontalTb => 2,
-                    WritingMode::VerticalRl => 3,
-                    WritingMode::VerticalLr => 1,
-                };
-                style.margin[idx] = px;
-            }
-        }
-        "margin-inline-start" => {
-            if let Some(px) = parse_length_px(val, em, root_fs) {
-                let idx = match style.writing_mode {
-                    WritingMode::HorizontalTb => {
-                        if style.direction == Direction::Rtl {
-                            1
-                        } else {
-                            3
-                        }
+            let mut lines = 0u8;
+            for token in lower.split_ascii_whitespace() {
+                let flag = match token {
+                    "underline" => 1,
+                    "overline" => 2,
+                    "line-through" => 4,
+                    "blink" => 8,
+                    "none" => 16,
+                    "initial" | "unset" if lower == token => 16,
+                    _ if key == "text-decoration"
+                        && (parse_color(token).is_some()
+                            || matches!(
+                                token,
+                                "currentcolor"
+                                    | "solid"
+                                    | "dotted"
+                                    | "dashed"
+                                    | "wavy"
+                                    | "double"
+                                    | "auto"
+                                    | "from-font"
+                            )
+                            || token
+                                .strip_suffix("px")
+                                .is_some_and(|x| x.parse::<f64>().is_ok_and(|n| n >= 0.))) =>
+                    {
+                        continue
                     }
-                    WritingMode::VerticalRl | WritingMode::VerticalLr => 0,
+                    _ => return true,
                 };
-                style.margin[idx] = px;
-            }
-        }
-        "margin-inline-end" => {
-            if let Some(px) = parse_length_px(val, em, root_fs) {
-                let idx = match style.writing_mode {
-                    WritingMode::HorizontalTb => {
-                        if style.direction == Direction::Rtl {
-                            3
-                        } else {
-                            1
-                        }
-                    }
-                    WritingMode::VerticalRl | WritingMode::VerticalLr => 2,
-                };
-                style.margin[idx] = px;
-            }
-        }
-        "padding" => {
-            if let Some(edges) = parse_box_edges(val, em, root_fs) {
-                style.padding = edges;
-            }
-        }
-        "padding-top" => {
-            if let Some(px) = parse_length_px(val, em, root_fs) {
-                style.padding[0] = px;
-            }
-        }
-        "padding-right" => {
-            if let Some(px) = parse_length_px(val, em, root_fs) {
-                style.padding[1] = px;
-            }
-        }
-        "padding-bottom" => {
-            if let Some(px) = parse_length_px(val, em, root_fs) {
-                style.padding[2] = px;
-            }
-        }
-        "padding-left" => {
-            if let Some(px) = parse_length_px(val, em, root_fs) {
-                style.padding[3] = px;
-            }
-        }
-        "border" => {
-            for token in val.split_ascii_whitespace() {
-                if let Some(px) = parse_length_px(token, em, root_fs) {
-                    style.border_width = [px; 4];
-                } else if let Some(c) = parse_color(token) {
-                    style.border_color = c;
+                if lines & flag != 0 {
+                    return true;
                 }
+                lines |= flag;
             }
-        }
-        "border-top" | "border-right" | "border-bottom" | "border-left" => {
-            let side = match key {
-                "border-top" => 0,
-                "border-right" => 1,
-                "border-bottom" => 2,
-                _ => 3,
-            };
-            for token in val.split_ascii_whitespace() {
-                if let Some(px) = parse_length_px(token, em, root_fs) {
-                    style.border_width[side] = px;
-                } else if let Some(c) = parse_color(token) {
-                    style.border_color = c;
-                }
+            if (lines & 16) != 0 && lines != 16 {
+                return true;
             }
-        }
-        "gap" => {
-            // `gap: <row-gap> <column-gap>?`
-            let mut parts = val.split_ascii_whitespace();
-            if let Some(row) = parts.next().and_then(|t| parse_length_px(t, em, root_fs)) {
-                let col = parts
-                    .next()
-                    .and_then(|t| parse_length_px(t, em, root_fs))
-                    .unwrap_or(row);
-                style.row_gap = row;
-                style.gap = col;
-            }
-        }
-        "column-gap" => {
-            if let Some(px) = parse_length_px(val, em, root_fs) {
-                style.gap = px;
-            }
-        }
-        "row-gap" => {
-            if let Some(px) = parse_length_px(val, em, root_fs) {
-                style.row_gap = px;
-            }
+            style.text_underline = lines & 1 != 0;
+            style.text_overline = lines & 2 != 0;
+            style.text_line_through = lines & 4 != 0;
         }
         "hyphens" | "-webkit-hyphens" => {
             style.hyphens = match val.to_ascii_lowercase().as_str() {
@@ -1047,6 +1916,422 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 "auto" => Hyphens::Auto,
                 _ => style.hyphens,
             };
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn resolve_color(val: &str, current: [u8; 4]) -> Option<[u8; 4]> {
+    if val.eq_ignore_ascii_case("currentcolor") {
+        Some(current)
+    } else {
+        parse_color(val)
+    }
+}
+
+/// 颜色与背景色（CSS Color 4、CSS Backgrounds 3）。返回 `key` 是否属于本类。
+fn apply_color_declaration(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    key: &str,
+    val: &str,
+) -> bool {
+    match key {
+        "color" => {
+            if matches!(
+                val.to_ascii_lowercase().as_str(),
+                "inherit" | "currentcolor" | "unset"
+            ) {
+                style.color = parent.color;
+            } else if let Some(c) = parse_color(val) {
+                style.color = c;
+            }
+        }
+        "background" | "background-color" => {
+            let color = match val.to_ascii_lowercase().as_str() {
+                "inherit" => Some(parent.background_color),
+                "initial" | "unset" => Some([0; 4]),
+                "none" if key == "background" => Some([0; 4]),
+                _ if key == "background" => {
+                    // 颜色只能出现在末层，不能把 url 或渐变参数里的颜色当成底色。
+                    let layers = split_top_level(val, b',');
+                    layers.last().and_then(|layer| {
+                        split_top_level_ws(layer)
+                            .into_iter()
+                            .find_map(|v| resolve_color(v, style.color))
+                    })
+                }
+                _ => resolve_color(val, style.color),
+            };
+            if let Some(c) = color {
+                style.background_color = c;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// 尺寸与最小 / 最大尺寸，含逻辑属性（CSS Sizing 3、CSS Logical 1）。返回 `key` 是否属于本类。
+fn apply_sizing_declaration(
+    style: &mut ComputedStyle,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
+    match key {
+        "width" => {
+            if val.eq_ignore_ascii_case("max-content") {
+                style.width = LengthOrAuto::Auto;
+                style.width_max_content = true;
+            } else if let Some(l) = parse_length_or_auto(val, ctx) {
+                style.width_max_content = false;
+                style.width = l;
+            }
+        }
+        "height" => {
+            if let Some(l) = parse_length_or_auto(val, ctx) {
+                style.height = l;
+            }
+        }
+        "inline-size" => {
+            if let Some(l) = parse_length_or_auto(val, ctx) {
+                if style.writing_mode == WritingMode::HorizontalTb {
+                    style.width_max_content = false;
+                    style.width = l;
+                } else {
+                    style.height = l;
+                }
+            }
+        }
+        "block-size" => {
+            if let Some(l) = parse_length_or_auto(val, ctx) {
+                if style.writing_mode == WritingMode::HorizontalTb {
+                    style.height = l;
+                } else {
+                    style.width_max_content = false;
+                    style.width = l;
+                }
+            }
+        }
+        "min-width" => {
+            if let Some(l) = parse_min_size(val, ctx) {
+                style.min_width = l;
+            }
+        }
+        "max-width" => {
+            if let Some(l) = parse_max_size(val, ctx) {
+                style.max_width = l;
+            }
+        }
+        "min-height" => {
+            if let Some(l) = parse_min_size(val, ctx) {
+                style.min_height = l;
+            }
+        }
+        "max-height" => {
+            if let Some(l) = parse_max_size(val, ctx) {
+                style.max_height = l;
+            }
+        }
+        "min-inline-size" => {
+            if let Some(l) = parse_min_size(val, ctx) {
+                if style.writing_mode == WritingMode::HorizontalTb {
+                    style.min_width = l;
+                } else {
+                    style.min_height = l;
+                }
+            }
+        }
+        "max-inline-size" => {
+            if let Some(l) = parse_max_size(val, ctx) {
+                if style.writing_mode == WritingMode::HorizontalTb {
+                    style.max_width = l;
+                } else {
+                    style.max_height = l;
+                }
+            }
+        }
+        "min-block-size" => {
+            if let Some(l) = parse_min_size(val, ctx) {
+                if style.writing_mode == WritingMode::HorizontalTb {
+                    style.min_height = l;
+                } else {
+                    style.min_width = l;
+                }
+            }
+        }
+        "max-block-size" => {
+            if let Some(l) = parse_max_size(val, ctx) {
+                if style.writing_mode == WritingMode::HorizontalTb {
+                    style.max_height = l;
+                } else {
+                    style.max_width = l;
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// 外边距与内边距，含逻辑属性（CSS Box 3、CSS Logical 1）。返回 `key` 是否属于本类。
+fn apply_margin_padding_declaration(
+    style: &mut ComputedStyle,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
+    match key {
+        "margin" => {
+            if let Some((edges, autos)) = parse_margin_edges(val, ctx) {
+                style.margin = edges;
+                style.margin_auto = autos;
+            }
+        }
+        "margin-top" => apply_margin_side(style, 0, val, ctx),
+        "margin-right" => apply_margin_side(style, 1, val, ctx),
+        "margin-bottom" => apply_margin_side(style, 2, val, ctx),
+        "margin-left" => apply_margin_side(style, 3, val, ctx),
+        "margin-block" => {
+            let toks = split_top_level_ws(val);
+            if let Some(&first) = toks.first() {
+                let second = toks.get(1).copied().unwrap_or(first);
+                let s = block_start_idx(style.writing_mode);
+                let e = block_end_idx(style.writing_mode);
+                apply_margin_side(style, s, first, ctx);
+                apply_margin_side(style, e, second, ctx);
+            }
+        }
+        "margin-inline" => {
+            let toks = split_top_level_ws(val);
+            if let Some(&first) = toks.first() {
+                let second = toks.get(1).copied().unwrap_or(first);
+                let s = inline_start_idx(style.writing_mode, style.direction);
+                let e = inline_end_idx(style.writing_mode, style.direction);
+                apply_margin_side(style, s, first, ctx);
+                apply_margin_side(style, e, second, ctx);
+            }
+        }
+        "margin-block-start" => {
+            let idx = block_start_idx(style.writing_mode);
+            apply_margin_side(style, idx, val, ctx);
+        }
+        "margin-block-end" => {
+            let idx = block_end_idx(style.writing_mode);
+            apply_margin_side(style, idx, val, ctx);
+        }
+        "margin-inline-start" => {
+            let idx = inline_start_idx(style.writing_mode, style.direction);
+            apply_margin_side(style, idx, val, ctx);
+        }
+        "margin-inline-end" => {
+            let idx = inline_end_idx(style.writing_mode, style.direction);
+            apply_margin_side(style, idx, val, ctx);
+        }
+        "padding" => {
+            if let Some(edges) = parse_box_edges(val, ctx) {
+                style.padding = edges;
+                style.vertical_padding = [None, None];
+            }
+        }
+        "padding-top" => {
+            if let Some(value) = parse_length_percentage(val, ctx) {
+                // 纵向百分比内边距也相对包含块的行内尺寸；到块布局时才有可用宽度。
+                style.padding[0] = value.resolve(None).max(0.);
+                style.vertical_padding[0] = if val.contains('%') { Some(value) } else { None };
+            }
+        }
+        "padding-right" => {
+            if let Some(px) = eval_length_px(val, ctx) {
+                style.padding[1] = px.max(0.0);
+            }
+        }
+        "padding-bottom" => {
+            if let Some(value) = parse_length_percentage(val, ctx) {
+                // 纵向百分比内边距也相对包含块的行内尺寸；到块布局时才有可用宽度。
+                style.padding[2] = value.resolve(None).max(0.);
+                style.vertical_padding[1] = if val.contains('%') { Some(value) } else { None };
+            }
+        }
+        "padding-left" => {
+            if let Some(px) = eval_length_px(val, ctx) {
+                style.padding[3] = px.max(0.0);
+            }
+        }
+        "padding-block" => {
+            let toks = split_top_level_ws(val);
+            if let Some(s_px) = toks.first().and_then(|t| eval_length_px(t, ctx)) {
+                let e_px = toks
+                    .get(1)
+                    .and_then(|t| eval_length_px(t, ctx))
+                    .unwrap_or(s_px);
+                style.padding[block_start_idx(style.writing_mode)] = s_px.max(0.0);
+                style.padding[block_end_idx(style.writing_mode)] = e_px.max(0.0);
+            }
+        }
+        "padding-inline" => {
+            let toks = split_top_level_ws(val);
+            if let Some(s_px) = toks.first().and_then(|t| eval_length_px(t, ctx)) {
+                let e_px = toks
+                    .get(1)
+                    .and_then(|t| eval_length_px(t, ctx))
+                    .unwrap_or(s_px);
+                style.padding[inline_start_idx(style.writing_mode, style.direction)] =
+                    s_px.max(0.0);
+                style.padding[inline_end_idx(style.writing_mode, style.direction)] = e_px.max(0.0);
+            }
+        }
+        "padding-block-start" => {
+            if let Some(px) = eval_length_px(val, ctx) {
+                style.padding[block_start_idx(style.writing_mode)] = px.max(0.0);
+            }
+        }
+        "padding-block-end" => {
+            if let Some(px) = eval_length_px(val, ctx) {
+                style.padding[block_end_idx(style.writing_mode)] = px.max(0.0);
+            }
+        }
+        "padding-inline-start" => {
+            if let Some(px) = eval_length_px(val, ctx) {
+                style.padding[inline_start_idx(style.writing_mode, style.direction)] = px.max(0.0);
+            }
+        }
+        "padding-inline-end" => {
+            if let Some(px) = eval_length_px(val, ctx) {
+                style.padding[inline_end_idx(style.writing_mode, style.direction)] = px.max(0.0);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// 边框宽度 / 样式 / 颜色简写与逐边属性（CSS Backgrounds 3、CSS Logical 1）。返回 `key` 是否属于本类。
+fn apply_border_declaration(
+    style: &mut ComputedStyle,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
+    match key {
+        "border" => apply_border_shorthand(style, &[0, 1, 2, 3], val, ctx),
+        "border-top" => apply_border_shorthand(style, &[0], val, ctx),
+        "border-right" => apply_border_shorthand(style, &[1], val, ctx),
+        "border-bottom" => apply_border_shorthand(style, &[2], val, ctx),
+        "border-left" => apply_border_shorthand(style, &[3], val, ctx),
+        "border-block-start" => {
+            let idx = block_start_idx(style.writing_mode);
+            apply_border_shorthand(style, &[idx], val, ctx);
+        }
+        "border-block-end" => {
+            let idx = block_end_idx(style.writing_mode);
+            apply_border_shorthand(style, &[idx], val, ctx);
+        }
+        "border-inline-start" => {
+            let idx = inline_start_idx(style.writing_mode, style.direction);
+            apply_border_shorthand(style, &[idx], val, ctx);
+        }
+        "border-inline-end" => {
+            let idx = inline_end_idx(style.writing_mode, style.direction);
+            apply_border_shorthand(style, &[idx], val, ctx);
+        }
+        "border-width" => {
+            let parts: Vec<f64> = split_top_level_ws(val)
+                .into_iter()
+                .filter_map(|t| parse_border_width_token(t, ctx))
+                .collect();
+            let edges = match parts.as_slice() {
+                [a] => Some([*a, *a, *a, *a]),
+                [v, h] => Some([*v, *h, *v, *h]),
+                [t, h, b] => Some([*t, *h, *b, *h]),
+                [t, r, b, l] => Some([*t, *r, *b, *l]),
+                _ => None,
+            };
+            if let Some(e) = edges {
+                style.border_raw_width = e;
+            }
+        }
+        "border-top-width" => apply_border_width_side(style, 0, val, ctx),
+        "border-right-width" => apply_border_width_side(style, 1, val, ctx),
+        "border-bottom-width" => apply_border_width_side(style, 2, val, ctx),
+        "border-left-width" => apply_border_width_side(style, 3, val, ctx),
+        "border-block-start-width" => {
+            apply_border_width_side(style, block_start_idx(style.writing_mode), val, ctx);
+        }
+        "border-block-end-width" => {
+            apply_border_width_side(style, block_end_idx(style.writing_mode), val, ctx);
+        }
+        "border-inline-start-width" => {
+            let idx = inline_start_idx(style.writing_mode, style.direction);
+            apply_border_width_side(style, idx, val, ctx);
+        }
+        "border-inline-end-width" => {
+            let idx = inline_end_idx(style.writing_mode, style.direction);
+            apply_border_width_side(style, idx, val, ctx);
+        }
+        "border-style" => {
+            let parts: Vec<bool> = split_top_level_ws(val)
+                .into_iter()
+                .filter_map(parse_border_style_visible)
+                .collect();
+            let edges = match parts.as_slice() {
+                [a] => Some([*a, *a, *a, *a]),
+                [v, h] => Some([*v, *h, *v, *h]),
+                [t, h, b] => Some([*t, *h, *b, *h]),
+                [t, r, b, l] => Some([*t, *r, *b, *l]),
+                _ => None,
+            };
+            if let Some(e) = edges {
+                style.border_style_visible = e;
+            }
+        }
+        "border-top-style" => apply_border_style_side(style, 0, val),
+        "border-right-style" => apply_border_style_side(style, 1, val),
+        "border-bottom-style" => apply_border_style_side(style, 2, val),
+        "border-left-style" => apply_border_style_side(style, 3, val),
+        "border-block-start-style" => {
+            apply_border_style_side(style, block_start_idx(style.writing_mode), val);
+        }
+        "border-block-end-style" => {
+            apply_border_style_side(style, block_end_idx(style.writing_mode), val);
+        }
+        "border-inline-start-style" => {
+            let idx = inline_start_idx(style.writing_mode, style.direction);
+            apply_border_style_side(style, idx, val);
+        }
+        "border-inline-end-style" => {
+            let idx = inline_end_idx(style.writing_mode, style.direction);
+            apply_border_style_side(style, idx, val);
+        }
+        "border-color" => {
+            if let Some(c) = resolve_color(val, style.color) {
+                style.border_color = c;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Flex 布局与间距（CSS Flexbox 1、CSS Box Alignment 3）。返回 `key` 是否属于本类。
+fn apply_flex_declaration(
+    style: &mut ComputedStyle,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
+    match key {
+        "grid-template-columns" => {
+            if let Some(columns) = grid_style::parse(val, ctx) {
+                style.grid.columns = columns;
+            }
+        }
+        "row-gap" => {
+            if let Some(px) = eval_length_px(val, ctx) {
+                style.row_gap = px.max(0.0);
+            }
         }
         "flex-direction" => {
             style.flex_direction = match val.to_ascii_lowercase().as_str() {
@@ -1057,12 +2342,23 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 _ => style.flex_direction,
             };
         }
-        "flex-wrap" => {
-            match val.to_ascii_lowercase().as_str() {
-                "nowrap" => style.flex_wrap = false,
-                "wrap" => style.flex_wrap = true,
-                _ => {}
-            };
+        "flex-wrap" => match val.to_ascii_lowercase().as_str() {
+            "nowrap" => style.flex_wrap = false,
+            "wrap" => style.flex_wrap = true,
+            _ => {}
+        },
+        "flex-flow" => {
+            for tok in split_top_level_ws(val) {
+                match tok.to_ascii_lowercase().as_str() {
+                    "row" => style.flex_direction = FlexDirection::Row,
+                    "row-reverse" => style.flex_direction = FlexDirection::RowReverse,
+                    "column" => style.flex_direction = FlexDirection::Column,
+                    "column-reverse" => style.flex_direction = FlexDirection::ColumnReverse,
+                    "nowrap" => style.flex_wrap = false,
+                    "wrap" => style.flex_wrap = true,
+                    _ => {}
+                }
+            }
         }
         "justify-content" => {
             style.justify_content = match val.to_ascii_lowercase().as_str() {
@@ -1102,7 +2398,7 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
             }
         }
         "flex-basis" => {
-            if let Some(l) = parse_length_or_auto(val, em, root_fs) {
+            if let Some(l) = parse_length_or_auto(val, ctx) {
                 style.flex_basis = l;
             }
         }
@@ -1129,10 +2425,10 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 _ => {
                     let mut nums: Vec<f64> = Vec::new();
                     let mut basis: Option<LengthOrAuto> = None;
-                    for tok in lower.split_ascii_whitespace() {
+                    for tok in split_top_level_ws(&lower) {
                         match tok.parse::<f64>() {
                             Ok(n) if nums.len() < 2 && basis.is_none() => nums.push(n),
-                            _ => basis = parse_length_or_auto(tok, em, root_fs),
+                            _ => basis = parse_length_or_auto(tok, ctx),
                         }
                     }
                     if let Some(&g) = nums.first() {
@@ -1147,7 +2443,321 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 }
             }
         }
-        _ => {}
+        "order" => {
+            if let Ok(n) = val.parse::<i32>() {
+                style.order = n;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// 容器类型与变换（CSS Conditional 5、CSS Transforms 1）。返回 `key` 是否属于本类。
+fn apply_transform_declaration(
+    style: &mut ComputedStyle,
+    key: &str,
+    val: &str,
+    ctx: LengthContext,
+) -> bool {
+    match key {
+        "container-type" => {
+            let lower = val.to_ascii_lowercase();
+            style.container_inline_size = lower.contains("inline-size") || lower == "size";
+        }
+        "transform" => {
+            apply_transform(style, val, ctx);
+        }
+        "transform-origin" => {
+            apply_transform_origin(style, val, ctx);
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn apply_margin_side(style: &mut ComputedStyle, side: usize, raw: &str, ctx: LengthContext) {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("auto") {
+        style.margin[side] = 0.0;
+        style.margin_auto[side] = true;
+    } else if let Some(px) = eval_length_px(t, ctx) {
+        style.margin[side] = px;
+        style.margin_auto[side] = false;
+    }
+}
+
+fn apply_border_shorthand(
+    style: &mut ComputedStyle,
+    sides: &[usize],
+    val: &str,
+    ctx: LengthContext,
+) {
+    let mut visible = false;
+    let mut width: f64 = 3.0; // CSS Backgrounds 3 §3.3 初始值 medium
+    let mut saw_any = false;
+    let mut color = style.color;
+    for tok in split_top_level_ws(val) {
+        if let Some(vis) = parse_border_style_visible(tok) {
+            visible = vis;
+            saw_any = true;
+        } else if let Some(w) = parse_border_width_token(tok, ctx) {
+            width = w;
+            saw_any = true;
+        } else if let Some(c) = resolve_color(tok, style.color) {
+            color = c;
+            saw_any = true;
+        }
+    }
+    if saw_any {
+        style.border_color = color;
+        for &s in sides {
+            style.border_style_visible[s] = visible;
+            style.border_raw_width[s] = width;
+        }
+    }
+}
+
+fn apply_border_width_side(style: &mut ComputedStyle, side: usize, raw: &str, ctx: LengthContext) {
+    if let Some(w) = parse_border_width_token(raw.trim(), ctx) {
+        style.border_raw_width[side] = w;
+    }
+}
+
+fn apply_border_style_side(style: &mut ComputedStyle, side: usize, raw: &str) {
+    if let Some(vis) = parse_border_style_visible(raw.trim()) {
+        style.border_style_visible[side] = vis;
+    }
+}
+
+fn parse_border_width_token(tok: &str, ctx: LengthContext) -> Option<f64> {
+    match tok.to_ascii_lowercase().as_str() {
+        "thin" => Some(1.0),
+        "medium" => Some(3.0),
+        "thick" => Some(5.0),
+        _ => eval_length_px(tok, ctx).map(|v| v.max(0.0)),
+    }
+}
+
+fn parse_border_style_visible(tok: &str) -> Option<bool> {
+    match tok.to_ascii_lowercase().as_str() {
+        "none" | "hidden" => Some(false),
+        "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" => {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+fn parse_length_percentage(raw: &str, ctx: LengthContext) -> Option<LengthPercentage> {
+    let val = raw.trim();
+    if val.is_empty() {
+        return None;
+    }
+    if let Some(pct) = val.strip_suffix('%') {
+        let n = pct.trim().parse::<f64>().ok()?;
+        if n.is_finite() {
+            return Some(LengthPercentage::Percent(n));
+        }
+        return None;
+    }
+    if let Some(px) = eval_length_px(val, ctx) {
+        return Some(LengthPercentage::Px(px));
+    }
+    // 含 `%` 的数学表达式（如 `calc(50% - 10px)`）：先校验语法合法性，再延后到布局阶段按参照尺寸求值。
+    let probe_ctx = LengthContext {
+        percent_base: Some(100.0),
+        ..ctx
+    };
+    eval_length_px(val, probe_ctx)?;
+    Some(LengthPercentage::Expr {
+        raw: val.to_owned(),
+        ctx,
+    })
+}
+
+fn parse_scale_factor(raw: &str) -> Option<f64> {
+    let val = raw.trim();
+    if let Some(pct) = val.strip_suffix('%') {
+        let n = pct.trim().parse::<f64>().ok()?;
+        return n.is_finite().then_some(n / 100.0);
+    }
+    let n = val.parse::<f64>().ok()?;
+    n.is_finite().then_some(n)
+}
+
+fn apply_transform(style: &mut ComputedStyle, val: &str, ctx: LengthContext) {
+    let trimmed = val.trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("initial") {
+        style.transforms.clear();
+        return;
+    }
+    let mut ops: Vec<TransformOp> = Vec::new();
+    for tok in split_top_level_ws(trimmed) {
+        let Some(open) = tok.find('(') else {
+            return;
+        };
+        if !tok.ends_with(')') {
+            return;
+        }
+        let name = tok[..open].trim().to_ascii_lowercase();
+        let inner = &tok[open + 1..tok.len() - 1];
+        match name.as_str() {
+            "translatex" => {
+                let Some(x) = parse_length_percentage(inner, ctx) else {
+                    return;
+                };
+                ops.push(TransformOp::Translate(x, LengthPercentage::ZERO));
+            }
+            "translatey" => {
+                let Some(y) = parse_length_percentage(inner, ctx) else {
+                    return;
+                };
+                ops.push(TransformOp::Translate(LengthPercentage::ZERO, y));
+            }
+            "translate" => {
+                let args = split_top_level(inner, b',');
+                if args.is_empty() || args.len() > 2 {
+                    return;
+                }
+                let Some(x) = parse_length_percentage(args[0], ctx) else {
+                    return;
+                };
+                let y = match args.get(1) {
+                    Some(a) => {
+                        let Some(v) = parse_length_percentage(a, ctx) else {
+                            return;
+                        };
+                        v
+                    }
+                    None => LengthPercentage::ZERO,
+                };
+                ops.push(TransformOp::Translate(x, y));
+            }
+            "scale" => {
+                let args = split_top_level(inner, b',');
+                if args.is_empty() || args.len() > 2 {
+                    return;
+                }
+                let Some(sx) = parse_scale_factor(args[0]) else {
+                    return;
+                };
+                let sy = match args.get(1) {
+                    Some(a) => {
+                        let Some(v) = parse_scale_factor(a) else {
+                            return;
+                        };
+                        v
+                    }
+                    None => sx,
+                };
+                ops.push(TransformOp::Scale(sx, sy));
+            }
+            "scalex" => {
+                let Some(sx) = parse_scale_factor(inner) else {
+                    return;
+                };
+                ops.push(TransformOp::Scale(sx, 1.0));
+            }
+            "scaley" => {
+                let Some(sy) = parse_scale_factor(inner) else {
+                    return;
+                };
+                ops.push(TransformOp::Scale(1.0, sy));
+            }
+            _ => return,
+        }
+    }
+    if !ops.is_empty() {
+        style.transforms = ops;
+    }
+}
+
+fn apply_transform_origin(style: &mut ComputedStyle, val: &str, ctx: LengthContext) {
+    let trimmed = val.trim();
+    if trimmed.eq_ignore_ascii_case("initial") {
+        style.transform_origin = [
+            LengthPercentage::Percent(50.0),
+            LengthPercentage::Percent(50.0),
+        ];
+        return;
+    }
+    let toks = split_top_level_ws(trimmed);
+    if toks.is_empty() || toks.len() > 3 {
+        return;
+    }
+    let parse_horiz = |t: &str| -> Option<LengthPercentage> {
+        match t.to_ascii_lowercase().as_str() {
+            "left" => Some(LengthPercentage::Percent(0.0)),
+            "center" => Some(LengthPercentage::Percent(50.0)),
+            "right" => Some(LengthPercentage::Percent(100.0)),
+            _ => parse_length_percentage(t, ctx),
+        }
+    };
+    let parse_vert = |t: &str| -> Option<LengthPercentage> {
+        match t.to_ascii_lowercase().as_str() {
+            "top" => Some(LengthPercentage::Percent(0.0)),
+            "center" => Some(LengthPercentage::Percent(50.0)),
+            "bottom" => Some(LengthPercentage::Percent(100.0)),
+            _ => parse_length_percentage(t, ctx),
+        }
+    };
+    let (ox, oy) = match toks.len() {
+        1 => match toks[0].to_ascii_lowercase().as_str() {
+            "top" => (
+                LengthPercentage::Percent(50.0),
+                LengthPercentage::Percent(0.0),
+            ),
+            "bottom" => (
+                LengthPercentage::Percent(50.0),
+                LengthPercentage::Percent(100.0),
+            ),
+            _ => {
+                let Some(x) = parse_horiz(toks[0]) else {
+                    return;
+                };
+                (x, LengthPercentage::Percent(50.0))
+            }
+        },
+        _ => {
+            let t0 = toks[0].to_ascii_lowercase();
+            let t1 = toks[1].to_ascii_lowercase();
+            let swapped =
+                matches!(t0.as_str(), "top" | "bottom") || matches!(t1.as_str(), "left" | "right");
+            if swapped {
+                let (Some(y), Some(x)) = (parse_vert(toks[0]), parse_horiz(toks[1])) else {
+                    return;
+                };
+                (x, y)
+            } else {
+                let (Some(x), Some(y)) = (parse_horiz(toks[0]), parse_vert(toks[1])) else {
+                    return;
+                };
+                (x, y)
+            }
+        }
+    };
+    style.transform_origin = [ox, oy];
+}
+
+fn parse_list_style_type(val: &str) -> Option<ListStyleType> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "none" => Some(ListStyleType::None),
+        "disc" => Some(ListStyleType::Disc),
+        "circle" => Some(ListStyleType::Circle),
+        "square" => Some(ListStyleType::Square),
+        "decimal" => Some(ListStyleType::Decimal),
+        "disclosure-closed" => Some(ListStyleType::DisclosureClosed),
+        "disclosure-open" => Some(ListStyleType::DisclosureOpen),
+        _ => None,
+    }
+}
+
+fn parse_list_style_position(val: &str) -> Option<ListStylePosition> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "outside" => Some(ListStylePosition::Outside),
+        "inside" => Some(ListStylePosition::Inside),
+        _ => None,
     }
 }
 
@@ -1158,6 +2768,7 @@ fn parse_align(val: &str) -> Option<AlignItems> {
         "flex-start" | "start" | "self-start" => Some(AlignItems::FlexStart),
         "flex-end" | "end" | "self-end" => Some(AlignItems::FlexEnd),
         "center" => Some(AlignItems::Center),
+        "baseline" | "first baseline" => Some(AlignItems::Baseline),
         _ => None,
     }
 }
@@ -1174,7 +2785,7 @@ fn parse_text_align(val: &str) -> Option<TextAlign> {
     }
 }
 
-pub fn parse_line_height(raw: &str, em: f64) -> Option<LineHeight> {
+fn parse_line_height(raw: &str, ctx: LengthContext) -> Option<LineHeight> {
     let val = raw.trim();
     if val.eq_ignore_ascii_case("normal") {
         return Some(LineHeight::Normal);
@@ -1186,65 +2797,120 @@ pub fn parse_line_height(raw: &str, em: f64) -> Option<LineHeight> {
     }
     if let Some(pct) = val.strip_suffix('%') {
         if let Ok(n) = pct.parse::<f64>() {
-            return Some(LineHeight::LengthPx(em * n / 100.0));
+            return Some(LineHeight::LengthPx(ctx.em * n / 100.0));
         }
     }
-    parse_length_px(val, em, em).map(LineHeight::LengthPx)
+    eval_length_px(val, ctx).map(LineHeight::LengthPx)
 }
 
-fn parse_font_size(raw: &str, parent_fs: f64, root_fs: f64) -> Option<f64> {
+fn has_metric_unit(value: &str) -> bool {
+    value.as_bytes().windows(3).any(|s| {
+        s[0].is_ascii_digit()
+            && (s[1..].eq_ignore_ascii_case(b"ch") || s[1..].eq_ignore_ascii_case(b"ex"))
+    })
+}
+
+fn legacy_font_size(raw: &str) -> Option<f64> {
+    let value = raw.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let mut chars = digits.bytes().take_while(u8::is_ascii_digit).peekable();
+    chars.peek()?;
+    let size = chars.fold(0i32, |n, c| (n * 10 + i32::from(c - b'0')).min(7));
+    let index = match value.as_bytes().first()? {
+        b'+' => 3 + size,
+        b'-' => 3 - size,
+        _ => size,
+    }
+    .clamp(1, 7);
+    Some([10., 13., 16., 18., 24., 32., 48.][index as usize - 1])
+}
+
+fn parse_font_size(raw: &str, parent_fs: f64, ctx: LengthContext) -> Option<f64> {
     let val = raw.trim();
+    if val.eq_ignore_ascii_case("smaller") {
+        return Some(parent_fs / 1.2);
+    }
+    if val.eq_ignore_ascii_case("larger") {
+        return Some(parent_fs * 1.2);
+    }
     if let Some(pct) = val.strip_suffix('%') {
         if let Ok(n) = pct.parse::<f64>() {
-            return Some(parent_fs * n / 100.0);
+            if n.is_finite() && n >= 0.0 {
+                return Some(parent_fs * n / 100.0);
+            }
         }
     }
-    parse_length_px(val, parent_fs, root_fs)
+    eval_length_px(val, ctx).filter(|&px| px >= 0.0)
 }
 
-fn parse_length_or_auto(raw: &str, em: f64, root_fs: f64) -> Option<LengthOrAuto> {
+fn parse_length_or_auto(raw: &str, ctx: LengthContext) -> Option<LengthOrAuto> {
     let val = raw.trim();
     if val.eq_ignore_ascii_case("auto") {
         return Some(LengthOrAuto::Auto);
     }
+    if let Some(cqw) = parse_cqw(val) {
+        return Some(LengthOrAuto::Cqw(cqw));
+    }
     if let Some(pct) = val.strip_suffix('%') {
         if let Ok(n) = pct.parse::<f64>() {
-            return Some(LengthOrAuto::Percent(n));
+            if n.is_finite() {
+                return Some(LengthOrAuto::Percent(n));
+            }
         }
     }
-    parse_length_px(val, em, root_fs).map(LengthOrAuto::Px)
+    eval_length_px(val, ctx).map(LengthOrAuto::Px)
 }
 
-fn parse_length_px(raw: &str, em: f64, root_fs: f64) -> Option<f64> {
+fn parse_min_size(raw: &str, ctx: LengthContext) -> Option<MinSize> {
     let val = raw.trim();
-    if val == "0" {
-        return Some(0.0);
+    let lower = val.to_ascii_lowercase();
+    match lower.as_str() {
+        "auto" => return Some(MinSize::Auto),
+        "min-content" => return Some(MinSize::MinContent),
+        "max-content" => return Some(MinSize::MaxContent),
+        _ => {}
     }
-    if let Some(s) = val.strip_suffix("px") {
-        return s.parse::<f64>().ok().filter(|n| n.is_finite());
+    if let Some(cqw) = parse_cqw(val) {
+        return Some(MinSize::Cqw(cqw));
     }
-    if let Some(s) = val.strip_suffix("rem") {
-        return s
-            .parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite())
-            .map(|n| n * root_fs);
+    if let Some(pct) = val.strip_suffix('%') {
+        if let Ok(n) = pct.parse::<f64>() {
+            if n.is_finite() && n >= 0.0 {
+                return Some(MinSize::Percent(n));
+            }
+        }
     }
-    if let Some(s) = val.strip_suffix("em") {
-        return s
-            .parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite())
-            .map(|n| n * em);
-    }
-    None
+    eval_length_px(val, ctx).map(|px| MinSize::Px(px.max(0.0)))
 }
 
-fn parse_box_edges(raw: &str, em: f64, root_fs: f64) -> Option<[f64; 4]> {
-    let parts: Vec<f64> = raw
-        .split_ascii_whitespace()
-        .filter_map(|t| parse_length_px(t, em, root_fs))
-        .collect();
+fn parse_max_size(raw: &str, ctx: LengthContext) -> Option<MaxSize> {
+    let val = raw.trim();
+    let lower = val.to_ascii_lowercase();
+    match lower.as_str() {
+        "none" => return Some(MaxSize::None),
+        "min-content" => return Some(MaxSize::MinContent),
+        "max-content" => return Some(MaxSize::MaxContent),
+        _ => {}
+    }
+    if let Some(cqw) = parse_cqw(val) {
+        return Some(MaxSize::Cqw(cqw));
+    }
+    if let Some(pct) = val.strip_suffix('%') {
+        if let Ok(n) = pct.parse::<f64>() {
+            if n.is_finite() && n >= 0.0 {
+                return Some(MaxSize::Percent(n));
+            }
+        }
+    }
+    eval_length_px(val, ctx).map(|px| MaxSize::Px(px.max(0.0)))
+}
+
+fn parse_box_edges(raw: &str, ctx: LengthContext) -> Option<[f64; 4]> {
+    let toks = split_top_level_ws(raw);
+    let mut parts: Vec<f64> = Vec::with_capacity(toks.len());
+    for t in toks {
+        parts.push(eval_length_px(t, ctx)?.max(0.0));
+    }
     match parts.as_slice() {
         [a] => Some([*a, *a, *a, *a]),
         [v, h] => Some([*v, *h, *v, *h]),
@@ -1254,73 +2920,129 @@ fn parse_box_edges(raw: &str, em: f64, root_fs: f64) -> Option<[f64; 4]> {
     }
 }
 
-fn parse_color(raw: &str) -> Option<[u8; 4]> {
-    let val = raw.trim().to_ascii_lowercase();
-    match val.as_str() {
-        "black" => return Some([0, 0, 0, 255]),
-        "white" => return Some([255, 255, 255, 255]),
-        "red" => return Some([255, 0, 0, 255]),
-        "green" => return Some([0, 128, 0, 255]),
-        "blue" => return Some([0, 0, 255, 255]),
-        "gray" | "grey" => return Some([128, 128, 128, 255]),
-        "transparent" => return Some([0, 0, 0, 0]),
-        _ => {}
-    }
-    if let Some(hex) = val.strip_prefix('#') {
-        if hex.len() == 3 {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-            return Some([r, g, b, 255]);
-        }
-        if hex.len() == 6 {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            return Some([r, g, b, 255]);
+fn parse_margin_edges(raw: &str, ctx: LengthContext) -> Option<([f64; 4], [bool; 4])> {
+    let toks = split_top_level_ws(raw);
+    let mut parts: Vec<(f64, bool)> = Vec::with_capacity(toks.len());
+    for t in toks {
+        if t.eq_ignore_ascii_case("auto") {
+            parts.push((0.0, true));
+        } else {
+            parts.push((eval_length_px(t, ctx)?, false));
         }
     }
-    None
+    let expanded = match parts.as_slice() {
+        [a] => [*a, *a, *a, *a],
+        [v, h] => [*v, *h, *v, *h],
+        [t, h, b] => [*t, *h, *b, *h],
+        [t, r, b, l] => [*t, *r, *b, *l],
+        _ => return None,
+    };
+    Some((
+        [expanded[0].0, expanded[1].0, expanded[2].0, expanded[3].0],
+        [expanded[0].1, expanded[1].1, expanded[2].1, expanded[3].1],
+    ))
 }
 
+/// 递归解析本节点声明的自定义属性（支持同节点自定义属性互相引用及带嵌套回退的 `var()`）。
+fn resolve_custom_prop(
+    name: &str,
+    own_raw: &BTreeMap<String, String>,
+    inherited: &BTreeMap<String, String>,
+    cache: &mut BTreeMap<String, String>,
+    visiting: &mut BTreeSet<String>,
+) -> Option<String> {
+    if let Some(v) = cache.get(name) {
+        return Some(v.clone());
+    }
+    let Some(raw) = own_raw.get(name) else {
+        return inherited.get(name).cloned();
+    };
+    if !visiting.insert(name.to_owned()) {
+        return None;
+    }
+    let mut cur = raw.clone();
+    for _depth in 0..16 {
+        let Some((start, open, close)) = find_innermost_var(&cur) else {
+            break;
+        };
+        let inside = &cur[open..close];
+        let (var_name, fallback) = split_var_args(inside);
+        let replacement = resolve_custom_prop(var_name, own_raw, inherited, cache, visiting)
+            .or_else(|| fallback.map(str::to_owned))
+            .unwrap_or_default();
+        cur = format!("{}{replacement}{}", &cur[..start], &cur[close + 1..]);
+    }
+    visiting.remove(name);
+    cache.insert(name.to_owned(), cur.clone());
+    Some(cur)
+}
+
+/// 括号感知地由内向外展开 `var(--name, fallback)`（支持任意嵌套如 `var(--a, var(--b, 12px))`）。
 fn resolve_vars(value: &str, custom_props: &BTreeMap<String, String>) -> String {
     let mut cur = value.to_owned();
-    for _depth in 0..8 {
-        let Some(pos) = cur.find("var(") else {
+    for _depth in 0..16 {
+        let Some((start, open, close)) = find_innermost_var(&cur) else {
             break;
         };
-        let after = &cur[pos + 4..];
-        let Some(end) = after.find(')') else {
-            break;
-        };
-        let inside = &after[..end];
-        let (name, fallback) = match inside.split_once(',') {
-            Some((n, fb)) => (n.trim(), Some(fb.trim())),
-            None => (inside.trim(), None),
-        };
+        let inside = &cur[open..close];
+        let (name, fallback) = split_var_args(inside);
         let replacement = custom_props
             .get(name)
             .map(String::as_str)
             .or(fallback)
             .unwrap_or("");
-        cur = format!("{}{replacement}{}", &cur[..pos], &after[end + 1..]);
+        cur = format!("{}{replacement}{}", &cur[..start], &cur[close + 1..]);
     }
     cur
 }
 
-fn parse_declarations(body: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    for part in body.split(';') {
+/// 查找最内层（或从左到右第一个不含嵌套 `var(`）的 `var(...)` 起止字节位置。
+fn find_innermost_var(s: &str) -> Option<(usize, usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut best: Option<(usize, usize, usize)> = None;
+    let mut i: usize = 0;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b"var(") {
+            let open = i + 4;
+            if let Some(rel_close) = find_matching_paren(&s[open..]) {
+                let close = open + rel_close;
+                best = Some((i, open, close));
+                // 继续往里扫，找到嵌套在其中的内层 var(。
+                i = open;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+fn split_var_args(inside: &str) -> (&str, Option<&str>) {
+    match find_top_level_byte(inside, b',') {
+        Some(pos) => (inside[..pos].trim(), Some(inside[pos + 1..].trim())),
+        None => (inside.trim(), None),
+    }
+}
+
+/// 解析声明块：尊重引号与括号内的分号（例如 `url("data:font/woff;base64,...")`），
+/// 同时提取并剥离声明末尾的 `!important`（CSS Cascade 5 §6.1）。
+fn parse_declarations(body: &str) -> Vec<Declaration> {
+    let mut out: Vec<Declaration> = Vec::new();
+    for part in split_top_level(body, b';') {
         let trimmed = part.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Some((k, v)) = trimmed.split_once(':') else {
+        let Some(colon) = find_top_level_byte(trimmed, b':') else {
             continue;
         };
-        let key = k.trim();
-        let val = v.trim();
-        if key.is_empty() || val.is_empty() {
+        let key = trimmed[..colon].trim();
+        let raw_val = trimmed[colon + 1..].trim();
+        if key.is_empty() || raw_val.is_empty() {
+            continue;
+        }
+        let (val, important) = strip_important(raw_val);
+        if val.is_empty() {
             continue;
         }
         let norm_key = if key.starts_with("--") {
@@ -1328,40 +3050,142 @@ fn parse_declarations(body: &str) -> Vec<(String, String)> {
         } else {
             key.to_ascii_lowercase()
         };
-        out.push((norm_key, val.to_owned()));
+        out.push(Declaration {
+            key: norm_key,
+            value: val.to_owned(),
+            important,
+        });
     }
     out
 }
 
+fn strip_important(raw: &str) -> (&str, bool) {
+    let trimmed = raw.trim_end();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 9 && bytes[bytes.len() - 9..].eq_ignore_ascii_case(b"important") {
+        let before = trimmed[..bytes.len() - 9].trim_end();
+        if let Some(rest) = before.strip_suffix('!') {
+            return (rest.trim_end(), true);
+        }
+    }
+    (trimmed, false)
+}
+
+/// 解析复杂选择器（支持 ` `、`>`、`+`、`~` 组合器，不拆开括号 / 方括号 / 引号内部）。
 fn parse_selector(raw: &str) -> Selector {
     let mut parts: Vec<(Combinator, SimpleSelector)> = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i: usize = 0;
     let mut next_comb = Combinator::None;
-    for token in raw.split_ascii_whitespace() {
-        if token == ">" {
-            next_comb = Combinator::Child;
-            continue;
+
+    while i < bytes.len() {
+        let mut saw_ws = false;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            saw_ws = true;
+            i += 1;
         }
-        let simple = parse_simple_selector(token);
-        parts.push((next_comb, simple));
-        next_comb = Combinator::Descendant;
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'>' => {
+                next_comb = Combinator::Child;
+                i += 1;
+                continue;
+            }
+            b'+' => {
+                next_comb = Combinator::NextSibling;
+                i += 1;
+                continue;
+            }
+            b'~' => {
+                next_comb = Combinator::SubsequentSibling;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if !parts.is_empty() && next_comb == Combinator::None && saw_ws {
+            next_comb = Combinator::Descendant;
+        }
+        let start = i;
+        let mut paren_depth: usize = 0;
+        let mut bracket_depth: usize = 0;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' => paren_depth += 1,
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'+' | b'~'
+                    if paren_depth == 0 && bracket_depth == 0 =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let token = &raw[start..i];
+        if !token.is_empty() {
+            let simple = parse_simple_selector(token);
+            let comb = if parts.is_empty() {
+                Combinator::None
+            } else if next_comb == Combinator::None {
+                Combinator::Descendant
+            } else {
+                next_comb
+            };
+            parts.push((comb, simple));
+            next_comb = Combinator::None;
+        }
     }
 
+    let specificity = compute_selector_specificity(&parts);
+    Selector { parts, specificity }
+}
+
+fn compute_selector_specificity(parts: &[(Combinator, SimpleSelector)]) -> (u32, u32, u32) {
     let mut id_cnt: u32 = 0;
     let mut cls_cnt: u32 = 0;
     let mut tag_cnt: u32 = 0;
-    for (_, s) in &parts {
+    for (_, s) in parts {
         if s.id.is_some() {
             id_cnt += 1;
         }
-        cls_cnt += s.classes.len() as u32 + s.attrs.len() as u32 + u32::from(s.root_pseudo);
+        cls_cnt += s.classes.len() as u32 + s.attrs.len() as u32;
         if s.tag.is_some() {
             tag_cnt += 1;
         }
+        for p in &s.pseudos {
+            match p {
+                PseudoClass::Where(_) => {}
+                PseudoClass::Is(list) | PseudoClass::Not(list) => {
+                    if let Some(max_sp) = list.iter().map(|sel| sel.specificity).max() {
+                        id_cnt += max_sp.0;
+                        cls_cnt += max_sp.1;
+                        tag_cnt += max_sp.2;
+                    }
+                }
+                _ => cls_cnt += 1,
+            }
+        }
     }
-    Selector {
-        parts,
-        specificity: (id_cnt, cls_cnt, tag_cnt),
-    }
+    (id_cnt, cls_cnt, tag_cnt)
 }
 
 fn parse_simple_selector(token: &str) -> SimpleSelector {
@@ -1369,14 +3193,13 @@ fn parse_simple_selector(token: &str) -> SimpleSelector {
     if token == "*" {
         return s;
     }
-    if token.contains("::") {
-        s.unsupported = true;
-        return s;
-    }
     let bytes = token.as_bytes();
     let mut i: usize = 0;
     while i < bytes.len() {
         match bytes[i] {
+            b'*' => {
+                i += 1;
+            }
             b'#' => {
                 i += 1;
                 let start = i;
@@ -1395,14 +3218,12 @@ fn parse_simple_selector(token: &str) -> SimpleSelector {
             }
             b'[' => {
                 i += 1;
-                if let Some(rel_end) = token[i..].find(']') {
-                    let inside = &token[i..i + rel_end];
-                    match inside.split_once('=') {
-                        Some((k, v)) => {
-                            s.attrs
-                                .push((k.trim().to_ascii_lowercase(), Some(unquote(v).to_owned())));
-                        }
-                        None => s.attrs.push((inside.trim().to_ascii_lowercase(), None)),
+                if let Some(rel_end) = find_top_level_byte(&token[i..], b']') {
+                    let inside = token[i..i + rel_end].trim();
+                    if let Some(parsed) = parse_attr_selector(inside) {
+                        s.attrs.push(parsed);
+                    } else {
+                        s.unsupported = true;
                     }
                     i += rel_end + 1;
                 } else {
@@ -1411,32 +3232,82 @@ fn parse_simple_selector(token: &str) -> SimpleSelector {
                 }
             }
             b':' => {
-                let start = i;
+                // `::` 伪元素选择器不匹配普通 DOM 元素。
+                if bytes.get(i + 1) == Some(&b':') {
+                    s.unsupported = true;
+                    break;
+                }
                 i += 1;
-                if token[i..].to_ascii_lowercase().starts_with("where(") {
-                    // `:where(<复合选择器列表>)`：特异度恒为 0（Selectors 4 §17）。
-                    let open = i + "where(".len();
-                    let Some(rel_close) = token[open..].find(')') else {
+                let name_start = i;
+                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':' | b'(') {
+                    i += 1;
+                }
+                let name = token[name_start..i].to_ascii_lowercase();
+                if bytes.get(i) == Some(&b'(') {
+                    let open = i + 1;
+                    let Some(rel_close) = find_matching_paren(&token[open..]) else {
                         s.unsupported = true;
                         break;
                     };
-                    for alt in token[open..open + rel_close].split(',') {
-                        let inner = parse_simple_selector(alt.trim());
-                        if inner.unsupported || !inner.where_alternatives.is_empty() {
-                            s.unsupported = true;
-                        }
-                        s.where_alternatives.push(inner);
-                    }
+                    let inner = &token[open..open + rel_close];
                     i = open + rel_close + 1;
-                    continue;
-                }
-                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
-                    i += 1;
-                }
-                if token[start..i].eq_ignore_ascii_case(":root") {
-                    s.root_pseudo = true;
+                    match name.as_str() {
+                        "where" => {
+                            let alts = parse_selector_list_forgiving(inner);
+                            s.pseudos.push(PseudoClass::Where(alts));
+                        }
+                        "is" => {
+                            let alts = parse_selector_list_forgiving(inner);
+                            s.pseudos.push(PseudoClass::Is(alts));
+                        }
+                        "not" => {
+                            let mut alts: Vec<Selector> = Vec::new();
+                            let mut bad = false;
+                            for part in split_top_level(inner, b',') {
+                                let t = part.trim();
+                                if t.is_empty() {
+                                    continue;
+                                }
+                                let sel = parse_selector(t);
+                                if sel.parts.is_empty()
+                                    || sel.parts.iter().any(|(_, sp)| sp.unsupported)
+                                {
+                                    bad = true;
+                                    break;
+                                }
+                                alts.push(sel);
+                            }
+                            if bad || alts.is_empty() {
+                                s.unsupported = true;
+                            } else {
+                                s.pseudos.push(PseudoClass::Not(alts));
+                            }
+                        }
+                        "lang" => {
+                            let tag = unquote(inner).to_ascii_lowercase();
+                            if tag.is_empty() {
+                                s.unsupported = true;
+                            } else {
+                                s.pseudos.push(PseudoClass::Lang(tag));
+                            }
+                        }
+                        _ => s.unsupported = true,
+                    }
                 } else {
-                    s.unsupported = true;
+                    match name.as_str() {
+                        "root" => s.pseudos.push(PseudoClass::Root),
+                        "first-child" => s.pseudos.push(PseudoClass::FirstChild),
+                        "last-child" => s.pseudos.push(PseudoClass::LastChild),
+                        "only-child" => s.pseudos.push(PseudoClass::OnlyChild),
+                        "first-of-type" => s.pseudos.push(PseudoClass::FirstOfType),
+                        "last-of-type" => s.pseudos.push(PseudoClass::LastOfType),
+                        "empty" => s.pseudos.push(PseudoClass::Empty),
+                        "disabled" => s.pseudos.push(PseudoClass::Disabled),
+                        "enabled" => s.pseudos.push(PseudoClass::Enabled),
+                        "hover" | "active" | "focus" | "focus-visible" | "focus-within"
+                        | "visited" | "target" => s.pseudos.push(PseudoClass::Never),
+                        _ => s.unsupported = true,
+                    }
                 }
             }
             _ => {
@@ -1449,6 +3320,60 @@ fn parse_simple_selector(token: &str) -> SimpleSelector {
         }
     }
     s
+}
+
+/// Selectors 4 §4.1 容错选择器列表（`:is()` / `:where()` 忽略列表中的无效项而非整条失效）。
+fn parse_selector_list_forgiving(inner: &str) -> Vec<Selector> {
+    let mut out: Vec<Selector> = Vec::new();
+    for part in split_top_level(inner, b',') {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let sel = parse_selector(t);
+        if !sel.parts.is_empty() && sel.parts.iter().all(|(_, sp)| !sp.unsupported) {
+            out.push(sel);
+        }
+    }
+    out
+}
+
+fn parse_attr_selector(inside: &str) -> Option<(String, AttrMatch)> {
+    let eq_pos = inside.find('=');
+    let Some(eq) = eq_pos else {
+        let k = inside.trim().to_ascii_lowercase();
+        return if k.is_empty() {
+            None
+        } else {
+            Some((k, AttrMatch::Exists))
+        };
+    };
+    let (key_part, op) = if eq > 0 {
+        match inside.as_bytes()[eq - 1] {
+            b'~' => (&inside[..eq - 1], '~'),
+            b'|' => (&inside[..eq - 1], '|'),
+            b'^' => (&inside[..eq - 1], '^'),
+            b'$' => (&inside[..eq - 1], '$'),
+            b'*' => (&inside[..eq - 1], '*'),
+            _ => (&inside[..eq], '='),
+        }
+    } else {
+        return None;
+    };
+    let key = key_part.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    let val = unquote(&inside[eq + 1..]).to_owned();
+    let m = match op {
+        '~' => AttrMatch::Includes(val),
+        '|' => AttrMatch::DashMatch(val),
+        '^' => AttrMatch::Prefix(val),
+        '$' => AttrMatch::Suffix(val),
+        '*' => AttrMatch::Substring(val),
+        _ => AttrMatch::Equals(val),
+    };
+    Some((key, m))
 }
 
 fn matches_selector(dom: &DomTree, id: NodeId, sel: &Selector) -> bool {
@@ -1489,8 +3414,46 @@ fn matches_chain(
             }
             false
         }
+        Combinator::NextSibling => {
+            let Some(prev) = prev_element_sibling(dom, cur_id) else {
+                return false;
+            };
+            matches_simple(dom, prev, prev_simple) && matches_chain(dom, prev, parts, idx - 1)
+        }
+        Combinator::SubsequentSibling => {
+            let mut cur = prev_element_sibling(dom, cur_id);
+            while let Some(sib) = cur {
+                if matches_simple(dom, sib, prev_simple) && matches_chain(dom, sib, parts, idx - 1)
+                {
+                    return true;
+                }
+                cur = prev_element_sibling(dom, sib);
+            }
+            false
+        }
         Combinator::None => true,
     }
+}
+
+fn prev_element_sibling(dom: &DomTree, id: NodeId) -> Option<NodeId> {
+    let parent = dom.node(id).parent?;
+    let siblings = &dom.node(parent).children;
+    let pos = siblings.iter().position(|&c| c == id)?;
+    siblings[..pos]
+        .iter()
+        .rev()
+        .copied()
+        .find(|&c| matches!(dom.node(c).kind, NodeKind::Element { .. }))
+}
+
+fn next_element_sibling(dom: &DomTree, id: NodeId) -> Option<NodeId> {
+    let parent = dom.node(id).parent?;
+    let siblings = &dom.node(parent).children;
+    let pos = siblings.iter().position(|&c| c == id)?;
+    siblings[pos + 1..]
+        .iter()
+        .copied()
+        .find(|&c| matches!(dom.node(c).kind, NodeKind::Element { .. }))
 }
 
 fn matches_simple(dom: &DomTree, id: NodeId, s: &SimpleSelector) -> bool {
@@ -1500,9 +3463,6 @@ fn matches_simple(dom: &DomTree, id: NodeId, s: &SimpleSelector) -> bool {
     let NodeKind::Element { tag, attrs } = &dom.node(id).kind else {
         return false;
     };
-    if s.root_pseudo && dom.document_element() != Some(id) {
-        return false;
-    }
     if let Some(ref want_tag) = s.tag {
         if tag != want_tag {
             return false;
@@ -1518,50 +3478,311 @@ fn matches_simple(dom: &DomTree, id: NodeId, s: &SimpleSelector) -> bool {
             return false;
         }
     }
-    for (k, want_v) in &s.attrs {
-        match (attrs.get(k), want_v) {
-            (None, _) => return false,
-            (Some(_), None) => {}
-            (Some(actual), Some(expected)) if actual == expected => {}
-            _ => return false,
+    for (k, matcher) in &s.attrs {
+        let Some(actual) = attrs.get(k) else {
+            return false;
+        };
+        let ok = match matcher {
+            AttrMatch::Exists => true,
+            AttrMatch::Equals(v) => actual == v,
+            AttrMatch::Includes(v) => {
+                !v.is_empty() && actual.split_ascii_whitespace().any(|t| t == v)
+            }
+            AttrMatch::DashMatch(v) => {
+                actual == v
+                    || (actual.starts_with(v.as_str())
+                        && actual.as_bytes().get(v.len()) == Some(&b'-'))
+            }
+            AttrMatch::Prefix(v) => !v.is_empty() && actual.starts_with(v.as_str()),
+            AttrMatch::Suffix(v) => !v.is_empty() && actual.ends_with(v.as_str()),
+            AttrMatch::Substring(v) => !v.is_empty() && actual.contains(v.as_str()),
+        };
+        if !ok {
+            return false;
         }
     }
-    // `:where()` 为空表示没有该约束；否则至少要命中其中一个备选。
-    s.where_alternatives.is_empty()
-        || s.where_alternatives
-            .iter()
-            .any(|alt| matches_simple(dom, id, alt))
+    for pseudo in &s.pseudos {
+        let ok = match pseudo {
+            PseudoClass::Root => dom.document_element() == Some(id),
+            PseudoClass::FirstChild => prev_element_sibling(dom, id).is_none(),
+            PseudoClass::LastChild => next_element_sibling(dom, id).is_none(),
+            PseudoClass::OnlyChild => {
+                prev_element_sibling(dom, id).is_none() && next_element_sibling(dom, id).is_none()
+            }
+            PseudoClass::FirstOfType => {
+                let mut prev = prev_element_sibling(dom, id);
+                let mut has_same = false;
+                while let Some(sib) = prev {
+                    if dom.tag_name(sib) == Some(tag.as_str()) {
+                        has_same = true;
+                        break;
+                    }
+                    prev = prev_element_sibling(dom, sib);
+                }
+                !has_same
+            }
+            PseudoClass::LastOfType => {
+                let mut next = next_element_sibling(dom, id);
+                let mut has_same = false;
+                while let Some(sib) = next {
+                    if dom.tag_name(sib) == Some(tag.as_str()) {
+                        has_same = true;
+                        break;
+                    }
+                    next = next_element_sibling(dom, sib);
+                }
+                !has_same
+            }
+            PseudoClass::Empty => dom
+                .node(id)
+                .children
+                .iter()
+                .all(|&c| match &dom.node(c).kind {
+                    NodeKind::Comment => true,
+                    NodeKind::Text(t) => t.is_empty(),
+                    _ => false,
+                }),
+            PseudoClass::Disabled => {
+                matches!(
+                    tag.as_str(),
+                    "button" | "input" | "select" | "textarea" | "fieldset" | "optgroup" | "option"
+                ) && attrs.contains_key("disabled")
+            }
+            PseudoClass::Enabled => {
+                matches!(
+                    tag.as_str(),
+                    "button" | "input" | "select" | "textarea" | "fieldset" | "optgroup" | "option"
+                ) && !attrs.contains_key("disabled")
+            }
+            PseudoClass::Lang(want) => dom.effective_lang(id).is_some_and(|actual| {
+                actual == *want
+                    || (actual.starts_with(want.as_str())
+                        && actual.as_bytes().get(want.len()) == Some(&b'-'))
+            }),
+            PseudoClass::Where(alts) | PseudoClass::Is(alts) => {
+                alts.iter().any(|alt| matches_selector(dom, id, alt))
+            }
+            PseudoClass::Not(alts) => !alts.iter().any(|alt| matches_selector(dom, id, alt)),
+            PseudoClass::Never => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
+/// 将相对路径或 `file://` URL 解析为本地文件路径（去除 `?query` / `#fragment` 并解码 `%HH`）。
 fn resolve_local_path(base_dir: &Path, href: &str) -> PathBuf {
     let trimmed = href.trim();
-    if let Some(rest) = trimmed.strip_prefix("file:///") {
-        return PathBuf::from(rest);
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed).trim();
+    if let Some(rest) = strip_prefix_ci(without_query, "file:///") {
+        let decoded = percent_decode_str(rest);
+        // Windows 盘符路径（如 `D:/foo`）保持无前导斜杠；Unix 绝对路径保留前导 `/`。
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(decoded);
+        }
+        return PathBuf::from(format!("/{decoded}"));
     }
-    base_dir.join(trimmed)
+    let decoded = percent_decode_str(without_query);
+    base_dir.join(decoded)
 }
 
+/// 剥除 CSS `/* ... */` 注释（跳过引号字符串内部，避免误删 `data:` URL 或 `content` 中的内容）。
 fn strip_css_comments(css: &str) -> String {
+    let bytes = css.as_bytes();
     let mut out = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some(start) = rest.find("/*") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        match after.find("*/") {
-            Some(end) => rest = &after[end + 2..],
-            None => return out,
+    let mut i: usize = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push('\\');
+                i += 1;
+                let ch = css[i..].chars().next().expect("UTF-8 边界");
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            let ch = css[i..].chars().next().expect("UTF-8 边界");
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
         }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            out.push(char::from(b));
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let ch = css[i..].chars().next().expect("UTF-8 边界");
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    out.push_str(rest);
+    out
+}
+
+/// 在引号、圆括号、方括号外部查找目标 ASCII 字节的首次出现位置。
+fn find_top_level_byte(s: &str, target: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i: usize = 0;
+    let mut paren: usize = 0;
+    let mut bracket: usize = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if paren == 0 && bracket == 0 && b == target {
+            return Some(i);
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 在引号、圆括号、方括号外部按 `sep` 字节拆分字符串。
+fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out: Vec<&str> = Vec::new();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    let mut paren: usize = 0;
+    let mut bracket: usize = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if paren == 0 && bracket == 0 && b == sep {
+            out.push(&s[start..i]);
+            start = i + 1;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// 在引号与括号外部按 ASCII 空白拆分（保留 `clamp(1px, 2vw, 3px)` 为单个 token）。
+fn split_top_level_ws(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out: Vec<&str> = Vec::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut paren: usize = 0;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if paren == 0 && b.is_ascii_whitespace() {
+                break;
+            }
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' => paren += 1,
+                b')' => paren = paren.saturating_sub(1),
+                _ => {}
+            }
+            i += 1;
+        }
+        out.push(&s[start..i]);
+    }
     out
 }
 
 fn find_matching_brace(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
     let mut depth: usize = 1;
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
+    let mut i: usize = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'{' => depth += 1,
+            b'}' => {
                 depth -= 1;
                 if depth == 0 {
                     return Some(i);
@@ -1569,15 +3790,130 @@ fn find_matching_brace(s: &str) -> Option<usize> {
             }
             _ => {}
         }
+        i += 1;
     }
     None
 }
 
-fn extract_first_url(v: &str) -> Option<String> {
-    let pos = v.find("url(")?;
-    let after = &v[pos + 4..];
-    let end = after.find(')')?;
-    Some(unquote(&after[..end]).to_owned())
+fn find_matching_paren(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth: usize = 1;
+    let mut i: usize = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 从 `@font-face` 的 `src` 描述符中按顺序提取全部候选 `url(...)`：跳过 `local(...)`，并按
+/// CSS Fonts 4 §4.3.1 丢弃 `format()` 提示不受支持的条目（字体数据本身解不开时由调用方回退到下一个条目）。
+fn extract_src_urls(v: &str) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    for item in split_top_level(v, b',') {
+        let trimmed = item.trim();
+        if let Some(fmt) = extract_top_level_func_arg(trimmed, b"format(") {
+            if !is_supported_font_format(fmt) {
+                continue;
+            }
+        }
+        if let Some(raw_u) = extract_top_level_func_arg(trimmed, b"url(") {
+            let unq = unquote(raw_u);
+            if !unq.is_empty() {
+                urls.push(unq.to_owned());
+            }
+        }
+    }
+    urls
+}
+
+fn is_supported_font_format(fmt: &str) -> bool {
+    matches!(
+        unquote(fmt).to_ascii_lowercase().as_str(),
+        "truetype"
+            | "opentype"
+            | "woff"
+            | "woff2"
+            | "collection"
+            | "truetype-variations"
+            | "opentype-variations"
+            | "woff-variations"
+            | "woff2-variations"
+    )
+}
+
+fn extract_top_level_func_arg<'a>(s: &'a str, func_prefix: &[u8]) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let plen = func_prefix.len();
+    let mut i: usize = 0;
+    let mut quote: Option<u8> = None;
+    let mut paren: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if paren == 0
+            && i + plen <= bytes.len()
+            && bytes[i..i + plen].eq_ignore_ascii_case(func_prefix)
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'-')
+        {
+            let open = i + plen;
+            if let Some(rel_close) = find_matching_paren(&s[open..]) {
+                return Some(&s[open..open + rel_close]);
+            }
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
 }
 
 fn unquote(s: &str) -> &str {
