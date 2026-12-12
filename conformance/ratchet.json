@@ -37,7 +37,7 @@
       "total": 6
     },
     "cyrillic/text-decoration": {
-      "pass": 1,
+      "pass": 3,
       "total": 3
     },
     "dict-dsl/entry-links": {

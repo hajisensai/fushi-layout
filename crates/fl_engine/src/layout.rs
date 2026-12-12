@@ -2919,18 +2919,17 @@ impl<'a> LayoutContext<'a> {
             if trim_end >= range.end {
                 continue;
             }
+            let next_range = &lines[line_idx + 1].range;
+            let next_trim_end = trim_trailing_spaces(items, next_range.start, next_range.end);
             let (line_start_x, line_end_x) = line_edges[line_idx];
             let next_start_x = self.next_line_logical_caret_x(
                 items,
-                &lines[line_idx + 1].range,
+                next_range,
                 origin_x,
                 max_width,
                 container_style.direction,
             );
 
-            let next_starts_with_text = items
-                .get(lines[line_idx + 1].range.start)
-                .is_some_and(|it| matches!(it.payload, InlinePayload::Text { .. }));
             for ws in &items[trim_end..range.end] {
                 if let InlinePayload::Text {
                     text_node_id,
@@ -2939,21 +2938,44 @@ impl<'a> LayoutContext<'a> {
                     ..
                 } = ws.payload
                 {
+                    // Blink `Range::getClientRects()` 仅在该文本节点实际存在文本片段的行上
+                    // 为断行尾随折叠空格产出零宽矩形：跨行内元素边界时不再多出另一行的矩形，
+                    // 两端都属不同节点的孤立空格文本节点产出空列表。
+                    let has_cur_line_text = items[range.start..trim_end].iter().any(|it| {
+                        matches!(
+                            it.payload,
+                            InlinePayload::Text {
+                                text_node_id: id,
+                                ..
+                            } if id == text_node_id
+                        )
+                    });
+                    let has_next_line_text =
+                        items[next_range.start..next_trim_end].iter().any(|it| {
+                            matches!(
+                                it.payload,
+                                InlinePayload::Text {
+                                    text_node_id: id,
+                                    ..
+                                } if id == text_node_id
+                            )
+                        });
                     let m = self.resolve_font_metrics(self.style(ws.owner_elem));
                     let height = snap_layout_unit(m.ascent + m.descent);
                     if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
-                        let end_x = match container_style.direction {
-                            Direction::Ltr => floor_layout_unit(line_end_x),
-                            Direction::Rtl => floor_layout_unit(line_start_x),
-                        };
-                        tc.rects[cluster_idx].push(Rect {
-                            x: end_x,
-                            y: snap_layout_unit(geoms[line_idx].baseline - m.ascent),
-                            width: 0.0,
-                            height,
-                        });
-                        // 第二个矩形来自下一行起点处的文本片段；下一行以原子行内盒等非文本开头时没有。
-                        if next_starts_with_text {
+                        if has_cur_line_text {
+                            let end_x = match container_style.direction {
+                                Direction::Ltr => floor_layout_unit(line_end_x),
+                                Direction::Rtl => floor_layout_unit(line_start_x),
+                            };
+                            tc.rects[cluster_idx].push(Rect {
+                                x: end_x,
+                                y: snap_layout_unit(geoms[line_idx].baseline - m.ascent),
+                                width: 0.0,
+                                height,
+                            });
+                        }
+                        if has_next_line_text {
                             tc.rects[cluster_idx].push(Rect {
                                 x: next_start_x,
                                 y: snap_layout_unit(geoms[line_idx + 1].baseline - m.ascent),

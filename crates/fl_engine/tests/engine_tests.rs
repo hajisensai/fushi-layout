@@ -1293,6 +1293,77 @@ fn logical_sizes_and_orthogonal_vertical_auto_height() {
     assert_eq!(node(&dump, "1/6/0").rect.height, 200.0);
 }
 
+#[test]
+fn wrapped_space_rects_follow_text_node_line_presence() {
+    // 用确定宽度的 inline-block + U+2060 词连接符在空格处触发软换行（不依赖外部字体）：
+    // 1. 同一文本节点跨两行：在第一行尾与第二行首各产出 1 个矩形（共 2 个）；
+    // 2. `</u>` 后文本节点开头的空格：本节点只在第二行有文本，仅在第二行起点产出 1 个矩形；
+    // 3. `<span>` 前文本节点末尾的空格：本节点只在第一行有文本，仅在第一行尾产出 1 个矩形；
+    // 4. 两个行内元素之间的孤立空格文本节点：两行都无本节点文本，产出 0 个矩形。
+    let html = r#"<!doctype html><style>
+      body { margin: 0; }
+      p { width: 100px; margin: 0; }
+      .b { display: inline-block; width: 70px; height: 10px; }
+    </style>
+    <p><span class="b"></span>x y&#x2060;<span class="b"></span></p>
+    <p><u><span class="b"></span>x</u> y&#x2060;<span class="b"></span></p>
+    <p><span class="b"></span>x <span>y&#x2060;<span class="b"></span></span></p>
+    <p><span><span class="b"></span>x</span> <span>y&#x2060;<span class="b"></span></span></p>"#;
+    let dump = render(html);
+
+    let find_space = |p_path: &str| {
+        node(&dump, p_path)
+            .texts
+            .iter()
+            .flat_map(|t| t.clusters.iter())
+            .find(|c| c.text == " ")
+            .expect("段落应包含空格字素簇")
+            .rects
+            .clone()
+    };
+
+    let same_node = find_space("1/0");
+    let p0_y = node(&dump, "1/0").rect.y;
+    assert_eq!(
+        same_node.len(),
+        2,
+        "同节点跨行应产出 2 个矩形：{same_node:?}"
+    );
+    assert!(same_node[0].x >= 70.0 && same_node[0].y < p0_y + 10.0);
+    assert!(same_node[1].x == 0.0 && same_node[1].y > same_node[0].y);
+
+    let after_u = find_space("1/1");
+    let p1_y = node(&dump, "1/1").rect.y;
+    assert_eq!(after_u.len(), 1, "仅下一行有同节点文本时应只产出 1 个矩形");
+    assert_eq!(after_u[0].x, 0.0);
+    assert!(
+        after_u[0].y > p1_y + 10.0,
+        "矩形应位于第二行：p1_y={p1_y}, {after_u:?}"
+    );
+
+    let before_span = find_space("1/2");
+    let p2_y = node(&dump, "1/2").rect.y;
+    assert_eq!(
+        before_span.len(),
+        1,
+        "仅当前行有同节点文本时应只产出 1 个矩形"
+    );
+    assert!(
+        before_span[0].x >= 70.0,
+        "矩形应位于第一行尾：{before_span:?}"
+    );
+    assert!(
+        before_span[0].y < p2_y + 10.0,
+        "矩形应位于第一行：p2_y={p2_y}, {before_span:?}"
+    );
+
+    let isolated = find_space("1/3");
+    assert!(
+        isolated.is_empty(),
+        "两行都无同节点文本的孤立空格不应产出矩形：{isolated:?}"
+    );
+}
+
 fn conformance_env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
 }
