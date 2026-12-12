@@ -1427,6 +1427,109 @@ fn wrapped_space_rects_follow_text_node_line_presence() {
 }
 
 #[test]
+fn text_emphasis_annotation_overflow_extends_line_box_and_column_gap() {
+    // 无外部字体时，20px 字号度量 ascent=16 / descent=4 / line-height=20px，
+    // norm=(16, 4)，over_diff=0 / under_diff=0，mark_h = round(20 * 0.5) = 10px：
+    // 1. margin: 0 + over：无前置边距吸收，行盒高度增至 20 + 10 = 30px；
+    // 2. margin-top: 16px + over：16px 前置边距吸收全部 10px 溢出，行盒保持 20px；
+    // 3. under：无论边距均计入块尾高度 20 + 10 = 30px。
+    let html = r#"<!doctype html><style>
+      body { margin: 0; font-size: 20px; line-height: 20px; }
+      p { margin: 0; }
+      .over { text-emphasis: filled sesame; }
+      .under { text-emphasis: filled circle; text-emphasis-position: under left; }
+    </style>
+    <p><span class="over">傍点</span></p>
+    <p style="margin-top: 16px"><span class="over">傍点</span></p>
+    <p style="margin-bottom: 16px"><span class="under">傍点</span></p>"#;
+    let dump = render(html);
+    assert_eq!(node(&dump, "1/0").rect.height, 30.0);
+    assert_eq!(node(&dump, "1/1").rect.height, 20.0);
+    assert_eq!(node(&dump, "1/2").rect.height, 30.0);
+}
+
+#[test]
+#[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+fn rtl_center_quantization_and_bidi_wrapped_space_end_caret() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let html = r#"<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+      <link rel="stylesheet" href="conformance/fonts/fonts.css">
+      <style>
+        body { margin: 8px; font-family: var(--fl-font-arabic); }
+        .j-center { width: 16em; text-align: justify; text-align-last: center; }
+        .rtl { width: 17em; direction: rtl; }
+        .ltr { width: 17em; direction: ltr; }
+      </style></head><body>
+      <p class="j-center">فقرة ثانية مضبوطة الطرفين يتوسّط سطرها الأخير بوضوح داخل العمود.</p>
+      <p class="rtl">المرجع الأساسي (CSS Writing Modes) يحتوي على نص إنجليزي مثل <bdi>OpenType Layout</bdi> داخل فقرة عربية.</p>
+      <p class="ltr">LTR sentence embedding <bdi dir="rtl">اللغة العربية الجميلة الرائعة</bdi> followed by Latin text.</p>
+    </body></html>"#;
+    let dump = render_html(html, &repo_root, &unit_opts("unit/bidi-caret.html"))
+        .unwrap()
+        .layout_dump;
+
+    // 居中对齐按 1/64px 向零截断：(max_width - aligned_width) / 2 应落在 1/64px 网格上。
+    let j_center = node(&dump, "1/0");
+    let last_line_y = j_center.texts[0]
+        .clusters
+        .iter()
+        .filter_map(|c| c.rects.first().map(|r| r.y))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let last_line_min_x = j_center.texts[0]
+        .clusters
+        .iter()
+        .filter_map(|c| c.rects.first())
+        .filter(|r| (r.y - last_line_y).abs() < 0.5 && r.width > 0.0)
+        .map(|r| r.x)
+        .fold(f64::INFINITY, f64::min);
+    let last_line_max_x = j_center.texts[0]
+        .clusters
+        .iter()
+        .filter_map(|c| c.rects.first())
+        .filter(|r| (r.y - last_line_y).abs() < 0.5 && r.width > 0.0)
+        .map(|r| r.x + r.width)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let expected_offset =
+        (((j_center.rect.width - (last_line_max_x - last_line_min_x)) * 0.5) * 64.0).trunc() / 64.0;
+    assert!(
+        (last_line_min_x - (j_center.rect.x + expected_offset)).abs() <= 1.0 / 32.0,
+        "RTL 居中末行应按 1/64px 向零截断：min_x={last_line_min_x}, expected={}",
+        j_center.rect.x + expected_offset
+    );
+
+    // RTL 段落内嵌入 LTR `<bdi>` 断行时，尾随空格行尾矩形应落在 LTR 词右缘（而非整行左缘）。
+    let rtl_bdi = node(&dump, "1/1/0");
+    let e_rect = rtl_bdi.texts[0].clusters[7].rects[0]; // 'e' in "OpenType"
+    let sp_rects = &rtl_bdi.texts[0].clusters[8].rects;
+    assert_eq!(sp_rects.len(), 2, "应产出当前行尾与下一行首两个零宽矩形");
+    assert!(
+        (sp_rects[0].x - (e_rect.x + e_rect.width)).abs() <= 1.0 / 32.0,
+        "RTL 段落内 LTR 嵌入段断行空格应落在 'e' 右缘：sp={:?}, e={:?}",
+        sp_rects[0],
+        e_rect
+    );
+
+    // LTR 段落内嵌入 RTL `<bdi dir="rtl">` 断行时，尾随空格行尾矩形应落在 RTL 词左缘（而非整行右缘）。
+    let ltr_bdi = node(&dump, "1/2/0");
+    let sp2 = ltr_bdi.texts[0]
+        .clusters
+        .iter()
+        .find(|c| c.text == " " && c.rects.len() == 2)
+        .expect("LTR 段落内的 RTL bdi 应发生断行");
+    let prev_word_min_x = ltr_bdi.texts[0]
+        .clusters
+        .iter()
+        .take_while(|c| c.offset < sp2.offset)
+        .filter_map(|c| c.rects.first().map(|r| r.x))
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        (sp2.rects[0].x - prev_word_min_x).abs() <= 1.0 / 32.0,
+        "LTR 段落内 RTL 嵌入段断行空格应落在词左缘：sp={:?}, min_x={prev_word_min_x}",
+        sp2.rects[0]
+    );
+}
+
+#[test]
 #[ignore = "需要 conformance/fonts/files 中的锁定字体"]
 fn cross_inline_shaping_preserves_kerning_and_splits_paint_items() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

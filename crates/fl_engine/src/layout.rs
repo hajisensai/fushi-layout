@@ -62,7 +62,53 @@ pub struct LayoutOutput {
 #[derive(Debug, Clone)]
 struct TextNodeClusters {
     slices: Vec<GraphemeSlice>,
+    scripts: Vec<Option<icu_properties::Script>>,
     rects: Vec<Vec<Rect>>,
+}
+
+/// 在逻辑顺序里确定中性簇的文字系统。软换行或 bidi 分段后可能只剩数字和
+/// 标点，此时不能仅根据文档语言选字形。每个文本节点只扫描一次。
+fn cluster_scripts(slices: &[GraphemeSlice]) -> Vec<Option<icu_properties::Script>> {
+    use icu_properties::{maps, Script};
+    let scripts = maps::script();
+    let strong = |slice: &GraphemeSlice| {
+        slice
+            .text
+            .chars()
+            .map(|c| scripts.get(c))
+            .find(|s| !matches!(*s, Script::Common | Script::Inherited | Script::Unknown))
+    };
+    let mut current = None;
+    slices
+        .iter()
+        .enumerate()
+        .map(|(idx, slice)| {
+            if let Some(script) = strong(slice) {
+                current = Some(script);
+            } else if slice.text.ends_with('\u{200d}') {
+                // 空格后的 ZWJ 会落在前一簇。若与后面的字母分开整形，
+                // 下一个文字系统就丢失了决定连接形的前文。
+                current = slices.get(idx + 1).and_then(strong).or(current);
+            }
+            current
+        })
+        .collect()
+}
+
+#[test]
+fn neutral_clusters_preserve_script_and_leading_joiner() {
+    use icu_properties::Script;
+    let latin = Some(Script::Latin);
+    let arabic = Some(Script::Arabic);
+    assert_eq!(
+        cluster_scripts(&segment_graphemes("A 1.9:ب")),
+        [latin, latin, latin, latin, latin, latin, arabic]
+    );
+    assert_eq!(
+        cluster_scripts(&segment_graphemes("A \u{200d}ب")),
+        [latin, arabic, arabic]
+    );
+    assert_eq!(cluster_scripts(&segment_graphemes("1.")), [None, None]);
 }
 
 /// 逻辑行内格式化流里的单个项的载体。
@@ -155,6 +201,8 @@ struct LayoutContext<'a> {
     collapse_log: Option<Vec<CollapsedMark>>,
     /// 水平行内字素簇未取整的行内末端（逻辑方向），供折叠空白定位光标。
     cluster_caret_end: BTreeMap<(NodeId, usize), f64>,
+    /// 当前水平块级格式化上下文中，前一行或上方外边距留出的可用注解空间（供 `text-emphasis` 吸收上侧溢出）。
+    horizontal_annotation_space: f64,
     text_clusters: BTreeMap<NodeId, TextNodeClusters>,
     display_items: Vec<DisplayItem>,
 }
@@ -355,6 +403,7 @@ pub fn layout_document(
         height_override: BTreeMap::new(),
         collapse_log: None,
         cluster_caret_end: BTreeMap::new(),
+        horizontal_annotation_space: 0.0,
         text_clusters: BTreeMap::new(),
         display_items: Vec::new(),
     };
@@ -437,9 +486,16 @@ impl<'a> LayoutContext<'a> {
                 NodeKind::Text(data) => {
                     if !skip && !data.is_empty() {
                         let slices = segment_graphemes(data);
+                        let scripts = cluster_scripts(&slices);
                         let rects = vec![Vec::new(); slices.len()];
-                        self.text_clusters
-                            .insert(c, TextNodeClusters { slices, rects });
+                        self.text_clusters.insert(
+                            c,
+                            TextNodeClusters {
+                                slices,
+                                scripts,
+                                rects,
+                            },
+                        );
                     }
                 }
                 NodeKind::Element { .. } => self.init_text_clusters(c, skip),
@@ -634,8 +690,20 @@ impl<'a> LayoutContext<'a> {
         let mut cursor: f64 = 0.0;
         let mut last_baseline_rel: Option<f64> = None;
         let mut placed_nodes: Vec<NodeId> = Vec::new();
+        let outer_annot_space = if is_bfc_root {
+            0.0
+        } else if has_top_barrier {
+            top_inset
+        } else {
+            self.horizontal_annotation_space.max(self_mt.max(0.0))
+        };
 
         for entry in self.flow_entries(children) {
+            if leading {
+                self.horizontal_annotation_space = outer_annot_space;
+            } else {
+                self.horizontal_annotation_space += strut.value().max(0.0);
+            }
             let start_guess = temp_origin_y + cursor;
             let (res, actual_top, nodes) = match entry {
                 FlowEntry::Block(child) => {
@@ -2056,9 +2124,17 @@ impl<'a> LayoutContext<'a> {
 
         let font_metrics = self.resolve_font_metrics(&container_style);
 
-        // 1. 逐行求行盒高度与基线。
+        // 1. 逐行求行盒高度、基线与着重号注解溢出（对齐 Blink `ComputeAnnotationOverflow`）。
         let mut geoms: Vec<LineGeom> = Vec::with_capacity(lines.len());
         let mut y = origin_y;
+        let mut prev_space_under = if container_style.border_width[0] > 0.0 {
+            container_style.padding[0]
+        } else {
+            self.horizontal_annotation_space
+                .max(container_style.margin[0].max(0.0))
+                + container_style.padding[0]
+        };
+        let mut prev_overflow_under = 0.0_f64;
         for line in &lines {
             let trim_end = trim_trailing_spaces(&items, line.range.start, line.range.end);
             let line_items = &items[line.range.start..trim_end];
@@ -2072,6 +2148,14 @@ impl<'a> LayoutContext<'a> {
                 &container_style,
                 line.hyphen_owner,
             );
+            let annot = self.horizontal_emphasis_annotation(line_items, ext);
+            let gap = annotation_line_gap(
+                prev_overflow_under,
+                prev_space_under,
+                annot.overflow_over,
+                annot.space_over,
+            );
+            y += gap;
             let baseline = y + ext.ascent;
             let under_rt_baseline = if has_ruby {
                 self.under_ruby_offset(line_items, &mut ext)
@@ -2084,7 +2168,15 @@ impl<'a> LayoutContext<'a> {
                 under_rt_baseline,
             });
             y += ext.ascent + ext.descent;
+            prev_overflow_under = annot.overflow_under;
+            prev_space_under = annot.space_under;
         }
+        y += prev_overflow_under;
+        self.horizontal_annotation_space = if container_style.border_width[2] > 0.0 {
+            0.0
+        } else {
+            prev_space_under + container_style.padding[2]
+        };
 
         // 2. 逐行排版，再为跨行尾随折叠空格定位下一行首逻辑字符的光标位置（支持混排 bidi）。
         let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
@@ -2640,14 +2732,37 @@ impl<'a> LayoutContext<'a> {
             true,
             false,
         );
-        let col_count = lines.len();
-        let natural_w = (col_count as f64) * line_height;
+        let mut col_offsets: Vec<f64> = Vec::with_capacity(lines.len());
+        let mut cursor_b = 0.0_f64;
+        let mut prev_space_under = container_style.margin[1] + container_style.padding[1];
+        let mut prev_overflow_under = 0.0_f64;
+        for line in &lines {
+            let trim_end = trim_trailing_spaces(&items, line.range.start, line.range.end);
+            let col_items = &items[line.range.start..trim_end];
+            let annot = self.vertical_emphasis_annotation(
+                col_items,
+                line_height,
+                font_box_width,
+                left_half_leading,
+            );
+            cursor_b += annotation_line_gap(
+                prev_overflow_under,
+                prev_space_under,
+                annot.overflow_over,
+                annot.space_over,
+            );
+            col_offsets.push(cursor_b);
+            cursor_b += line_height;
+            prev_overflow_under = annot.overflow_under;
+            prev_space_under = annot.space_under;
+        }
+        let natural_w = cursor_b + prev_overflow_under;
         let total_w = explicit_width.unwrap_or(natural_w);
 
         let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
         for (col_idx, line) in lines.iter().enumerate() {
             let range = &line.range;
-            let col_x = content_x + total_w - ((col_idx + 1) as f64) * line_height;
+            let col_x = content_x + total_w - col_offsets[col_idx] - line_height;
             let trim_end = trim_trailing_spaces(&items, range.start, range.end);
             let col_items = &items[range.start..trim_end];
             if col_items.is_empty() {
@@ -2671,6 +2786,98 @@ impl<'a> LayoutContext<'a> {
         }
 
         natural_w
+    }
+
+    /// 计算横排行内 `text-emphasis` 着重号的注解溢出与可用空间（对齐 Blink `ComputeAnnotationOverflow`
+    /// 与 `AdjustTextOverUnderOffsetsForEmHeight`）。
+    fn horizontal_emphasis_annotation(
+        &self,
+        line_items: &[InlineItem],
+        ext: VExtent,
+    ) -> LineAnnotationSpace {
+        let line_under = ext.ascent + ext.descent;
+        let mut content_over = ext.ascent;
+        let mut content_under = ext.ascent;
+        let mut has_over = false;
+        let mut has_under = false;
+
+        for it in line_items {
+            if !it.is_plain_text() || it.shaped_text.is_empty() {
+                continue;
+            }
+            let st = self.style(it.owner_elem);
+            let m = self.resolve_font_metrics(st);
+            let typo_ratio = self
+                .fonts
+                .primary_font(&st.font_family)
+                .and_then(LoadedFont::typo_ascent_ratio)
+                .unwrap_or(0.8);
+            let over_diff = (m.ascent - st.font_size * typo_ratio).max(0.0).floor();
+            let under_diff = (m.descent - st.font_size * (1.0 - typo_ratio))
+                .max(0.0)
+                .floor();
+            let mut item_over = (ext.ascent - m.ascent) + over_diff;
+            let mut item_under = (ext.ascent + m.descent) - under_diff;
+            if st.text_emphasis.is_some() {
+                let mark_h = (st.font_size * 0.5).round();
+                if st.text_emphasis_position.is_over(false) {
+                    item_over -= mark_h;
+                    has_over = true;
+                } else {
+                    item_under += mark_h;
+                    has_under = true;
+                }
+            }
+            content_over = content_over.min(item_over);
+            content_under = content_under.max(item_under);
+        }
+        finalize_annotation_space(line_under, content_over, content_under, has_over, has_under)
+    }
+
+    /// 计算竖排（`vertical-rl`）列内 `text-emphasis` 着重号的注解溢出与可用空间。
+    fn vertical_emphasis_annotation(
+        &self,
+        col_items: &[InlineItem],
+        line_height: f64,
+        font_box_width: f64,
+        left_half_leading: f64,
+    ) -> LineAnnotationSpace {
+        let right_half_leading = line_height - font_box_width - left_half_leading;
+        let primary_half = font_box_width / 2.0;
+        let mut content_over = right_half_leading + primary_half;
+        let mut content_under = content_over;
+        let mut has_over = false;
+        let mut has_under = false;
+
+        for it in col_items {
+            if !it.is_plain_text() || it.shaped_text.is_empty() {
+                continue;
+            }
+            let st = self.style(it.owner_elem);
+            let norm_half = st.font_size.round() / 2.0;
+            let half_diff = (primary_half - norm_half).max(0.0).floor();
+            let mut item_over = right_half_leading + half_diff;
+            let mut item_under = right_half_leading + font_box_width - half_diff;
+            if st.text_emphasis.is_some() {
+                let mark_h = (st.font_size * 0.5).round();
+                if st.text_emphasis_position.is_over(true) {
+                    item_over -= mark_h;
+                    has_over = true;
+                } else {
+                    item_under += mark_h;
+                    has_under = true;
+                }
+            }
+            content_over = content_over.min(item_over);
+            content_under = content_under.max(item_under);
+        }
+        finalize_annotation_space(
+            line_height,
+            content_over,
+            content_under,
+            has_over,
+            has_under,
+        )
     }
 
     fn resolve_font_metrics(&self, style: &ComputedStyle) -> FontMetrics {
@@ -2966,7 +3173,12 @@ impl<'a> LayoutContext<'a> {
             }
             let next_range = &lines[line_idx + 1].range;
             let next_trim_end = trim_trailing_spaces(items, next_range.start, next_range.end);
-            let (line_start_x, line_end_x) = line_edges[line_idx];
+            let end_x = self.cur_line_logical_end_caret_x(
+                items,
+                range.start..trim_end,
+                line_edges[line_idx],
+                container_style.direction,
+            );
             let next_start_x = self.next_line_logical_caret_x(
                 items,
                 next_range,
@@ -3009,10 +3221,6 @@ impl<'a> LayoutContext<'a> {
                     let height = snap_layout_unit(m.ascent + m.descent);
                     if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
                         if has_cur_line_text {
-                            let end_x = match container_style.direction {
-                                Direction::Ltr => floor_layout_unit(line_end_x),
-                                Direction::Rtl => floor_layout_unit(line_start_x),
-                            };
                             tc.rects[cluster_idx].push(Rect {
                                 x: end_x,
                                 y: snap_layout_unit(geoms[line_idx].baseline - m.ascent),
@@ -3031,6 +3239,65 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// 计算当前行末逻辑非空字素簇的逻辑末端 x（按 UAX #9 解析方向：LTR 取右缘，RTL 取左缘），
+    /// 以在嵌入异向 bidi 段（如 RTL 段落中的 LTR `<bdi>`）断行时将尾随空格落在正确段尾。
+    fn cur_line_logical_end_caret_x(
+        &self,
+        items: &[InlineItem],
+        cur_range: std::ops::Range<usize>,
+        line_edges: (f64, f64),
+        base_direction: Direction,
+    ) -> f64 {
+        let fallback = match base_direction {
+            Direction::Ltr => floor_layout_unit(line_edges.1),
+            Direction::Rtl => floor_layout_unit(line_edges.0),
+        };
+        let Some(last) = items[cur_range.clone()]
+            .iter()
+            .rev()
+            .find(|it| !it.is_space() && !it.shaped_text.is_empty())
+        else {
+            return fallback;
+        };
+        let InlinePayload::Text {
+            text_node_id,
+            cluster_idx,
+            ..
+        } = last.payload
+        else {
+            return fallback;
+        };
+        let Some(rect) = self
+            .text_clusters
+            .get(&text_node_id)
+            .and_then(|tc| tc.rects.get(cluster_idx))
+            .and_then(|rs| rs.last())
+        else {
+            return fallback;
+        };
+        let mut cur_str = String::new();
+        let mut last_byte_start = 0;
+        for it in &items[cur_range] {
+            let s = cur_str.len();
+            cur_str.push_str(&it.shaped_text);
+            if std::ptr::eq(it, last) {
+                last_byte_start = s;
+            }
+        }
+        let last_rtl = bidi_visual_runs(&cur_str, base_direction)
+            .into_iter()
+            .find(|r| last_byte_start >= r.byte_start && last_byte_start < r.byte_end)
+            .map_or(base_direction == Direction::Rtl, |r| r.rtl);
+        if last_rtl {
+            snap_layout_unit(rect.x)
+        } else {
+            self.cluster_caret_end
+                .get(&(text_node_id, cluster_idx))
+                .copied()
+                .map_or_else(|| snap_layout_unit(rect.x + rect.width), floor_layout_unit)
         }
     }
 
@@ -3080,7 +3347,10 @@ impl<'a> LayoutContext<'a> {
             .find(|r| r.byte_start == 0)
             .map_or(base_direction == Direction::Rtl, |r| r.rtl);
         if first_rtl {
-            snap_layout_unit(rect.x + rect.width)
+            self.cluster_caret_end
+                .get(&(text_node_id, cluster_idx))
+                .copied()
+                .map_or_else(|| snap_layout_unit(rect.x + rect.width), floor_layout_unit)
         } else {
             snap_layout_unit(rect.x)
         }
@@ -3523,7 +3793,8 @@ impl<'a> LayoutContext<'a> {
         };
         let lang = self.dom.effective_lang(sub.owner_elem);
         let shape_vert = vertical && sub.upright;
-        let shaped = shape_run(
+        let shaped = crate::text::shape_with_script(
+            sub.script,
             &sub.text,
             font,
             ShapeOptions {
@@ -3559,7 +3830,8 @@ impl<'a> LayoutContext<'a> {
             };
             let lang = self.dom.effective_lang(sub.owner_elem);
             let shape_vert = vertical && sub.upright;
-            let shaped = shape_run(
+            let shaped = crate::text::shape_with_script(
+                sub.script,
                 &sub.text,
                 font,
                 ShapeOptions {
@@ -3767,7 +4039,8 @@ impl<'a> LayoutContext<'a> {
                         let lang = ctx.dom.effective_lang(sub.owner_elem);
                         let first_li = sub.item_indices[0];
                         let last_li = *sub.item_indices.last().expect("非空");
-                        let shaped = shape_run(
+                        let shaped = crate::text::shape_with_script(
+                            sub.script,
                             &sub.text,
                             font,
                             ShapeOptions {
@@ -4491,7 +4764,8 @@ impl<'a> LayoutContext<'a> {
             let first_li = sub.item_indices[0];
             let last_li = *sub.item_indices.last().expect("非空");
             let shape_vert = sub.upright;
-            let shaped = shape_run(
+            let shaped = crate::text::shape_with_script(
+                sub.script,
                 &sub.text,
                 font,
                 ShapeOptions {
@@ -4831,11 +5105,7 @@ impl<'a> LayoutContext<'a> {
         indices: &[usize],
         vertical: bool,
     ) -> Vec<StyledFontSubrun> {
-        use icu_properties::{maps, Script};
-
         let mut out: Vec<StyledFontSubrun> = Vec::new();
-        let scripts = maps::script();
-        let mut run_script = None;
         for &li in indices {
             let it = &line_items[li];
             let is_shy = it.is_soft_hyphen();
@@ -4877,24 +5147,27 @@ impl<'a> LayoutContext<'a> {
             });
             // 同一字体的不同文字系统可以使用不同的 GPOS/GSUB 表项。整形器只为
             // 一段选一次 script，不能把后面的泰文按行首的拉丁文整形，反之亦然。
-            // 标点、空格与继承的附标不单独切段，段首的中性簇跟随后续文字。
-            let script = it
-                .shaped_text
-                .chars()
-                .map(|c| scripts.get(c))
-                .find(|s| !matches!(*s, Script::Common | Script::Inherited | Script::Unknown));
+            let script = match it.payload {
+                InlinePayload::Text {
+                    text_node_id,
+                    cluster_idx,
+                    ..
+                } => self.text_clusters[&text_node_id].scripts[cluster_idx],
+                _ => None,
+            };
+            let run_script = out.last().and_then(|sub| sub.script);
             if can_merge && (script.is_none() || run_script.is_none() || script == run_script) {
-                run_script = run_script.or(script);
                 let last = out.last_mut().expect("非空");
+                last.script = run_script.or(script);
                 let start = last.text.len();
                 last.text.push_str(&it.shaped_text);
                 let end = last.text.len();
                 last.item_indices.push(li);
                 last.local_ranges.push((start, end));
             } else {
-                run_script = script;
                 let end = it.shaped_text.len();
                 out.push(StyledFontSubrun {
+                    script,
                     owner_elem: it.owner_elem,
                     font_family,
                     upright,
@@ -5016,7 +5289,56 @@ impl<'a> LayoutContext<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct LineAnnotationSpace {
+    overflow_over: f64,
+    overflow_under: f64,
+    space_over: f64,
+    space_under: f64,
+}
+
+fn finalize_annotation_space(
+    line_size: f64,
+    mut content_over: f64,
+    mut content_under: f64,
+    has_over: bool,
+    has_under: bool,
+) -> LineAnnotationSpace {
+    if content_over < 0.0 && !has_over {
+        content_over = 0.0;
+    }
+    if content_under > line_size && !has_under {
+        content_under = line_size;
+    }
+    LineAnnotationSpace {
+        overflow_over: (-content_over).max(0.0),
+        overflow_under: (content_under - line_size).max(0.0),
+        space_over: content_over.max(0.0),
+        space_under: (line_size - content_under).max(0.0),
+    }
+}
+
+fn annotation_line_gap(
+    prev_overflow_under: f64,
+    prev_space_under: f64,
+    cur_overflow_over: f64,
+    cur_space_over: f64,
+) -> f64 {
+    let from_prev = if prev_overflow_under > 0.0 {
+        (prev_overflow_under - cur_space_over).max(0.0)
+    } else {
+        0.0
+    };
+    let from_cur = if cur_overflow_over > 0.0 {
+        (cur_overflow_over - prev_space_under).max(0.0)
+    } else {
+        0.0
+    };
+    from_prev + from_cur
+}
+
 struct StyledFontSubrun {
+    script: Option<icu_properties::Script>,
     owner_elem: NodeId,
     font_family: String,
     upright: bool,
@@ -5120,7 +5442,8 @@ fn compute_horizontal_start_x(
     match text_align {
         TextAlign::Left => origin_x,
         TextAlign::Right => origin_x + (max_width - aligned_width),
-        TextAlign::Center => origin_x + (max_width - aligned_width) / 2.0,
+        // 对齐 Blink `LayoutUnit` 居中整除：半余量向零截断到 1/64 px。
+        TextAlign::Center => origin_x + (((max_width - aligned_width) * 0.5) * 64.0).trunc() / 64.0,
         TextAlign::Start | TextAlign::Justify => match direction {
             Direction::Ltr => origin_x,
             Direction::Rtl => origin_x + (max_width - aligned_width),

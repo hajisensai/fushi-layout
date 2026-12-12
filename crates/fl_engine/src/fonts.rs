@@ -156,6 +156,12 @@ impl FontRegistry {
     }
 }
 
+/// 字体缓存以百分之一 CSS px 为单位。先按单精度做乘法再截断，
+/// 否则 16.8px 等边界值会错用相邻档位。CSS 盒尺寸仍按原字号计算。
+pub(crate) fn cached_font_size(px: f64) -> f64 {
+    f64::from((px as f32 * 100.0).floor()) / 100.0
+}
+
 impl LoadedFont {
     /// 构建指定字重（可变字体 `wght` 轴）的 `rustybuzz::Face`。
     pub fn rustybuzz_face(&self, weight: u16) -> Option<Face<'_>> {
@@ -182,7 +188,7 @@ impl LoadedFont {
         };
 
         let upem = f64::from(face.units_per_em()).max(1.0);
-        let scale = font_size / upem;
+        let scale = cached_font_size(font_size) / upem;
 
         // Blink / Skia 规则：若 OS/2 表设置 USE_TYPO_METRICS（fsSelection bit 7）优先用 typo 度量，
         // 否则用 hhea 度量（Google Noto 家族与 Blink 一致）。
@@ -409,6 +415,14 @@ fn normalize_family(family: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_cache_truncates_after_single_precision_scaling() {
+        assert_eq!(cached_font_size(14.0 * 1.2), 16.79);
+        assert_eq!(cached_font_size(14.375), 14.37);
+        assert_eq!(cached_font_size(16.0 * 1.2), 19.2);
+        assert_eq!(cached_font_size(20.0), 20.0);
+    }
 
     #[test]
     #[ignore = "需要 conformance/fonts/files 中的锁定字体"]

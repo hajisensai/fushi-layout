@@ -1225,6 +1225,51 @@ mod tests {
             "kern=0 时不应包含 PairPos 小数残差"
         );
     }
+
+    #[test]
+    fn blink_ascii_fast_break_matches_chromium_rules() {
+        use super::{line_break_opportunities_for_lang, LineBreak, WordBreak};
+
+        let join = |s: &str, wb: WordBreak| -> String {
+            let breaks = line_break_opportunities_for_lang(s, LineBreak::Auto, wb, Some("en"));
+            let mut out = String::new();
+            let mut prev = 0;
+            for b in breaks {
+                if b > prev && b <= s.len() {
+                    if !out.is_empty() {
+                        out.push('|');
+                    }
+                    out.push_str(&s[prev..b]);
+                    prev = b;
+                }
+            }
+            out
+        };
+
+        // 字母/数字后的 `-` 与数字之间可断，前导或负号语境不断。
+        assert_eq!(join("HK-2026", WordBreak::Normal), "HK-|2026");
+        assert_eq!(join("a-2026", WordBreak::Normal), "a-|2026");
+        assert_eq!(join("1-2026", WordBreak::Normal), "1-|2026");
+        assert_eq!(join("-2026", WordBreak::Normal), "-2026");
+        assert_eq!(join("$-2026", WordBreak::Normal), "$-2026");
+        assert_eq!(join("(-2026)", WordBreak::Normal), "(-2026)");
+        assert_eq!(join("a -2026", WordBreak::Normal), "a |-2026");
+        assert_eq!(join("中-2026", WordBreak::Normal), "中-2026");
+
+        // `/` 后在常规与 keep-all 模式下不断行；break-all 仍可按字断行。
+        assert_eq!(
+            join("slash/separated/tokens", WordBreak::Normal),
+            "slash/separated/tokens"
+        );
+        assert_eq!(join("a/b/c", WordBreak::KeepAll), "a/b/c");
+        assert_eq!(join("a/b", WordBreak::BreakAll), "a/|b");
+
+        // FillAscii 常规兼容断点。
+        assert_eq!(join("well-known", WordBreak::Normal), "well-|known");
+        assert_eq!(join("a?b", WordBreak::Normal), "a?|b");
+        assert_eq!(join("](", WordBreak::Normal), "]|(");
+        assert_eq!(join("a(b", WordBreak::Normal), "a(b");
+    }
 }
 
 /// 使用 ICU4X（含 ICU 东南亚词典数据）计算逻辑文本中所有允许断行的字节边界集合，
@@ -1243,6 +1288,58 @@ pub fn line_break_opportunities_for_lang(
         WhiteSpace::Normal,
         lang,
     )
+}
+
+/// 对齐 Blink `LazyLineBreakIterator::ShouldBreakFast` 与 `LineBreakData::FillAscii`：
+/// 可打印 ASCII 对（`0x21..=0x7F`）按 Blink 兼容性快表判定断点。
+/// 特别处理 `-` 后接数字（仅当 `-` 前一字符为 ASCII 字母或数字时允许断，如 `HK-2026`、
+/// `1-2026`；`-2026`、`$-2026`、`(-2026)`、`中-2026` 均不断）以及 `/` 后在常规模式下不断行。
+fn blink_ascii_fast_break(prev_prev: Option<char>, left: char, right: char) -> Option<bool> {
+    if !matches!(left, '!'..='\x7F') || !matches!(right, '!'..='\x7F') {
+        return None;
+    }
+    if left == '-' {
+        if right.is_ascii_digit() {
+            return Some(prev_prev.is_some_and(|c| c.is_ascii_alphanumeric()));
+        }
+        return Some(!matches!(
+            right,
+            '$' | '!' | ')' | ',' | '.' | '/' | ':' | ';' | '?' | ']' | '}'
+        ));
+    }
+    if left == '?' {
+        return Some(!matches!(
+            right,
+            '!' | '"' | '\'' | ')' | ',' | '.' | '/' | ':' | ';' | '?' | ']' | '}'
+        ));
+    }
+    if matches!(right, '(' | '<' | '[' | '{') {
+        return Some(!matches!(
+            left,
+            '$' | '\''
+                | '('
+                | '/'
+                | '0'..='9'
+                | '<'
+                | '@'
+                | 'A'..='Z'
+                | '['
+                | '^'..='`'
+                | 'a'..='z'
+                | '{'
+                | '\x7F'
+        ));
+    }
+    Some(false)
+}
+
+fn ascii_fast_break_at(text: &str, pos: usize) -> Option<bool> {
+    let before = text.get(..pos)?;
+    let after = text.get(pos..)?;
+    let left = before.chars().next_back()?;
+    let right = after.chars().next()?;
+    let prev_prev = before[..before.len() - left.len_utf8()].chars().next_back();
+    blink_ascii_fast_break(prev_prev, left, right)
 }
 
 /// 同 [`line_break_opportunities`]，并按 CSS Text 3 `white-space` 调整：`nowrap` 只保留文本末尾，
@@ -1297,19 +1394,29 @@ pub fn line_break_opportunities_with_white_space(
     for i in 1..units.len() {
         let left = units[i - 1];
         let right = units[i];
+        let pos = right.byte_start;
+        if let Some(fast_can_break) = ascii_fast_break_at(text, pos) {
+            if fast_can_break {
+                breaks.insert(pos);
+                continue;
+            }
+            if word_break != WordBreak::BreakAll {
+                breaks.remove(&pos);
+                continue;
+            }
+        }
         if word_break == WordBreak::KeepAll
             && left.raw_lb != UaxLb::ComplexContext
             && right.raw_lb != UaxLb::ComplexContext
             && is_letter_or_number(left.gc)
             && is_letter_or_number(right.gc)
         {
-            breaks.remove(&right.byte_start);
+            breaks.remove(&pos);
             continue;
         }
         if !boundary_needs_rule_override(&units, i, profile, word_break) {
             continue;
         }
-        let pos = units[i].byte_start;
         if allow_break_at(&units, i, profile, word_break) {
             breaks.insert(pos);
         } else {
@@ -1500,6 +1607,15 @@ pub fn is_word_separator(ch: char) -> bool {
 
 /// 对一段同字体、同方向的连续文本执行 `rustybuzz` HarfBuzz 整形。
 pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> ShapedRun {
+    shape_with_script(None, text, font, opts)
+}
+
+pub(crate) fn shape_with_script(
+    script: Option<icu_properties::Script>,
+    text: &str,
+    font: &LoadedFont,
+    opts: ShapeOptions<'_>,
+) -> ShapedRun {
     let Some(face) = font.rustybuzz_face(opts.font_weight) else {
         return ShapedRun {
             font_family: font.family.clone(),
@@ -1509,7 +1625,7 @@ pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> Shape
     };
 
     let upem = f64::from(face.units_per_em()).max(1.0);
-    let scale = opts.font_size / upem;
+    let scale = crate::fonts::cached_font_size(opts.font_size) / upem;
 
     let mut buffer = UnicodeBuffer::new();
     buffer.push_str(text);
@@ -1524,12 +1640,14 @@ pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> Shape
         if let Ok(hb_lang) = Language::from_str(lang) {
             buffer.set_language(hb_lang);
         }
-        // 当分段仅含空格/标点（UAX #24 Common）时，结合文档语言设置默认脚本，
-        // 对齐 Blink ScriptRunIterator 使字体 `locl`（如 NotoSansKR `hang/KOR ` 空格）生效。
-        if text.chars().all(|c| !c.is_alphabetic()) {
-            if let Some(sc) = default_script_for_lang(lang) {
-                buffer.set_script(sc);
-            }
+    }
+    // 已知前文时优先沿用逻辑文字系统，仅在没有上下文时回退到文档语言。
+    if text.chars().all(|c| !c.is_alphabetic()) {
+        let contextual = script
+            .and_then(|sc| icu_properties::Script::enum_to_short_name_mapper().get(sc))
+            .and_then(|name| name.as_str().parse::<Script>().ok());
+        if let Some(sc) = contextual.or_else(|| opts.lang.and_then(default_script_for_lang)) {
+            buffer.set_script(sc);
         }
     }
 
