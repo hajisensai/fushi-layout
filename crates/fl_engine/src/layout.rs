@@ -27,10 +27,10 @@ use crate::style::{
     TextSpacingTrim, TextTransform, WordBreak, WritingMode,
 };
 use crate::text::{
-    apply_text_transform, bidi_visual_runs, capitalize_cluster, ceil_layout_unit,
-    complex_break_tail, floor_layout_unit, is_vertical_upright, joins_initial_hyphen,
-    line_break_opportunities_for_lang, pick_font_for_cluster, segment_graphemes, shape_run,
-    snap_layout_unit, GraphemeSlice, ShapeOptions,
+    apply_text_transform, bidi_visual_runs, capitalize_boundaries, capitalize_cluster,
+    ceil_layout_unit, complex_break_tail, floor_layout_unit, is_vertical_upright,
+    joins_initial_hyphen, line_break_opportunities_for_lang, pick_font_for_cluster,
+    segment_graphemes, shape_run, snap_layout_unit, GraphemeSlice, ShapeOptions,
 };
 
 /// 不导出文本字素簇的标签集合（与 `crates/fl_tree` 和 `extract.mjs` 保持一致）。
@@ -3256,6 +3256,22 @@ impl<'a> LayoutContext<'a> {
         self.collect_inline_children(elem_id, &children, vertical, items, buf, prev_was_space);
     }
 
+    /// 原子盒在断行缓冲区只占一个 U+FFFC，词首判断却需要它的最后一个可见文本字符。
+    fn trailing_text_char(&self, id: NodeId) -> Option<char> {
+        let node = self.dom.node(id);
+        match &node.kind {
+            NodeKind::Text(text) => text.chars().next_back(),
+            NodeKind::Element { .. } if self.style(id).display == Display::None => None,
+            NodeKind::Element { tag, .. } if tag == "br" => Some('\n'),
+            NodeKind::Element { .. } => node
+                .children
+                .iter()
+                .rev()
+                .find_map(|&child| self.trailing_text_char(child)),
+            _ => None,
+        }
+    }
+
     /// 把 `elem_id` 的一组子节点收集为逻辑行内项（空白折叠、`text-transform`、原子盒、`<br>`）。
     fn collect_inline_children(
         &mut self,
@@ -3316,7 +3332,17 @@ impl<'a> LayoutContext<'a> {
                         }
                     }
                 }
-                NodeKind::Text(_) => {
+                NodeKind::Text(text) => {
+                    let boundaries =
+                        (style.text_transform == TextTransform::Capitalize).then(|| {
+                            let previous = match items.last().map(|item| &item.payload) {
+                                Some(InlinePayload::Atomic { elem_id }) => {
+                                    self.trailing_text_char(*elem_id)
+                                }
+                                _ => buf.chars().next_back(),
+                            };
+                            capitalize_boundaries(text, previous)
+                        });
                     let slices = match self.text_clusters.get_mut(&child) {
                         Some(tc) => {
                             // 每次重新排版前清空上一轮（如内在尺寸测量）留下的矩形。
@@ -3363,10 +3389,12 @@ impl<'a> LayoutContext<'a> {
                         }
                         *prev_was_space = false;
                         let is_shy = slice.text == "\u{00AD}";
-                        let prev_was_alnum =
-                            buf.chars().next_back().is_some_and(char::is_alphanumeric);
-                        let mut transformed = if style.text_transform == TextTransform::Capitalize {
-                            capitalize_cluster(&slice.text, prev_was_alnum, lang.as_deref())
+                        let mut transformed = if let Some(starts) = &boundaries {
+                            capitalize_cluster(
+                                &slice.text,
+                                !starts.contains(&slice.byte_start),
+                                lang.as_deref(),
+                            )
                         } else {
                             apply_text_transform(&slice.text, style.text_transform, lang.as_deref())
                         };
@@ -3916,39 +3944,62 @@ impl<'a> LayoutContext<'a> {
                             bidi_run.rtl,
                             false,
                         );
-                        let mut cluster_advances: Vec<(usize, f64)> = sub
-                            .item_indices
-                            .iter()
-                            .copied()
-                            .zip(item_advs.iter().copied())
-                            .collect();
-                        if bidi_run.rtl {
-                            cluster_advances.reverse();
+                        // 跨行内元素合并整形后，再按相邻的 `owner_elem` 拆回独立片段，
+                        // 既保留跨元素字距调整/连写，也维持各自颜色、装饰线与布局边界量化。
+                        let n = sub.item_indices.len();
+                        let mut c_start = 0;
+                        while c_start < n {
+                            let chunk_owner = line_items[sub.item_indices[c_start]].owner_elem;
+                            let mut c_end = c_start + 1;
+                            while c_end < n
+                                && line_items[sub.item_indices[c_end]].owner_elem == chunk_owner
+                            {
+                                c_end += 1;
+                            }
+                            let chunk_style = ctx.style(chunk_owner);
+                            let mut cluster_advances: Vec<(usize, f64)> = (c_start..c_end)
+                                .map(|k| (sub.item_indices[k], item_advs[k]))
+                                .collect();
+                            if bidi_run.rtl {
+                                cluster_advances.reverse();
+                            }
+                            let is_whole = c_start == 0 && c_end == n;
+                            let glyphs: Vec<PositionedGlyph> = shaped
+                                .glyphs
+                                .iter()
+                                .filter(|g| {
+                                    is_whole
+                                        || find_sub_item_for_byte(&sub.local_ranges, g.cluster_byte)
+                                            .is_some_and(|p| p >= c_start && p < c_end)
+                                })
+                                .map(|g| PositionedGlyph {
+                                    glyph_id: g.glyph_id,
+                                    x: g.x_offset,
+                                    y: g.y_offset,
+                                    x_advance: g.x_advance,
+                                    y_advance: g.y_advance,
+                                })
+                                .collect();
+                            let total_advance = if is_whole {
+                                shaped.total_advance
+                            } else {
+                                item_advs[c_start..c_end].iter().sum()
+                            };
+                            out.push(PlacedVisualPiece {
+                                kind: PieceKind::Text {
+                                    font_family: shaped.font_family.clone(),
+                                    font_size: chunk_style.font_size,
+                                    font_weight: chunk_style.font_weight,
+                                    color: chunk_style.color,
+                                    text_underline: chunk_style.text_underline,
+                                    text_line_through: chunk_style.text_line_through,
+                                    glyphs,
+                                },
+                                cluster_advances,
+                                total_advance,
+                            });
+                            c_start = c_end;
                         }
-                        let glyphs: Vec<PositionedGlyph> = shaped
-                            .glyphs
-                            .into_iter()
-                            .map(|g| PositionedGlyph {
-                                glyph_id: g.glyph_id,
-                                x: g.x_offset,
-                                y: g.y_offset,
-                                x_advance: g.x_advance,
-                                y_advance: g.y_advance,
-                            })
-                            .collect();
-                        out.push(PlacedVisualPiece {
-                            kind: PieceKind::Text {
-                                font_family: shaped.font_family,
-                                font_size: style.font_size,
-                                font_weight: style.font_weight,
-                                color: style.color,
-                                text_underline: style.text_underline,
-                                text_line_through: style.text_line_through,
-                                glyphs,
-                            },
-                            cluster_advances,
-                            total_advance: shaped.total_advance,
-                        });
                     }
                 };
             for &li in &run_indices {
@@ -4586,12 +4637,6 @@ impl<'a> LayoutContext<'a> {
         let mut prev_owner: Option<NodeId> = None;
 
         for sub in subruns {
-            // 不同 DOM 元素片段边界按 LayoutUnit 向上对齐，同一元素内保持浮点累计（对齐 Blink NGTextFragment）。
-            if prev_owner.is_some_and(|p| p != sub.owner_elem) {
-                local_y = ceil_layout_unit(local_y);
-            }
-            prev_owner = Some(sub.owner_elem);
-
             let style = self.style(sub.owner_elem).clone();
             let Some(font) = self.fonts.get(&sub.font_family) else {
                 continue;
@@ -4619,52 +4664,111 @@ impl<'a> LayoutContext<'a> {
             );
             let advs =
                 distribute_glyph_advances(&shaped.glyphs, &sub.local_ranges, false, shape_vert);
-            let mut abs_glyphs: Vec<PositionedGlyph> = Vec::with_capacity(shaped.glyphs.len());
-            let mut gy = local_y;
             let baseline_x = snap_layout_unit(text_x + box_w / 2.0);
-            for g in &shaped.glyphs {
-                let adv = g.inline_advance(shape_vert);
-                abs_glyphs.push(PositionedGlyph {
-                    glyph_id: g.glyph_id,
-                    x: snap_layout_unit(baseline_x + g.x_offset),
-                    y: snap_layout_unit(gy + g.y_offset),
-                    x_advance: g.x_advance,
-                    y_advance: g.y_advance,
-                });
-                gy += adv;
-            }
-            if !abs_glyphs.is_empty() {
-                self.display_items.push(DisplayItem::GlyphRun {
-                    font_family: shaped.font_family,
-                    font_size: style.font_size,
-                    font_weight: style.font_weight,
-                    color: style.color,
-                    baseline_y: baseline_x,
-                    glyphs: abs_glyphs,
-                });
-            }
-            for (&li, adv) in sub.item_indices.iter().zip(advs) {
-                let it = &col_items[li];
-                if let InlinePayload::Text {
-                    text_node_id,
-                    cluster_idx,
-                    ..
-                } = it.payload
-                {
-                    let y0 = floor_layout_unit(local_y);
-                    let y1 = ceil_layout_unit(local_y + adv);
-                    let rect = Rect {
-                        x: text_x,
-                        y: y0,
-                        width: box_w,
-                        height: snap_layout_unit((y1 - y0).max(0.0)),
-                    };
-                    if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
-                        tc.rects[cluster_idx].push(rect);
-                    }
-                    record_inline_bound(inline_elem_bounds, it.owner_elem, rect);
-                    local_y += adv;
+            let n = sub.item_indices.len();
+            let mut c_start = 0;
+            while c_start < n {
+                let chunk_owner = col_items[sub.item_indices[c_start]].owner_elem;
+                let mut c_end = c_start + 1;
+                while c_end < n && col_items[sub.item_indices[c_end]].owner_elem == chunk_owner {
+                    c_end += 1;
                 }
+                // 不同 DOM 元素片段边界按 LayoutUnit 向上对齐，同一元素内保持浮点累计（对齐 Blink NGTextFragment）。
+                if prev_owner.is_some_and(|p| p != chunk_owner) {
+                    local_y = ceil_layout_unit(local_y);
+                }
+                prev_owner = Some(chunk_owner);
+                local_y = self.place_vertical_owner_chunk(
+                    col_items,
+                    &sub,
+                    &shaped,
+                    &advs,
+                    c_start..c_end,
+                    chunk_owner,
+                    shape_vert,
+                    text_x,
+                    box_w,
+                    baseline_x,
+                    local_y,
+                    inline_elem_bounds,
+                );
+                c_start = c_end;
+            }
+        }
+        local_y
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_vertical_owner_chunk(
+        &mut self,
+        col_items: &[InlineItem],
+        sub: &StyledFontSubrun,
+        shaped: &crate::text::ShapedRun,
+        advs: &[f64],
+        chunk: std::ops::Range<usize>,
+        chunk_owner: NodeId,
+        shape_vert: bool,
+        text_x: f64,
+        box_w: f64,
+        baseline_x: f64,
+        mut local_y: f64,
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+    ) -> f64 {
+        let chunk_style = self.style(chunk_owner).clone();
+        let is_whole = chunk.start == 0 && chunk.end == sub.item_indices.len();
+        let mut abs_glyphs: Vec<PositionedGlyph> = Vec::new();
+        let mut gy = local_y;
+        for g in &shaped.glyphs {
+            if !is_whole
+                && !find_sub_item_for_byte(&sub.local_ranges, g.cluster_byte)
+                    .is_some_and(|p| chunk.contains(&p))
+            {
+                continue;
+            }
+            let adv = g.inline_advance(shape_vert);
+            abs_glyphs.push(PositionedGlyph {
+                glyph_id: g.glyph_id,
+                x: snap_layout_unit(baseline_x + g.x_offset),
+                y: snap_layout_unit(gy + g.y_offset),
+                x_advance: g.x_advance,
+                y_advance: g.y_advance,
+            });
+            gy += adv;
+        }
+        if !abs_glyphs.is_empty() {
+            self.display_items.push(DisplayItem::GlyphRun {
+                font_family: shaped.font_family.clone(),
+                font_size: chunk_style.font_size,
+                font_weight: chunk_style.font_weight,
+                color: chunk_style.color,
+                baseline_y: baseline_x,
+                glyphs: abs_glyphs,
+            });
+        }
+        for (&li, &adv) in sub.item_indices[chunk.clone()]
+            .iter()
+            .zip(advs[chunk].iter())
+        {
+            let it = &col_items[li];
+            if let InlinePayload::Text {
+                text_node_id,
+                cluster_idx,
+                ..
+            } = it.payload
+            {
+                let y0 = floor_layout_unit(local_y);
+                let y1 = ceil_layout_unit(local_y + adv);
+                let rect = Rect {
+                    x: text_x,
+                    y: y0,
+                    width: box_w,
+                    height: snap_layout_unit((y1 - y0).max(0.0)),
+                };
+                if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
+                    tc.rects[cluster_idx].push(rect);
+                }
+                record_inline_bound(inline_elem_bounds, it.owner_elem, rect);
+                local_y += adv;
             }
         }
         local_y
@@ -4917,9 +5021,13 @@ impl<'a> LayoutContext<'a> {
             };
 
             let can_merge = out.last().is_some_and(|prev: &StyledFontSubrun| {
-                prev.owner_elem == it.owner_elem
-                    && prev.font_family == font_family
+                let prev_owner = prev
+                    .item_indices
+                    .last()
+                    .map_or(prev.owner_elem, |&pi| line_items[pi].owner_elem);
+                prev.font_family == font_family
                     && prev.upright == upright
+                    && self.can_merge_shaping_owners(prev_owner, it.owner_elem, vertical)
             });
             // 同一字体的不同文字系统可以使用不同的 GPOS/GSUB 表项。整形器只为
             // 一段选一次 script，不能把后面的泰文按行首的拉丁文整形，反之亦然。
@@ -4951,6 +5059,60 @@ impl<'a> LayoutContext<'a> {
             }
         }
         out
+    }
+
+    /// 判断两个不同行内所有者元素是否可合入同一 HarfBuzz 整形段（对齐 Blink `InlineNode::ShapeText`）：
+    /// 仅当影响整形的字体/间距/语言/方向属性完全一致，且从两个所有者分别上溯至最近公共祖先（LCA）
+    /// 路径上的所有行内盒均无行内轴边距、边框或内边距隔断时合并，
+    /// 使仅改 `color`、`text-decoration` 等绘制属性的 `<span>` / `<u>` 保留跨边界字距调整与连写。
+    fn can_merge_shaping_owners(&self, a: NodeId, b: NodeId, vertical: bool) -> bool {
+        if a == b {
+            return true;
+        }
+        if self.crosses_inline_box_spacing(a, b, vertical) {
+            return false;
+        }
+        let sa = self.style(a);
+        let sb = self.style(b);
+        sa.font_size.to_bits() == sb.font_size.to_bits()
+            && sa.font_weight == sb.font_weight
+            && sa.direction == sb.direction
+            && sa.letter_spacing.to_bits() == sb.letter_spacing.to_bits()
+            && sa.word_spacing.to_bits() == sb.word_spacing.to_bits()
+            && sa.text_spacing_trim == sb.text_spacing_trim
+            && self.dom.effective_lang(a) == self.dom.effective_lang(b)
+    }
+
+    /// 检查从 `a` 与 `b` 各自走到最近公共祖先（不含 LCA 本身）的路径上，
+    /// 是否经过任意带有行内轴 margin / padding / border 的行内盒（起止两侧均检查）。
+    fn crosses_inline_box_spacing(&self, a: NodeId, b: NodeId, vertical: bool) -> bool {
+        let mut anc_a = Vec::new();
+        let mut cur = Some(a);
+        while let Some(id) = cur {
+            anc_a.push(id);
+            cur = self.dom.node(id).parent;
+        }
+        let mut cur = Some(b);
+        let mut lca = None;
+        while let Some(id) = cur {
+            if anc_a.contains(&id) {
+                lca = Some(id);
+                break;
+            }
+            if has_inline_box_spacing(self.style(id), vertical) {
+                return true;
+            }
+            cur = self.dom.node(id).parent;
+        }
+        for id in anc_a {
+            if Some(id) == lca {
+                break;
+            }
+            if has_inline_box_spacing(self.style(id), vertical) {
+                return true;
+            }
+        }
+        false
     }
 
     fn build_box_node(&self, id: NodeId, path: String, skip_text: bool) -> BoxNode {
@@ -5241,6 +5403,19 @@ fn distribute_glyph_advances(
         }
     }
     advs
+}
+
+fn has_inline_box_spacing(s: &ComputedStyle, vertical: bool) -> bool {
+    if s.display != Display::Inline {
+        return false;
+    }
+    let (i0, i1) = if vertical { (0, 2) } else { (1, 3) };
+    s.margin[i0] != 0.0
+        || s.margin[i1] != 0.0
+        || s.padding[i0] != 0.0
+        || s.padding[i1] != 0.0
+        || s.border_width[i0] != 0.0
+        || s.border_width[i1] != 0.0
 }
 
 fn find_sub_item_for_byte(ranges: &[(usize, usize)], byte: usize) -> Option<usize> {
