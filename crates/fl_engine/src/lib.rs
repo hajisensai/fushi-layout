@@ -6,7 +6,9 @@
 pub mod display_list;
 pub mod dom;
 pub mod fonts;
+mod grapheme;
 pub mod hyphenation;
+mod incb_data;
 pub mod layout;
 pub mod ruby;
 pub mod style;
