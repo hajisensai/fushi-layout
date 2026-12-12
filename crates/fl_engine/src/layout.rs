@@ -2966,7 +2966,12 @@ impl<'a> LayoutContext<'a> {
             }
             let next_range = &lines[line_idx + 1].range;
             let next_trim_end = trim_trailing_spaces(items, next_range.start, next_range.end);
-            let (line_start_x, line_end_x) = line_edges[line_idx];
+            let end_x = self.cur_line_logical_end_caret_x(
+                items,
+                range.start..trim_end,
+                line_edges[line_idx],
+                container_style.direction,
+            );
             let next_start_x = self.next_line_logical_caret_x(
                 items,
                 next_range,
@@ -3009,10 +3014,6 @@ impl<'a> LayoutContext<'a> {
                     let height = snap_layout_unit(m.ascent + m.descent);
                     if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
                         if has_cur_line_text {
-                            let end_x = match container_style.direction {
-                                Direction::Ltr => floor_layout_unit(line_end_x),
-                                Direction::Rtl => floor_layout_unit(line_start_x),
-                            };
                             tc.rects[cluster_idx].push(Rect {
                                 x: end_x,
                                 y: snap_layout_unit(geoms[line_idx].baseline - m.ascent),
@@ -3031,6 +3032,65 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// 计算当前行末逻辑非空字素簇的逻辑末端 x（按 UAX #9 解析方向：LTR 取右缘，RTL 取左缘），
+    /// 以在嵌入异向 bidi 段（如 RTL 段落中的 LTR `<bdi>`）断行时将尾随空格落在正确段尾。
+    fn cur_line_logical_end_caret_x(
+        &self,
+        items: &[InlineItem],
+        cur_range: std::ops::Range<usize>,
+        line_edges: (f64, f64),
+        base_direction: Direction,
+    ) -> f64 {
+        let fallback = match base_direction {
+            Direction::Ltr => floor_layout_unit(line_edges.1),
+            Direction::Rtl => floor_layout_unit(line_edges.0),
+        };
+        let Some(last) = items[cur_range.clone()]
+            .iter()
+            .rev()
+            .find(|it| !it.is_space() && !it.shaped_text.is_empty())
+        else {
+            return fallback;
+        };
+        let InlinePayload::Text {
+            text_node_id,
+            cluster_idx,
+            ..
+        } = last.payload
+        else {
+            return fallback;
+        };
+        let Some(rect) = self
+            .text_clusters
+            .get(&text_node_id)
+            .and_then(|tc| tc.rects.get(cluster_idx))
+            .and_then(|rs| rs.last())
+        else {
+            return fallback;
+        };
+        let mut cur_str = String::new();
+        let mut last_byte_start = 0;
+        for it in &items[cur_range] {
+            let s = cur_str.len();
+            cur_str.push_str(&it.shaped_text);
+            if std::ptr::eq(it, last) {
+                last_byte_start = s;
+            }
+        }
+        let last_rtl = bidi_visual_runs(&cur_str, base_direction)
+            .into_iter()
+            .find(|r| last_byte_start >= r.byte_start && last_byte_start < r.byte_end)
+            .map_or(base_direction == Direction::Rtl, |r| r.rtl);
+        if last_rtl {
+            snap_layout_unit(rect.x)
+        } else {
+            self.cluster_caret_end
+                .get(&(text_node_id, cluster_idx))
+                .copied()
+                .map_or_else(|| snap_layout_unit(rect.x + rect.width), floor_layout_unit)
         }
     }
 
@@ -3080,7 +3140,10 @@ impl<'a> LayoutContext<'a> {
             .find(|r| r.byte_start == 0)
             .map_or(base_direction == Direction::Rtl, |r| r.rtl);
         if first_rtl {
-            snap_layout_unit(rect.x + rect.width)
+            self.cluster_caret_end
+                .get(&(text_node_id, cluster_idx))
+                .copied()
+                .map_or_else(|| snap_layout_unit(rect.x + rect.width), floor_layout_unit)
         } else {
             snap_layout_unit(rect.x)
         }
@@ -4958,7 +5021,8 @@ fn compute_horizontal_start_x(
     match text_align {
         TextAlign::Left => origin_x,
         TextAlign::Right => origin_x + (max_width - aligned_width),
-        TextAlign::Center => origin_x + (max_width - aligned_width) / 2.0,
+        // 对齐 Blink `LayoutUnit` 居中整除：半余量向零截断到 1/64 px。
+        TextAlign::Center => origin_x + (((max_width - aligned_width) * 0.5) * 64.0).trunc() / 64.0,
         TextAlign::Start | TextAlign::Justify => match direction {
             Direction::Ltr => origin_x,
             Direction::Rtl => origin_x + (max_width - aligned_width),
