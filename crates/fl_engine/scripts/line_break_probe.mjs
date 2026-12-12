@@ -8,6 +8,7 @@
 //   white-space  `line-break: anywhere` × `white-space`（normal / pre-wrap / break-spaces / pre-line）子矩阵。
 //
 // 用法（仓库根目录执行）：
+//   cargo build --release -p fl_engine
 //   node crates/fl_engine/scripts/line_break_probe.mjs --chrome <chrome-headless-shell>
 //        [--set dev|holdout|white-space] [--engine <fl-engine>]
 //        [--baseline <修复前引擎输出.txt> | --baseline-engine <修复前 fl-engine>]
@@ -341,17 +342,10 @@ function probeEngine(enginePath, cases, workDir, withWhiteSpace = false) {
 }
 
 function resolveEngineBinary(explicitPath) {
-  if (explicitPath) {
-    if (!existsSync(explicitPath)) fail(`找不到引擎可执行文件：${explicitPath}`);
-    return explicitPath;
-  }
-  const b = spawnSync('cargo', ['build', '--release', '-q', '-p', 'fl_engine'], {
-    cwd: repo,
-    stdio: 'inherit',
-  });
-  if (b.status !== 0) fail('cargo build -p fl_engine 失败');
   const exe = process.platform === 'win32' ? '.exe' : '';
-  return join(repo, 'target', 'release', `fl-engine${exe}`);
+  const engine = explicitPath ?? resolve(repo, process.env.CARGO_TARGET_DIR || 'target', 'release', `fl-engine${exe}`);
+  if (!existsSync(engine)) fail(`找不到 ${engine}，请先 cargo build --release -p fl_engine 或指定 --engine`);
+  return engine;
 }
 
 function writeOut(path, lines) {

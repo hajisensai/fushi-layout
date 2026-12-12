@@ -78,6 +78,7 @@ Chromium 在 Windows / Linux 上按 `lang` 读取自带组件 `hyphen-data/hyph-
 在仓库根目录运行（先下载锁定字体）：
 
 ```sh
+cargo build --release -p fl_engine -p fl_conformance
 node crates/fl_engine/scripts/line_break_probe.mjs --chrome "$CHROME" --set dev --verbose
 node crates/fl_engine/scripts/line_break_probe.mjs --chrome "$CHROME" --set white-space
 node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"

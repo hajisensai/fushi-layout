@@ -8,6 +8,7 @@
 //          引擎用锁定字体栈，只比较 `width: 0` 下每个字素簇占用的行和总行数，不比较像素宽度。
 //
 // 用法（仓库根目录执行）：
+//   cargo build --release -p fl_engine -p fl_conformance
 //   node crates/fl_engine/scripts/layout_probe.mjs --chrome <chrome-headless-shell> [--verbose]
 //
 // 用例、参考答案与引擎输出写在 conformance/out/layout-probe/ 下的独立目录。
@@ -188,7 +189,7 @@ function runL1(opt, work, engine, differ) {
   const ref = join(work, 'l1-ref');
   const results = [];
   for (const v of VARIANTS) {
-    const r = run('node', [
+    const r = run(process.execPath, [
       join(repo, 'conformance', 'reference', 'extract.mjs'), '--chrome', opt.chrome, '--out', ref,
       '--case-root', caseRoot, '--concurrency', '1', '--viewport', v.viewport, '--dpr', v.dpr,
       '--font-size', v.fontSize, '--line-height', v.lineHeight, caseRoot,
@@ -293,12 +294,13 @@ function fmt(text, spec) {
 
 function main() {
   const opt = parseArgs(process.argv.slice(2));
-  if (run('cargo', ['build', '--release', '-q', '-p', 'fl_engine', '-p', 'fl_conformance']).status !== 0) {
-    fail('cargo build 失败');
-  }
   if (!existsSync(join(repo, 'conformance', 'fonts', 'files'))) fail('缺锁定字体：先跑 node conformance/fonts/fetch_fonts.mjs');
-  const engine = join(repo, 'target', 'release', `fl-engine${exe}`);
-  const differ = join(repo, 'target', 'release', `fl-conformance${exe}`);
+  const release = resolve(repo, process.env.CARGO_TARGET_DIR || 'target', 'release');
+  const engine = join(release, `fl-engine${exe}`);
+  const differ = join(release, `fl-conformance${exe}`);
+  if (!existsSync(engine) || !existsSync(differ)) {
+    fail(`缺少 ${release} 下的引擎或比对程序，请先 cargo build --release -p fl_engine -p fl_conformance`);
+  }
   const root = join(repo, 'conformance', 'out', 'layout-probe');
   mkdirSync(root, { recursive: true });
   const work = mkdtempSync(join(root, 'run-'));
