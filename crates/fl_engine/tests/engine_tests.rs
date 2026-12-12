@@ -1426,6 +1426,28 @@ fn wrapped_space_rects_follow_text_node_line_presence() {
     );
 }
 
+#[test]
+fn text_emphasis_annotation_overflow_extends_line_box_and_column_gap() {
+    // 无外部字体时，20px 字号度量 ascent=16 / descent=4 / line-height=20px，
+    // norm=(16, 4)，over_diff=0 / under_diff=0，mark_h = round(20 * 0.5) = 10px：
+    // 1. margin: 0 + over：无前置边距吸收，行盒高度增至 20 + 10 = 30px；
+    // 2. margin-top: 16px + over：16px 前置边距吸收全部 10px 溢出，行盒保持 20px；
+    // 3. under：无论边距均计入块尾高度 20 + 10 = 30px。
+    let html = r#"<!doctype html><style>
+      body { margin: 0; font-size: 20px; line-height: 20px; }
+      p { margin: 0; }
+      .over { text-emphasis: filled sesame; }
+      .under { text-emphasis: filled circle; text-emphasis-position: under left; }
+    </style>
+    <p><span class="over">傍点</span></p>
+    <p style="margin-top: 16px"><span class="over">傍点</span></p>
+    <p style="margin-bottom: 16px"><span class="under">傍点</span></p>"#;
+    let dump = render(html);
+    assert_eq!(node(&dump, "1/0").rect.height, 30.0);
+    assert_eq!(node(&dump, "1/1").rect.height, 20.0);
+    assert_eq!(node(&dump, "1/2").rect.height, 30.0);
+}
+
 fn conformance_env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
 }

@@ -245,6 +245,24 @@ pub enum TextSpacingTrim {
     TrimStart,
 }
 
+/// CSS Text Decoration 4 `text-emphasis-position`：分别记录横排（over/under）与竖排（right/left）的着重号位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TextEmphasisPosition {
+    pub horizontal_under: bool,
+    pub vertical_left: bool,
+}
+
+impl TextEmphasisPosition {
+    /// 按书写方向返回着重号是否位于逻辑 over 侧（横排为 over，竖排 `vertical-rl` 为 right）。
+    pub fn is_over(self, vertical: bool) -> bool {
+        if vertical {
+            !self.vertical_left
+        } else {
+            !self.horizontal_under
+        }
+    }
+}
+
 /// 单个元素的计算样式（ComputedStyle）。
 #[derive(Debug, Clone)]
 pub struct ComputedStyle {
@@ -265,6 +283,7 @@ pub struct ComputedStyle {
     pub text_combine_upright: TextCombineUpright,
     pub text_spacing_trim: TextSpacingTrim,
     pub text_emphasis: Option<String>,
+    pub text_emphasis_position: TextEmphasisPosition,
     pub letter_spacing: f64,
     pub word_spacing: f64,
     pub color: [u8; 4],
@@ -313,6 +332,7 @@ impl ComputedStyle {
             text_combine_upright: TextCombineUpright::None,
             text_spacing_trim: TextSpacingTrim::Normal,
             text_emphasis: None,
+            text_emphasis_position: TextEmphasisPosition::default(),
             letter_spacing: 0.0,
             word_spacing: 0.0,
             color: [0, 0, 0, 255],
@@ -361,6 +381,7 @@ impl ComputedStyle {
             text_combine_upright: parent.text_combine_upright,
             text_spacing_trim: parent.text_spacing_trim,
             text_emphasis: parent.text_emphasis.clone(),
+            text_emphasis_position: parent.text_emphasis_position,
             letter_spacing: parent.letter_spacing,
             word_spacing: parent.word_spacing,
             color: parent.color,
@@ -933,6 +954,34 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
                 style.text_emphasis = None;
             } else {
                 style.text_emphasis = Some(val.to_owned());
+            }
+        }
+        "text-emphasis-position" => {
+            let mut pos = TextEmphasisPosition::default();
+            let mut matched = false;
+            for tok in val.split_ascii_whitespace() {
+                match tok.to_ascii_lowercase().as_str() {
+                    "over" => {
+                        pos.horizontal_under = false;
+                        matched = true;
+                    }
+                    "under" => {
+                        pos.horizontal_under = true;
+                        matched = true;
+                    }
+                    "right" => {
+                        pos.vertical_left = false;
+                        matched = true;
+                    }
+                    "left" => {
+                        pos.vertical_left = true;
+                        matched = true;
+                    }
+                    _ => {}
+                }
+            }
+            if matched {
+                style.text_emphasis_position = pos;
             }
         }
         "letter-spacing" => {
@@ -1816,5 +1865,24 @@ mod tests {
             ),
             r#""var(--x)" ok ok my-var(--x)"#
         );
+    }
+
+    #[test]
+    fn text_emphasis_position_parses_horizontal_and_vertical_axes() {
+        let mut style = ComputedStyle::root_default(16.0, LineHeight::Normal);
+        assert!(style.text_emphasis_position.is_over(false));
+        assert!(style.text_emphasis_position.is_over(true));
+
+        apply_declaration(&mut style, "text-emphasis-position", "under left", 16.0);
+        assert!(!style.text_emphasis_position.is_over(false));
+        assert!(!style.text_emphasis_position.is_over(true));
+
+        apply_declaration(&mut style, "text-emphasis-position", "under", 16.0);
+        assert!(!style.text_emphasis_position.is_over(false));
+        assert!(style.text_emphasis_position.is_over(true));
+
+        apply_declaration(&mut style, "text-emphasis-position", "over left", 16.0);
+        assert!(style.text_emphasis_position.is_over(false));
+        assert!(!style.text_emphasis_position.is_over(true));
     }
 }
