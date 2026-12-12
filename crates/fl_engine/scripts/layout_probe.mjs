@@ -93,6 +93,19 @@ const L1_CASES = [
       '<div class="fx"><div class="v">竖排一</div><div class="v">竖排文字二号</div></div>',
   },
   {
+    // UAX #14 LB20a：行首连字符与后面的非 ASCII 字母同排；两侧都是 ASCII 时 Chromium 走 ASCII 表可断。
+    id: 'hyphen-initial-break-all-w0',
+    lang: 'ru',
+    css: 'body{margin:8px;font-family:var(--fl-font-cyrillic)} div{width:0;word-break:break-all}',
+    body: '<div>аб-вг</div><div lang="en">ab-cd</div><div lang="en">ab-éc</div><div lang="en">a-1</div>',
+  },
+  {
+    id: 'cluster-split-zero-line-height',
+    lang: 'th',
+    css: 'body{margin:8px;font-family:var(--fl-font-thai)} div{width:0;word-break:break-all;line-height:0}',
+    body: '<div>น้ำใจดีมาก</div>',
+  },
+  {
     id: 'ideographic-space-hang-normal',
     lang: 'ja',
     css: 'body{margin:8px;font-family:var(--fl-font-japanese)} p{width:64px}',
@@ -108,6 +121,13 @@ const LINE_TEXTS = [
   ['devanagari', 'क्षत्रियों'],
   ['hebrew', 'שלום-עולם'],
   ['hebrew', 'אב-גד שלום'],
+  ['arabic-hyphen', 'ab-ثم'],
+  ['khmer', 'ក្កខ្មែរ'],
+  ['khmer', 'សួស្តី'],
+  ['myanmar', 'ကျွန်တော်'],
+  ['myanmar', 'မြန်မာ'],
+  ['lao', 'ນ້ຳໃຈ'],
+  ['lao', 'ພາສາລາວ'],
   ['emoji-zwj', '👨‍👩‍👧中文'],
   ['emoji-zwj', '🏳️‍🌈a👩🏽‍💻b'],
   ['emoji-modifier', '👍🏽👍🏽中'],

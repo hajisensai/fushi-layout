@@ -9,7 +9,9 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
-use icu_properties::{maps, EastAsianWidth, GeneralCategory, LineBreak as UaxLb};
+use icu_properties::{
+    maps, EastAsianWidth, GeneralCategory, IndicSyllabicCategory, LineBreak as UaxLb,
+};
 use icu_segmenter::{
     GraphemeClusterSegmenter, LineBreakOptions, LineBreakStrictness, LineBreakWordOption,
     LineSegmenter,
@@ -949,24 +951,35 @@ pub fn line_break_opportunities(
     line_break_opportunities_for_lang(text, line_break, word_break, None)
 }
 
-/// 行首重新应用 LB20a：break-all 允许在连字符前换行，但行首的连字符不能与后面的希伯来字母分离。
+/// 行首重新应用 UAX #14 LB20a（`^ HY × (AL | HL)`）：break-all 允许在连字符前换行，
+/// 但落在行首的连字符不能与后面的字母分离。
+///
+/// Chromium 对「两侧都是 ASCII」的字符对走自带的 ASCII 断行表（break-all 下 `-` 与 ASCII 字母之间
+/// 可断），不经 ICU，因此 LB20a 只在连字符后的字母为非 ASCII 时生效。Chrome 160 `width: 0` 实测：
+/// `ab-cd` → `-|c`，`ab-éc` → `-é`，`аб-вг` → `-в`，`ab-ثم` → `-ث`，`שלום-עולם` → `-ע`，`a-1` → `-|1`。
 pub(crate) fn joins_initial_hyphen(first: &str, rest: &str) -> bool {
     let lb = maps::line_break();
     first
         .chars()
         .next()
         .is_some_and(|ch| lb.get(ch) == UaxLb::Hyphen)
-        && rest
-            .chars()
-            .next()
-            .is_some_and(|ch| lb.get(ch) == UaxLb::HebrewLetter)
+        && rest.chars().next().is_some_and(|ch| {
+            !ch.is_ascii() && matches!(lb.get(ch), UaxLb::Alphabetic | UaxLb::HebrewLetter)
+        })
 }
 
-/// Chromium 在 break-all 下允许复杂文字字素簇的末尾单独换行。
-/// 连续组合标记只在最后一个标量前分段，前面的标记随基字整形。
+/// Chromium 在 break-all 下允许复杂文字（原始行断类 `SA`）字素簇的末尾单独换行。
+/// 连续组合标记只在最后一个标量前分段，前面的标记随基字整形。Chrome 160 `width: 0` 实测：
+/// 泰 `น้|ำ`、`กิ|้`，老挝 `ນ້|ຳ`，缅 `ကျ|ွ`、`မ|ြ`、`န|်`。
+///
+/// 末标量是隐形叠加符（`Indic_Syllabic_Category = Invisible_Stacker`，如高棉 coeng U+17D2、
+/// 缅文 U+1039）时不拆：它把后一个辅音接成下标，Chromium 从不在它前面断行（`ក្ក` 不出现 `ក|្`），
+/// 拆开会让下一行以孤立的叠加符开头。
 pub(crate) fn complex_break_tail(cluster: &str) -> Option<usize> {
-    let (offset, _) = cluster.char_indices().next_back()?;
-    if offset == 0 {
+    let (offset, last) = cluster.char_indices().next_back()?;
+    if offset == 0
+        || maps::indic_syllabic_category().get(last) == IndicSyllabicCategory::InvisibleStacker
+    {
         return None;
     }
     let lb = maps::line_break();
@@ -974,6 +987,32 @@ pub(crate) fn complex_break_tail(cluster: &str) -> Option<usize> {
         .chars()
         .all(|c| lb.get(c) == UaxLb::ComplexContext)
         .then_some(offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{complex_break_tail, joins_initial_hyphen};
+
+    #[test]
+    fn initial_hyphen_joins_only_non_ascii_letters() {
+        assert!(joins_initial_hyphen("-", "вг"));
+        assert!(joins_initial_hyphen("-", "éc"));
+        assert!(joins_initial_hyphen("-", "ثم"));
+        assert!(joins_initial_hyphen("-", "עולם"));
+        assert!(!joins_initial_hyphen("-", "cd"));
+        assert!(!joins_initial_hyphen("-", "1"));
+        assert!(!joins_initial_hyphen("-", "١"));
+        assert!(!joins_initial_hyphen("\u{2010}", "вг"));
+    }
+
+    #[test]
+    fn complex_tail_never_splits_before_invisible_stacker() {
+        assert_eq!(complex_break_tail("น้ำ"), Some("น้".len()));
+        assert_eq!(complex_break_tail("ក្"), None);
+        assert_eq!(complex_break_tail("ក\u{1039}"), None);
+        assert_eq!(complex_break_tail("ก"), None);
+        assert_eq!(complex_break_tail("é"), None);
+    }
 }
 
 /// 使用 ICU4X（含 ICU 东南亚词典数据）计算逻辑文本中所有允许断行的字节边界集合，

@@ -3563,6 +3563,9 @@ impl<'a> LayoutContext<'a> {
         hyphen_owner: Option<NodeId>,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> (f64, f64) {
+        // 本行已写入矩形的字素簇：同一簇只在同一行内合并矩形，跨行（即使 y 相同，
+        // 如 `line-height: 0`）保留多个矩形。
+        let mut clusters_on_line: BTreeSet<(NodeId, usize)> = BTreeSet::new();
         // 1. 拼出单行逻辑字符串，并建立字符字节偏移 → line_items 下标映射。
         let mut line_str = String::new();
         let mut item_byte_ranges: Vec<(usize, usize)> = Vec::with_capacity(line_items.len());
@@ -3879,10 +3882,8 @@ impl<'a> LayoutContext<'a> {
                 if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
                     // 同行片段合并成 Range 的一个矩形，换行时保留两个矩形。
                     let rects = &mut tc.rects[cluster_idx];
-                    if let Some(prev) = rects
-                        .last_mut()
-                        .filter(|r| r.y == rect.y && r.height == rect.height)
-                    {
+                    let same_line = !clusters_on_line.insert((text_node_id, cluster_idx));
+                    if let Some(prev) = rects.last_mut().filter(|_| same_line) {
                         *prev = union_rect(*prev, rect);
                     } else {
                         rects.push(rect);
