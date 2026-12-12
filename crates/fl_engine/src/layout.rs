@@ -23,13 +23,14 @@ use crate::ruby::{
 };
 use crate::style::{
     AlignItems, ComputedStyle, Direction, Display, FlexDirection, Hyphens, JustifyContent,
-    LengthOrAuto, LineHeight, OverflowWrap, RubyPosition, TextAlign, TextCombineUpright,
-    TextSpacingTrim, TextTransform, WritingMode,
+    LengthOrAuto, LineBreak, LineHeight, OverflowWrap, RubyPosition, TextAlign, TextCombineUpright,
+    TextSpacingTrim, TextTransform, WordBreak, WritingMode,
 };
 use crate::text::{
     apply_text_transform, bidi_visual_runs, capitalize_cluster, ceil_layout_unit,
-    floor_layout_unit, is_vertical_upright, line_break_opportunities, pick_font_for_cluster,
-    segment_graphemes, shape_run, snap_layout_unit, GraphemeSlice, ShapeOptions,
+    complex_break_tail, floor_layout_unit, is_vertical_upright, joins_initial_hyphen,
+    line_break_opportunities_for_lang, pick_font_for_cluster, segment_graphemes, shape_run,
+    snap_layout_unit, GraphemeSlice, ShapeOptions,
 };
 
 /// 不导出文本字素簇的标签集合（与 `crates/fl_tree` 和 `extract.mjs` 保持一致）。
@@ -929,7 +930,7 @@ impl<'a> LayoutContext<'a> {
                 // 与 `outer_intrinsic_contribution` 同一机制：正交竖排项目的内在宽度取其块尺寸。
                 let s = self.style(*c);
                 let h = s.padding[1] + s.padding[3] + s.border_width[1] + s.border_width[3];
-                let (border_w, _) = self.measure_orthogonal_vertical_block(*c);
+                let border_w = self.measure_orthogonal_block(*c).width;
                 let content_w = (border_w - h).max(0.0);
                 (content_w, content_w)
             }
@@ -1442,37 +1443,25 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
-    /// 无副作用试排版竖排容器内的正交横排子盒，返回其 `(border_width, border_height)`。
-    fn measure_orthogonal_horizontal_block(&mut self, id: NodeId) -> (f64, f64) {
+    /// 复用实际排版路径测量正交子盒的边框盒。试排时只写临时几何表，
+    /// 不复制已经排好的兄弟子树，父级指定的尺寸仍由原来的 override 表提供。
+    fn measure_orthogonal_block(&mut self, id: NodeId) -> Rect {
         let style = self.style(id).clone();
-        let content_w = self.resolve_orthogonal_horizontal_content_width(id, &style);
-        let h_mbp = style.margin[1]
-            + style.margin[3]
-            + style.padding[1]
-            + style.padding[3]
-            + style.border_width[1]
-            + style.border_width[3];
-
-        let saved_boxes = self.box_rects.clone();
-        let saved_atomics = self.atomic_boxes.clone();
-        let saved_carets = self.cluster_caret_end.clone();
+        let saved_boxes = std::mem::take(&mut self.box_rects);
+        let saved_atomics = std::mem::take(&mut self.atomic_boxes);
+        let saved_carets = std::mem::take(&mut self.cluster_caret_end);
+        let saved_log = self.collapse_log.take();
         let saved_display_len = self.display_items.len();
-        let mut saved_text_rects: Vec<(NodeId, Vec<Vec<Rect>>)> = Vec::new();
+        let mut saved_text_rects = Vec::new();
         self.collect_subtree_text_rects(id, &mut saved_text_rects);
-        let prev_override = self.width_override.insert(id, content_w);
 
-        let res = self.layout_block(id, 0.0, 0.0, content_w + h_mbp, true);
-        let border_w = self.box_rects.get(&id).map_or(0.0, |r| r.width);
-        let border_h = res.border_height;
-
-        match prev_override {
-            Some(v) => {
-                self.width_override.insert(id, v);
-            }
-            None => {
-                self.width_override.remove(&id);
-            }
+        if style.writing_mode == WritingMode::HorizontalTb {
+            self.layout_orthogonal_horizontal_block(id, 0.0, 0.0, &style);
+        } else {
+            self.layout_orthogonal_vertical_block(id, 0.0, 0.0, &style);
         }
+        let rect = self.box_rects[&id];
+        self.collapse_log = saved_log;
         self.box_rects = saved_boxes;
         self.atomic_boxes = saved_atomics;
         self.cluster_caret_end = saved_carets;
@@ -1482,33 +1471,7 @@ impl<'a> LayoutContext<'a> {
                 tc.rects = rects;
             }
         }
-        (border_w, border_h)
-    }
-
-    /// 无副作用试排版水平容器内的正交竖排子盒，返回其 `(border_width, border_height)`。
-    fn measure_orthogonal_vertical_block(&mut self, id: NodeId) -> (f64, f64) {
-        let style = self.style(id).clone();
-        let saved_boxes = self.box_rects.clone();
-        let saved_atomics = self.atomic_boxes.clone();
-        let saved_carets = self.cluster_caret_end.clone();
-        let saved_display_len = self.display_items.len();
-        let mut saved_text_rects: Vec<(NodeId, Vec<Vec<Rect>>)> = Vec::new();
-        self.collect_subtree_text_rects(id, &mut saved_text_rects);
-
-        let res = self.layout_orthogonal_vertical_block(id, 0.0, 0.0, &style);
-        let border_w = self.box_rects.get(&id).map_or(0.0, |r| r.width);
-        let border_h = res.border_height;
-
-        self.box_rects = saved_boxes;
-        self.atomic_boxes = saved_atomics;
-        self.cluster_caret_end = saved_carets;
-        self.display_items.truncate(saved_display_len);
-        for (tid, rects) in saved_text_rects {
-            if let Some(tc) = self.text_clusters.get_mut(&tid) {
-                tc.rects = rects;
-            }
-        }
-        (border_w, border_h)
+        rect
     }
 
     /// 竖排容器内的 `writing-mode: horizontal-tb` 正交块盒（建立独立横排 BFC）。
@@ -1589,7 +1552,7 @@ impl<'a> LayoutContext<'a> {
         match cs.height {
             LengthOrAuto::Px(h) => (h + mbp, h + mbp),
             _ if cs.writing_mode == WritingMode::HorizontalTb => {
-                let (_, border_h) = self.measure_orthogonal_horizontal_block(c);
+                let border_h = self.measure_orthogonal_block(c).height;
                 let outer_h = border_h + cs.margin[0] + cs.margin[2];
                 (outer_h, outer_h)
             }
@@ -2501,7 +2464,7 @@ impl<'a> LayoutContext<'a> {
             _ if self.is_orthogonal_vertical_auto_width(c) => {
                 // CSS Writing Modes 3 §7.3：正交竖排子盒先完成尺寸阶段，它排版后的块尺寸（物理宽度）
                 // 作为水平父盒行内方向 min-content / max-content 的输入（两者相同）。
-                let (border_w, _) = self.measure_orthogonal_vertical_block(c);
+                let border_w = self.measure_orthogonal_block(c).width;
                 let outer_w = border_w + cs.margin[1] + cs.margin[3];
                 (outer_w, outer_w)
             }
@@ -2698,7 +2661,7 @@ impl<'a> LayoutContext<'a> {
         for_min_content: bool,
     ) -> Vec<LineInfo> {
         let lang = self.dom.effective_lang(container_id);
-        let break_bytes = line_break_opportunities(
+        let break_bytes = line_break_opportunities_for_lang(
             logical_buf,
             container_style.line_break,
             container_style.word_break,
@@ -2744,9 +2707,16 @@ impl<'a> LayoutContext<'a> {
                 let next_idx = idx + 1;
                 let forced = items[idx].is_forced_break();
                 let hyphen = hyphen_after(line_start, idx);
+                let initial_hyphen = idx == line_start
+                    && container_style.word_break == WordBreak::BreakAll
+                    && container_style.line_break != LineBreak::Anywhere
+                    && joins_initial_hyphen(
+                        &items[idx].shaped_text,
+                        &logical_buf[items[idx].buf_end..],
+                    );
                 let is_break_after = next_idx == items.len()
                     || forced
-                    || break_bytes.contains(&items[idx].buf_end)
+                    || (!initial_hyphen && break_bytes.contains(&items[idx].buf_end))
                     || hyphen.is_some();
                 if is_break_after {
                     let fit_end =
@@ -3171,28 +3141,39 @@ impl<'a> LayoutContext<'a> {
                         let is_shy = slice.text == "\u{00AD}";
                         let prev_was_alnum =
                             buf.chars().next_back().is_some_and(char::is_alphanumeric);
-                        let transformed = if style.text_transform == TextTransform::Capitalize {
+                        let mut transformed = if style.text_transform == TextTransform::Capitalize {
                             capitalize_cluster(&slice.text, prev_was_alnum, lang.as_deref())
                         } else {
                             apply_text_transform(&slice.text, style.text_transform, lang.as_deref())
                         };
-                        let buf_start = buf.len();
-                        if !is_shy {
-                            buf.push_str(&transformed);
+                        // 两个断行项共享同一 DOM 字素簇。只有实际换行时才产生第二个矩形。
+                        let tail = if !vertical
+                            && style.word_break == WordBreak::BreakAll
+                            && style.line_break != LineBreak::Anywhere
+                        {
+                            complex_break_tail(&transformed).map(|at| transformed.split_off(at))
+                        } else {
+                            None
+                        };
+                        if is_shy {
+                            transformed.clear();
                         }
-                        let buf_end = buf.len();
-                        items.push(InlineItem {
-                            owner_elem: elem_id,
-                            shaped_text: if is_shy { String::new() } else { transformed },
-                            buf_start,
-                            buf_end,
-                            payload: InlinePayload::Text {
-                                text_node_id: child,
-                                cluster_idx,
-                                is_space: false,
-                                is_soft_hyphen: is_shy,
-                            },
-                        });
+                        for part in std::iter::once(transformed).chain(tail) {
+                            let buf_start = buf.len();
+                            buf.push_str(&part);
+                            items.push(InlineItem {
+                                owner_elem: elem_id,
+                                shaped_text: part,
+                                buf_start,
+                                buf_end: buf.len(),
+                                payload: InlinePayload::Text {
+                                    text_node_id: child,
+                                    cluster_idx,
+                                    is_space: false,
+                                    is_soft_hyphen: is_shy,
+                                },
+                            });
+                        }
                     }
                 }
                 _ => {}
@@ -3896,7 +3877,16 @@ impl<'a> LayoutContext<'a> {
                     height: text_h,
                 };
                 if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
-                    tc.rects[cluster_idx].push(rect);
+                    // 同行片段合并成 Range 的一个矩形，换行时保留两个矩形。
+                    let rects = &mut tc.rects[cluster_idx];
+                    if let Some(prev) = rects
+                        .last_mut()
+                        .filter(|r| r.y == rect.y && r.height == rect.height)
+                    {
+                        *prev = union_rect(*prev, rect);
+                    } else {
+                        rects.push(rect);
+                    }
                 }
                 self.cluster_caret_end
                     .insert((text_node_id, cluster_idx), local_x + width);

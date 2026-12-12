@@ -11,7 +11,8 @@ use fl_engine::ruby::{
 use fl_engine::style::{LineBreak, MatrixInjection, TextTransform, WhiteSpace, WordBreak};
 use fl_engine::text::{
     apply_text_transform, is_vertical_upright, is_word_separator, line_break_opportunities,
-    line_break_opportunities_with_white_space, segment_graphemes,
+    line_break_opportunities_for_lang, line_break_opportunities_with_white_space,
+    segment_graphemes,
 };
 use fl_engine::vertical_orientation::{vertical_orientation, VerticalOrientation};
 use fl_engine::{render_file, render_html, RenderOptions};
@@ -93,7 +94,7 @@ fn text_graphemes_utf16_turkish_transform_and_thai_dictionary_break() {
 
     // 泰文无空格词典断行：应产出多处词间断点。
     let thai = "ภาษาไทยเขียนติดกันโดยไม่มีช่องว่างระหว่างคำ";
-    let breaks = line_break_opportunities(thai, LineBreak::Normal, WordBreak::Normal, Some("th"));
+    let breaks = line_break_opportunities(thai, LineBreak::Normal, WordBreak::Normal);
     assert!(
         breaks.len() >= 6,
         "ICU4X 泰文词典断行应产生多处词边界，实际仅 {} 处",
@@ -485,7 +486,7 @@ fn join_breaks(
     word_break: WordBreak,
     lang: Option<&str>,
 ) -> String {
-    let breaks = line_break_opportunities(text, line_break, word_break, lang);
+    let breaks = line_break_opportunities_for_lang(text, line_break, word_break, lang);
     let mut parts: Vec<&str> = Vec::new();
     let mut prev: usize = 0;
     for pos in breaks {
@@ -979,6 +980,39 @@ fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
 /// break-all 下的 `SA`、LB21a 与 `line-break: anywhere` 的悬挂空白（均经 Chromium 实测）。
 #[test]
 fn break_all_sa_lb21a_and_anywhere_hanging_spaces() {
+    assert_eq!(
+        join_breaks("नमस्ते", LineBreak::Auto, WordBreak::BreakAll, Some("hi")),
+        "न|म|स्ते"
+    );
+    assert_eq!(
+        join_breaks("👩🏽‍💻ab", LineBreak::Auto, WordBreak::KeepAll, None),
+        "👩🏽‍💻|ab"
+    );
+    assert_eq!(
+        join_breaks("co-operate", LineBreak::Auto, WordBreak::KeepAll, None),
+        "co-|operate"
+    );
+    assert_eq!(
+        join_breaks("น้ำใจดีมาก", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+        "น้|ำ|ใ|จ|ด|ี|ม|า|ก"
+    );
+    assert_eq!(
+        join_breaks("กิ้", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+        "กิ|้"
+    );
+    assert_eq!(
+        join_breaks("ขี", LineBreak::Anywhere, WordBreak::BreakAll, Some("th")),
+        "ขี"
+    );
+    // 整段有两个候选断点。连字符落到下一行行首时才与后面的希伯来字母相连。
+    assert_eq!(
+        join_breaks("אב-גד", LineBreak::Normal, WordBreak::BreakAll, Some("he")),
+        "א|ב|-|ג|ד"
+    );
+    assert_eq!(
+        join_breaks("中-文", LineBreak::Normal, WordBreak::BreakAll, Some("zh")),
+        "中-|文"
+    );
     // CSS Text 3 §5.2：原始类 SA（含 Mn/Mc 组合标记）在 break-all 下按 ID 处理，与 Blink 的
     // break-all 表一致；原始类 CM 的组合标记与 ZWJ 仍由 LB9 附着在基字上。
     assert_eq!(

@@ -5,17 +5,17 @@
 //   l1     只用锁定字体：参考端 extract.mjs 提取 → fl-engine 渲染 → fl-conformance diff（L1 全量比对，
 //          三个 [[core]] 变体）。覆盖泰文 break-all / normal、line-break: anywhere 与 U+3000、正交流内在尺寸。
 //   lines  文字没有锁定字体（天城文、希伯来文、emoji），无法过 extract.mjs 的字体守卫：Chromium 用系统字体、
-//          引擎用锁定字体栈，只比较 `width: 0` 下每个标量所在的行（断行位置与行数），不比较几何。
+//          引擎用锁定字体栈，只比较 `width: 0` 下每个字素簇占用的行和总行数，不比较像素宽度。
 //
 // 用法（仓库根目录执行）：
 //   node crates/fl_engine/scripts/layout_probe.mjs --chrome <chrome-headless-shell> [--verbose]
 //
-// 用例、参考答案与引擎输出写在 conformance/out/layout-probe/（每次运行先清空）。
+// 用例、参考答案与引擎输出写在 conformance/out/layout-probe/ 下的独立目录。
 //
 // 退出码：0 全部一致；1 有不一致；2 用法或运行错误。
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -214,7 +214,7 @@ function runL1(opt, work, engine, differ) {
   return results;
 }
 
-/** 行结构：Chromium 逐标量 Range 行号 vs 引擎 fl-tree 字素簇矩形行号。 */
+/** 行结构：两端都取每个字素簇的全部矩形。标量断点另由 line_break_probe 检查。 */
 function runLines(opt, work, engine) {
   const dir = join(work, 'lines');
   mkdirSync(dir, { recursive: true });
@@ -227,7 +227,7 @@ function runLines(opt, work, engine) {
   const html = join(dir, 'lines.html');
   writeFileSync(html, page(dir, 'en', css, body));
 
-  // Chromium：按标量取行顶，换算成断点（标量下标）。
+  // Chromium：整簇取 Range，跨行时同一簇的多个片段可落在不同行。
   const probe = join(dir, 'chrome.html');
   writeFileSync(
     probe,
@@ -236,23 +236,32 @@ function runLines(opt, work, engine) {
       `<pre id="out"></pre><script>
 document.fonts.ready.then(()=>{
 const res=[];
+const segmenter=new Intl.Segmenter('und',{granularity:'grapheme'});
 for (const d of document.querySelectorAll('body > div')){
-  const tn=d.firstChild; const cps=Array.from(tn.data); let u=0; let prev=null; const br=[];
-  cps.forEach((ch,i)=>{const r=document.createRange(); r.setStart(tn,u); r.setEnd(tn,u+ch.length);
-    const rs=r.getClientRects(); if(rs.length){const top=rs[0].top; if(prev!==null&&top>prev+0.5)br.push(i); prev=top;} u+=ch.length;});
+  const tn=d.firstChild; let prev=null; const br=[];
+  for (const {index,segment} of segmenter.segment(tn.data)){
+    const r=document.createRange(); r.setStart(tn,index); r.setEnd(tn,index+segment.length);
+    for (const [j,rect] of Array.from(r.getClientRects()).entries()){
+      if(prev!==null&&rect.top>prev+0.5)br.push(index+(j?'+'+j:''));
+      prev=rect.top;
+    }
+  }
   res.push(br.join(',')+';'+Math.round(d.getBoundingClientRect().height/20));
 }
 document.getElementById('out').textContent=res.join('\\n');});
 </script></body>`,
     ),
   );
-  const r = run(opt.chrome, ['--headless', '--disable-gpu', '--allow-file-access-from-files', '--virtual-time-budget=5000', '--dump-dom', pathToFileURL(probe).href]);
+  const profile = mkdtempSync(join(dir, 'profile-'));
+  const r = run(opt.chrome, ['--headless', '--disable-gpu', '--user-data-dir=' + profile, '--allow-file-access-from-files', '--virtual-time-budget=5000', '--dump-dom', pathToFileURL(probe).href]);
+  rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
+  if (r.status !== 0) fail(`Chromium 行结构探针退出码 ${r.status}：${r.stderr}`);
   const m = r.stdout.match(/<pre id="out">([\s\S]*?)<\/pre>/);
   if (!m) fail(`Chromium 行结构探针没有输出：${r.stderr}`);
   const chrome = m[1].replace(/\r/g, '').split('\n');
   if (chrome.length !== cases.length) fail(`Chromium 行结构输出 ${chrome.length} 行，应为 ${cases.length}`);
 
-  // 引擎：每个 div 的字素簇矩形 y → 断点（字素簇起点的标量下标），行数取盒高 / 行高。
+  // 引擎：用 UTF-16 起点和簇内矩形序号标记换行，行数独立取盒高 / 行高。
   const out = join(dir, 'engine.json');
   const e = run(engine, engineArgs(html, VARIANTS[0], out));
   if (e.status !== 0) fail(`引擎渲染行结构用例失败：${e.stderr}`);
@@ -267,10 +276,10 @@ document.getElementById('out').textContent=res.join('\\n');});
     const br = [];
     let prev = null;
     for (const k of clusters) {
-      const cp = Array.from(c.text.slice(0, k.offset)).length;
-      const top = k.rects[0].y;
-      if (prev !== null && top > prev + 0.5) br.push(cp);
-      prev = top;
+      for (const [j, rect] of k.rects.entries()) {
+        if (prev !== null && rect.y > prev + 0.5) br.push(k.offset + (j ? '+' + j : ''));
+        prev = rect.y;
+      }
     }
     const engine = `${br.join(',')};${Math.round(node.rect.height / 20)}`;
     return { id: `${c.script}/${c.mode.name}`, text: c.text, chrome: chrome[i], engine, pass: chrome[i] === engine };
@@ -279,8 +288,7 @@ document.getElementById('out').textContent=res.join('\\n');});
 
 function fmt(text, spec) {
   const [br, lines] = spec.split(';');
-  const set = new Set(br.split(',').filter(Boolean).map(Number));
-  return `${Array.from(text).map((ch, i) => (set.has(i) ? '|' : '') + ch).join('')}（${lines} 行）`;
+  return `${text}（${lines} 行，换行位置 [${br}]）`;
 }
 
 function main() {
@@ -291,9 +299,10 @@ function main() {
   if (!existsSync(join(repo, 'conformance', 'fonts', 'files'))) fail('缺锁定字体：先跑 node conformance/fonts/fetch_fonts.mjs');
   const engine = join(repo, 'target', 'release', `fl-engine${exe}`);
   const differ = join(repo, 'target', 'release', `fl-conformance${exe}`);
-  const work = join(repo, 'conformance', 'out', 'layout-probe');
-  rmSync(work, { recursive: true, force: true });
-  mkdirSync(work, { recursive: true });
+  const root = join(repo, 'conformance', 'out', 'layout-probe');
+  mkdirSync(root, { recursive: true });
+  const work = mkdtempSync(join(root, 'run-'));
+  console.log(`本轮输出：${relative(repo, work)}`);
   {
     const l1 = runL1(opt, work, engine, differ);
     console.log('=== L1（锁定字体，三个 core 变体）===');
