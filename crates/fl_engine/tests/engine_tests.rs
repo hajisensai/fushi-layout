@@ -1426,6 +1426,75 @@ fn wrapped_space_rects_follow_text_node_line_presence() {
     );
 }
 
+#[test]
+#[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+fn cross_inline_shaping_preserves_kerning_and_splits_paint_items() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let html = r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
+      <link rel="stylesheet" href="conformance/fonts/fonts.css">
+      <style>
+        body { margin: 0; font-family: var(--fl-font-latin); }
+        .u { color: #1d4e89; text-decoration: underline; }
+      </style></head><body>
+      <p>y.</p>
+      <p><span class="u">y</span>.</p>
+      <p><span style="letter-spacing: 2px">y</span>.</p>
+      <p>y</p>
+    </body></html>"#;
+    let out = render_html(html, &repo_root, &unit_opts("unit/cross-inline.html")).unwrap();
+    let dump = &out.layout_dump;
+
+    let plain_dot = &node(dump, "1/0").texts[0].clusters[1].rects[0];
+    let span_dot = &node(dump, "1/1").texts[0].clusters[0].rects[0];
+    let spaced_dot = &node(dump, "1/2").texts[0].clusters[0].rects[0];
+    let lone_y = &node(dump, "1/3").texts[0].clusters[0].rects[0];
+
+    // 仅改变颜色/装饰线的行内边界保留 y. 字距调整（相对孤立 y 明显收紧，且与纯文本差不超过 1/64px 边界量化）。
+    assert!(
+        (span_dot.x - plain_dot.x).abs() <= 1.0 / 64.0,
+        "span_dot.x={} vs plain_dot.x={}",
+        span_dot.x,
+        plain_dot.x
+    );
+    assert!(
+        span_dot.x < lone_y.width - 1.0,
+        "跨 span 应触发 y. 字距调整：span_dot.x={} vs lone_y.width={}",
+        span_dot.x,
+        lone_y.width
+    );
+    // letter-spacing 不同时不得合并整形，句点位置明显右移。
+    assert!(spaced_dot.x > span_dot.x + 1.0);
+
+    // 合并整形后仍按 owner_elem 拆回显示项：蓝色文字和黑点分开，下划线只覆盖 span。
+    let blue = [0x1d, 0x4e, 0x89, 0xff];
+    let has_blue_run = out.display_list.items.iter().any(|it| {
+        matches!(
+            it,
+            fl_engine::display_list::DisplayItem::GlyphRun { color, .. } if *color == blue
+        )
+    });
+    let underline_widths: Vec<f64> = out
+        .display_list
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            fl_engine::display_list::DisplayItem::TextDecoration { width, color, .. }
+                if *color == blue =>
+            {
+                Some(*width)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(has_blue_run, "span 应保持独立颜色的 GlyphRun");
+    assert_eq!(underline_widths.len(), 1, "仅 span 产出下划线装饰");
+    assert!(
+        (underline_widths[0] - span_dot.x).abs() <= 0.1,
+        "下划线宽度应与 span 对齐而非延伸到句点：{underline_widths:?} vs {}",
+        span_dot.x
+    );
+}
+
 fn conformance_env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
 }
