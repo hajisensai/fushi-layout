@@ -1064,6 +1064,51 @@ mod tests {
         assert_eq!(complex_break_tail("ก"), None);
         assert_eq!(complex_break_tail("é"), None);
     }
+
+    #[test]
+    fn blink_ascii_fast_break_matches_chromium_rules() {
+        use super::{line_break_opportunities_for_lang, LineBreak, WordBreak};
+
+        let join = |s: &str, wb: WordBreak| -> String {
+            let breaks = line_break_opportunities_for_lang(s, LineBreak::Auto, wb, Some("en"));
+            let mut out = String::new();
+            let mut prev = 0;
+            for b in breaks {
+                if b > prev && b <= s.len() {
+                    if !out.is_empty() {
+                        out.push('|');
+                    }
+                    out.push_str(&s[prev..b]);
+                    prev = b;
+                }
+            }
+            out
+        };
+
+        // 字母/数字后的 `-` 与数字之间可断，前导或负号语境不断。
+        assert_eq!(join("HK-2026", WordBreak::Normal), "HK-|2026");
+        assert_eq!(join("a-2026", WordBreak::Normal), "a-|2026");
+        assert_eq!(join("1-2026", WordBreak::Normal), "1-|2026");
+        assert_eq!(join("-2026", WordBreak::Normal), "-2026");
+        assert_eq!(join("$-2026", WordBreak::Normal), "$-2026");
+        assert_eq!(join("(-2026)", WordBreak::Normal), "(-2026)");
+        assert_eq!(join("a -2026", WordBreak::Normal), "a |-2026");
+        assert_eq!(join("中-2026", WordBreak::Normal), "中-2026");
+
+        // `/` 后在常规与 keep-all 模式下不断行；break-all 仍可按字断行。
+        assert_eq!(
+            join("slash/separated/tokens", WordBreak::Normal),
+            "slash/separated/tokens"
+        );
+        assert_eq!(join("a/b/c", WordBreak::KeepAll), "a/b/c");
+        assert_eq!(join("a/b", WordBreak::BreakAll), "a/|b");
+
+        // FillAscii 常规兼容断点。
+        assert_eq!(join("well-known", WordBreak::Normal), "well-|known");
+        assert_eq!(join("a?b", WordBreak::Normal), "a?|b");
+        assert_eq!(join("](", WordBreak::Normal), "]|(");
+        assert_eq!(join("a(b", WordBreak::Normal), "a(b");
+    }
 }
 
 /// 使用 ICU4X（含 ICU 东南亚词典数据）计算逻辑文本中所有允许断行的字节边界集合，
@@ -1082,6 +1127,58 @@ pub fn line_break_opportunities_for_lang(
         WhiteSpace::Normal,
         lang,
     )
+}
+
+/// 对齐 Blink `LazyLineBreakIterator::ShouldBreakFast` 与 `LineBreakData::FillAscii`：
+/// 可打印 ASCII 对（`0x21..=0x7F`）按 Blink 兼容性快表判定断点。
+/// 特别处理 `-` 后接数字（仅当 `-` 前一字符为 ASCII 字母或数字时允许断，如 `HK-2026`、
+/// `1-2026`；`-2026`、`$-2026`、`(-2026)`、`中-2026` 均不断）以及 `/` 后在常规模式下不断行。
+fn blink_ascii_fast_break(prev_prev: Option<char>, left: char, right: char) -> Option<bool> {
+    if !matches!(left, '!'..='\x7F') || !matches!(right, '!'..='\x7F') {
+        return None;
+    }
+    if left == '-' {
+        if right.is_ascii_digit() {
+            return Some(prev_prev.is_some_and(|c| c.is_ascii_alphanumeric()));
+        }
+        return Some(!matches!(
+            right,
+            '$' | '!' | ')' | ',' | '.' | '/' | ':' | ';' | '?' | ']' | '}'
+        ));
+    }
+    if left == '?' {
+        return Some(!matches!(
+            right,
+            '!' | '"' | '\'' | ')' | ',' | '.' | '/' | ':' | ';' | '?' | ']' | '}'
+        ));
+    }
+    if matches!(right, '(' | '<' | '[' | '{') {
+        return Some(!matches!(
+            left,
+            '$' | '\''
+                | '('
+                | '/'
+                | '0'..='9'
+                | '<'
+                | '@'
+                | 'A'..='Z'
+                | '['
+                | '^'..='`'
+                | 'a'..='z'
+                | '{'
+                | '\x7F'
+        ));
+    }
+    Some(false)
+}
+
+fn ascii_fast_break_at(text: &str, pos: usize) -> Option<bool> {
+    let before = text.get(..pos)?;
+    let after = text.get(pos..)?;
+    let left = before.chars().next_back()?;
+    let right = after.chars().next()?;
+    let prev_prev = before[..before.len() - left.len_utf8()].chars().next_back();
+    blink_ascii_fast_break(prev_prev, left, right)
 }
 
 /// 同 [`line_break_opportunities`]，并按 CSS Text 3 `white-space` 调整：`nowrap` 只保留文本末尾，
@@ -1136,19 +1233,29 @@ pub fn line_break_opportunities_with_white_space(
     for i in 1..units.len() {
         let left = units[i - 1];
         let right = units[i];
+        let pos = right.byte_start;
+        if let Some(fast_can_break) = ascii_fast_break_at(text, pos) {
+            if fast_can_break {
+                breaks.insert(pos);
+                continue;
+            }
+            if word_break != WordBreak::BreakAll {
+                breaks.remove(&pos);
+                continue;
+            }
+        }
         if word_break == WordBreak::KeepAll
             && left.raw_lb != UaxLb::ComplexContext
             && right.raw_lb != UaxLb::ComplexContext
             && is_letter_or_number(left.gc)
             && is_letter_or_number(right.gc)
         {
-            breaks.remove(&right.byte_start);
+            breaks.remove(&pos);
             continue;
         }
         if !boundary_needs_rule_override(&units, i, profile, word_break) {
             continue;
         }
-        let pos = units[i].byte_start;
         if allow_break_at(&units, i, profile, word_break) {
             breaks.insert(pos);
         } else {
