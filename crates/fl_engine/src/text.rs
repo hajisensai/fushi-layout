@@ -14,7 +14,7 @@ use icu_properties::{
 };
 use icu_segmenter::{
     GraphemeClusterSegmenter, LineBreakOptions, LineBreakStrictness, LineBreakWordOption,
-    LineSegmenter,
+    LineSegmenter, WordSegmenter,
 };
 use rustybuzz::ttf_parser::Tag;
 use rustybuzz::{script, Direction as HbDirection, Feature, Language, Script, UnicodeBuffer};
@@ -125,9 +125,32 @@ pub fn apply_text_transform(text: &str, transform: TextTransform, lang: Option<&
     }
 }
 
-/// 在整段收集完成后，按词首规则处理 `text-transform: capitalize`。
-pub fn capitalize_cluster(text: &str, prev_was_alnum: bool, lang: Option<&str>) -> String {
-    if prev_was_alnum {
+/// 按原文的 UTF-8 字节位置标记词界，避免大小写映射改变后续偏移。
+/// 行内文本沿用前一字符作为分词上下文。例如 `l<span>'été</span>` 的撇号在词内，
+/// 而 `l'<span>été</span>` 的后一个节点只看到前置引号，首字母会大写。
+pub(crate) fn capitalize_boundaries(text: &str, previous: Option<char>) -> BTreeSet<usize> {
+    let mut input = String::with_capacity(text.len() + 4);
+    if let Some(ch) = previous {
+        input.push(ch);
+    }
+    let prefix_len = input.len();
+    // Chromium 的词界规则把句点类（`.` `．`）和冒号类（`:` `：` `﹕`）当作分隔符，
+    // 区别于词内撇号、中点和小句点 U+FE52。分词副本里换成同字节长度的空白
+    // （单字节换 U+0020，三字节换 U+3000），保留组合标记、软连字符及原文的字节偏移。
+    input.extend(text.chars().map(|ch| match ch {
+        '.' | ':' => ' ',
+        '\u{FF0E}' | '\u{FF1A}' | '\u{FE55}' => '\u{3000}',
+        _ => ch,
+    }));
+    WordSegmenter::new_dictionary()
+        .segment_str(&input)
+        .filter_map(|boundary| boundary.checked_sub(prefix_len))
+        .collect()
+}
+
+/// 仅在词首转换字素簇中的首字符，其余字符保持原样。
+pub fn capitalize_cluster(text: &str, continues_word: bool, lang: Option<&str>) -> String {
+    if continues_word {
         return text.to_owned();
     }
     let mut chars = text.chars();
@@ -1028,7 +1051,60 @@ pub(crate) fn complex_break_tail(cluster: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{complex_break_tail, joins_initial_hyphen};
+    use super::{
+        capitalize_boundaries, capitalize_cluster, complex_break_tail, joins_initial_hyphen,
+        segment_graphemes,
+    };
+
+    #[test]
+    fn capitalize_follows_word_boundaries_in_the_original_text() {
+        let capitalize = |text: &str, previous: Option<char>| -> String {
+            let boundaries = capitalize_boundaries(text, previous);
+            segment_graphemes(text)
+                .iter()
+                .map(|slice| {
+                    capitalize_cluster(
+                        &slice.text,
+                        !boundaries.contains(&slice.byte_start),
+                        Some("fr"),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(capitalize("l'été d’hiver", None), "L'été D’hiver");
+        assert_eq!(capitalize("e.g. foo.bar a:b", None), "E.G. Foo.Bar A:B");
+        assert_eq!(
+            capitalize("a'b a’b a‘b a·b a_b", None),
+            "A'b A’b A‘b A·b A_b"
+        );
+        assert_eq!(
+            capitalize(
+                "ab\u{FF0E}cd ab\u{FF1A}cd ab\u{FE55}cd é\u{FF0E}\u{301}cole",
+                None
+            ),
+            "Ab\u{FF0E}Cd Ab\u{FF1A}Cd Ab\u{FE55}Cd É\u{FF0E}\u{301}Cole"
+        );
+        assert_eq!(
+            capitalize(
+                "a\u{FE52}b a\u{2024}b a\u{FF07}b a\u{FE13}b a\u{387}b",
+                None
+            ),
+            "A\u{FE52}b A\u{2024}b A\u{FF07}b A\u{FE13}b A\u{387}b"
+        );
+        assert_eq!(
+            capitalize("é.\u{301}cole a:b.c", None),
+            "É.\u{301}Cole A:B.C"
+        );
+        assert_eq!(capitalize("'ami' saint-malo", None), "'Ami' Saint-Malo");
+        assert_eq!(
+            capitalize("e\u{301}cole co\u{ad}de", None),
+            "E\u{301}cole Co\u{ad}de"
+        );
+        assert_eq!(capitalize("té doux", Some('é')), "té Doux");
+        assert_eq!(capitalize("été", Some('\'')), "Été");
+        assert_eq!(capitalize("'été", Some('l')), "'été");
+        assert_eq!(capitalize("ami", Some(' ')), "Ami");
+    }
 
     /// Chrome 160 `width: 0` 实测。
     #[test]
@@ -1064,6 +1140,51 @@ mod tests {
         assert_eq!(complex_break_tail("ก"), None);
         assert_eq!(complex_break_tail("é"), None);
     }
+
+    #[test]
+    fn blink_ascii_fast_break_matches_chromium_rules() {
+        use super::{line_break_opportunities_for_lang, LineBreak, WordBreak};
+
+        let join = |s: &str, wb: WordBreak| -> String {
+            let breaks = line_break_opportunities_for_lang(s, LineBreak::Auto, wb, Some("en"));
+            let mut out = String::new();
+            let mut prev = 0;
+            for b in breaks {
+                if b > prev && b <= s.len() {
+                    if !out.is_empty() {
+                        out.push('|');
+                    }
+                    out.push_str(&s[prev..b]);
+                    prev = b;
+                }
+            }
+            out
+        };
+
+        // 字母/数字后的 `-` 与数字之间可断，前导或负号语境不断。
+        assert_eq!(join("HK-2026", WordBreak::Normal), "HK-|2026");
+        assert_eq!(join("a-2026", WordBreak::Normal), "a-|2026");
+        assert_eq!(join("1-2026", WordBreak::Normal), "1-|2026");
+        assert_eq!(join("-2026", WordBreak::Normal), "-2026");
+        assert_eq!(join("$-2026", WordBreak::Normal), "$-2026");
+        assert_eq!(join("(-2026)", WordBreak::Normal), "(-2026)");
+        assert_eq!(join("a -2026", WordBreak::Normal), "a |-2026");
+        assert_eq!(join("中-2026", WordBreak::Normal), "中-2026");
+
+        // `/` 后在常规与 keep-all 模式下不断行；break-all 仍可按字断行。
+        assert_eq!(
+            join("slash/separated/tokens", WordBreak::Normal),
+            "slash/separated/tokens"
+        );
+        assert_eq!(join("a/b/c", WordBreak::KeepAll), "a/b/c");
+        assert_eq!(join("a/b", WordBreak::BreakAll), "a/|b");
+
+        // FillAscii 常规兼容断点。
+        assert_eq!(join("well-known", WordBreak::Normal), "well-|known");
+        assert_eq!(join("a?b", WordBreak::Normal), "a?|b");
+        assert_eq!(join("](", WordBreak::Normal), "]|(");
+        assert_eq!(join("a(b", WordBreak::Normal), "a(b");
+    }
 }
 
 /// 使用 ICU4X（含 ICU 东南亚词典数据）计算逻辑文本中所有允许断行的字节边界集合，
@@ -1082,6 +1203,58 @@ pub fn line_break_opportunities_for_lang(
         WhiteSpace::Normal,
         lang,
     )
+}
+
+/// 对齐 Blink `LazyLineBreakIterator::ShouldBreakFast` 与 `LineBreakData::FillAscii`：
+/// 可打印 ASCII 对（`0x21..=0x7F`）按 Blink 兼容性快表判定断点。
+/// 特别处理 `-` 后接数字（仅当 `-` 前一字符为 ASCII 字母或数字时允许断，如 `HK-2026`、
+/// `1-2026`；`-2026`、`$-2026`、`(-2026)`、`中-2026` 均不断）以及 `/` 后在常规模式下不断行。
+fn blink_ascii_fast_break(prev_prev: Option<char>, left: char, right: char) -> Option<bool> {
+    if !matches!(left, '!'..='\x7F') || !matches!(right, '!'..='\x7F') {
+        return None;
+    }
+    if left == '-' {
+        if right.is_ascii_digit() {
+            return Some(prev_prev.is_some_and(|c| c.is_ascii_alphanumeric()));
+        }
+        return Some(!matches!(
+            right,
+            '$' | '!' | ')' | ',' | '.' | '/' | ':' | ';' | '?' | ']' | '}'
+        ));
+    }
+    if left == '?' {
+        return Some(!matches!(
+            right,
+            '!' | '"' | '\'' | ')' | ',' | '.' | '/' | ':' | ';' | '?' | ']' | '}'
+        ));
+    }
+    if matches!(right, '(' | '<' | '[' | '{') {
+        return Some(!matches!(
+            left,
+            '$' | '\''
+                | '('
+                | '/'
+                | '0'..='9'
+                | '<'
+                | '@'
+                | 'A'..='Z'
+                | '['
+                | '^'..='`'
+                | 'a'..='z'
+                | '{'
+                | '\x7F'
+        ));
+    }
+    Some(false)
+}
+
+fn ascii_fast_break_at(text: &str, pos: usize) -> Option<bool> {
+    let before = text.get(..pos)?;
+    let after = text.get(pos..)?;
+    let left = before.chars().next_back()?;
+    let right = after.chars().next()?;
+    let prev_prev = before[..before.len() - left.len_utf8()].chars().next_back();
+    blink_ascii_fast_break(prev_prev, left, right)
 }
 
 /// 同 [`line_break_opportunities`]，并按 CSS Text 3 `white-space` 调整：`nowrap` 只保留文本末尾，
@@ -1136,19 +1309,29 @@ pub fn line_break_opportunities_with_white_space(
     for i in 1..units.len() {
         let left = units[i - 1];
         let right = units[i];
+        let pos = right.byte_start;
+        if let Some(fast_can_break) = ascii_fast_break_at(text, pos) {
+            if fast_can_break {
+                breaks.insert(pos);
+                continue;
+            }
+            if word_break != WordBreak::BreakAll {
+                breaks.remove(&pos);
+                continue;
+            }
+        }
         if word_break == WordBreak::KeepAll
             && left.raw_lb != UaxLb::ComplexContext
             && right.raw_lb != UaxLb::ComplexContext
             && is_letter_or_number(left.gc)
             && is_letter_or_number(right.gc)
         {
-            breaks.remove(&right.byte_start);
+            breaks.remove(&pos);
             continue;
         }
         if !boundary_needs_rule_override(&units, i, profile, word_break) {
             continue;
         }
-        let pos = units[i].byte_start;
         if allow_break_at(&units, i, profile, word_break) {
             breaks.insert(pos);
         } else {
@@ -1339,6 +1522,15 @@ pub fn is_word_separator(ch: char) -> bool {
 
 /// 对一段同字体、同方向的连续文本执行 `rustybuzz` HarfBuzz 整形。
 pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> ShapedRun {
+    shape_with_script(None, text, font, opts)
+}
+
+pub(crate) fn shape_with_script(
+    script: Option<icu_properties::Script>,
+    text: &str,
+    font: &LoadedFont,
+    opts: ShapeOptions<'_>,
+) -> ShapedRun {
     let Some(face) = font.rustybuzz_face(opts.font_weight) else {
         return ShapedRun {
             font_family: font.family.clone(),
@@ -1348,7 +1540,7 @@ pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> Shape
     };
 
     let upem = f64::from(face.units_per_em()).max(1.0);
-    let scale = opts.font_size / upem;
+    let scale = crate::fonts::cached_font_size(opts.font_size) / upem;
 
     let mut buffer = UnicodeBuffer::new();
     buffer.push_str(text);
@@ -1363,12 +1555,14 @@ pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> Shape
         if let Ok(hb_lang) = Language::from_str(lang) {
             buffer.set_language(hb_lang);
         }
-        // 当分段仅含空格/标点（UAX #24 Common）时，结合文档语言设置默认脚本，
-        // 对齐 Blink ScriptRunIterator 使字体 `locl`（如 NotoSansKR `hang/KOR ` 空格）生效。
-        if text.chars().all(|c| !c.is_alphabetic()) {
-            if let Some(sc) = default_script_for_lang(lang) {
-                buffer.set_script(sc);
-            }
+    }
+    // 已知前文时优先沿用逻辑文字系统，仅在没有上下文时回退到文档语言。
+    if text.chars().all(|c| !c.is_alphabetic()) {
+        let contextual = script
+            .and_then(|sc| icu_properties::Script::enum_to_short_name_mapper().get(sc))
+            .and_then(|name| name.as_str().parse::<Script>().ok());
+        if let Some(sc) = contextual.or_else(|| opts.lang.and_then(default_script_for_lang)) {
+            buffer.set_script(sc);
         }
     }
 

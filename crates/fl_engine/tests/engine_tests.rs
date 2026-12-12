@@ -1428,6 +1428,216 @@ fn wrapped_space_rects_follow_text_node_line_presence() {
     );
 }
 
+#[test]
+fn text_emphasis_annotation_overflow_extends_line_box_and_column_gap() {
+    // 无外部字体时，20px 字号度量 ascent=16 / descent=4 / line-height=20px，
+    // norm=(16, 4)，over_diff=0 / under_diff=0，mark_h = round(20 * 0.5) = 10px：
+    // 1. margin: 0 + over：无前置边距吸收，行盒高度增至 20 + 10 = 30px；
+    // 2. margin-top: 16px + over：16px 前置边距吸收全部 10px 溢出，行盒保持 20px；
+    // 3. under：无论边距均计入块尾高度 20 + 10 = 30px。
+    let html = r#"<!doctype html><style>
+      body { margin: 0; font-size: 20px; line-height: 20px; }
+      p { margin: 0; }
+      .over { text-emphasis: filled sesame; }
+      .under { text-emphasis: filled circle; text-emphasis-position: under left; }
+    </style>
+    <p><span class="over">傍点</span></p>
+    <p style="margin-top: 16px"><span class="over">傍点</span></p>
+    <p style="margin-bottom: 16px"><span class="under">傍点</span></p>"#;
+    let dump = render(html);
+    assert_eq!(node(&dump, "1/0").rect.height, 30.0);
+    assert_eq!(node(&dump, "1/1").rect.height, 20.0);
+    assert_eq!(node(&dump, "1/2").rect.height, 30.0);
+}
+
+#[test]
+#[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+fn rtl_center_quantization_and_bidi_wrapped_space_end_caret() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let html = r#"<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+      <link rel="stylesheet" href="conformance/fonts/fonts.css">
+      <style>
+        body { margin: 8px; font-family: var(--fl-font-arabic); }
+        .j-center { width: 16em; text-align: justify; text-align-last: center; }
+        .rtl { width: 17em; direction: rtl; }
+        .ltr { width: 17em; direction: ltr; }
+      </style></head><body>
+      <p class="j-center">فقرة ثانية مضبوطة الطرفين يتوسّط سطرها الأخير بوضوح داخل العمود.</p>
+      <p class="rtl">المرجع الأساسي (CSS Writing Modes) يحتوي على نص إنجليزي مثل <bdi>OpenType Layout</bdi> داخل فقرة عربية.</p>
+      <p class="ltr">LTR sentence embedding <bdi dir="rtl">اللغة العربية الجميلة الرائعة</bdi> followed by Latin text.</p>
+    </body></html>"#;
+    let dump = render_html(html, &repo_root, &unit_opts("unit/bidi-caret.html"))
+        .unwrap()
+        .layout_dump;
+
+    // 居中对齐按 1/64px 向零截断：(max_width - aligned_width) / 2 应落在 1/64px 网格上。
+    let j_center = node(&dump, "1/0");
+    let last_line_y = j_center.texts[0]
+        .clusters
+        .iter()
+        .filter_map(|c| c.rects.first().map(|r| r.y))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let last_line_min_x = j_center.texts[0]
+        .clusters
+        .iter()
+        .filter_map(|c| c.rects.first())
+        .filter(|r| (r.y - last_line_y).abs() < 0.5 && r.width > 0.0)
+        .map(|r| r.x)
+        .fold(f64::INFINITY, f64::min);
+    let last_line_max_x = j_center.texts[0]
+        .clusters
+        .iter()
+        .filter_map(|c| c.rects.first())
+        .filter(|r| (r.y - last_line_y).abs() < 0.5 && r.width > 0.0)
+        .map(|r| r.x + r.width)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let expected_offset =
+        (((j_center.rect.width - (last_line_max_x - last_line_min_x)) * 0.5) * 64.0).trunc() / 64.0;
+    assert!(
+        (last_line_min_x - (j_center.rect.x + expected_offset)).abs() <= 1.0 / 32.0,
+        "RTL 居中末行应按 1/64px 向零截断：min_x={last_line_min_x}, expected={}",
+        j_center.rect.x + expected_offset
+    );
+
+    // RTL 段落内嵌入 LTR `<bdi>` 断行时，尾随空格行尾矩形应落在 LTR 词右缘（而非整行左缘）。
+    let rtl_bdi = node(&dump, "1/1/0");
+    let e_rect = rtl_bdi.texts[0].clusters[7].rects[0]; // 'e' in "OpenType"
+    let sp_rects = &rtl_bdi.texts[0].clusters[8].rects;
+    assert_eq!(sp_rects.len(), 2, "应产出当前行尾与下一行首两个零宽矩形");
+    assert!(
+        (sp_rects[0].x - (e_rect.x + e_rect.width)).abs() <= 1.0 / 32.0,
+        "RTL 段落内 LTR 嵌入段断行空格应落在 'e' 右缘：sp={:?}, e={:?}",
+        sp_rects[0],
+        e_rect
+    );
+
+    // LTR 段落内嵌入 RTL `<bdi dir="rtl">` 断行时，尾随空格行尾矩形应落在 RTL 词左缘（而非整行右缘）。
+    let ltr_bdi = node(&dump, "1/2/0");
+    let sp2 = ltr_bdi.texts[0]
+        .clusters
+        .iter()
+        .find(|c| c.text == " " && c.rects.len() == 2)
+        .expect("LTR 段落内的 RTL bdi 应发生断行");
+    let prev_word_min_x = ltr_bdi.texts[0]
+        .clusters
+        .iter()
+        .take_while(|c| c.offset < sp2.offset)
+        .filter_map(|c| c.rects.first().map(|r| r.x))
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        (sp2.rects[0].x - prev_word_min_x).abs() <= 1.0 / 32.0,
+        "LTR 段落内 RTL 嵌入段断行空格应落在词左缘：sp={:?}, min_x={prev_word_min_x}",
+        sp2.rects[0]
+    );
+}
+
+#[test]
+#[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+fn cross_inline_shaping_preserves_kerning_and_splits_paint_items() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let html = r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
+      <link rel="stylesheet" href="conformance/fonts/fonts.css">
+      <style>
+        body { margin: 0; font-family: var(--fl-font-latin); }
+        .u { color: #1d4e89; text-decoration: underline; }
+        .av { font-size: 40px; }
+        .av b, .av i { font-weight: 400; font-style: normal; }
+      </style></head><body>
+      <p>y.</p>
+      <p><span class="u">y</span>.</p>
+      <p><span style="letter-spacing: 2px">y</span>.</p>
+      <p>y</p>
+      <p class="av">AV</p>
+      <p class="av"><span>A</span>V</p>
+      <p class="av"><b style="padding-right:5px"><span>A</span></b>V</p>
+      <p class="av"><i style="margin-right:5px"><span>A</span></i>V</p>
+      <p class="av">A<b style="padding-left:5px"><span>V</span></b></p>
+      <p class="av">A<i style="margin-left:5px"><span>V</span></i></p>
+      <p class="av">A</p>
+    </body></html>"#;
+    let out = render_html(html, &repo_root, &unit_opts("unit/cross-inline.html")).unwrap();
+    let dump = &out.layout_dump;
+
+    let plain_dot = &node(dump, "1/0").texts[0].clusters[1].rects[0];
+    let span_dot = &node(dump, "1/1").texts[0].clusters[0].rects[0];
+    let spaced_dot = &node(dump, "1/2").texts[0].clusters[0].rects[0];
+    let lone_y = &node(dump, "1/3").texts[0].clusters[0].rects[0];
+
+    // 仅改变颜色/装饰线的行内边界保留 y. 字距调整（相对孤立 y 明显收紧，且与纯文本差不超过 1/64px 边界量化）。
+    assert!(
+        (span_dot.x - plain_dot.x).abs() <= 1.0 / 64.0,
+        "span_dot.x={} vs plain_dot.x={}",
+        span_dot.x,
+        plain_dot.x
+    );
+    assert!(
+        span_dot.x < lone_y.width - 1.0,
+        "跨 span 应触发 y. 字距调整：span_dot.x={} vs lone_y.width={}",
+        span_dot.x,
+        lone_y.width
+    );
+    // letter-spacing 不同时不得合并整形，句点位置明显右移。
+    assert!(spaced_dot.x > span_dot.x + 1.0);
+
+    // 嵌套祖先盒边（padding/margin，无论在起始侧还是结束侧）都应切断整形，不套用 AV 字距调整。
+    let av_plain_v = &node(dump, "1/4").texts[0].clusters[1].rects[0];
+    let av_span_v = &node(dump, "1/5").texts[0].clusters[0].rects[0];
+    let av_pad_r_v = &node(dump, "1/6").texts[0].clusters[0].rects[0];
+    let av_mar_r_v = &node(dump, "1/7").texts[0].clusters[0].rects[0];
+    let av_pad_l_v = &node(dump, "1/8/0/0").texts[0].clusters[0].rects[0];
+    let av_mar_l_v = &node(dump, "1/9/0/0").texts[0].clusters[0].rects[0];
+    let lone_a = &node(dump, "1/10").texts[0].clusters[0].rects[0];
+    assert!(
+        (av_span_v.x - av_plain_v.x).abs() <= 1.0 / 64.0,
+        "无间距跨 span 应保留 AV 字距：span={} vs plain={}",
+        av_span_v.x,
+        av_plain_v.x
+    );
+    for (label, v_rect) in [
+        ("padding-right ancestor", av_pad_r_v),
+        ("margin-right ancestor", av_mar_r_v),
+        ("padding-left ancestor", av_pad_l_v),
+        ("margin-left ancestor", av_mar_l_v),
+    ] {
+        assert!(
+            v_rect.x >= lone_a.width - 0.1 && v_rect.x > av_plain_v.x + 1.0,
+            "{label} 应切断整形而不套用 AV 字距：v.x={} vs lone_a.w={}, plain_v.x={}",
+            v_rect.x,
+            lone_a.width,
+            av_plain_v.x
+        );
+    }
+
+    // 合并整形后仍按 owner_elem 拆回显示项：蓝色文字和黑点分开，下划线只覆盖 span。
+    let blue = [0x1d, 0x4e, 0x89, 0xff];
+    let has_blue_run = out.display_list.items.iter().any(|it| {
+        matches!(
+            it,
+            fl_engine::display_list::DisplayItem::GlyphRun { color, .. } if *color == blue
+        )
+    });
+    let underline_widths: Vec<f64> = out
+        .display_list
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            fl_engine::display_list::DisplayItem::TextDecoration { width, color, .. }
+                if *color == blue =>
+            {
+                Some(*width)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(has_blue_run, "span 应保持独立颜色的 GlyphRun");
+    assert_eq!(underline_widths.len(), 1, "仅 span 产出下划线装饰");
+    assert!(
+        (underline_widths[0] - span_dot.x).abs() <= 0.1,
+        "下划线宽度应与 span 对齐而非延伸到句点：{underline_widths:?} vs {}",
+        span_dot.x
+    );
+}
+
 fn conformance_env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
 }
