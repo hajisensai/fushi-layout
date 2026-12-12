@@ -3728,7 +3728,7 @@ impl<'a> LayoutContext<'a> {
                                 glyphs,
                             },
                             cluster_advances,
-                            total_advance: ceil_layout_unit(shaped.total_advance),
+                            total_advance: shaped.total_advance,
                         });
                     }
                 };
@@ -3760,6 +3760,22 @@ impl<'a> LayoutContext<'a> {
             flush_text(self, &mut text_group, &mut run_pieces);
             if bidi_run.rtl {
                 run_pieces.reverse();
+            }
+            // 同一行内盒中的字体切换只拆分整形，不产生新的布局边界。
+            // 按视觉顺序在最后一个字体片段补齐尾差，使行宽和排版游标使用同一个值。
+            let owner = |piece: &PlacedVisualPiece| {
+                piece
+                    .cluster_advances
+                    .first()
+                    .map(|&(i, _)| line_items[i].owner_elem)
+            };
+            for group in run_pieces.chunk_by_mut(|a, b| owner(a) == owner(b)) {
+                if let Some((last, prefix)) = group.split_last_mut() {
+                    if matches!(last.kind, PieceKind::Text { .. }) {
+                        let before: f64 = prefix.iter().map(|p| p.total_advance).sum();
+                        last.total_advance = ceil_layout_unit(before + last.total_advance) - before;
+                    }
+                }
             }
             for p in run_pieces {
                 for &(li, _) in &p.cluster_advances {
