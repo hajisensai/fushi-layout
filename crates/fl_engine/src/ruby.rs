@@ -3,13 +3,13 @@
 //! 对齐 Blink `ruby_utils.cc` / `JustificationUtils` 与 CSS Ruby / Writing Modes 规范：
 //! - `ruby-align: space-around`：在 CJK 扩展机会之间均分间距，并在首尾各留半个间距（拉丁整词无内部机会时首尾各半居中）；
 //! - `ruby-overhang: auto`：当 `<rt>` 宽于基文时，允许首尾探出相邻普通文本最多 `min(base_inset, rt_font_size / 2)`；
-//! - 纵中横：2/3/4 字符优先尝试 OpenType `hwid` / `twid` / `qwid`，仍超 `1.1em` 时按比例压缩至 `1em`。
+//! - 纵中横：保留能放下的自然字宽，否则按顺序尝试窄字形，最后才等比压缩原始字形的横向尺寸。
 
 use rustybuzz::ttf_parser::Tag;
 use rustybuzz::Feature;
 
 use crate::fonts::{FontMetrics, LoadedFont};
-use crate::text::{is_cjk_expansion_char, shape_run, ShapeOptions, ShapedGlyph};
+use crate::text::{is_cjk_expansion_char, shape_run, ShapeOptions, ShapedGlyph, ShapedRun};
 
 /// 对一条 Ruby 基文或注音的字素簇前进宽度按 `ruby-align: space-around` 展开到 `target_size`。
 ///
@@ -147,7 +147,7 @@ pub struct CombinedRun {
     pub glyphs: Vec<ShapedGlyph>,
 }
 
-/// 对 `text-combine-upright: all` 片段执行水平整形（2/3/4 字符优先尝试 `hwid`/`twid`/`qwid`）。
+/// 对没有装饰线的 `text-combine-upright: all` 片段执行水平整形。
 pub fn shape_text_combine(
     text: &str,
     cluster_ranges: &[(usize, usize)],
@@ -156,37 +156,58 @@ pub fn shape_text_combine(
     font_weight: u16,
     lang: Option<&str>,
 ) -> CombinedRun {
-    let count = cluster_ranges.len();
-    let width_tag = match count {
-        2 => Some(Tag::from_bytes(b"hwid")),
-        3 => Some(Tag::from_bytes(b"twid")),
-        4 => Some(Tag::from_bytes(b"qwid")),
-        _ => None,
-    };
-    let extra_feats: Vec<Feature> = width_tag
-        .into_iter()
-        .map(|tag| Feature::new(tag, 1, ..))
-        .collect();
-
-    let shaped = shape_run(
+    let (mut run, scale) = fit_text_combine(
         text,
+        cluster_ranges,
         font,
-        ShapeOptions {
-            font_size,
-            font_weight,
-            rtl: false,
-            vertical: false,
-            lang,
-            letter_spacing: 0.0,
-            word_spacing: 0.0,
-            han_kerning: false,
-            prev_char: None,
-            next_char: None,
-            extra_features: &extra_feats,
-        },
+        font_size,
+        font_weight,
+        lang,
+        font_size * 1.1,
     );
+    run.total_width *= scale;
+    for w in &mut run.cluster_widths {
+        *w *= scale;
+    }
+    for glyph in &mut run.glyphs {
+        glyph.x_advance *= scale;
+        glyph.x_offset *= scale;
+    }
+    run
+}
 
-    let mut cluster_widths = vec![0.0_f64; count];
+/// 返回局部坐标中的整形结果和横向缩放率。布局端须先求每个簇的局部矩形，再变换到行内。
+pub(crate) fn fit_text_combine(
+    text: &str,
+    cluster_ranges: &[(usize, usize)],
+    font: &LoadedFont,
+    font_size: f64,
+    font_weight: u16,
+    lang: Option<&str>,
+    limit: f64,
+) -> (CombinedRun, f64) {
+    let shape = |features: &[Feature]| {
+        shape_run(
+            text,
+            font,
+            ShapeOptions {
+                font_size,
+                font_weight,
+                rtl: false,
+                vertical: false,
+                lang,
+                letter_spacing: 0.0,
+                word_spacing: 0.0,
+                han_kerning: false,
+                prev_char: None,
+                next_char: None,
+                extra_features: features,
+            },
+        )
+    };
+
+    let (shaped, scale) = select_combine_width(shape, limit);
+    let mut cluster_widths = vec![0.0_f64; cluster_ranges.len()];
     for g in &shaped.glyphs {
         if let Some(pos) = cluster_ranges
             .iter()
@@ -196,24 +217,66 @@ pub fn shape_text_combine(
         }
     }
 
-    let mut total_width = shaped.total_advance;
-    let mut glyphs = shaped.glyphs;
-    // 若仍超过 1.1em，按 CSS Writing Modes 缩放至 1em。
-    if total_width > font_size * 1.1 && total_width > 0.0 {
-        let ratio = font_size / total_width;
-        for w in &mut cluster_widths {
-            *w *= ratio;
-        }
-        for g in &mut glyphs {
-            g.x_advance *= ratio;
-            g.x_offset *= ratio;
-        }
-        total_width = font_size;
-    }
+    (
+        CombinedRun {
+            total_width: shaped.total_advance,
+            cluster_widths,
+            glyphs: shaped.glyphs,
+        },
+        scale,
+    )
+}
 
-    CombinedRun {
-        total_width,
-        cluster_widths,
-        glyphs,
+fn select_combine_width(
+    mut shape: impl FnMut(&[Feature]) -> ShapedRun,
+    limit: f64,
+) -> (ShapedRun, f64) {
+    let natural = shape(&[]);
+    if limit <= 0.0 || natural.total_advance <= limit {
+        return (natural, 1.0);
+    }
+    // Blink 按整段实测宽度选择首个能放下的变体。全部超宽时保留自然字宽之间的比例。
+    for tag in [b"hwid", b"twid", b"qwid"] {
+        let candidate = shape(&[Feature::new(Tag::from_bytes(tag), 1, ..)]);
+        if candidate.total_advance <= limit {
+            return (candidate, 1.0);
+        }
+    }
+    let scale = limit / natural.total_advance;
+    (natural, scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combine_chooses_the_widest_fitting_variant_before_scaling() {
+        let select = |widths: &[f64], limit: f64| {
+            let mut attempts = 0;
+            let (run, scale) = select_combine_width(
+                |features| {
+                    let expected = [None, Some(b"hwid"), Some(b"twid"), Some(b"qwid")];
+                    assert_eq!(
+                        features.first().map(|f| f.tag),
+                        expected[attempts].map(Tag::from_bytes)
+                    );
+                    let total_advance = widths[attempts];
+                    attempts += 1;
+                    ShapedRun {
+                        font_family: String::new(),
+                        total_advance,
+                        glyphs: vec![],
+                    }
+                },
+                limit,
+            );
+            (run.total_advance, scale)
+        };
+        assert_eq!(select(&[0.0], 0.0), (0.0, 1.0));
+        assert_eq!(select(&[11.0], 11.0), (11.0, 1.0));
+        assert_eq!(select(&[14.0, 10.0], 11.0), (10.0, 1.0));
+        assert_eq!(select(&[22.0, 16.0, 9.0], 11.0), (9.0, 1.0));
+        assert_eq!(select(&[22.0, 18.0, 16.0, 14.0], 11.0), (22.0, 0.5));
     }
 }

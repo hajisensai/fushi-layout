@@ -18,8 +18,8 @@ use crate::dom::{DomTree, NodeId, NodeKind};
 use crate::fonts::{FontMetrics, FontRegistry, LoadedFont};
 use crate::hyphenation::HyphenationRegistry;
 use crate::ruby::{
-    compute_ruby_overhang, distribute_ruby_space_around, horizontal_rt_vertical_span,
-    shape_text_combine, vertical_rl_rt_horizontal_span,
+    compute_ruby_overhang, distribute_ruby_space_around, fit_text_combine,
+    horizontal_rt_vertical_span, vertical_rl_rt_horizontal_span,
 };
 use crate::style::{
     AlignItems, ComputedStyle, Direction, Display, FlexDirection, Hyphens, JustifyContent,
@@ -4416,28 +4416,31 @@ impl<'a> LayoutContext<'a> {
             return em;
         };
         let lang = self.dom.effective_lang(*elem_id);
-        let comb = shape_text_combine(
+        // 无下划线时 Blink 允许两侧各多用 0.05em，竖直方向始终只占一个 em。
+        let limit = if style.text_underline { em } else { em * 1.1 };
+        let (comb, scale) = fit_text_combine(
             &combined_text,
             &ranges,
             font,
             em,
             style.font_weight,
             lang.as_deref(),
+            limit,
         );
 
-        let mut gx = text_x + (box_w - comb.total_width) / 2.0;
+        let inset = (box_w - comb.total_width * scale) / 2.0;
         let baseline_y = snap_layout_unit(y0 + em * 0.85);
         let mut abs_glyphs: Vec<PositionedGlyph> = Vec::with_capacity(comb.glyphs.len());
-        let mut ggx = gx;
+        let mut ggx = text_x + inset;
         for g in &comb.glyphs {
             abs_glyphs.push(PositionedGlyph {
                 glyph_id: g.glyph_id,
-                x: snap_layout_unit(ggx + g.x_offset),
+                x: snap_layout_unit(ggx + g.x_offset * scale),
                 y: snap_layout_unit(baseline_y - g.y_offset),
-                x_advance: g.x_advance,
+                x_advance: g.x_advance * scale,
                 y_advance: g.y_advance,
             });
-            ggx += g.x_advance;
+            ggx += g.x_advance * scale;
         }
         if !abs_glyphs.is_empty() {
             self.display_items.push(DisplayItem::GlyphRun {
@@ -4449,25 +4452,27 @@ impl<'a> LayoutContext<'a> {
                 glyphs: abs_glyphs,
             });
         }
+        let mut local_x = 0.0;
         for (ch, w) in children.iter().zip(comb.cluster_widths) {
+            let left = floor_layout_unit(local_x);
+            local_x += w;
+            let width = (ceil_layout_unit(local_x) - left).max(0.0);
             if let InlinePayload::Text {
                 text_node_id,
                 cluster_idx,
                 ..
             } = ch.payload
             {
-                let x0 = floor_layout_unit(gx);
-                let x1 = ceil_layout_unit(gx + w);
+                // 局部矩形的位置和尺寸分别缩放，避免对压缩后的每个字素再向外扩一格。
                 let rect = Rect {
-                    x: x0,
+                    x: text_x + floor_layout_unit(inset + left * scale),
                     y: y0,
-                    width: snap_layout_unit((x1 - x0).max(0.0)),
+                    width: floor_layout_unit(width * scale),
                     height: snap_layout_unit(em),
                 };
                 if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
                     tc.rects[cluster_idx].push(rect);
                 }
-                gx += w;
             }
         }
         em
