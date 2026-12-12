@@ -1433,15 +1433,13 @@ impl<'a> LayoutContext<'a> {
         let content_height = if is_root_html {
             (containing_height - bt - bb - pt - pb).max(0.0)
         } else {
-            match style.height {
+            let height = match style.height {
                 LengthOrAuto::Px(h) => h,
                 LengthOrAuto::Percent(p) => containing_height * p / 100.0,
                 LengthOrAuto::Auto => (containing_height - mt - mb - bt - bb - pt - pb).max(0.0),
-            }
+            };
+            style.max_inline_size.clamp(height, containing_height)
         };
-        let content_height = style
-            .max_inline_size
-            .clamp(content_height, containing_height);
         let border_height = snap_layout_unit(content_height + bt + bb + pt + pb);
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
         let content_y = box_y + bt + pt;
