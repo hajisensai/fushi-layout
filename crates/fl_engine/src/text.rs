@@ -1140,6 +1140,91 @@ mod tests {
         assert_eq!(complex_break_tail("ก"), None);
         assert_eq!(complex_break_tail("é"), None);
     }
+
+    #[test]
+    fn opentype_script_and_lang_tags_map_expected_values() {
+        use super::{opentype_lang_tag, opentype_script_tag, script, Tag};
+        assert_eq!(opentype_script_tag(script::LATIN), Tag::from_bytes(b"latn"));
+        assert_eq!(
+            opentype_script_tag(script::HIRAGANA),
+            Tag::from_bytes(b"kana")
+        );
+        assert_eq!(
+            opentype_script_tag(script::KATAKANA),
+            Tag::from_bytes(b"kana")
+        );
+        assert_eq!(opentype_script_tag(script::HAN), Tag::from_bytes(b"hani"));
+        assert_eq!(
+            opentype_script_tag(script::COMMON),
+            Tag::from_bytes(b"DFLT")
+        );
+        assert_eq!(opentype_lang_tag("ja"), Some(Tag::from_bytes(b"JAN ")));
+        assert_eq!(opentype_lang_tag("zh-CN"), Some(Tag::from_bytes(b"ZHS ")));
+        assert_eq!(opentype_lang_tag("zh-HK"), Some(Tag::from_bytes(b"ZHH ")));
+        assert_eq!(opentype_lang_tag("tr"), Some(Tag::from_bytes(b"TRK ")));
+        assert_eq!(opentype_lang_tag("en"), None);
+    }
+
+    #[test]
+    #[ignore = "需要本地锁定字体 conformance/fonts/files/NotoSansJP.ttf"]
+    fn variable_font_gpos_kern_preserves_fractional_variation_deltas() {
+        use super::{shape_run, Feature, FontRegistry, ShapeOptions, Tag};
+        let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/fonts/files/NotoSansJP.ttf");
+        let mut fonts = FontRegistry::new();
+        fonts
+            .load_file("FL Noto Sans JP", &font_path)
+            .expect("加载 NotoSansJP.ttf 失败");
+        let font = fonts.get("FL Noto Sans JP").expect("字体已注册");
+
+        // wght=400 相对默认轴 100 的 GPOS PairPos 含小数变化量（如 ce、e-）；
+        // 1000 px 下 1 设计单位 = 1.0 px，补回小数残差后不应全部是整数。
+        let base_opts = ShapeOptions {
+            font_size: 1000.0,
+            font_weight: 400,
+            rtl: false,
+            vertical: false,
+            lang: Some("ja"),
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            han_kerning: false,
+            prev_char: None,
+            next_char: None,
+            extra_features: &[],
+        };
+        let run_400 = shape_run("space-all", font, base_opts);
+        let has_fractional_400 = run_400
+            .glyphs
+            .iter()
+            .any(|g| (g.x_advance - g.x_advance.round()).abs() > 0.05);
+        assert!(
+            has_fractional_400,
+            "wght=400 下应保留 GPOS Device::Variation 的小数前进量：{:?}",
+            run_400
+                .glyphs
+                .iter()
+                .map(|g| g.x_advance)
+                .collect::<Vec<_>>()
+        );
+
+        // 显式关闭 kern=0 时不应再施加 GPOS 字距小数残差。
+        let no_kern = [Feature::new(Tag::from_bytes(b"kern"), 0, ..)];
+        let run_no_kern = shape_run(
+            "space-all",
+            font,
+            ShapeOptions {
+                extra_features: &no_kern,
+                ..base_opts
+            },
+        );
+        assert!(
+            run_no_kern
+                .glyphs
+                .iter()
+                .all(|g| (g.x_advance - g.x_advance.round()).abs() < 1e-6),
+            "kern=0 时不应包含 PairPos 小数残差"
+        );
+    }
 }
 
 /// 使用 ICU4X（含 ICU 东南亚词典数据）计算逻辑文本中所有允许断行的字节边界集合，
@@ -1466,17 +1551,30 @@ pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> Shape
     }
     features.extend_from_slice(opts.extra_features);
 
+    buffer.guess_segment_properties();
+    let shaped_script = buffer.script();
     let output = rustybuzz::shape(&face, &features, buffer);
     let infos = output.glyph_infos();
     let positions = output.glyph_positions();
+    let var_residuals = variable_font_advance_residuals(
+        &face,
+        infos,
+        shaped_script,
+        opts.lang,
+        opts.vertical,
+        &features,
+    );
 
     let mut glyphs: Vec<ShapedGlyph> = Vec::with_capacity(infos.len());
     let mut total_advance: f64 = 0.0;
 
-    for (info, pos) in infos.iter().zip(positions.iter()) {
+    for (idx, (info, pos)) in infos.iter().zip(positions.iter()).enumerate() {
         let cluster_byte = info.cluster as usize;
-        let mut x_adv = f64::from(pos.x_advance) * scale;
-        let mut y_adv = f64::from(pos.y_advance) * scale;
+        let residual = var_residuals.get(idx).copied().unwrap_or(0.0);
+        let mut x_adv =
+            (f64::from(pos.x_advance) + if opts.vertical { 0.0 } else { residual }) * scale;
+        let mut y_adv =
+            (f64::from(pos.y_advance) - if opts.vertical { residual } else { 0.0 }) * scale;
         let x_off = f64::from(pos.x_offset) * scale;
         let y_off = f64::from(pos.y_offset) * scale;
 
@@ -1524,6 +1622,243 @@ pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> Shape
         total_advance,
         glyphs,
     }
+}
+
+/// 恢复可变字体在非默认轴坐标下的小数前进量残差（设计单位）。
+///
+/// `ttf-parser` 的 `HVAR`/`VVAR` 与 `rustybuzz` 的 `GPOS` `Device::Variation` 在缩放前将浮点增量
+/// 四舍五入为整数设计单位，而 Blink/HarfBuzz 在 16.16 定点像素尺度下保留小数增量。
+/// 此处逐字形补回 `exact - rounded` 残差，使 `x_advance` / `y_advance` 与 HarfBuzz 缩放精度一致。
+fn variable_font_advance_residuals(
+    face: &rustybuzz::Face<'_>,
+    infos: &[rustybuzz::GlyphInfo],
+    shaped_script: Script,
+    lang: Option<&str>,
+    vertical: bool,
+    features: &[Feature],
+) -> Vec<f64> {
+    if infos.is_empty() || !face.is_variable() || !face.has_non_default_variation_coordinates() {
+        return Vec::new();
+    }
+    let mut residuals = vec![0.0_f64; infos.len()];
+    add_gpos_kern_variation_residuals(
+        face,
+        infos,
+        shaped_script,
+        lang,
+        vertical,
+        features,
+        &mut residuals,
+    );
+    residuals
+}
+
+fn add_gpos_kern_variation_residuals(
+    face: &rustybuzz::Face<'_>,
+    infos: &[rustybuzz::GlyphInfo],
+    shaped_script: Script,
+    lang: Option<&str>,
+    vertical: bool,
+    features: &[Feature],
+    residuals: &mut [f64],
+) {
+    let kern_tag = if vertical {
+        Tag::from_bytes(b"vkrn")
+    } else {
+        Tag::from_bytes(b"kern")
+    };
+    if features.iter().any(|f| f.tag == kern_tag && f.value == 0) {
+        return;
+    }
+    let tables = face.tables();
+    let (Some(gpos), Some(gdef)) = (tables.gpos, tables.gdef) else {
+        return;
+    };
+    let lookup_indices = collect_gpos_feature_lookups(gpos, shaped_script, lang, kern_tag);
+    if lookup_indices.is_empty() {
+        return;
+    }
+    let coords = face.variation_coordinates();
+    for lookup_idx in lookup_indices {
+        if let Some(lookup) = gpos.lookups.get(lookup_idx) {
+            apply_pair_lookup_residuals(lookup, gdef, coords, infos, vertical, residuals);
+        }
+    }
+}
+
+fn apply_pair_lookup_residuals(
+    lookup: rustybuzz::ttf_parser::opentype_layout::Lookup<'_>,
+    gdef: rustybuzz::ttf_parser::gdef::Table<'_>,
+    coords: &[rustybuzz::ttf_parser::NormalizedCoordinate],
+    infos: &[rustybuzz::GlyphInfo],
+    vertical: bool,
+    residuals: &mut [f64],
+) {
+    use rustybuzz::ttf_parser::gpos::PositioningSubtable;
+    use rustybuzz::ttf_parser::GlyphId;
+
+    let mut i = 0;
+    while i < infos.len() {
+        if is_lookup_ignored_glyph(lookup.flags, gdef, GlyphId(infos[i].glyph_id as u16)) {
+            i += 1;
+            continue;
+        }
+        let Some(j) = ((i + 1)..infos.len()).find(|&k| {
+            !is_lookup_ignored_glyph(lookup.flags, gdef, GlyphId(infos[k].glyph_id as u16))
+        }) else {
+            break;
+        };
+        let g1 = GlyphId(infos[i].glyph_id as u16);
+        let g2 = GlyphId(infos[j].glyph_id as u16);
+        let matched = lookup
+            .subtables
+            .into_iter::<PositioningSubtable<'_>>()
+            .find_map(|sub| match sub {
+                PositioningSubtable::Pair(pair) => lookup_pair_adjustment(pair, g1, g2),
+                _ => None,
+            });
+        if let Some((v1, v2)) = matched {
+            residuals[i] += variation_device_advance_residual(&v1, gdef, coords, vertical);
+            residuals[j] += variation_device_advance_residual(&v2, gdef, coords, vertical);
+            if !is_empty_value_record(&v2) {
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn is_lookup_ignored_glyph(
+    flags: rustybuzz::ttf_parser::opentype_layout::LookupFlags,
+    gdef: rustybuzz::ttf_parser::gdef::Table<'_>,
+    gid: rustybuzz::ttf_parser::GlyphId,
+) -> bool {
+    use rustybuzz::ttf_parser::gdef::GlyphClass;
+    match gdef.glyph_class(gid) {
+        Some(GlyphClass::Mark) => flags.ignore_marks(),
+        Some(GlyphClass::Base) => flags.ignore_base_glyphs(),
+        Some(GlyphClass::Ligature) => flags.ignore_ligatures(),
+        _ => false,
+    }
+}
+
+fn variation_device_advance_residual(
+    rec: &rustybuzz::ttf_parser::gpos::ValueRecord<'_>,
+    gdef: rustybuzz::ttf_parser::gdef::Table<'_>,
+    coords: &[rustybuzz::ttf_parser::NormalizedCoordinate],
+    vertical: bool,
+) -> f64 {
+    use rustybuzz::ttf_parser::gpos::Device;
+    let dev = if vertical {
+        rec.y_advance_device
+    } else {
+        rec.x_advance_device
+    };
+    let Some(Device::Variation(var)) = dev else {
+        return 0.0;
+    };
+    gdef.glyph_variation_delta(var.outer_index, var.inner_index, coords)
+        .map_or(0.0, |v| f64::from(v) - f64::from(v.round()))
+}
+
+fn collect_gpos_feature_lookups(
+    gpos: rustybuzz::ttf_parser::opentype_layout::LayoutTable<'_>,
+    shaped_script: Script,
+    lang: Option<&str>,
+    feature_tag: Tag,
+) -> Vec<u16> {
+    let script_tag = opentype_script_tag(shaped_script);
+    let script = gpos
+        .scripts
+        .find(script_tag)
+        .or_else(|| gpos.scripts.find(Tag::from_bytes(b"DFLT")))
+        .or_else(|| gpos.scripts.find(Tag::from_bytes(b"dflt")))
+        .or_else(|| gpos.scripts.find(Tag::from_bytes(b"latn")));
+    let Some(script) = script else {
+        return Vec::new();
+    };
+    let lang_sys = lang
+        .and_then(opentype_lang_tag)
+        .and_then(|tag| script.languages.find(tag))
+        .or(script.default_language);
+    let Some(lang_sys) = lang_sys else {
+        return Vec::new();
+    };
+    let mut lookups = BTreeSet::new();
+    for feat_idx in lang_sys.feature_indices {
+        if let Some(feat) = gpos.features.get(feat_idx) {
+            if feat.tag == feature_tag {
+                for li in feat.lookup_indices {
+                    lookups.insert(li);
+                }
+            }
+        }
+    }
+    lookups.into_iter().collect()
+}
+
+fn lookup_pair_adjustment<'a>(
+    pair: rustybuzz::ttf_parser::gpos::PairAdjustment<'a>,
+    g1: rustybuzz::ttf_parser::GlyphId,
+    g2: rustybuzz::ttf_parser::GlyphId,
+) -> Option<(
+    rustybuzz::ttf_parser::gpos::ValueRecord<'a>,
+    rustybuzz::ttf_parser::gpos::ValueRecord<'a>,
+)> {
+    use rustybuzz::ttf_parser::gpos::PairAdjustment;
+    match pair {
+        PairAdjustment::Format1 { coverage, sets } => {
+            let cov_idx = coverage.get(g1)?;
+            sets.get(cov_idx)?.get(g2)
+        }
+        PairAdjustment::Format2 {
+            coverage,
+            classes,
+            matrix,
+        } => {
+            coverage.get(g1)?;
+            matrix.get((classes.0.get(g1), classes.1.get(g2)))
+        }
+    }
+}
+
+fn is_empty_value_record(rec: &rustybuzz::ttf_parser::gpos::ValueRecord<'_>) -> bool {
+    rec.x_placement == 0
+        && rec.y_placement == 0
+        && rec.x_advance == 0
+        && rec.y_advance == 0
+        && rec.x_placement_device.is_none()
+        && rec.y_placement_device.is_none()
+        && rec.x_advance_device.is_none()
+        && rec.y_advance_device.is_none()
+}
+
+fn opentype_script_tag(shaped_script: Script) -> Tag {
+    let bytes = shaped_script.tag().to_bytes();
+    match &bytes {
+        b"Hira" | b"Kana" => Tag::from_bytes(b"kana"),
+        b"Hani" => Tag::from_bytes(b"hani"),
+        b"Zyyy" | b"Zinh" | b"Zzzz" => Tag::from_bytes(b"DFLT"),
+        _ => Tag::from_bytes(&bytes.map(|b| b.to_ascii_lowercase())),
+    }
+}
+
+fn opentype_lang_tag(lang: &str) -> Option<Tag> {
+    let lower = lang.to_ascii_lowercase();
+    let tag = match lower.as_str() {
+        "ja" | "ja-jp" => b"JAN ",
+        "zh-hk" | "zh-mo" => b"ZHH ",
+        "zh-tw" => b"ZHT ",
+        "zh" | "zh-cn" | "zh-sg" => b"ZHS ",
+        "ko" | "ko-kr" => b"KOR ",
+        "tr" | "tr-tr" => b"TRK ",
+        "ar" => b"ARA ",
+        "th" => b"THA ",
+        "ru" => b"RUS ",
+        _ => return None,
+    };
+    Some(Tag::from_bytes(tag))
 }
 
 fn default_script_for_lang(lang: &str) -> Option<Script> {

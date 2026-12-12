@@ -189,7 +189,7 @@
       "total": 0
     },
     "han-simplified/font-fallback": {
-      "pass": 4,
+      "pass": 6,
       "total": 6
     },
     "han-simplified/horizontal": {
@@ -273,7 +273,7 @@
       "total": 12
     },
     "japanese/punctuation-trim": {
-      "pass": 11,
+      "pass": 12,
       "total": 12
     },
     "japanese/ruby": {
