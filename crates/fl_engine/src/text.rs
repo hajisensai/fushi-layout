@@ -951,21 +951,33 @@ pub fn line_break_opportunities(
     line_break_opportunities_for_lang(text, line_break, word_break, None)
 }
 
-/// 行首重新应用 UAX #14 LB20a（`^ HY × (AL | HL)`）：break-all 允许在连字符前换行，
-/// 但落在行首的连字符不能与后面的字母分离。
+/// 行首重新应用 UAX #14 LB20a（`^ (HY | U+2010) × AL`，Unicode 16.0 起 U+2010 归 `HH`）：
+/// break-all 允许在连字符前换行，但落在行首的连字符不能与后面的字母分离。`AL` 取 LB1 解析后的类：
+/// `AL | HL | AI | SG | XX`，以及非 `Mn`/`Mc` 的 `SA`。
 ///
 /// Chromium 对「两侧都是 ASCII」的字符对走自带的 ASCII 断行表（break-all 下 `-` 与 ASCII 字母之间
-/// 可断），不经 ICU，因此 LB20a 只在连字符后的字母为非 ASCII 时生效。Chrome 160 `width: 0` 实测：
-/// `ab-cd` → `-|c`，`ab-éc` → `-é`，`аб-вг` → `-в`，`ab-ثم` → `-ث`，`שלום-עולם` → `-ע`，`a-1` → `-|1`。
+/// 可断），不经 ICU，因此这一对都是 ASCII 时不并。Chrome 160 `width: 0` 实测：`ab-cd` → `-|c`，
+/// `ab-éc` → `-é`，`аб-вг` → `-в`，`ab-§c` → `-§`，`ab-กขค` → `-ก`，`‐cd` → `‐c`，`a-1` → `-|1`，
+/// `ab-Ａc` → `-|Ａ`（ID 不属于 AL）。
 pub(crate) fn joins_initial_hyphen(first: &str, rest: &str) -> bool {
     let lb = maps::line_break();
-    first
-        .chars()
-        .next()
-        .is_some_and(|ch| lb.get(ch) == UaxLb::Hyphen)
-        && rest.chars().next().is_some_and(|ch| {
-            !ch.is_ascii() && matches!(lb.get(ch), UaxLb::Alphabetic | UaxLb::HebrewLetter)
-        })
+    let (Some(hyphen), Some(next)) = (first.chars().next(), rest.chars().next()) else {
+        return false;
+    };
+    let is_hyphen = hyphen == '\u{2010}' || lb.get(hyphen) == UaxLb::Hyphen;
+    let next_is_al = match lb.get(next) {
+        UaxLb::Alphabetic
+        | UaxLb::HebrewLetter
+        | UaxLb::Ambiguous
+        | UaxLb::Surrogate
+        | UaxLb::Unknown => true,
+        UaxLb::ComplexContext => !matches!(
+            maps::general_category().get(next),
+            GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark
+        ),
+        _ => false,
+    };
+    is_hyphen && next_is_al && !(hyphen.is_ascii() && next.is_ascii())
 }
 
 /// Chromium 在 break-all 下允许复杂文字（原始行断类 `SA`）字素簇的末尾单独换行。
@@ -993,16 +1005,30 @@ pub(crate) fn complex_break_tail(cluster: &str) -> Option<usize> {
 mod tests {
     use super::{complex_break_tail, joins_initial_hyphen};
 
+    /// Chrome 160 `width: 0` 实测。
     #[test]
-    fn initial_hyphen_joins_only_non_ascii_letters() {
-        assert!(joins_initial_hyphen("-", "вг"));
-        assert!(joins_initial_hyphen("-", "éc"));
-        assert!(joins_initial_hyphen("-", "ثم"));
-        assert!(joins_initial_hyphen("-", "עולם"));
-        assert!(!joins_initial_hyphen("-", "cd"));
-        assert!(!joins_initial_hyphen("-", "1"));
-        assert!(!joins_initial_hyphen("-", "١"));
-        assert!(!joins_initial_hyphen("\u{2010}", "вг"));
+    fn initial_hyphen_joins_al_unless_both_ascii() {
+        for rest in [
+            "вг",
+            "éc",
+            "ثم",
+            "עולם",
+            "§c",
+            "①c",
+            "ⅰc",
+            "\u{378}c",
+            "กขค",
+            "ລາ",
+            "កខ",
+        ] {
+            assert!(joins_initial_hyphen("-", rest), "-{rest}");
+        }
+        assert!(joins_initial_hyphen("\u{2010}", "éc"));
+        assert!(joins_initial_hyphen("\u{2010}", "cd"));
+        for rest in ["cd", "1", "١٢", "Ａc", "あい", "\u{e34}"] {
+            assert!(!joins_initial_hyphen("-", rest), "-{rest}");
+        }
+        assert!(!joins_initial_hyphen("\u{2013}", "éc"));
     }
 
     #[test]

@@ -96,14 +96,25 @@ const L1_CASES = [
     // UAX #14 LB20a：行首连字符与后面的非 ASCII 字母同排；两侧都是 ASCII 时 Chromium 走 ASCII 表可断。
     id: 'hyphen-initial-break-all-w0',
     lang: 'ru',
-    css: 'body{margin:8px;font-family:var(--fl-font-cyrillic)} div{width:0;word-break:break-all}',
-    body: '<div>аб-вг</div><div lang="en">ab-cd</div><div lang="en">ab-éc</div><div lang="en">a-1</div>',
+    css:
+      'body{margin:8px;font-family:var(--fl-font-cyrillic)} div{width:0;word-break:break-all}' +
+      ' .th{font-family:var(--fl-font-thai),var(--fl-font-latin)}',
+    body:
+      '<div>аб-вг</div><div lang="en">ab-cd</div><div lang="en">ab-éc</div><div lang="en">a-1</div>' +
+      '<div lang="en">ab-§c</div><div lang="en">\u2010éc</div><div lang="en">\u2010cd</div>' +
+      '<div class="th" lang="th">ab-กขค</div>',
   },
   {
     id: 'cluster-split-zero-line-height',
     lang: 'th',
     css: 'body{margin:8px;font-family:var(--fl-font-thai)} div{width:0;word-break:break-all;line-height:0}',
     body: '<div>น้ำใจดีมาก</div>',
+  },
+  {
+    id: 'ruby-line-cluster-split',
+    lang: 'th',
+    css: 'body{margin:8px;font-family:var(--fl-font-japanese),var(--fl-font-thai)} div{width:300px;word-break:break-all}',
+    body: '<div><ruby>漢<rt>かん</rt></ruby>น้ำใจดีมาก</div>',
   },
   {
     id: 'ideographic-space-hang-normal',

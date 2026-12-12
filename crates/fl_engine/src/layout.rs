@@ -3547,6 +3547,26 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// 记录字素簇在本行的矩形：break-all 拆开的同一簇在同一行内合并成 Range 的一个矩形，
+    /// 跨行（即使 y 相同，如 `line-height: 0`）保留多个矩形。`clusters_on_line` 每行新建。
+    fn push_cluster_rect(
+        &mut self,
+        clusters_on_line: &mut BTreeSet<(NodeId, usize)>,
+        text_node_id: NodeId,
+        cluster_idx: usize,
+        rect: Rect,
+    ) {
+        let same_line = !clusters_on_line.insert((text_node_id, cluster_idx));
+        if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
+            let rects = &mut tc.rects[cluster_idx];
+            if let Some(prev) = rects.last_mut().filter(|_| same_line) {
+                *prev = union_rect(*prev, rect);
+            } else {
+                rects.push(rect);
+            }
+        }
+    }
+
     /// 排布一行（不含注音列）：UAX #9 视觉重排、逐段整形、对齐与两端对齐、原子盒与 `<br>`、
     /// 行尾连字符；每个字素簇的矩形取其所属行内盒主字体的 ascent / descent（Blink 文本片段高度）。
     #[allow(clippy::too_many_arguments)]
@@ -3563,8 +3583,7 @@ impl<'a> LayoutContext<'a> {
         hyphen_owner: Option<NodeId>,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> (f64, f64) {
-        // 本行已写入矩形的字素簇：同一簇只在同一行内合并矩形，跨行（即使 y 相同，
-        // 如 `line-height: 0`）保留多个矩形。
+        // 本行已写入矩形的字素簇（见 [`Self::push_cluster_rect`]）。
         let mut clusters_on_line: BTreeSet<(NodeId, usize)> = BTreeSet::new();
         // 1. 拼出单行逻辑字符串，并建立字符字节偏移 → line_items 下标映射。
         let mut line_str = String::new();
@@ -3879,16 +3898,7 @@ impl<'a> LayoutContext<'a> {
                     width: snap_layout_unit((x1 - x0).max(0.0)),
                     height: text_h,
                 };
-                if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
-                    // 同行片段合并成 Range 的一个矩形，换行时保留两个矩形。
-                    let rects = &mut tc.rects[cluster_idx];
-                    let same_line = !clusters_on_line.insert((text_node_id, cluster_idx));
-                    if let Some(prev) = rects.last_mut().filter(|_| same_line) {
-                        *prev = union_rect(*prev, rect);
-                    } else {
-                        rects.push(rect);
-                    }
-                }
+                self.push_cluster_rect(&mut clusters_on_line, text_node_id, cluster_idx, rect);
                 self.cluster_caret_end
                     .insert((text_node_id, cluster_idx), local_x + width);
                 self.record_inline_ancestors(
@@ -4014,6 +4024,7 @@ impl<'a> LayoutContext<'a> {
         half_leading: f64,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> (f64, f64) {
+        let mut clusters_on_line: BTreeSet<(NodeId, usize)> = BTreeSet::new();
         let font_box_height = font_metrics.line_height_normal;
         let line_width = self.measure_line_inline_size(line_items, false);
         let start_x = compute_horizontal_start_x(
@@ -4052,9 +4063,12 @@ impl<'a> LayoutContext<'a> {
                                 width: snap_layout_unit((x1 - x0).max(0.0)),
                                 height: snap_layout_unit(font_box_height),
                             };
-                            if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
-                                tc.rects[cluster_idx].push(rect);
-                            }
+                            self.push_cluster_rect(
+                                &mut clusters_on_line,
+                                text_node_id,
+                                cluster_idx,
+                                rect,
+                            );
                             record_inline_bound(inline_elem_bounds, it.owner_elem, rect);
                             local_x += adv;
                         }
