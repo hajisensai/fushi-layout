@@ -1056,10 +1056,10 @@ impl<'a> LayoutContext<'a> {
                     };
                 }
             }
-            // 最小尺寸违例：钳到最小值，按总违例方向冻结。
+            // 最小 / 最大尺寸违例：钳到 [min_main, max_main]，按总违例方向冻结。
             let mut total_violation: f64 = 0.0;
             for it in items.iter_mut().filter(|it| !it.frozen) {
-                let clamped = it.target.max(it.min_main).max(0.0);
+                let clamped = it.target.min(it.max_main).max(it.min_main).max(0.0);
                 it.violation = clamped - it.target;
                 total_violation += it.violation;
                 it.target = clamped;
@@ -1136,12 +1136,19 @@ impl<'a> LayoutContext<'a> {
             let (m, hp, _) = self.flex_item_mbp(it);
             it.main_mbp = m[1] + m[3] + hp;
             let (min_c, max_c) = self.flex_item_intrinsic(id, it);
-            let (basis, width, grow, shrink) = match it.kind {
+            let (basis, width, grow, shrink, max_main) = match it.kind {
                 FlexItemKind::Element(c) => {
                     let s = self.style(c);
-                    (s.flex_basis, s.width, s.flex_grow, s.flex_shrink)
+                    let max_main = if s.writing_mode == WritingMode::HorizontalTb {
+                        s.max_inline_size.resolve(inner_main)
+                    } else {
+                        None
+                    };
+                    (s.flex_basis, s.width, s.flex_grow, s.flex_shrink, max_main)
                 }
-                FlexItemKind::Anonymous(_) => (LengthOrAuto::Auto, LengthOrAuto::Auto, 0.0, 1.0),
+                FlexItemKind::Anonymous(_) => {
+                    (LengthOrAuto::Auto, LengthOrAuto::Auto, 0.0, 1.0, None)
+                }
             };
             let specified = match width {
                 LengthOrAuto::Px(w) => Some(w),
@@ -1153,8 +1160,9 @@ impl<'a> LayoutContext<'a> {
                 LengthOrAuto::Percent(p) => inner_main * p / 100.0,
                 LengthOrAuto::Auto => specified.unwrap_or(max_c),
             };
-            it.min_main = specified.map_or(min_c, |w| w.min(min_c));
-            it.hypothetical = it.base.max(it.min_main);
+            it.max_main = max_main.unwrap_or(f64::INFINITY);
+            it.min_main = specified.map_or(min_c, |w| w.min(min_c)).min(it.max_main);
+            it.hypothetical = it.base.min(it.max_main).max(it.min_main);
             it.grow = grow;
             it.shrink = shrink;
         }
@@ -1279,30 +1287,45 @@ impl<'a> LayoutContext<'a> {
             let align = self.item_align(style, it);
             let avail = (inner_cross - m[1] - m[3] - hp).max(0.0);
             let content_w = match it.kind {
-                FlexItemKind::Element(c) => match self.style(c).width {
-                    LengthOrAuto::Px(w) => w,
-                    LengthOrAuto::Percent(p) => inner_cross * p / 100.0,
-                    LengthOrAuto::Auto => {
-                        if matches!(align, AlignItems::Stretch | AlignItems::Auto) {
-                            avail
-                        } else {
-                            let (mn, mx) = self.flex_item_intrinsic(id, it);
-                            mx.min(avail.max(mn))
+                FlexItemKind::Element(c) => {
+                    let cs = self.style(c).clone();
+                    let w = match cs.width {
+                        LengthOrAuto::Px(w) => w,
+                        LengthOrAuto::Percent(p) => inner_cross * p / 100.0,
+                        LengthOrAuto::Auto => {
+                            if matches!(align, AlignItems::Stretch | AlignItems::Auto) {
+                                avail
+                            } else {
+                                let (mn, mx) = self.flex_item_intrinsic(id, it);
+                                mx.min(avail.max(mn))
+                            }
                         }
+                    };
+                    if cs.writing_mode == WritingMode::HorizontalTb {
+                        cs.max_inline_size.clamp(w, inner_cross)
+                    } else {
+                        w
                     }
-                },
+                }
                 FlexItemKind::Anonymous(_) => avail,
             };
             it.cross_content = content_w;
             let h = self.layout_flex_item_at(id, it, content_x, content_y, content_w);
             it.border_cross = h;
             let natural = h - vp;
-            let (basis, height, grow, shrink) = match it.kind {
+            let (basis, height, grow, shrink, max_main) = match it.kind {
                 FlexItemKind::Element(c) => {
                     let s = self.style(c);
-                    (s.flex_basis, s.height, s.flex_grow, s.flex_shrink)
+                    let max_main = if s.writing_mode == WritingMode::VerticalRl {
+                        s.max_inline_size.resolve_optional(explicit_height)
+                    } else {
+                        None
+                    };
+                    (s.flex_basis, s.height, s.flex_grow, s.flex_shrink, max_main)
                 }
-                FlexItemKind::Anonymous(_) => (LengthOrAuto::Auto, LengthOrAuto::Auto, 0.0, 1.0),
+                FlexItemKind::Anonymous(_) => {
+                    (LengthOrAuto::Auto, LengthOrAuto::Auto, 0.0, 1.0, None)
+                }
             };
             let specified = match height {
                 LengthOrAuto::Px(h) => Some(h),
@@ -1313,8 +1336,11 @@ impl<'a> LayoutContext<'a> {
                 LengthOrAuto::Percent(p) => explicit_height.map_or(natural, |h| h * p / 100.0),
                 LengthOrAuto::Auto => specified.unwrap_or(natural),
             };
-            it.min_main = specified.map_or(natural, |h| h.min(natural));
-            it.hypothetical = it.base.max(it.min_main);
+            it.max_main = max_main.unwrap_or(f64::INFINITY);
+            it.min_main = specified
+                .map_or(natural, |h| h.min(natural))
+                .min(it.max_main);
+            it.hypothetical = it.base.min(it.max_main).max(it.min_main);
             it.grow = grow;
             it.shrink = shrink;
         }
@@ -1432,7 +1458,7 @@ impl<'a> LayoutContext<'a> {
         let avail_space = self
             .containing_block_definite_width(id)
             .unwrap_or(self.viewport_width);
-        match style.width {
+        let width = match style.width {
             LengthOrAuto::Px(w) => w,
             LengthOrAuto::Percent(p) => avail_space * p / 100.0,
             LengthOrAuto::Auto => {
@@ -1446,7 +1472,8 @@ impl<'a> LayoutContext<'a> {
                 let (min_c, max_c) = self.intrinsic_widths(id);
                 max_c.min(min_c.max(avail_content_w))
             }
-        }
+        };
+        style.max_inline_size.clamp(width, avail_space)
     }
 
     /// 复用实际排版路径测量正交子盒的边框盒。试排时只写临时几何表，
@@ -1653,6 +1680,9 @@ impl<'a> LayoutContext<'a> {
                 max_c.min(min_c.max(avail_content_h))
             }
         };
+        let resolved_content_h = style
+            .max_inline_size
+            .clamp_optional(resolved_content_h, definite_cb_h);
         let _ = self.layout_vertical_rl_block(
             id,
             box_x,
@@ -2370,6 +2400,11 @@ impl<'a> LayoutContext<'a> {
                 max_c.min(avail_content.max(min_c))
             }
         };
+        let content_w = if style.writing_mode == WritingMode::HorizontalTb {
+            style.max_inline_size.clamp(content_w, avail_width)
+        } else {
+            content_w
+        };
         self.width_override.insert(elem, content_w);
         let res = self.layout_block(elem, 0.0, mt, content_w + hp + ml + mr, true);
         self.width_override.remove(&elem);
@@ -2462,8 +2497,18 @@ impl<'a> LayoutContext<'a> {
             + cs.padding[3]
             + cs.border_width[1]
             + cs.border_width[3];
+        let clamp_px = |w: f64| {
+            if cs.writing_mode == WritingMode::HorizontalTb {
+                cs.max_inline_size.clamp_optional(w, None)
+            } else {
+                w
+            }
+        };
         match cs.width {
-            LengthOrAuto::Px(w) => (w + mbp, w + mbp),
+            LengthOrAuto::Px(w) => {
+                let w = clamp_px(w);
+                (w + mbp, w + mbp)
+            }
             _ if self.is_orthogonal_vertical_auto_width(c) => {
                 // CSS Writing Modes 3 §7.3：正交竖排子盒先完成尺寸阶段，它排版后的块尺寸（物理宽度）
                 // 作为水平父盒行内方向 min-content / max-content 的输入（两者相同）。
@@ -2473,7 +2518,7 @@ impl<'a> LayoutContext<'a> {
             }
             _ => {
                 let (mn, mx) = self.intrinsic_widths(c);
-                (mn + mbp, mx + mbp)
+                (clamp_px(mn) + mbp, clamp_px(mx) + mbp)
             }
         }
     }
@@ -4813,6 +4858,7 @@ struct FlexItem {
     base: f64,
     hypothetical: f64,
     min_main: f64,
+    max_main: f64,
     grow: f64,
     shrink: f64,
     target: f64,
@@ -4832,6 +4878,7 @@ impl FlexItem {
             base: 0.0,
             hypothetical: 0.0,
             min_main: 0.0,
+            max_main: f64::INFINITY,
             grow: 0.0,
             shrink: 1.0,
             target: 0.0,

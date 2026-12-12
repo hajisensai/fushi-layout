@@ -206,12 +206,29 @@ pub enum MaxSize {
 }
 
 impl MaxSize {
-    pub fn clamp(self, size: f64, containing: f64) -> f64 {
+    pub fn resolve(self, containing: f64) -> Option<f64> {
         match self {
-            Self::None => size,
-            Self::Px(px) => size.min(px),
-            Self::Percent(p) => size.min(containing * p / 100.0),
+            Self::None => None,
+            Self::Px(px) => Some(px),
+            Self::Percent(p) => Some(containing * p / 100.0),
         }
+    }
+
+    pub fn resolve_optional(self, containing: Option<f64>) -> Option<f64> {
+        match self {
+            Self::None => None,
+            Self::Px(px) => Some(px),
+            Self::Percent(p) => containing.map(|c| c * p / 100.0),
+        }
+    }
+
+    pub fn clamp(self, size: f64, containing: f64) -> f64 {
+        self.resolve(containing).map_or(size, |max| size.min(max))
+    }
+
+    pub fn clamp_optional(self, size: f64, containing: Option<f64>) -> f64 {
+        self.resolve_optional(containing)
+            .map_or(size, |max| size.min(max))
     }
 }
 

@@ -344,6 +344,68 @@ fn vertical_rl_max_inline_size_limits_height() {
 }
 
 #[test]
+fn flex_and_inline_block_respect_max_inline_size() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 300px; font-size: 16px; line-height: 20px }
+        .row { display: flex; width: 200px }
+        .row > div { flex: 1 1 0px }
+        .col { display: flex; flex-direction: column; width: 200px }
+        .ib { display: inline-block }
+        </style><body>
+        <div class="row"><div style="max-inline-size: 60px">a</div><div>b</div></div>
+        <div class="row"><div style="max-inline-size: 25%">a</div><div>b</div></div>
+        <div class="col"><div style="max-inline-size: 80px">a</div><div style="max-inline-size: 40%">b</div></div>
+        <div style="width: 200px"><span class="ib" style="width: 150px; max-inline-size: 70px">a</span><span class="ib" style="max-inline-size: 40%"><div style="width: 150px"></div></span></div>
+        <div style="width: 200px"><span class="ib"><div style="width: 150px; max-inline-size: 55px">x</div></span></div>
+        </body>"#,
+    );
+    // flex row：受 max-inline-size 钳制后，剩余主轴空间重新分配给未冻结的兄弟项。
+    assert_eq!(node(&dump, "1/0/0").rect.width, 60.0);
+    assert_eq!(node(&dump, "1/0/1").rect.width, 140.0);
+    assert_eq!(node(&dump, "1/1/0").rect.width, 50.0);
+    assert_eq!(node(&dump, "1/1/1").rect.width, 150.0);
+    // flex column：交叉轴宽度受 px / 百分比 max-inline-size 钳制。
+    assert_eq!(node(&dump, "1/2/0").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/2/1").rect.width, 80.0);
+    // inline-block：显式宽度、auto 收缩适应及子块内在宽度贡献均受钳制。
+    assert_eq!(node(&dump, "1/3/0").rect.width, 70.0);
+    assert_eq!(node(&dump, "1/3/1").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/4/0").rect.width, 55.0);
+}
+
+#[test]
+fn orthogonal_flow_max_inline_size_uses_inline_axis_containing_size() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 300px; font-size: 16px; line-height: 20px }
+        .vdef { writing-mode: vertical-rl; width: 200px; height: 120px }
+        .vauto { writing-mode: vertical-rl; height: 120px }
+        .hchild { writing-mode: horizontal-tb; width: 250px }
+        .hdef { writing-mode: horizontal-tb; width: 200px; height: 160px }
+        .hauto { writing-mode: horizontal-tb; width: 200px }
+        .vchild { writing-mode: vertical-rl; height: 200px; width: 40px }
+        </style><body>
+        <div class="vdef"><div class="hchild" style="max-inline-size: 50%">x</div><div class="hchild" style="max-inline-size: 70px">y</div></div>
+        <div class="vauto"><div class="hchild" style="max-inline-size: 50%">x</div><div class="hchild" style="max-inline-size: 70px">y</div></div>
+        <div class="hdef"><div class="vchild" style="max-inline-size: 50%">x</div><div class="vchild" style="max-inline-size: 60px">y</div></div>
+        <div class="hauto"><div class="vchild" style="max-inline-size: 50%">x</div><div class="vchild" style="max-inline-size: 60px">y</div></div>
+        </body>"#,
+    );
+    // 竖排父盒内横排子块：有确定宽度按父盒宽度（200px）算百分比，auto 回退视口宽度（360px）。
+    assert_eq!(node(&dump, "1/0/0").rect.width, 100.0);
+    assert_eq!(node(&dump, "1/0/1").rect.width, 70.0);
+    assert_eq!(node(&dump, "1/1/0").rect.width, 180.0);
+    assert_eq!(node(&dump, "1/1/1").rect.width, 70.0);
+    assert_eq!(node(&dump, "1/1").rect.width, 250.0);
+    // 横排父盒内竖排子块：有确定高度按父盒高度（160px）算百分比；高度 auto 时百分比忽略、px 仍生效。
+    assert_eq!(node(&dump, "1/2/0").rect.height, 80.0);
+    assert_eq!(node(&dump, "1/2/1").rect.height, 60.0);
+    assert_eq!(node(&dump, "1/3/0").rect.height, 200.0);
+    assert_eq!(node(&dump, "1/3/1").rect.height, 60.0);
+}
+
+#[test]
 fn nested_var_fallback_preserves_width() {
     let dump = render(include_str!("corpus/nested-var-fallback.html"));
     assert_eq!(node(&dump, "1/0").rect.width, 80.0);
