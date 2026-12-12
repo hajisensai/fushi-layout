@@ -1720,10 +1720,10 @@ fn apply_pair_lookup_residuals(
         if let Some((v1, v2)) = matched {
             residuals[i] += variation_device_advance_residual(&v1, gdef, coords, vertical);
             residuals[j] += variation_device_advance_residual(&v2, gdef, coords, vertical);
-            if !is_empty_value_record(&v2) {
-                i = j;
-                continue;
-            }
+            // 对齐 HarfBuzz `PairSet::apply`：匹配后 `if (len2) pos++; buffer->idx = pos;`。
+            // 第二个值记录非空时第二个字形已被本对调整过，下一对从它之后开始；否则它作为下一对的首字形。
+            i = if is_empty_value_record(&v2) { j } else { j + 1 };
+            continue;
         }
         i += 1;
     }
