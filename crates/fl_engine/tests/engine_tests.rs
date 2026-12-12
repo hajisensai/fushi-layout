@@ -172,12 +172,14 @@ fn text_graphemes_utf16_turkish_transform_and_thai_dictionary_break() {
 
 #[test]
 fn ruby_space_around_overhang_and_rt_cross_axis_metrics() {
-    // 「かんじ」(3 个 8px 假名) 在 32px 上均分：12 + 10.6667 + 9.3333 = 32。
+    // 「かんじ」(3 个 8px 假名) 在 32px 上均分：内部间隔 8/3 px，首尾 inset 按 Blink LayoutUnit
+    // 向零截断为 85/64 = 1.328125 px（与 Chromium 实测 じ 宽 9.328125 px 一致）。
     let (advs, inset) = distribute_ruby_space_around(&["か", "ん", "じ"], &[8.0, 8.0, 8.0], 32.0);
-    assert!((advs[0] - 12.0).abs() < 1e-6);
+    let expected_inset = 85.0 / 64.0;
+    assert!((inset - expected_inset).abs() < 1e-6);
+    assert!((advs[0] - (8.0 + 8.0 / 3.0 + expected_inset)).abs() < 1e-6);
     assert!((advs[1] - (8.0 + 8.0 / 3.0)).abs() < 1e-6);
-    assert!((advs[2] - (8.0 + 4.0 / 3.0)).abs() < 1e-6);
-    assert!((inset - 4.0 / 3.0).abs() < 1e-6);
+    assert!((advs[2] - (8.0 + expected_inset)).abs() < 1e-6);
 
     // 拉丁整词无内部机会：首尾各分得一半额外宽度。
     let (latin_advs, latin_inset) = distribute_ruby_space_around(&["z", "ì"], &[3.8, 2.2], 16.0);

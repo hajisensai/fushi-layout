@@ -3579,9 +3579,11 @@ impl<'a> LayoutContext<'a> {
 
         let base_nat_advs = self.shape_plain_items_advances(base_items, vertical);
         let rt_nat_advs = self.shape_plain_items_advances(rt_items, vertical);
+        // 对齐 Blink `LogicalRubyColumn`：列宽按 `LayoutUnit::FromFloatCeil` 向上取整到 1/64 px 网格；
+        // 基文按对称向零截断 `inset` 展开后的总宽作为列前进步长（奇数 1/64 px 余量下少 1/64 px）。
         let base_nat: f64 = base_nat_advs.iter().sum::<f64>();
         let rt_nat: f64 = rt_nat_advs.iter().sum::<f64>();
-        let col_size = base_nat.max(rt_nat);
+        let col_size = ceil_layout_unit(base_nat.max(rt_nat));
 
         let base_texts: Vec<&str> = base_items
             .iter()
@@ -3609,10 +3611,16 @@ impl<'a> LayoutContext<'a> {
             (0.0, 0.0)
         };
 
+        let col_advance_base = if base_advs.is_empty() {
+            col_size
+        } else {
+            snap_layout_unit(base_advs.iter().sum::<f64>())
+        };
+
         MeasuredRuby {
             col_size,
             start_overhang,
-            advance: (col_size - start_overhang - end_overhang).max(0.0),
+            advance: (col_advance_base - start_overhang - end_overhang).max(0.0),
             base_advs,
             rt_advs,
         }

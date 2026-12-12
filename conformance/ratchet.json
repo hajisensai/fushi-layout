@@ -205,11 +205,11 @@
       "total": 6
     },
     "han-simplified/ruby": {
-      "pass": 5,
+      "pass": 6,
       "total": 6
     },
     "han-simplified/vertical": {
-      "pass": 4,
+      "pass": 6,
       "total": 6
     },
     "han-traditional/font-fallback": {
