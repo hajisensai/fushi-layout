@@ -14,7 +14,7 @@ use icu_properties::{
 };
 use icu_segmenter::{
     GraphemeClusterSegmenter, LineBreakOptions, LineBreakStrictness, LineBreakWordOption,
-    LineSegmenter,
+    LineSegmenter, WordSegmenter,
 };
 use rustybuzz::ttf_parser::Tag;
 use rustybuzz::{script, Direction as HbDirection, Feature, Language, Script, UnicodeBuffer};
@@ -125,9 +125,32 @@ pub fn apply_text_transform(text: &str, transform: TextTransform, lang: Option<&
     }
 }
 
-/// 在整段收集完成后，按词首规则处理 `text-transform: capitalize`。
-pub fn capitalize_cluster(text: &str, prev_was_alnum: bool, lang: Option<&str>) -> String {
-    if prev_was_alnum {
+/// 按原文的 UTF-8 字节位置标记词界，避免大小写映射改变后续偏移。
+/// 行内文本沿用前一字符作为分词上下文。例如 `l<span>'été</span>` 的撇号在词内，
+/// 而 `l'<span>été</span>` 的后一个节点只看到前置引号，首字母会大写。
+pub(crate) fn capitalize_boundaries(text: &str, previous: Option<char>) -> BTreeSet<usize> {
+    let mut input = String::with_capacity(text.len() + 4);
+    if let Some(ch) = previous {
+        input.push(ch);
+    }
+    let prefix_len = input.len();
+    // Chromium 的词界规则把句点类（`.` `．`）和冒号类（`:` `：` `﹕`）当作分隔符，
+    // 区别于词内撇号、中点和小句点 U+FE52。分词副本里换成同字节长度的空白
+    // （单字节换 U+0020，三字节换 U+3000），保留组合标记、软连字符及原文的字节偏移。
+    input.extend(text.chars().map(|ch| match ch {
+        '.' | ':' => ' ',
+        '\u{FF0E}' | '\u{FF1A}' | '\u{FE55}' => '\u{3000}',
+        _ => ch,
+    }));
+    WordSegmenter::new_dictionary()
+        .segment_str(&input)
+        .filter_map(|boundary| boundary.checked_sub(prefix_len))
+        .collect()
+}
+
+/// 仅在词首转换字素簇中的首字符，其余字符保持原样。
+pub fn capitalize_cluster(text: &str, continues_word: bool, lang: Option<&str>) -> String {
+    if continues_word {
         return text.to_owned();
     }
     let mut chars = text.chars();
@@ -1028,7 +1051,60 @@ pub(crate) fn complex_break_tail(cluster: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{complex_break_tail, joins_initial_hyphen};
+    use super::{
+        capitalize_boundaries, capitalize_cluster, complex_break_tail, joins_initial_hyphen,
+        segment_graphemes,
+    };
+
+    #[test]
+    fn capitalize_follows_word_boundaries_in_the_original_text() {
+        let capitalize = |text: &str, previous: Option<char>| -> String {
+            let boundaries = capitalize_boundaries(text, previous);
+            segment_graphemes(text)
+                .iter()
+                .map(|slice| {
+                    capitalize_cluster(
+                        &slice.text,
+                        !boundaries.contains(&slice.byte_start),
+                        Some("fr"),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(capitalize("l'été d’hiver", None), "L'été D’hiver");
+        assert_eq!(capitalize("e.g. foo.bar a:b", None), "E.G. Foo.Bar A:B");
+        assert_eq!(
+            capitalize("a'b a’b a‘b a·b a_b", None),
+            "A'b A’b A‘b A·b A_b"
+        );
+        assert_eq!(
+            capitalize(
+                "ab\u{FF0E}cd ab\u{FF1A}cd ab\u{FE55}cd é\u{FF0E}\u{301}cole",
+                None
+            ),
+            "Ab\u{FF0E}Cd Ab\u{FF1A}Cd Ab\u{FE55}Cd É\u{FF0E}\u{301}Cole"
+        );
+        assert_eq!(
+            capitalize(
+                "a\u{FE52}b a\u{2024}b a\u{FF07}b a\u{FE13}b a\u{387}b",
+                None
+            ),
+            "A\u{FE52}b A\u{2024}b A\u{FF07}b A\u{FE13}b A\u{387}b"
+        );
+        assert_eq!(
+            capitalize("é.\u{301}cole a:b.c", None),
+            "É.\u{301}Cole A:B.C"
+        );
+        assert_eq!(capitalize("'ami' saint-malo", None), "'Ami' Saint-Malo");
+        assert_eq!(
+            capitalize("e\u{301}cole co\u{ad}de", None),
+            "E\u{301}cole Co\u{ad}de"
+        );
+        assert_eq!(capitalize("té doux", Some('é')), "té Doux");
+        assert_eq!(capitalize("été", Some('\'')), "Été");
+        assert_eq!(capitalize("'été", Some('l')), "'été");
+        assert_eq!(capitalize("ami", Some(' ')), "Ami");
+    }
 
     /// Chrome 160 `width: 0` 实测。
     #[test]
