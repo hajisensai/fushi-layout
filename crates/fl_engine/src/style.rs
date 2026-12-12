@@ -245,6 +245,28 @@ pub enum TextSpacingTrim {
     TrimStart,
 }
 
+/// 解析 `text-emphasis-position` 的 `[ over | under ] && [ right | left ]?`；不合语法返回 `None`。
+fn parse_text_emphasis_position(val: &str) -> Option<TextEmphasisPosition> {
+    let mut horizontal: Option<bool> = None;
+    let mut vertical: Option<bool> = None;
+    for tok in val.split_ascii_whitespace() {
+        let (slot, under_or_left) = match tok.to_ascii_lowercase().as_str() {
+            "over" => (&mut horizontal, false),
+            "under" => (&mut horizontal, true),
+            "right" => (&mut vertical, false),
+            "left" => (&mut vertical, true),
+            _ => return None,
+        };
+        if slot.replace(under_or_left).is_some() {
+            return None;
+        }
+    }
+    Some(TextEmphasisPosition {
+        horizontal_under: horizontal?,
+        vertical_left: vertical.unwrap_or(false),
+    })
+}
+
 /// CSS Text Decoration 4 `text-emphasis-position`：分别记录横排（over/under）与竖排（right/left）的着重号位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TextEmphasisPosition {
@@ -957,30 +979,11 @@ fn apply_declaration(style: &mut ComputedStyle, key: &str, value: &str, root_fs:
             }
         }
         "text-emphasis-position" => {
-            let mut pos = TextEmphasisPosition::default();
-            let mut matched = false;
-            for tok in val.split_ascii_whitespace() {
-                match tok.to_ascii_lowercase().as_str() {
-                    "over" => {
-                        pos.horizontal_under = false;
-                        matched = true;
-                    }
-                    "under" => {
-                        pos.horizontal_under = true;
-                        matched = true;
-                    }
-                    "right" => {
-                        pos.vertical_left = false;
-                        matched = true;
-                    }
-                    "left" => {
-                        pos.vertical_left = true;
-                        matched = true;
-                    }
-                    _ => {}
-                }
-            }
-            if matched {
+            // 语法 `[ over | under ] && [ right | left ]?`（顺序不限，竖排默认 right）；
+            // 不合语法的整条声明作废（保留继承值），`initial` 回到 `over right`。
+            if val.eq_ignore_ascii_case("initial") {
+                style.text_emphasis_position = TextEmphasisPosition::default();
+            } else if let Some(pos) = parse_text_emphasis_position(val) {
                 style.text_emphasis_position = pos;
             }
         }
@@ -1884,5 +1887,27 @@ mod tests {
         apply_declaration(&mut style, "text-emphasis-position", "over left", 16.0);
         assert!(style.text_emphasis_position.is_over(false));
         assert!(!style.text_emphasis_position.is_over(true));
+
+        // 不合语法的整条作废，保留原值（Chrome 160 实测）；initial 回到 over right。
+        for invalid in [
+            "left",
+            "right",
+            "over under",
+            "left right",
+            "over foo",
+            "foo",
+            "",
+        ] {
+            apply_declaration(&mut style, "text-emphasis-position", "under left", 16.0);
+            apply_declaration(&mut style, "text-emphasis-position", invalid, 16.0);
+            assert!(!style.text_emphasis_position.is_over(false), "{invalid:?}");
+            assert!(!style.text_emphasis_position.is_over(true), "{invalid:?}");
+        }
+        apply_declaration(&mut style, "text-emphasis-position", "LEFT OVER", 16.0);
+        assert!(style.text_emphasis_position.is_over(false));
+        assert!(!style.text_emphasis_position.is_over(true));
+        apply_declaration(&mut style, "text-emphasis-position", "initial", 16.0);
+        assert!(style.text_emphasis_position.is_over(false));
+        assert!(style.text_emphasis_position.is_over(true));
     }
 }
