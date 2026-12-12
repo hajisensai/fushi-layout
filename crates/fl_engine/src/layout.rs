@@ -4839,9 +4839,13 @@ impl<'a> LayoutContext<'a> {
             };
 
             let can_merge = out.last().is_some_and(|prev: &StyledFontSubrun| {
+                let prev_owner = prev
+                    .item_indices
+                    .last()
+                    .map_or(prev.owner_elem, |&pi| line_items[pi].owner_elem);
                 prev.font_family == font_family
                     && prev.upright == upright
-                    && self.can_merge_shaping_owners(prev.owner_elem, it.owner_elem, vertical)
+                    && self.can_merge_shaping_owners(prev_owner, it.owner_elem, vertical)
             });
             // 同一字体的不同文字系统可以使用不同的 GPOS/GSUB 表项。整形器只为
             // 一段选一次 script，不能把后面的泰文按行首的拉丁文整形，反之亦然。
@@ -4876,17 +4880,18 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 判断两个不同行内所有者元素是否可合入同一 HarfBuzz 整形段（对齐 Blink `InlineNode::ShapeText`）：
-    /// 仅当影响整形的字体/间距/语言/方向属性完全一致且无行内盒边距、边框或内边距隔断时合并，
+    /// 仅当影响整形的字体/间距/语言/方向属性完全一致，且从两个所有者分别上溯至最近公共祖先（LCA）
+    /// 路径上的所有行内盒均无行内轴边距、边框或内边距隔断时合并，
     /// 使仅改 `color`、`text-decoration` 等绘制属性的 `<span>` / `<u>` 保留跨边界字距调整与连写。
     fn can_merge_shaping_owners(&self, a: NodeId, b: NodeId, vertical: bool) -> bool {
         if a == b {
             return true;
         }
-        let sa = self.style(a);
-        let sb = self.style(b);
-        if has_inline_box_spacing(sa, vertical) || has_inline_box_spacing(sb, vertical) {
+        if self.crosses_inline_box_spacing(a, b, vertical) {
             return false;
         }
+        let sa = self.style(a);
+        let sb = self.style(b);
         sa.font_size.to_bits() == sb.font_size.to_bits()
             && sa.font_weight == sb.font_weight
             && sa.direction == sb.direction
@@ -4894,6 +4899,38 @@ impl<'a> LayoutContext<'a> {
             && sa.word_spacing.to_bits() == sb.word_spacing.to_bits()
             && sa.text_spacing_trim == sb.text_spacing_trim
             && self.dom.effective_lang(a) == self.dom.effective_lang(b)
+    }
+
+    /// 检查从 `a` 与 `b` 各自走到最近公共祖先（不含 LCA 本身）的路径上，
+    /// 是否经过任意带有行内轴 margin / padding / border 的行内盒（起止两侧均检查）。
+    fn crosses_inline_box_spacing(&self, a: NodeId, b: NodeId, vertical: bool) -> bool {
+        let mut anc_a = Vec::new();
+        let mut cur = Some(a);
+        while let Some(id) = cur {
+            anc_a.push(id);
+            cur = self.dom.node(id).parent;
+        }
+        let mut cur = Some(b);
+        let mut lca = None;
+        while let Some(id) = cur {
+            if anc_a.contains(&id) {
+                lca = Some(id);
+                break;
+            }
+            if has_inline_box_spacing(self.style(id), vertical) {
+                return true;
+            }
+            cur = self.dom.node(id).parent;
+        }
+        for id in anc_a {
+            if Some(id) == lca {
+                break;
+            }
+            if has_inline_box_spacing(self.style(id), vertical) {
+                return true;
+            }
+        }
+        false
     }
 
     fn build_box_node(&self, id: NodeId, path: String, skip_text: bool) -> BoxNode {
