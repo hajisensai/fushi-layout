@@ -21,7 +21,7 @@ use rustybuzz::{script, Direction as HbDirection, Feature, Language, Script, Uni
 use unicode_bidi::{BidiInfo, Level};
 use unicode_ccc::{get_canonical_combining_class, CanonicalCombiningClass};
 
-use crate::fonts::{FontRegistry, LoadedFont};
+use crate::fonts::{FontRegistry, HanKerningFontData, HanPunctClass, LoadedFont};
 use crate::style::{Direction, LineBreak, TextTransform, WhiteSpace, WordBreak};
 use crate::vertical_orientation::{vertical_orientation, VerticalOrientation};
 
@@ -1219,41 +1219,62 @@ pub struct ShapeOptions<'a> {
     pub extra_features: &'a [Feature],
 }
 
-/// CJK 标点挤压分类（对应 Blink `HanKerning::CharType` / CSS Text 4 `text-spacing-trim`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HanPunctType {
-    Other,
-    Open,
-    Close,
-    Dot,
-    Colon,
-}
-
-fn classify_han_punct(ch: char, font: &LoadedFont) -> HanPunctType {
-    let kind = match ch {
-        '「' | '『' | '（' | '〔' | '［' | '｛' | '〈' | '《' | '【' | '〝' | '‘' | '“' => {
-            HanPunctType::Open
+/// 按 Blink `SetHanKerning` 与 `HanKerning::GetCharType` 判定字符的标点挤压类别。
+fn classify_han_punct(ch: char, data: &HanKerningFontData) -> HanPunctClass {
+    match ch {
+        '‘' | '“' => {
+            if data.is_quote_fullwidth {
+                HanPunctClass::Open
+            } else {
+                HanPunctClass::OpenNarrow
+            }
         }
-        '」' | '』' | '）' | '〕' | '］' | '｝' | '〉' | '》' | '】' | '〞' | '〟' | '’' | '”' => {
-            HanPunctType::Close
+        '’' | '”' => {
+            if data.is_quote_fullwidth {
+                HanPunctClass::Close
+            } else {
+                HanPunctClass::CloseNarrow
+            }
         }
-        '、' | '。' | '，' | '．' => HanPunctType::Dot,
-        '：' | '；' => HanPunctType::Colon,
-        _ => return HanPunctType::Other,
-    };
-    // 仅对字体中真正为全宽字形的标点启用 CJK 挤压（避免拉丁字体比例弯引号被误挤）。
-    if font.is_fullwidth_char(ch) {
-        kind
-    } else {
-        HanPunctType::Other
+        '、' | '。' | '，' | '．' => data.type_for_dot,
+        '：' => data.type_for_colon,
+        '；' => data.type_for_semicolon,
+        '\u{3000}' | '\u{00B7}' | '\u{2027}' | '\u{30FB}' => HanPunctClass::Middle,
+        '「' | '『' | '（' | '〔' | '［' | '｛' | '〈' | '《' | '【' | '〝' | '｟' => {
+            HanPunctClass::Open
+        }
+        '」' | '』' | '）' | '〕' | '］' | '｝' | '〉' | '》' | '】' | '〞' | '〟' | '｠' => {
+            HanPunctClass::Close
+        }
+        _ => match maps::general_category().get(ch) {
+            icu_properties::GeneralCategory::OpenPunctuation => HanPunctClass::OpenNarrow,
+            icu_properties::GeneralCategory::ClosePunctuation => HanPunctClass::CloseNarrow,
+            _ => HanPunctClass::Other,
+        },
     }
 }
 
-fn is_close_dot_or_colon(t: HanPunctType) -> bool {
-    matches!(
-        t,
-        HanPunctType::Close | HanPunctType::Dot | HanPunctType::Colon
-    )
+/// Blink `HanKerning::ShouldKern`：开标点前接开/居中/闭/窄开标点时挤压自身。
+#[inline]
+fn should_kern_open(cur: HanPunctClass, prev: HanPunctClass) -> bool {
+    cur == HanPunctClass::Open
+        && matches!(
+            prev,
+            HanPunctClass::Open
+                | HanPunctClass::Middle
+                | HanPunctClass::Close
+                | HanPunctClass::OpenNarrow
+        )
+}
+
+/// Blink `HanKerning::ShouldKernLast`：闭标点后接闭/居中/窄闭标点时挤压自身。
+#[inline]
+fn should_kern_close(next: HanPunctClass, cur: HanPunctClass) -> bool {
+    cur == HanPunctClass::Close
+        && matches!(
+            next,
+            HanPunctClass::Close | HanPunctClass::Middle | HanPunctClass::CloseNarrow
+        )
 }
 
 /// 为行内 CJK 标点计算 Blink `HanKerning`（CSS Text 4 `text-spacing-trim: normal`）对应的
@@ -1262,12 +1283,17 @@ fn compute_han_kerning_features(
     text: &str,
     font: &LoadedFont,
     vertical: bool,
+    lang: Option<&str>,
     prev_char: Option<char>,
     next_char: Option<char>,
 ) -> Vec<Feature> {
-    let chars: Vec<(usize, usize, HanPunctType)> = text
+    let font_data = font.han_kerning_data(vertical, lang);
+    if !font_data.has_alternate_spacing {
+        return Vec::new();
+    }
+    let chars: Vec<(usize, usize, HanPunctClass)> = text
         .char_indices()
-        .map(|(s, ch)| (s, s + ch.len_utf8(), classify_han_punct(ch, font)))
+        .map(|(s, ch)| (s, s + ch.len_utf8(), classify_han_punct(ch, &font_data)))
         .collect();
     if chars.is_empty() {
         return Vec::new();
@@ -1278,8 +1304,8 @@ fn compute_han_kerning_features(
     } else {
         Tag::from_bytes(b"halt")
     };
-    let prev_outer = prev_char.map_or(HanPunctType::Other, |c| classify_han_punct(c, font));
-    let next_outer = next_char.map_or(HanPunctType::Other, |c| classify_han_punct(c, font));
+    let prev_outer = prev_char.map_or(HanPunctClass::Other, |c| classify_han_punct(c, &font_data));
+    let next_outer = next_char.map_or(HanPunctClass::Other, |c| classify_han_punct(c, &font_data));
 
     let mut features: Vec<Feature> = Vec::new();
     for (i, &(bs, be, cur)) in chars.iter().enumerate() {
@@ -1289,12 +1315,7 @@ fn compute_han_kerning_features(
         } else {
             next_outer
         };
-        let should_trim = match cur {
-            HanPunctType::Open => prev_t != HanPunctType::Other,
-            HanPunctType::Close | HanPunctType::Dot => is_close_dot_or_colon(next_t),
-            HanPunctType::Colon | HanPunctType::Other => false,
-        };
-        if should_trim {
+        if should_kern_open(cur, prev_t) || should_kern_close(next_t, cur) {
             features.push(Feature::new(tag, 1, bs..be));
         }
     }
@@ -1362,6 +1383,7 @@ pub fn shape_run(text: &str, font: &LoadedFont, opts: ShapeOptions<'_>) -> Shape
             text,
             font,
             opts.vertical,
+            opts.lang,
             opts.prev_char,
             opts.next_char,
         ));
