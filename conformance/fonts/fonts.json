@@ -1,5 +1,5 @@
 {
-  "_comment": "锁死的对照字体。两端只用这些文件，系统字体回退一律视为失败（extract.mjs 用 CSS.getPlatformFontsForNode 检查）。改动须同时更新 sha256。Noto 字体来自 google/fonts 固定提交（OFL-1.1），Ahem.ttf 来自 web-platform-tests/wpt 固定提交（字体 name 表声明为公有领域，不承认公有领域的法域适用 CC0 1.0）。",
+  "_comment": "锁死的对照字体。两端只用这些文件，系统字体回退一律视为失败（extract.mjs 用 CSS.getPlatformFontsForNode 检查）。改动须同时更新 sha256。Noto 字体来自 google/fonts 固定提交（OFL-1.1），PlangothicP1.ttf 来自 Plangothic_Project 固定版本 V2.9.5795（OFL-1.1），Ahem.ttf 来自 web-platform-tests/wpt 固定提交（字体 name 表声明为公有领域，不承认公有领域的法域适用 CC0 1.0）。",
   "source": "https://raw.githubusercontent.com/google/fonts/0971bed9ebd93c249db44ee5a31ec097da47fe24/",
   "files": [
     { "family": "FL Noto Serif", "path": "ofl/notoserif/NotoSerif%5Bwdth,wght%5D.ttf", "file": "NotoSerif.ttf", "sha256": "4d8e6761424656867019081a1a01336f3cb086982682698714054fc33f782713" },
@@ -12,6 +12,7 @@
     { "family": "FL Noto Sans Math", "path": "ofl/notosansmath/NotoSansMath-Regular.ttf", "file": "NotoSansMath.ttf", "sha256": "3f495fe933c06786e4d5f6d86b8ee70b6753a68ee3b9d87528726de0f6e2c47d" },
     { "family": "FL Noto Sans Symbols 2", "path": "ofl/notosanssymbols2/NotoSansSymbols2-Regular.ttf", "file": "NotoSansSymbols2.ttf", "sha256": "7d5fb73b7ca67a6798101741f5d280a3d016a56a197afcd4199dbb57b4b82a21" },
     { "family": "FL Noto Emoji", "path": "ofl/notoemoji/NotoEmoji%5Bwght%5D.ttf", "file": "NotoEmoji.ttf", "sha256": "de6c18832938afc99caf132b39d6a30a19bac7f2e812e28db2535b4608d27551" },
+    { "family": "FL Plangothic P1", "source": "https://github.com/Fitzgerald-Porthmouth-Koenigsegg/Plangothic_Project/releases/download/V2.9.5795/", "path": "PlangothicP1-Regular.ttf", "file": "PlangothicP1.ttf", "sha256": "550b5d0775b15405946b18f4843df439a51e69508d7e6778d94c1f7a53dc5ad6" },
     { "family": "FL Ahem", "source": "https://raw.githubusercontent.com/web-platform-tests/wpt/ad629d27cb65939098a0f994681e44c0c07f28d2/", "path": "fonts/Ahem.ttf", "file": "Ahem.ttf", "sha256": "b719ecb31c5b21fc573c03f6421c74ac63c271a5a3ff841e34f9705fb94b8448" }
   ]
 }
