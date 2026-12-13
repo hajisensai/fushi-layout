@@ -3,7 +3,7 @@
 // 供字素簇切分按 UAX #29 GB9c 补齐 ICU4X 1.5 内置数据（Unicode 15.1）之后新增的连写规则。
 //
 // 用法（只用 Node 内置模块）：
-//   node crates/fl_engine/scripts/gen_incb.mjs <DerivedCoreProperties.txt> > crates/fl_engine/src/incb_data.rs
+//   node crates/fl_engine/scripts/gen_incb.mjs < DerivedCoreProperties.txt > crates/fl_engine/src/incb_data.rs
 //
 // 数据来源：https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt
 // 参考端 Chromium 的 `Intl.Segmenter` 用 Unicode 17.0：InCB=Linker 从 15.1 的 6 个印度系
@@ -12,14 +12,14 @@
 import { readFileSync } from 'node:fs';
 
 const EXPECTED = 'DerivedCoreProperties-17.0.0.txt';
-const path = process.argv[2];
-if (!path) {
-  console.error('用法：gen_incb.mjs <DerivedCoreProperties.txt>');
+// 由调用方传入标准输入，不从参数打开路径，也不在诊断中回显输入数据。
+if (process.argv.length !== 2 || process.stdin.isTTY) {
+  console.error('用法：gen_incb.mjs < DerivedCoreProperties.txt');
   process.exit(2);
 }
-const text = readFileSync(path, 'utf8');
-if (!text.split('\n', 1)[0].includes(EXPECTED)) {
-  console.error(`期望 ${EXPECTED}（参考端 Chromium 的数据版本），实际首行：${text.split('\n', 1)[0]}`);
+const text = readFileSync(0, 'utf8');
+if (!text.startsWith('# ' + EXPECTED)) {
+  console.error('需要 Unicode 17.0.0 的 DerivedCoreProperties.txt');
   process.exit(1);
 }
 
@@ -32,7 +32,7 @@ for (const line of text.split('\n')) {
   const hi = m[2] ? parseInt(m[2], 16) : lo;
   const list = ranges[m[3]];
   if (!list) {
-    console.error(`未知 InCB 取值：${m[3]}`);
+    console.error('未知 InCB 取值');
     process.exit(1);
   }
   list.push([lo, hi]);
