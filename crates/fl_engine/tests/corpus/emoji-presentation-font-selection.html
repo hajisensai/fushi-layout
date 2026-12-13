@@ -6,10 +6,10 @@
 <!-- 簇之间不放空格：Windows DirectWrite 把彩色字体里空格的前进取整为整像素，Linux 不取整；去掉空格让用例只测字体选择。 -->
 <link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
 <style>
-body { margin: 8px; }
+body { margin: 8px; --color-emoji: "FL Noto Color Emoji"; --mono-emoji: "FL Noto Emoji"; }
 p { width: 10em; }
-.color-first { font-family: "FL Noto Color Emoji", "FL Noto Emoji"; }
-.mono-first { font-family: "FL Noto Emoji", "FL Noto Color Emoji"; }
+.color-first { font-family: var(--color-emoji), var(--mono-emoji); }
+.mono-first { font-family: var(--mono-emoji), var(--color-emoji); }
 </style>
 </head>
 <body>
