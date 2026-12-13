@@ -1946,41 +1946,21 @@ impl<'a> LayoutContext<'a> {
         writing_mode: WritingMode,
     ) -> (f64, f64, f64) {
         let is_lr = writing_mode == WritingMode::VerticalLr;
-        let (self_start, self_end) = if is_lr {
-            (self_ml, self_mr)
-        } else {
-            (self_mr, self_ml)
-        };
-        let (has_start_barrier, has_end_barrier) = if is_lr {
-            (has_left_barrier, has_right_barrier)
-        } else {
-            (has_right_barrier, has_left_barrier)
-        };
+        let (self_start, self_end) = order_vertical_sides(is_lr, self_mr, self_ml);
+        let (has_start_barrier, has_end_barrier) =
+            order_vertical_sides(is_lr, has_right_barrier, has_left_barrier);
 
         let mut first_child_start: Option<f64> = None;
         let mut prev_end: f64 = 0.0;
         let mut cursor_b: f64 = 0.0;
-        let mut has_flow_child = false;
         let mut placed: Vec<(NodeId, f64, f64)> = Vec::new();
 
         for &child in children {
             if !matches!(self.dom.node(child).kind, NodeKind::Element { .. }) {
                 continue;
             }
-            if self.style(child).display == Display::None {
-                self.layout_vertical_block(
-                    child,
-                    0.0,
-                    content_y,
-                    content_height,
-                    false,
-                    false,
-                    None,
-                    writing_mode,
-                );
-                continue;
-            }
-            if !has_flow_child && !has_start_barrier {
+            let is_none = self.style(child).display == Display::None;
+            if !is_none && placed.is_empty() && !has_start_barrier {
                 self.vertical_annotation_space =
                     self.vertical_annotation_space.max(self_start.max(0.0));
             }
@@ -1994,67 +1974,65 @@ impl<'a> LayoutContext<'a> {
                 None,
                 writing_mode,
             );
-            let (child_start, child_end) = if is_lr {
-                (res.margin_left, res.margin_right)
-            } else {
-                (res.margin_right, res.margin_left)
-            };
-            let offset = if !has_flow_child {
+            if is_none {
+                continue;
+            }
+            let (child_start, child_end) =
+                order_vertical_sides(is_lr, res.margin_right, res.margin_left);
+            let offset = if placed.is_empty() {
                 first_child_start = Some(child_start);
-                has_flow_child = true;
-                let off = if has_start_barrier { child_start } else { 0.0 };
-                cursor_b = off + res.border_width;
-                off
+                if has_start_barrier {
+                    child_start
+                } else {
+                    0.0
+                }
             } else {
-                let collapsed = collapse_margins(prev_end, child_start);
-                let off = cursor_b + collapsed;
-                cursor_b = off + res.border_width;
-                off
+                cursor_b + collapse_margins(prev_end, child_start)
             };
+            cursor_b = offset + res.border_width;
             prev_end = child_end;
             self.vertical_annotation_space = self.vertical_annotation_space.max(child_end.max(0.0));
             placed.push((child, offset, res.border_width));
         }
 
-        let eff_start = if !has_start_barrier {
-            first_child_start.map_or(self_start, |cs| collapse_margins(self_start, cs))
-        } else {
+        let eff_start = if has_start_barrier {
             self_start
-        };
-        let (natural_w, eff_end) = if has_end_barrier {
-            let total = if has_flow_child {
-                cursor_b + prev_end
-            } else {
-                0.0
-            };
-            (total, self_end)
-        } else if has_flow_child {
-            (cursor_b, collapse_margins(self_end, prev_end))
         } else {
-            (0.0, self_end)
+            first_child_start.map_or(self_start, |cs| collapse_margins(self_start, cs))
         };
-
+        let (natural_w, eff_end) = resolve_vertical_end_margin(
+            !placed.is_empty(),
+            has_end_barrier,
+            cursor_b,
+            prev_end,
+            self_end,
+        );
         let resolved_w = explicit_w.unwrap_or(natural_w);
+        self.align_vertical_block_children(&placed, content_x, resolved_w, is_lr);
+
+        let (eff_mr, eff_ml) = order_vertical_sides(is_lr, eff_start, eff_end);
+        (resolved_w, eff_mr, eff_ml)
+    }
+
+    fn align_vertical_block_children(
+        &mut self,
+        placed: &[(NodeId, f64, f64)],
+        content_x: f64,
+        resolved_w: f64,
+        is_lr: bool,
+    ) {
         let content_right_x = content_x + resolved_w;
-        for (child, offset, child_bw) in placed {
+        for &(child, offset, child_bw) in placed {
             let desired_x = if is_lr {
                 content_x + offset
             } else {
                 content_right_x - offset - child_bw
             };
-            let actual_x = self.box_rects[&child].x;
-            let dx = desired_x - actual_x;
+            let dx = desired_x - self.box_rects[&child].x;
             if dx.abs() > 1e-6 {
                 self.shift_subtree_x(child, dx);
             }
         }
-
-        let (eff_mr, eff_ml) = if is_lr {
-            (eff_end, eff_start)
-        } else {
-            (eff_start, eff_end)
-        };
-        (resolved_w, eff_mr, eff_ml)
     }
 
     fn push_box_paint_items(&mut self, style: &ComputedStyle, rect: Rect) {
@@ -5737,6 +5715,30 @@ fn hang_trailing_white_space(items: &[InlineItem], buf: &str, start: usize, end:
         end = trim_trailing_spaces(items, start, end - 1);
     }
     end
+}
+
+fn order_vertical_sides<T>(is_lr: bool, right: T, left: T) -> (T, T) {
+    if is_lr {
+        (left, right)
+    } else {
+        (right, left)
+    }
+}
+
+fn resolve_vertical_end_margin(
+    has_flow_child: bool,
+    has_end_barrier: bool,
+    cursor_b: f64,
+    prev_end: f64,
+    self_end: f64,
+) -> (f64, f64) {
+    if !has_flow_child {
+        (0.0, self_end)
+    } else if has_end_barrier {
+        (cursor_b + prev_end, self_end)
+    } else {
+        (cursor_b, collapse_margins(self_end, prev_end))
+    }
 }
 
 fn collapse_margins(a: f64, b: f64) -> f64 {
