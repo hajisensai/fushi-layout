@@ -610,7 +610,7 @@ node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --concurrency 1
   --extract-only --reference conformance/out/engine-reference
 status=0
 node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --skip-extract --glyph-metrics freetype \\
-  --jobs "$FL_JOBS" --reference conformance/out/engine-reference || status=$?
+  --jobs "$FL_JOBS" --reference conformance/out/engine-reference --timing-out conformance/out/engine-timing.json || status=$?
 case "$status" in
   0|1) ;;
   *) exit "$status" ;;

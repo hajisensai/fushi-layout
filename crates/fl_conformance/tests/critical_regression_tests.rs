@@ -1,16 +1,18 @@
-//! 关键 L2 / L3 回归守卫（G7）集成测试。
+//! 关键 L2 / L3 回归守卫（G7）与分层子集 ratchet（G6）集成测试。
 //!
 //! 覆盖：
 //! 1. 仓库真实 `conformance/critical_regressions.toml` 完整性、六大类别与 CODEOWNERS 评审保护；
 //! 2. 故意缺项（漏跑 pass 或 unpassed）必阻断；
 //! 3. 故意回退（pass 用例失败或 failedPixels != 0）必阻断；
-//! 4. 未通过项单列追踪不阻断，全部转绿时提示升级候选。
+//! 4. 未通过项单列追踪不阻断，全部转绿时提示升级候选；
+//! 5. `ratchet check --subset --require-cell` 保留 Q2 逐格防回退与必测格子防漏跑。
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use fl_conformance::critical;
+use fl_conformance::{critical, ratchet};
 
 fn repo_root() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -274,6 +276,90 @@ fn critical_cli_validate_and_check_exit_codes() {
         .output()
         .unwrap();
     assert_eq!(fail.status.code(), Some(1), "漏跑关键项必须返回退出码 1");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ratchet_subset_enforces_required_cells_and_blocks_regressions() {
+    let base = ratchet::Ratchet::from_json(
+        r#"{"cells":{
+            "japanese/ruby":{"pass":12,"total":12},
+            "japanese/kinsoku":{"pass":12,"total":12},
+            "latin/line-break":{"pass":33,"total":33}
+        }}"#,
+    )
+    .unwrap();
+
+    let req: BTreeSet<String> = ["japanese/ruby".to_owned()].into_iter().collect();
+
+    // 1. 必测格子完整通过，附带格子子集零失败 → 通过
+    let good = ratchet::Ratchet::from_json(
+        r#"{"cells":{
+            "japanese/ruby":{"pass":12,"total":12},
+            "japanese/kinsoku":{"pass":3,"total":3}
+        }}"#,
+    )
+    .unwrap();
+    assert!(ratchet::check_subset(&base, &good, &req).is_empty());
+
+    // 2. 必测格子漏跑 → 阻断
+    let missing_req =
+        ratchet::Ratchet::from_json(r#"{"cells":{"japanese/kinsoku":{"pass":12,"total":12}}}"#)
+            .unwrap();
+    let errs = ratchet::check_subset(&base, &missing_req, &req);
+    assert!(errs
+        .iter()
+        .any(|e| e.contains("japanese/ruby") && e.contains("缺失")));
+
+    // 3. 必测格子被截断（未闭合全格子用例）→ 阻断
+    let partial_req =
+        ratchet::Ratchet::from_json(r#"{"cells":{"japanese/ruby":{"pass":6,"total":6}}}"#).unwrap();
+    let errs = ratchet::check_subset(&base, &partial_req, &req);
+    assert!(errs.iter().any(|e| e.contains("覆盖总数从 12 缩减到 6")));
+
+    // 4. 附带命中的格子出现失败 → 阻断
+    let incidental_fail = ratchet::Ratchet::from_json(
+        r#"{"cells":{
+            "japanese/ruby":{"pass":12,"total":12},
+            "japanese/kinsoku":{"pass":2,"total":3}
+        }}"#,
+    )
+    .unwrap();
+    let errs = ratchet::check_subset(&base, &incidental_fail, &req);
+    assert!(errs
+        .iter()
+        .any(|e| e.contains("japanese/kinsoku") && e.contains("1 处失败")));
+
+    // 5. CLI `--subset --require-cells-file` 端到端验证
+    let bin = env!("CARGO_BIN_EXE_fl-conformance");
+    let tmp = std::env::temp_dir().join(format!("fl-subset-ratchet-{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let base_p = tmp.join("base.json");
+    let good_p = tmp.join("good.json");
+    let req_p = tmp.join("plan.json");
+    fs::write(&base_p, base.to_json()).unwrap();
+    fs::write(&good_p, good.to_json()).unwrap();
+    fs::write(&req_p, r#"{"required_cells":["japanese/ruby"]}"#).unwrap();
+
+    let ok = Command::new(bin)
+        .args([
+            "ratchet",
+            "check",
+            base_p.to_str().unwrap(),
+            good_p.to_str().unwrap(),
+            "--subset",
+            "--require-cells-file",
+            req_p.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

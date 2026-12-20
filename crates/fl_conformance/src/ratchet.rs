@@ -4,7 +4,7 @@
 //! 任何格子的通过数下降、或格子消失，都判红。通过数上升后用 `ratchet bump` 把基线抬上去，
 //! 和改动同一个 PR 提交。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +66,79 @@ pub fn check(baseline: &Ratchet, results: &Ratchet) -> Vec<String> {
                 "{key}：新增格子通过数 {} 大于总数 {}",
                 now.pass, now.total
             ));
+        }
+    }
+    errors
+}
+
+/// 子集模式（供 G6 分层 PR 使用）：仅校验本次实测覆盖的格子，同时强制 `required_cells` 全部完整覆盖。
+///
+/// 与全量 [`check`] 同口径：
+/// - `required_cells` 中的每个格子必须出现且总数不低于基线（防止分层计算漏跑或截断受影响格子），
+///   且通过数不得低于基线（保留 Q2 逐格只升不降守卫）；
+/// - 未指定 `required_cells` 时，对 `results` 中出现的全部格子执行同口径的完整总数与不退步校验；
+/// - 因多特性用例附带命中的非必测格子（`now.total < base.total`），其子集失败数不得超过基线允许的失败数
+///   （基线 100% 时即要求零失败）。
+pub fn check_subset(
+    baseline: &Ratchet,
+    results: &Ratchet,
+    required_cells: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut errors: Vec<String> = Vec::new();
+    if results.cells.is_empty() {
+        errors.push("子集 ratchet 结果为空，至少需要覆盖 1 个格子".to_owned());
+        return errors;
+    }
+    for req in required_cells {
+        if !results.cells.contains_key(req) {
+            errors.push(format!("{req}：本次受影响/必测格子缺失，拒绝放行"));
+        }
+    }
+    for (key, now) in &results.cells {
+        if now.pass > now.total {
+            errors.push(format!("{key}：通过数 {} 大于总数 {}", now.pass, now.total));
+            continue;
+        }
+        let Some(base) = baseline.cells.get(key) else {
+            continue;
+        };
+        if base.pass > base.total {
+            errors.push(format!(
+                "{key}：基线非法，通过数 {} 大于总数 {}",
+                base.pass, base.total
+            ));
+            continue;
+        }
+        let enforce_full_cell = required_cells.is_empty() || required_cells.contains(key);
+        if enforce_full_cell {
+            if now.total < base.total {
+                errors.push(format!(
+                    "{key}：覆盖总数从 {} 缩减到 {}（分层未闭合该格子的全部语料）",
+                    base.total, now.total
+                ));
+            }
+            if now.pass < base.pass {
+                errors.push(format!(
+                    "{key}：通过数从 {}/{} 降到 {}/{}",
+                    base.pass, base.total, now.pass, now.total
+                ));
+            }
+        } else if now.total >= base.total {
+            if now.pass < base.pass {
+                errors.push(format!(
+                    "{key}：通过数从 {}/{} 降到 {}/{}",
+                    base.pass, base.total, now.pass, now.total
+                ));
+            }
+        } else {
+            let base_allowed_failures = base.total - base.pass;
+            let subset_failures = now.total - now.pass;
+            if subset_failures > base_allowed_failures {
+                errors.push(format!(
+                    "{key}：附带命中的子集出现 {subset_failures} 处失败（{}/{}），超过基线允许值 {base_allowed_failures}（基线 {}/{}）",
+                    now.pass, now.total, base.pass, base.total
+                ));
+            }
         }
     }
     errors

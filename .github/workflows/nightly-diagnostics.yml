@@ -1,0 +1,209 @@
+name: nightly-diagnostics
+
+# G6 每日全量诊断工作流（见 docs/roadmap.md G6 / docs/conformance.md）：
+# - 每日在主线运行完整两两覆盖矩阵（30 组，--full）的 L1 / CPU L2 / WPT L3 全量诊断；
+# - 全程固定跑在 GitHub 托管 ubuntu-latest runner，不注册 self-hosted runner；
+# - 校验核心矩阵 Q2 逐格 ratchet 守卫与 G7 关键 L2 / L3 回归守卫，并记录完整阶段用时与产物。
+on:
+  schedule:
+    # UTC 18:00（北京时间次日 02:00）
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: '是否执行 30 组两两覆盖全矩阵（关闭时仅跑 3 组核心矩阵诊断）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-diagnostics-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  nightly-build:
+    if: github.repository == 'hajisensai/fushi-layout' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/reference-host
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: reference
+          save-if: false
+      - name: 构建 release 版 fl_engine 与 fl_conformance
+        run: cargo build --locked --release -q -p fl_engine -p fl_conformance
+      - name: 打包 release 构建产物
+        run: |
+          set -euo pipefail
+          tar -C "$GITHUB_WORKSPACE" --exclude=target/debug -cf - target | zstd -T0 -3 -q -o "$RUNNER_TEMP/nightly-target.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-engine-target
+          path: ${{ runner.temp }}/nightly-target.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  nightly-extract:
+    name: nightly-extract (${{ matrix.shard }})
+    if: github.repository == 'hajisensai/fushi-layout' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: reference
+          save-if: false
+      - uses: ./.github/actions/chrome-for-testing
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conformance/fonts/files
+          key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
+      - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
+      - uses: ./.github/actions/reference-host
+      - name: 提取全量矩阵参考帧（分片）
+        env:
+          SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
+          FULL_MATRIX: ${{ github.event_name != 'workflow_dispatch' || inputs.full_matrix }}
+        run: |
+          full_args=()
+          if [ "$FULL_MATRIX" = true ]; then
+            full_args=(--full)
+          fi
+          node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --concurrency 1 \
+            "${full_args[@]}" --extract-only --shard "$SHARD" \
+            --reference conformance/out/nightly-reference \
+            --timing-out conformance/out/nightly-extract-timing.json
+          cat conformance/out/nightly-extract-timing.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-reference-${{ matrix.shard }}
+          path: conformance/out/nightly-reference
+          if-no-files-found: ignore
+          retention-days: 1
+
+  nightly-diagnostics:
+    needs: [nightly-build, nightly-extract]
+    if: ${{ !cancelled() && (github.repository == 'hajisensai/fushi-layout' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: 校验前置分片均已成功
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          bad="$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key)=\(.value.result)"' <<< "$NEEDS")"
+          if [[ -n "$bad" ]]; then
+            printf '::error::每日全量诊断前置任务未全部成功：%s\n' "$(paste -sd ' ' <<< "$bad")"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/reference-host
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: reference
+          save-if: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: nightly-engine-target
+          path: ${{ runner.temp }}/nightly-target
+      - name: 复用 nightly-build 的 release 构建产物
+        run: |
+          set -euo pipefail
+          zstd -dc "$RUNNER_TEMP/nightly-target/nightly-target.tar.zst" | tar -C "$GITHUB_WORKSPACE" -xf -
+          git ls-files -z | xargs -0 touch -m -d "@$(git log -1 --format=%ct)"
+          rm -rf -- "$RUNNER_TEMP/nightly-target"
+      - uses: ./.github/actions/chrome-for-testing
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conformance/fonts/files
+          key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
+      - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: nightly-reference-*
+          merge-multiple: true
+          path: conformance/out/nightly-reference
+      - name: 运行每日全量诊断、核心 Q2 ratchet 与 G7 关键回归守卫
+        env:
+          FULL_MATRIX: ${{ github.event_name != 'workflow_dispatch' || inputs.full_matrix }}
+        run: |
+          full_args=()
+          if [ "$FULL_MATRIX" = true ]; then
+            full_args=(--full)
+          fi
+          status=0
+          node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --skip-extract \
+            --glyph-metrics freetype "${full_args[@]}" --jobs "${FL_JOBS:-$(nproc)}" \
+            --reference conformance/out/nightly-reference \
+            --output-dir conformance/out/nightly \
+            --timing-out conformance/out/nightly/engine-timing.json || status=$?
+          case "$status" in
+            0) ;;
+            1) echo '::warning::每日全量诊断仍有非关键像素或扩展矩阵差异，详见 nightly-full-diagnostics 产物' ;;
+            *) exit "$status" ;;
+          esac
+          cat conformance/out/nightly/engine-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+          # 复用已渲染的核心 3 组转储做严格 1:1 分母的 Q2 逐格 ratchet 守卫
+          batch_status=0
+          "${CARGO_TARGET_DIR:-target}/release/fl-conformance" batch \
+            conformance/corpus conformance/out/nightly-reference conformance/out/nightly/engine \
+            --matrix conformance/matrix.toml --core-only \
+            --scope conformance/corpus/smoke --scope conformance/corpus/features --scope conformance/corpus/dict \
+            --baseline conformance/ratchet.json \
+            --ratchet-out conformance/out/nightly/core-results.json \
+            --report-out conformance/out/nightly/core-batch-report.json || batch_status=$?
+          case "$batch_status" in
+            0|1) ;;
+            *) exit "$batch_status" ;;
+          esac
+          "${CARGO_TARGET_DIR:-target}/release/fl-conformance" ratchet check \
+            conformance/ratchet.json conformance/out/nightly/core-results.json
+
+          crit_status=0
+          "${CARGO_TARGET_DIR:-target}/release/fl-conformance" critical check \
+            conformance/critical_regressions.toml conformance/out/nightly/engine-checks.json \
+            --json-out conformance/out/nightly/engine-critical.json \
+            --markdown-out conformance/out/nightly/engine-critical.md || crit_status=$?
+          if [ -f conformance/out/nightly/engine-critical.md ]; then
+            cat conformance/out/nightly/engine-critical.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$crit_status"
+      - name: 上传每日全量诊断与时长产物
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-full-diagnostics
+          path: |
+            conformance/out/nightly/engine-summary.md
+            conformance/out/nightly/engine-critical.md
+            conformance/out/nightly/*.json
+          retention-days: 14

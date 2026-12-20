@@ -87,6 +87,8 @@ jobs:
       engine: ${{ steps.paths.outputs.engine == 'true' && steps.route.outputs.full == 'true' }}
       full: ${{ steps.route.outputs.full }}
       reason: ${{ steps.route.outputs.reason }}
+      tier: ${{ steps.tier.outputs.tier }}
+      tier_reason: ${{ steps.tier.outputs.tier_reason }}
     steps:
       - name: 本次运行是否跑跨平台检查
         id: route
@@ -116,8 +118,25 @@ jobs:
           if [ -n "$BASE" ] && git diff --name-only -z "$BASE...$HEAD" > "$RUNNER_TEMP/changed.bin"; then
             node crates/fl_engine/scripts/determinism_paths.mjs < "$RUNNER_TEMP/changed.bin"
           else
+            rm -f "$RUNNER_TEMP/changed.bin"
             node crates/fl_engine/scripts/determinism_paths.mjs --all
           fi
+      - name: 计算 G6 分层执行计划（受影响格子 + 全部 G7 关键回归，共享/未知回退全矩阵）
+        id: tier
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = pull_request ] && [ -f "$RUNNER_TEMP/changed.bin" ]; then
+            node tools/ci_tier.mjs --plan-out "$RUNNER_TEMP/tier-plan.json" < "$RUNNER_TEMP/changed.bin"
+          else
+            node tools/ci_tier.mjs --all --plan-out "$RUNNER_TEMP/tier-plan.json"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-tier-plan
+          path: ${{ runner.temp }}/tier-plan.json
+          if-no-files-found: error
+          retention-days: 1
 
   rust:
     runs-on: ubuntu-latest
@@ -1020,6 +1039,7 @@ jobs:
   # 仅当整套 `fl-unit/reference` 已由本机门跑绿时跳过（不单独跳单分片，避免下游 reference 缺参考帧产物）。
   engine-extract:
     name: engine-extract (${{ matrix.shard }})
+    needs: [changes]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -1074,13 +1094,25 @@ jobs:
       # 记录这台 runner 的型号、指令集标志与 glibc。
       - uses: ./.github/actions/reference-host
         if: steps.unit.outputs.run == 'true'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: steps.unit.outputs.run == 'true' && needs.changes.outputs.tier == 'scoped'
+        with:
+          name: ci-tier-plan
+          path: conformance/out/tier-plan
       - name: 提取引擎对照的串行参考帧（核心矩阵分片）
         if: steps.unit.outputs.run == 'true'
         env:
           SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
-        run: >-
-          node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --concurrency 1
-          --extract-only --shard "$SHARD" --reference conformance/out/engine-reference
+          TIER: ${{ needs.changes.outputs.tier }}
+        run: |
+          tier_args=()
+          if [ "$TIER" = scoped ]; then
+            tier_args=(--tier-plan conformance/out/tier-plan/tier-plan.json)
+          fi
+          node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --concurrency 1 \
+            --extract-only --shard "$SHARD" --reference conformance/out/engine-reference \
+            --timing-out conformance/out/extract-timing.json "${tier_args[@]}"
+          cat conformance/out/extract-timing.json
       # 同 reference-extract：上传被重置时整体重传一次。
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1187,7 +1219,7 @@ jobs:
   # 用 !cancelled() 而不是默认条件：前置失败时本 job 仍运行并判红。默认条件下本 job 会被跳过，
   # 而被跳过的必需检查按通过计。
   reference:
-    needs: [reference-tests, reference-extract, engine-extract, engine-build]
+    needs: [changes, reference-tests, reference-extract, engine-extract, engine-build]
     if: ${{ !cancelled() }}
     outputs:
       l1_report: ${{ steps.l1.outputs.report }}
@@ -1265,19 +1297,33 @@ jobs:
         run: node conformance/fonts/fetch_fonts.mjs
         timeout-minutes: 10
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: steps.unit.outputs.run == 'true' && needs.changes.outputs.tier == 'scoped'
+        with:
+          name: ci-tier-plan
+          path: conformance/out/tier-plan
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         if: steps.unit.outputs.run == 'true'
         with:
           pattern: engine-reference-*
           merge-multiple: true
           path: conformance/out/engine-reference
-      - name: 引擎核心矩阵 L1、CPU L2 与引擎 WPT L3
+      - name: 引擎核心矩阵 L1、CPU L2 与引擎 WPT L3（含 G6 分层、时长记录与 Q2 守卫）
         if: steps.unit.outputs.run == 'true'
+        env:
+          TIER: ${{ needs.changes.outputs.tier }}
+          TIER_REASON: ${{ needs.changes.outputs.tier_reason }}
         run: |
           # 独立目录保留引擎所用的串行参考帧（engine-extract 各片在 ubuntu-latest 上用同一 Chrome 提取，
           # 故字形度量后端为 freetype，与本机提取时按 Linux 推断的相同），不与参考端自检产物混用。
+          tier_args=()
+          if [ "$TIER" = scoped ]; then
+            tier_args=(--tier-plan conformance/out/tier-plan/tier-plan.json)
+          fi
+          echo "分层模式：$TIER（$TIER_REASON）"
           status=0
           node crates/fl_engine/scripts/conformance.mjs --chrome "$CHROME" --skip-extract --glyph-metrics freetype \
-            --jobs "${FL_JOBS:-$(nproc)}" --reference conformance/out/engine-reference || status=$?
+            --jobs "${FL_JOBS:-$(nproc)}" --reference conformance/out/engine-reference \
+            --timing-out conformance/out/engine-timing.json "${tier_args[@]}" || status=$?
           case "$status" in
             0) ;;
             1) echo '::warning::三层对照尚未全过，不能切换宿主。详见 engine-checks.json' ;;
@@ -1285,9 +1331,16 @@ jobs:
           esac
           cat conformance/out/engine-summary.md >> "$GITHUB_STEP_SUMMARY"
           FL_ENGINE="${CARGO_TARGET_DIR:-$PWD/target}/release/fl-engine" node --test conformance/hosts/fushi/snapshot.test.mjs conformance/hosts/fushi/layout.browser.test.mjs
-          FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \
-            cargo test --release --locked -p fl_engine -- --ignored
-          "${CARGO_TARGET_DIR:-target}/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json
+          if [ "$TIER" = scoped ]; then
+            FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \
+              cargo test --release --locked -p fl_engine -- --ignored --skip conformance_all_cases_all_core_variants_strict
+            "${CARGO_TARGET_DIR:-target}/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json \
+              --subset --require-cells-file conformance/out/tier-plan/tier-plan.json
+          else
+            FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \
+              cargo test --release --locked -p fl_engine -- --ignored
+            "${CARGO_TARGET_DIR:-target}/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json
+          fi
       - name: 关键 L2 / L3 回归守卫（G7，回退或漏跑均阻断）
         if: steps.unit.outputs.run == 'true'
         run: |
@@ -1302,7 +1355,7 @@ jobs:
           exit "$crit_status"
       - name: L1 差异摘要（供主线建单，PR 上演练）
         id: l1
-        if: steps.unit.outputs.run == 'true'
+        if: steps.unit.outputs.run == 'true' && needs.changes.outputs.tier == 'full'
         run: |
           set -euo pipefail
           # 只读取上一步同一轮的产物；不完整、有工具错误或与批量报告不符时退出码 2，本 job 变红、不会建单。

@@ -18,7 +18,7 @@
 //! fl-conformance divergences <divergences.toml>
 //! fl-conformance critical validate <critical_regressions.toml> [--conformance <目录>] [--repo <仓库根>]
 //! fl-conformance critical check <critical_regressions.toml> <engine-checks.json> [--json-out <报告.json>] [--markdown-out <摘要.md>]
-//! fl-conformance ratchet check <基线 ratchet.json> <本次结果.json>
+//! fl-conformance ratchet check <基线 ratchet.json> <本次结果.json> [--subset] [--require-cell <格子>]... [--require-cells-file <文件>]
 //! fl-conformance ratchet bump  <基线 ratchet.json> <本次结果.json>
 //! ```
 //! 退出码：0 通过，1 不通过，2 用法或输入错误。
@@ -49,7 +49,7 @@ const USAGE: &str = "用法：
   fl-conformance divergences <divergences.toml>
   fl-conformance critical validate <critical_regressions.toml> [--conformance <目录>] [--repo <仓库根>]
   fl-conformance critical check <critical_regressions.toml> <engine-checks.json> [--json-out <报告.json>] [--markdown-out <摘要.md>]
-  fl-conformance ratchet check <基线.json> <结果.json>
+  fl-conformance ratchet check <基线.json> <结果.json> [--subset] [--require-cell <格子>]... [--require-cells-file <文件>]
   fl-conformance ratchet bump  <基线.json> <结果.json>";
 
 fn main() -> ExitCode {
@@ -143,17 +143,8 @@ fn run(argv: &[&str]) -> Result<bool, String> {
         ["critical", "check", manifest_path, checks_path, rest @ ..] => {
             run_critical_check(manifest_path, checks_path, rest)
         }
-        ["ratchet", "check", baseline, results] => {
-            let b = ratchet::Ratchet::from_json(&read(baseline)?)?;
-            let r = ratchet::Ratchet::from_json(&read(results)?)?;
-            let errors = ratchet::check(&b, &r);
-            for e in &errors {
-                eprintln!("✗ {e}");
-            }
-            if errors.is_empty() {
-                eprintln!("✓ 通过率没有退步（{} 个格子）", b.cells.len());
-            }
-            Ok(errors.is_empty())
+        ["ratchet", "check", baseline, results, rest @ ..] => {
+            run_ratchet_check(baseline, results, rest)
         }
         ["ratchet", "bump", baseline, results] => {
             let b = ratchet::Ratchet::from_json(&read(baseline)?)?;
@@ -867,6 +858,84 @@ fn write_output_file(path: &str, content: &str) -> Result<(), String> {
         }
     }
     fs::write(path, content).map_err(|e| format!("写不了 {path}：{e}"))
+}
+
+fn run_ratchet_check(baseline: &str, results: &str, rest: &[&str]) -> Result<bool, String> {
+    let mut subset = false;
+    let mut required_cells = std::collections::BTreeSet::<String>::new();
+
+    let mut i: usize = 0;
+    while i < rest.len() {
+        let flag = rest[i];
+        let next = |idx: &mut usize| -> Result<&str, String> {
+            if *idx + 1 >= rest.len() {
+                return Err(format!("{flag} 缺少参数"));
+            }
+            *idx += 1;
+            Ok(rest[*idx])
+        };
+        match flag {
+            "--subset" => subset = true,
+            "--require-cell" => {
+                let cell = next(&mut i)?.trim();
+                if cell.is_empty() {
+                    return Err("--require-cell 不能为空".to_owned());
+                }
+                required_cells.insert(cell.to_owned());
+            }
+            "--require-cells-file" => {
+                let file = next(&mut i)?;
+                let text = read(file)?;
+                let parsed: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|e| format!("{file} 不是合法 JSON：{e}"))?;
+                let list = parsed
+                    .as_array()
+                    .or_else(|| parsed.get("required_cells").and_then(|v| v.as_array()))
+                    .or_else(|| parsed.get("checked_cells").and_then(|v| v.as_array()))
+                    .ok_or_else(|| {
+                        format!("{file} 须为字符串数组或含 required_cells/checked_cells 字段的对象")
+                    })?;
+                for item in list {
+                    let Some(s) = item.as_str() else {
+                        return Err(format!("{file} 包含非字符串格子名"));
+                    };
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        required_cells.insert(trimmed.to_owned());
+                    }
+                }
+            }
+            _ => return Err(USAGE.to_owned()),
+        }
+        i += 1;
+    }
+
+    if !subset && !required_cells.is_empty() {
+        return Err("--require-cell / --require-cells-file 只能与 --subset 一起使用".to_owned());
+    }
+
+    let b = ratchet::Ratchet::from_json(&read(baseline)?)?;
+    let r = ratchet::Ratchet::from_json(&read(results)?)?;
+    let errors = if subset {
+        ratchet::check_subset(&b, &r, &required_cells)
+    } else {
+        ratchet::check(&b, &r)
+    };
+    for e in &errors {
+        eprintln!("✗ {e}");
+    }
+    if errors.is_empty() {
+        if subset {
+            eprintln!(
+                "✓ 子集通过率没有退步（实测 {} 个格子，必测 {} 个格子）",
+                r.cells.len(),
+                required_cells.len()
+            );
+        } else {
+            eprintln!("✓ 通过率没有退步（{} 个格子）", b.cells.len());
+        }
+    }
+    Ok(errors.is_empty())
 }
 
 fn run_critical_validate(manifest_path: &str, rest: &[&str]) -> Result<bool, String> {
