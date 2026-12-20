@@ -272,9 +272,34 @@ node crates/fl_engine/scripts/conformance_report.mjs conformance/out/l1-local co
 GITHUB_REPOSITORY=hajisensai/fushi-layout node crates/fl_engine/scripts/conformance_issues.mjs --dry-run --report conformance/out/l1-local/engine-l1-issues.json
 ```
 
+## 关键 L2 / L3 回归清单（G7）与 CI 分层（G6）
+
+### 关键 L2 / L3 回归清单（G7）
+
+`conformance/critical_regressions.toml`（受 `.github/CODEOWNERS` 保护，任何增删、缩减组合或降级状态须经 Maintainer 评审）按六类视觉与规范能力登记关键 L2 / L3 用例：**正文（`text`）、图片（`image`）、裁剪（`clip`）、遮挡（`occlusion`）、竖排（`vertical`）、`ruby`**。每条记录标注 `status`（`pass` / `unpassed`）、`owner`、`baseline` 与 `repro` 复现命令：
+
+- **`status = "pass"`（已通过阻断项）**：在所有登记的 `variants` 上必须全部通过（`pass == true` 且 `failedPixels == 0`），任何回退或漏跑均阻断合并；
+- **`status = "unpassed"`（未通过单列项）**：与已通过项分开汇报，同样必须被执行（漏跑即阻断），当前未通过不阻断；当其全部登记组合转绿时，守卫输出升级候选提示，经评审后改为 `status = "pass"`。
+
+```sh
+cargo run -q -p fl_conformance -- critical validate conformance/critical_regressions.toml --conformance conformance --repo .
+cargo run -q -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json \
+  --json-out conformance/out/engine-critical.json --markdown-out conformance/out/engine-critical.md
+```
+
+### CI 分层与每日全量诊断（G6）
+
+在保留全部既有必需检查名与 Q2 逐格只升不降守卫的前提下，PR 经 `tools/ci_tier.mjs`（失败关闭）自动分层：
+
+- **共享路径或影响未知 → `full` 全矩阵**：凡涉及 `crates/`（除单个回归 HTML）、`third_party/`、`Cargo.*`、`conformance/{fonts,reference,matrix.toml,scripts.toml,dictionaries.toml,ratchet.json,critical_regressions.toml}`、`wpt.toml`、`.github/{workflows,actions}/`、空差异、删除用例或未登记路径，以及全部 `main` push，一律执行完整核心矩阵、全量 170 格 Q2 ratchet 与 G7 关键回归守卫；
+- **受限语料 / 纯文档 PR → `scoped` 分层**：仅运行「受影响 Q2 格子的全部闭合语料 + 全部 G7 关键 L2 / L3 用例」，并用 `fl-conformance ratchet check --subset --require-cells-file <tier-plan.json>` 守住每个必测格子的完整分母与不退步，再执行 `fl-conformance critical check`（任何关键项回退或漏跑仍阻断合并）；
+- **时长记录**：`conformance.mjs --timing-out` 与 `tools/preverify.mjs`（写出 `target/preverify/timing.json`）记录各阶段与各组合用时并汇总到 CI Job Summary；
+- **每日全量诊断**：`.github/workflows/nightly-diagnostics.yml` 每日（UTC 18:00）在托管 `ubuntu-latest` runner 上按 6 分片执行 30 组两两覆盖全矩阵（`--full`），同时校验核心 Q2 ratchet 与 G7 关键回归并上传 14 天诊断产物。
+
 ## 守卫
 
-- **只升不降**：`conformance/ratchet.json` 每个「文字/特性」格子的通过数，CI 里下降即红。
+- **只升不降**：`conformance/ratchet.json` 每个「文字/特性」格子的通过数，CI 里下降即红；分层 PR 使用 `--subset --require-cells-file` 保持同口径不退步且必测格子不得漏跑。
+- **关键 L2 / L3 防回退**：`conformance/critical_regressions.toml` 由 `coverage` / `critical validate` 校验结构与 CODEOWNERS，由 `critical check` 在 CI 阻断已通过项回退与任何关键项漏跑。
 - **词典格式覆盖**：见 [dictionaries.md](dictionaries.md#守卫)。
 - **语言覆盖**：`conformance/ui_locales.txt`（Fushi 界面语言）每个都映射到 T0 文字；每个 T0 文字有冒烟用例；每个 T0 特性有守卫格子。
 

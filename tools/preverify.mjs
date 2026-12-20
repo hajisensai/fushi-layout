@@ -2,6 +2,7 @@
 // 推送前本地预检：一条命令按 CI 的口径跑一遍本地能跑的检查，失败即停，最后打印汇总。
 //
 //   node tools/preverify.mjs [--determinism auto|always|never] [--base <ref>] [--strict-baseline]
+//                            [--tier auto|full|scoped] [--critical]
 //                            [--wsl auto|always|never] [--wsl-distro <名字>（或环境变量 FL_PREVERIFY_WSL_DISTRO）]
 //                            [--pixel] [--chrome <chrome 可执行文件>] [--reference <参考答案目录>] [--jobs N]
 //
@@ -34,6 +35,7 @@ import { availableParallelism } from 'node:os';
 import { dirname, isAbsolute, join, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveExecutable } from '../conformance/reference/proc.mjs';
+import { planCiTier } from './ci_tier.mjs';
 
 const isWin = process.platform === 'win32';
 /** 去掉 Windows verbatim 前缀，避免 cargo 把 `\\?\` 路径烤进 CARGO_MANIFEST_DIR。 @param {string} p @returns {string} */
@@ -45,10 +47,13 @@ const dumpScript = join(repo, 'crates/fl_engine/scripts/determinism_dump.mjs');
 const ENGINE_PATHS = /^(crates\/|third_party\/|Cargo\.(toml|lock)$|conformance\/(corpus\/|fonts\/|matrix\.toml$))/;
 const NETWORK_ERROR = /(tls|ssl|handshake|timed? ?out|connection (reset|refused|closed)|could not resolve|network|ECONNRESET|ETIMEDOUT|EAI_AGAIN|failed to download|spurious)/i;
 const MODES = new Set(['auto', 'always', 'never']);
+const TIER_MODES = new Set(['auto', 'full', 'scoped']);
 
 /**
- * @typedef {{ determinism: 'auto'|'always'|'never', base: string, strictBaseline: boolean, wsl: 'auto'|'always'|'never',
- *   wslDistro: string|null, pixel: boolean, chrome: string|null, reference: string|null, jobs: number }} Options
+ * @typedef {{ determinism: 'auto'|'always'|'never', base: string, strictBaseline: boolean,
+ *   tier: 'auto'|'full'|'scoped', critical: boolean,
+ *   wsl: 'auto'|'always'|'never', wslDistro: string|null, pixel: boolean,
+ *   chrome: string|null, reference: string|null, jobs: number }} Options
  * @typedef {{ name: string, lane: string, result: 'ok'|'FAIL'|'skip'|'aborted', seconds: number, note?: string }} StepRecord
  * @typedef {(cmd: string, args: string[], o?: { cwd?: string, env?: NodeJS.ProcessEnv }) => Promise<number>} Runner
  * @typedef {{ log: import('node:fs').WriteStream, logFile: string, run: Runner }} StepContext
@@ -80,6 +85,7 @@ function usageError(msg) {
 const VALUE_FLAGS = {
   '--determinism': (opt, v) => { opt.determinism = /** @type {Options['determinism']} */ (v); },
   '--base': (opt, v) => { opt.base = v; },
+  '--tier': (opt, v) => { opt.tier = /** @type {Options['tier']} */ (v); },
   '--wsl': (opt, v) => { opt.wsl = /** @type {Options['wsl']} */ (v); },
   '--wsl-distro': (opt, v) => { opt.wslDistro = v; },
   '--chrome': (opt, v) => { opt.chrome = resolve(v); },
@@ -90,12 +96,14 @@ const VALUE_FLAGS = {
 const SWITCH_FLAGS = {
   '--strict-baseline': (opt) => { opt.strictBaseline = true; },
   '--pixel': (opt) => { opt.pixel = true; },
+  '--critical': (opt) => { opt.critical = true; },
 };
 
 /** @param {string[]} argv @returns {Options} */
 function parseArgs(argv) {
   /** @type {Options} */
-  const opt = { determinism: 'auto', base: 'origin/main', strictBaseline: false, wsl: 'auto', wslDistro: process.env.FL_PREVERIFY_WSL_DISTRO || null,
+  const opt = { determinism: 'auto', base: 'origin/main', strictBaseline: false, tier: 'auto', critical: false,
+    wsl: 'auto', wslDistro: process.env.FL_PREVERIFY_WSL_DISTRO || null,
     pixel: false, chrome: process.env.CHROME || null, reference: null, jobs: availableParallelism() };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -105,8 +113,10 @@ function parseArgs(argv) {
     else usageError(`未知参数 ${a}`);
   }
   if (!MODES.has(opt.determinism) || !MODES.has(opt.wsl)) usageError('--determinism / --wsl 只能是 auto|always|never');
+  if (!TIER_MODES.has(opt.tier)) usageError('--tier 只能是 auto|full|scoped');
   if (!Number.isSafeInteger(opt.jobs) || opt.jobs < 1) usageError('--jobs 必须是正整数');
   if (opt.pixel && !isWin) usageError('--pixel 只在 Windows 上可用（windows-skia 绘制端）');
+  if (opt.critical && !opt.chrome && !opt.reference) usageError('--critical 需要 --chrome（或环境变量 CHROME）或 --reference');
   return opt;
 }
 
@@ -434,6 +444,50 @@ async function pixelBench(opt, { run, logFile }) {
 
 // ---------------------------------------------------------------- 各道
 
+/** 计算 G6 分层计划（auto 按相对 --base 的改动路径决定，full 强制全矩阵，scoped 强制受限分层）。 @param {Options} opt */
+function resolveTierPlan(opt) {
+  if (opt.tier === 'full') return planCiTier(null, repo);
+  const base = mergeBaseOf(opt.base);
+  if (!base) return opt.tier === 'scoped' ? planCiTier(['README.md'], repo) : planCiTier(null, repo);
+  const files = [...gitList(['diff', '--name-only', base]), ...gitList(['ls-files', '-o', '--exclude-standard'])];
+  if (opt.tier === 'scoped') {
+    const computed = planCiTier(files, repo);
+    return computed.tier === 'scoped' ? computed : planCiTier(['README.md'], repo);
+  }
+  return planCiTier(files, repo);
+}
+
+/** @param {Options} opt @param {ReturnType<typeof planCiTier>} tierPlan @param {StepContext} ctx @returns {Promise<StepResult>} */
+async function runCriticalConformance(opt, tierPlan, { run }) {
+  const critRoot = join(outRoot, 'critical');
+  mkdirSync(critRoot, { recursive: true });
+  const planPath = join(critRoot, 'tier-plan.json');
+  writeFileSync(planPath, JSON.stringify(tierPlan, null, 2) + '\n', 'utf8');
+  const timingPath = join(critRoot, 'engine-timing.json');
+  const args = [
+    join(repo, 'crates/fl_engine/scripts/conformance.mjs'),
+    '--output-dir', critRoot,
+    '--timing-out', timingPath,
+    '--jobs', String(Math.max(1, Math.min(3, opt.jobs))),
+  ];
+  if (tierPlan.tier === 'scoped') args.push('--tier-plan', planPath);
+  if (opt.reference) args.push('--skip-extract', '--reference', opt.reference, '--glyph-metrics', isWin ? 'directwrite' : 'freetype');
+  if (opt.chrome) args.push('--chrome', opt.chrome);
+  const confCode = await run(process.execPath, args);
+  if (confCode !== 0 && confCode !== 1) return confCode;
+
+  const ratchetArgs = ['run', '-q', '--locked', '--release', '-p', 'fl_conformance', '--',
+    'ratchet', 'check', 'conformance/ratchet.json', join(critRoot, 'engine-results.json')];
+  if (tierPlan.tier === 'scoped') ratchetArgs.push('--subset', '--require-cells-file', planPath);
+  const ratchetCode = await run('cargo', ratchetArgs);
+  if (ratchetCode !== 0) return ratchetCode;
+
+  return run('cargo', ['run', '-q', '--locked', '--release', '-p', 'fl_conformance', '--',
+    'critical', 'check', 'conformance/critical_regressions.toml', join(critRoot, 'engine-checks.json'),
+    '--json-out', join(critRoot, 'engine-critical.json'),
+    '--markdown-out', join(critRoot, 'engine-critical.md')]);
+}
+
 /** @param {Options} opt @param {Gate} debugDone debug 构建与测试结束（之后 cargo 道只写 release 目录） */
 async function cargoChecks(opt, debugDone) {
   const L = 'cargo';
@@ -449,9 +503,10 @@ async function cargoChecks(opt, debugDone) {
   await step(L, 'cargo test --locked --release -p fl_script（墙钟测试）', async ({ run }) =>
     (await run('cargo', ['test', '--locked', '--release', '-p', 'fl_script', '--no-run'])) ||
     withTimingLock(() => run('cargo', ['test', '--locked', '--release', '-p', 'fl_script'])));
-  await step(L, '覆盖守卫与 ratchet 自检', async ({ run }) =>
+  await step(L, '覆盖守卫、ratchet 自检与 G7 清单校验', async ({ run }) =>
     (await run('cargo', ['run', '-q', '--locked', '-p', 'fl_conformance', '--', 'coverage', 'conformance'])) ||
-    run('cargo', ['run', '-q', '--locked', '-p', 'fl_conformance', '--', 'ratchet', 'check', 'conformance/ratchet.json', 'conformance/ratchet.json']))
+    (await run('cargo', ['run', '-q', '--locked', '-p', 'fl_conformance', '--', 'ratchet', 'check', 'conformance/ratchet.json', 'conformance/ratchet.json'])) ||
+    run('cargo', ['run', '-q', '--locked', '-p', 'fl_conformance', '--', 'critical', 'validate', 'conformance/critical_regressions.toml', '--conformance', 'conformance', '--repo', '.']))
     .finally(() => debugDone.settle(!aborted));
 }
 
@@ -483,11 +538,15 @@ async function pixelSteps(opt, fontsReady) {
   else skip(L, '像素基准', '未给 --chrome / --reference（或 CHROME 环境变量），只跑了绘制端测试');
 }
 
-/** @param {Options} opt @param {{ run: boolean, why: string }} det @param {Promise<void>} fontsReady @param {Gate} debugDone */
-async function cargoLane(opt, det, fontsReady, debugDone) {
+/** @param {Options} opt @param {{ run: boolean, why: string }} det @param {ReturnType<typeof planCiTier>} tierPlan @param {Promise<void>} fontsReady @param {Gate} debugDone */
+async function cargoLane(opt, det, tierPlan, fontsReady, debugDone) {
   await cargoChecks(opt, debugDone);
   if (det.run) await determinismSteps(opt, fontsReady);
   else skip('cargo', '确定性转储', det.why);
+  if (opt.critical) {
+    await fontsReady;
+    await step('cargo', `G6/G7 分层对照与关键回归守卫（${tierPlan.tier}）`, (ctx) => withTimingLock(() => runCriticalConformance(opt, tierPlan, ctx)));
+  }
   if (opt.pixel) await pixelSteps(opt, fontsReady);
 }
 
@@ -605,10 +664,11 @@ function wslLabel(distro) {
   return isWin ? '未检测到可用发行版，跳过' : '非 Windows，跳过';
 }
 
-/** @param {string} platform @param {{ run: boolean, why: string }} det @param {string | null} distro @returns {void} */
-function printHeader(platform, det, distro) {
+/** @param {string} platform @param {{ run: boolean, why: string }} det @param {ReturnType<typeof planCiTier>} tierPlan @param {string | null} distro @returns {void} */
+function printHeader(platform, det, tierPlan, distro) {
   console.log(`preverify：${repo}（${platform}）`);
   console.log(`  确定性转储：${det.run ? '运行' : '跳过'}（${det.why}）`);
+  console.log(`  CI 分层（G6）：${tierPlan.tier}（${tierPlan.reason}）`);
   console.log(`  WSL：${wslLabel(distro)}`);
   console.log(`  日志：${logDir}\n`);
 }
@@ -649,22 +709,32 @@ async function main() {
   const started = Date.now();
   const platform = platformName();
   const det = engineChanged(opt);
+  const tierPlan = resolveTierPlan(opt);
   const distro = pickWslDistro(opt);
   if (opt.wsl === 'always' && !distro) usageError('--wsl always：没有找到装了 cargo 与 node 的 WSL 发行版');
-  printHeader(platform, det, distro);
+  printHeader(platform, det, tierPlan, distro);
   for (const sig of /** @type {const} */ (['SIGINT', 'SIGTERM'])) process.on(sig, () => { abortAll(); process.exit(130); });
 
   const fonts = gate('fonts');
   const debugDone = gate('cargo debug');
   // cargo 道无论在哪一步结束都要放行 debugDone（已 settle 的 Promise 再调用无效果），否则 node 道会一直等。
-  const cargo = cargoLane(opt, det, fonts.promise, debugDone).finally(() => debugDone.settle(false));
+  const cargo = cargoLane(opt, det, tierPlan, fonts.promise, debugDone).finally(() => debugDone.settle(false));
   const wsl = distro ? wslLane(opt, det, distro, fonts.promise) : Promise.resolve();
   const settled = await Promise.allSettled([cargo, nodeLane(opt, fonts, debugDone.promise), wsl]);
   for (const s of settled) if (s.status === 'rejected' && !(s.reason instanceof StepFailed)) { console.error(s.reason); abortAll(); }
 
   const wslResult = settled[2].status === 'fulfilled' ? settled[2].value : undefined;
   if (!aborted && det.run && wslResult) await crossCompare(platform, wslResult);
-  process.exitCode = printSummary((Date.now() - started) / 1000) ? 1 : 0;
+  const totalSeconds = (Date.now() - started) / 1000;
+  writeFileSync(join(outRoot, 'timing.json'), JSON.stringify({
+    schema: 'fl-preverify-timing/1',
+    platform,
+    tier: tierPlan.tier,
+    tier_reason: tierPlan.reason,
+    total_seconds: Number(totalSeconds.toFixed(3)),
+    steps: records,
+  }, null, 2) + '\n', 'utf8');
+  process.exitCode = printSummary(totalSeconds) ? 1 : 0;
 }
 
 await main();

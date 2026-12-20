@@ -22,6 +22,7 @@ import { outputPaths } from './conformance_output.mjs';
 import { referencePointers } from './reference_pointers.mjs';
 import { resolveGlyphMetrics } from './glyph_metrics.mjs';
 import { parseShard, shardVariants } from './shard.mjs';
+import { applyTierPlan, buildBatchArgs, formatTimingMarkdown, loadTierPlan, TIMING_SCHEMA } from './conformance_tier.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const corpus = join(repo, 'conformance/corpus');
@@ -49,6 +50,8 @@ function parseArgs(argv) {
     shard: null,
     results: null,
     glyphMetrics: null,
+    tierPlan: null,
+    timingOut: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -73,6 +76,8 @@ function parseArgs(argv) {
     else if (a === '--output-dir') opt.outputDir = resolve(next());
     else if (a === '--results') opt.results = resolve(next());
     else if (a === '--glyph-metrics') opt.glyphMetrics = next();
+    else if (a === '--tier-plan') opt.tierPlan = resolve(next());
+    else if (a === '--timing-out') opt.timingOut = resolve(next());
     else fail(`未知参数 ${a}`);
   }
   if (opt.injection !== 'layer') fail('七维对照必须使用 layer，旧版注入只适用于单页重放');
@@ -129,6 +134,7 @@ function bulk(cmd, requests, engine = false) {
 }
 
 function checkVariant({v, opt, groups, engine, differ, root, wpt}) {
+  const startedAt = Date.now();
   const failures = [];
   const vid = v.id;
   const common = matrixArgs(v);
@@ -220,7 +226,7 @@ function checkVariant({v, opt, groups, engine, differ, root, wpt}) {
     }
     return record;
   });
-  return {results,failures};
+  return {results,failures,durationMs: Date.now() - startedAt};
 }
 
 /** 展开本轮矩阵（核心或两两覆盖）。 */
@@ -272,34 +278,75 @@ function extractReferences(opt,variants,groups) {
 
 /** --extract-only：只把（本片）组合的参考答案写进 --reference，不运行引擎。 */
 function extractOnly(opt,differ) {
+  const startedAt = Date.now();
+  const plan = loadTierPlan(opt.tierPlan);
   const all = expandMatrix(opt,differ);
   validateVariants(all);
   const variants = shardVariants(all,opt.shard);
+  const { groups, scoped } = applyTierPlan({
+    groups: caseGroups(opt,dirname(opt.results)),
+    wpt: loadCases(),
+    plan,
+  });
   const label = opt.shard ? `第 ${opt.shard.index}/${opt.shard.count} 片` : '全部';
-  console.log(`提取${label}组合：${variants.map(v => v.id).join(' ') || '（无）'}`);
-  extractReferences(opt,variants,caseGroups(opt,dirname(opt.results)));
+  const modeLabel = scoped ? 'scoped 分层' : 'full 全量';
+  console.log(`提取${label}组合（${modeLabel}）：${variants.map(v => v.id).join(' ') || '（无）'}`);
+  extractReferences(opt,variants,groups);
+  if (opt.timingOut) {
+    const totalMs = Date.now() - startedAt;
+    mkdirSync(dirname(opt.timingOut), { recursive: true });
+    writeFileSync(opt.timingOut, JSON.stringify({
+      schema: TIMING_SCHEMA,
+      mode: 'extract-only',
+      tier: scoped ? 'scoped' : 'full',
+      tier_reason: plan?.reason ?? '',
+      matrix: opt.full ? 'pairwise' : 'core',
+      shard: opt.shard,
+      variants: variants.map(v => v.id),
+      stages: { extract_ms: totalMs, render_compare_ms: 0, batch_ms: 0, total_ms: totalMs },
+      counts: {
+        corpus_cases: groups.find(g => g.name === 'corpus')?.cases.length ?? 0,
+        regression_cases: groups.find(g => g.name === 'regression')?.cases.length ?? 0,
+      },
+    }, null, 2) + '\n');
+  }
   return 0;
 }
 
 async function checkAll(opt,engine,differ) {
+  const totalStart = Date.now();
+  const plan = loadTierPlan(opt.tierPlan);
   const variants = expandMatrix(opt,differ);
   // 与 outputPaths 一致：给了 --output-dir 时产物都在该目录，只给 --results 时沿用其父目录。
   const root = opt.outputDir ?? dirname(opt.results);
   mkdirSync(root,{recursive:true});
   mkdirSync(dirname(opt.results),{recursive:true});
   const report = join(root,'engine-checks.json');
-  const scope = { painter:opt.geometryOnly ? null : opt.painter, matrix: opt.full ? 'pairwise' : 'core', geometryOnly: Boolean(opt.geometryOnly), glyphMetrics: opt.glyphMetrics, variants: variants.map(v => v.id) };
+  const timingPath = opt.timingOut ?? join(root, 'engine-timing.json');
+  const scope = {
+    painter: opt.geometryOnly ? null : opt.painter,
+    matrix: opt.full ? 'pairwise' : 'core',
+    tier: plan?.tier ?? 'full',
+    tierReason: plan?.reason ?? '',
+    geometryOnly: Boolean(opt.geometryOnly),
+    glyphMetrics: opt.glyphMetrics,
+    variants: variants.map(v => v.id),
+  };
   // 先使本轮报告处于未完成状态。中断时不能把旧的通过结果当成本次结果。
   const progress = (complete, summary = {}, failures = [], results = []) => {
     writeFileSync(report, JSON.stringify({scope,complete,summary,failures,results},null,2)+'\n');
   };
   progress(false);
-  const groups = caseGroups(opt,root);
-
-  const wpt = loadCases();
-  if (!wpt.length) fail('没有 WPT 用例');
+  const rawGroups = caseGroups(opt,root);
+  const rawWpt = loadCases();
+  if (!rawWpt.length) fail('没有 WPT 用例');
+  const { groups, wpt, scoped } = applyTierPlan({ groups: rawGroups, wpt: rawWpt, plan });
   validateVariants(variants);
+
+  const extractStart = Date.now();
   if (!opt.skipExtract) extractReferences(opt,variants,groups);
+  const extractMs = Date.now() - extractStart;
+
   opt.pointers = Object.fromEntries(variants.map(v => [v.id,
     referencePointers(groups.map(g => g.reference),v.id,opt.skipExtract)]));
   const missing = variants.filter(v => opt.pointers[v.id] === null);
@@ -310,8 +357,11 @@ async function checkAll(opt,engine,differ) {
   const summary = {};
   const failures = [];
   const results = [];
+  const variantTimings = [];
+  const renderStart = Date.now();
   await orderedJobs(variants, opt.jobs, v => dispatch({v, opt, groups, engine, differ, root, wpt}), (part, v) => {
     failures.push(...part.failures);
+    variantTimings.push({ id: v.id, duration_ms: part.durationMs ?? 0, checks: part.results.length });
     for (const row of part.results) {
       results.push(row);
       const count = summary[row.level + '/' + row.group] ??= { pass: 0, total: 0 };
@@ -322,16 +372,48 @@ async function checkAll(opt,engine,differ) {
     console.log(v.id, JSON.stringify(summary));
     progress(false,summary,failures,results);
   });
+  const renderCompareMs = Date.now() - renderStart;
 
-  const batchArgs = ['batch',corpus,opt.reference,groups[0].out];
-  for (const v of variants) batchArgs.push('--variant',v.id);
-  for (const s of SUITES) batchArgs.push('--scope',join(corpus,s));
-  batchArgs.push('--baseline',join(repo,'conformance/ratchet.json'),'--ratchet-out',opt.results,
-    '--report-out',opt.report);
-  const batch = compare(differ, batchArgs);
+  const batchStart = Date.now();
+  const corpusGroup = groups.find(g => g.name === 'corpus');
+  let batch = { status: 0 };
+  if (corpusGroup && corpusGroup.cases.length) {
+    const batchArgs = buildBatchArgs({
+      corpusDir: corpus,
+      referenceDir: opt.reference,
+      actualDir: corpusGroup.out,
+      variants,
+      suites: SUITES,
+      baselinePath: join(repo, 'conformance/ratchet.json'),
+      ratchetOut: opt.results,
+      reportOut: opt.report,
+      plan,
+    });
+    batch = compare(differ, batchArgs);
+  }
+  const batchMs = Date.now() - batchStart;
+  const totalMs = Date.now() - totalStart;
+  const timing = {
+    schema: TIMING_SCHEMA,
+    mode: 'check',
+    tier: scoped ? 'scoped' : 'full',
+    tier_reason: plan?.reason ?? '',
+    matrix: opt.full ? 'pairwise' : 'core',
+    variants: variantTimings,
+    stages: { extract_ms: extractMs, render_compare_ms: renderCompareMs, batch_ms: batchMs, total_ms: totalMs },
+    counts: {
+      corpus_cases: corpusGroup?.cases.length ?? 0,
+      regression_cases: groups.find(g => g.name === 'regression')?.cases.length ?? 0,
+      wpt_cases: wpt.length,
+      total_checks: results.length,
+    },
+  };
+  mkdirSync(dirname(timingPath), { recursive: true });
+  writeFileSync(timingPath, JSON.stringify(timing, null, 2) + '\n');
+
   console.table(summary);
   if (failures.length) fail('引擎运行错误 ' + failures.length + ' 项，详见 engine-checks.json');
-  writeFileSync(join(root,'engine-summary.md'), markdown(variants,results,scope.painter));
+  writeFileSync(join(root,'engine-summary.md'), markdown(variants,results,scope.painter) + formatTimingMarkdown(timing));
   progress(true,summary,failures,results);
   return batch.status === 0 && results.every(r => r.pass) ? 0 : 1;
 }

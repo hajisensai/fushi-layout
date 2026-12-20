@@ -8,6 +8,8 @@ import { PR_UNITS, UNIT_SCHEME } from './unit_status.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CI_YML = readFileSync(resolve(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
+const NIGHTLY_YML = readFileSync(resolve(REPO_ROOT, '.github/workflows/nightly-diagnostics.yml'), 'utf8');
+const CODEOWNERS = readFileSync(resolve(REPO_ROOT, '.github/CODEOWNERS'), 'utf8');
 
 test('ci.yml 彻底不派发到 self-hosted runner', () => {
   const runsOnLines = CI_YML.split(/\r?\n/).filter((l) => /^\s+runs-on:/.test(l));
@@ -73,4 +75,29 @@ test('ci.yml 的 READ_ONLY 表达式不得使用会落入空串假值的 `&& \'\
   for (const line of readOnlyLines) {
     assert.ok(line.includes("&& '--read-only' || ''"), `READ_ONLY 写法须为 !<cond> && '--read-only' || ''：${line.trim()}`);
   }
+});
+
+test('G7：CODEOWNERS 保护关键回归清单，ci.yml 接入清单校验与阻断守卫', () => {
+  assert.match(CODEOWNERS, /^\/conformance\/critical_regressions\.toml\s+@\S+/m, 'CODEOWNERS 缺少 critical_regressions.toml 评审保护');
+  assert.ok(CI_YML.includes('critical validate conformance/critical_regressions.toml'), 'ci.yml rust job 缺少 critical validate');
+  assert.ok(CI_YML.includes('critical check'), 'ci.yml reference job 缺少 critical check 阻断守卫');
+  assert.ok(CI_YML.includes('conformance/critical_regressions.toml'), 'ci.yml 缺少关键清单路径');
+});
+
+test('G6：ci.yml 接入分层规划与时长记录，nightly-diagnostics.yml 仅跑托管 runner 且执行全量诊断', () => {
+  assert.ok(CI_YML.includes('node tools/ci_tier.mjs'), 'ci.yml changes 缺少 G6 分层规划');
+  assert.ok(CI_YML.includes('--tier-plan'), 'ci.yml 缺少分层计划透传');
+  assert.ok(CI_YML.includes('--timing-out'), 'ci.yml 缺少时长记录输出');
+  assert.ok(CI_YML.includes('--subset --require-cells-file'), 'ci.yml scoped 分层缺少 Q2 子集 ratchet 守卫');
+
+  const nightlyRunsOn = NIGHTLY_YML.split(/\r?\n/).filter((l) => /^\s+runs-on:/.test(l));
+  assert.ok(nightlyRunsOn.length >= 3, `nightly-diagnostics.yml 预期至少 3 个 runs-on，实际 ${nightlyRunsOn.length}`);
+  for (const line of nightlyRunsOn) {
+    assert.ok(!line.includes('self-hosted'), `nightly-diagnostics.yml 禁止 self-hosted：${line.trim()}`);
+  }
+  assert.ok(NIGHTLY_YML.includes('schedule:'), 'nightly-diagnostics.yml 缺少定时 schedule 触发器');
+  assert.ok(NIGHTLY_YML.includes('--full'), 'nightly-diagnostics.yml 缺少全量两两覆盖矩阵 --full');
+  assert.ok(NIGHTLY_YML.includes('ratchet check'), 'nightly-diagnostics.yml 缺少核心 Q2 ratchet 守卫');
+  assert.ok(NIGHTLY_YML.includes('critical check'), 'nightly-diagnostics.yml 缺少 G7 关键回归守卫');
+  assert.ok(NIGHTLY_YML.includes('--timing-out'), 'nightly-diagnostics.yml 缺少时长记录');
 });
