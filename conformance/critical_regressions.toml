@@ -549,9 +549,9 @@ variants = [
   "w390-h844-dpr3-f20-lh1.5-vrl-dark-s1",
   "w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25",
 ]
-status = "unpassed"
+status = "pass"
 owner = "@W1ght"
-baseline = "b4cf7a7: 0/3（参考页白色边框与 1ch 定点取整差异，见 docs/conformance.md，单列追踪）"
+baseline = "3bf1274 + 参考页留白主题适配：Exact 核心矩阵 3/3，1ch 边框与内边距独立取整。"
 repro = "node crates/fl_engine/scripts/conformance.mjs --chrome \"$CHROME\" --jobs 3 && cargo run --release -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json"
 
 # ============================================================================
