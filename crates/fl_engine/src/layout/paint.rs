@@ -97,6 +97,7 @@ impl<'a> LayoutContext<'a> {
         self.register_text_strokes(&mut runs);
         self.paint_node(root, canvas, &mut runs, &mut scene, None, false, false);
         runs.restore_visual_order(&mut scene);
+        self.join_column_parts();
         scene
     }
 
@@ -1002,7 +1003,7 @@ impl<'a> LayoutContext<'a> {
         } else if !self.vector_images.contains_key(&id) && !self.skips_contents(id) {
             // 内联 SVG 的图形由同一张图片绘制，不能重复作为 HTML 盒绘制。
             // 块级后代背景与浮动已在上面的阶段绘制，这里只剩前景。
-            for &child in children {
+            for &child in self.box_children(id) {
                 self.paint_node(
                     child,
                     canvas,
