@@ -910,7 +910,7 @@ impl<'a> LayoutContext<'a> {
                     width: (rect.width - l - r).max(0.),
                     height: (rect.height - t - b).max(0.),
                 };
-                let [pt, pr, pb, pl] = scale.widths(style.padding);
+                let [pt, pr, pb, pl] = scale.widths(self.resolved_padding(id));
                 let mut content = Rect {
                     x: inner.x + pl,
                     y: inner.y + pt,
@@ -1025,6 +1025,7 @@ impl<'a> LayoutContext<'a> {
             stacking::pop_clip(scene);
         }
         self.paint_layers(&layers[first_normal..], id, canvas, runs, scene, scale);
+        self.paint_bars(id, scene, scale);
         if filter_layer.is_some() {
             scene.commands.push(Command::Pop);
         }
