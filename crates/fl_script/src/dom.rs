@@ -23,7 +23,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,14 +57,20 @@ const MAX_GENERATION: u32 = (1 << 21) - 1;
 /// 槽位总数上限（句柄编码决定）。
 const MAX_SLOTS: u64 = 1 << HANDLE_SLOT_BITS;
 
+use crate::transition::inline::Entry;
+mod stylesheet;
+
 /// 元素属性表：按首次出现（书写）顺序保存，名字已小写化。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Attributes(Vec<(String, String)>);
+pub struct Attributes {
+    items: Vec<(String, String)>,
+    groups: Option<Box<[Entry]>>,
+}
 
 impl Attributes {
     /// 按名字（已小写）取值。
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.0
+        self.items
             .iter()
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
@@ -72,44 +78,71 @@ impl Attributes {
 
     /// 设置属性：已存在则原位改值，否则追加到末尾（与浏览器 `setAttribute` 一致）。
     pub fn set(&mut self, name: String, value: String) {
-        if let Some(slot) = self.0.iter_mut().find(|(k, _)| *k == name) {
+        if name == "style" {
+            self.groups = None;
+        }
+        if let Some(slot) = self.items.iter_mut().find(|(k, _)| *k == name) {
             slot.1 = value;
         } else {
-            self.0.push((name, value));
+            self.items.push((name, value));
         }
     }
 
     /// 仅在不存在时追加（HTML 解析器对重复属性取首个）。
     pub fn set_if_absent(&mut self, name: String, value: String) {
         if self.get(&name).is_none() {
-            self.0.push((name, value));
+            self.items.push((name, value));
         }
     }
 
     /// 删除属性。
     pub fn remove(&mut self, name: &str) {
-        self.0.retain(|(k, _)| k != name);
+        if name == "style" {
+            self.groups = None;
+        }
+        self.items.retain(|(k, _)| k != name);
     }
 
     /// 按书写顺序迭代 `(name, value)`。
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.0.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+        self.items.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
     /// 属性条数。
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.items.len()
     }
 
     /// 是否没有属性。
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.items.is_empty()
     }
 
-    /// 全部属性名与值的 UTF-8 字节数。
-    pub fn byte_len(&self) -> usize {
-        self.0.iter().map(|(k, v)| k.len() + v.len()).sum()
+    fn stored_value_len(&self, key: &str) -> Option<usize> {
+        let size = self.get(key)?.len();
+        Some(if key == "style" {
+            size + inline_group_bytes(self.groups.as_deref())
+        } else {
+            size
+        })
     }
+
+    /// 全部属性名与值的 UTF-8 字节数。CSSOM 额外保留的长属性也受同一个 DOM 配额约束。
+    pub fn byte_len(&self) -> usize {
+        self.items
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum::<usize>()
+            + inline_group_bytes(self.groups.as_deref())
+    }
+}
+
+fn inline_group_bytes(entries: Option<&[Entry]>) -> usize {
+    entries
+        .unwrap_or_default()
+        .iter()
+        .map(|e| e.name.len() + e.value.len())
+        .sum()
 }
 
 /// 节点类型（对齐 W3C DOM `nodeType` 数值）。
@@ -196,6 +229,13 @@ impl fmt::Display for DomError {
 
 /// 一条声明：`(property, value, important)`。
 type Declaration = (String, String, bool);
+
+/// 获胜顺序和简写的来源是两件事。待代入的过渡简写要在替换变量后逐项提取。
+pub(crate) struct Cascaded {
+    pub name: String,
+    pub value: String,
+    pub from_shorthand: bool,
+}
 
 /// 样式表中的一条规则（供 `getComputedStyle` 级联）。
 #[derive(Debug, Clone)]
@@ -316,6 +356,11 @@ pub struct ScriptDom {
     pub(crate) template_contents: BTreeMap<NodeId, NodeId>,
     /// 滚动容器 → 脚本写入的滚动偏移 `(x, y)`（见 `node_state.rs`）。
     pub(crate) scroll_offsets: BTreeMap<NodeId, [f64; 2]>,
+    /// 禁用状态从属于当前样式表。样式块重建或节点被摘除后清除。
+    pub(crate) disabled_styles: BTreeSet<NodeId>,
+    /// 仅登记已由宿主发现的 iframe。元素句柄在再次插入后不变，文档身份必须变化。
+    pub(crate) frame_revisions: BTreeMap<NodeId, u64>,
+    next_frame_revision: u64,
     /// 页面级共用的配额记账（[`ScriptDom::join_pool`]）；不在记账里时只按本文档计。
     pool: PoolLink,
 }
@@ -907,23 +952,62 @@ impl ScriptDom {
         }
     }
 
+    pub(crate) fn frame_revision(&mut self, id: NodeId) -> u64 {
+        *self.frame_revisions.entry(id).or_insert_with(|| {
+            self.next_frame_revision += 1;
+            self.next_frame_revision
+        })
+    }
+
+    /// HTML iframe attribute change steps：srcdoc 遮蔽 src，sandbox 由下次导航读取。
+    /// 同值重写也会重新处理属性。失效的旧文档不能在下一轮任务中复活。
+    fn frame_attribute_changed(&mut self, id: NodeId, key: &str) {
+        if key == "srcdoc" || (key == "src" && !self.has_attr(id, "srcdoc")) {
+            self.frame_revisions.remove(&id);
+        }
+    }
+
     /// 设置属性（受字符串字节与属性条数上限约束；超限时属性保持原值）。非元素节点忽略。
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) -> Result<(), DomError> {
+        self.set_attribute_data(id, name, value, None)
+    }
+
+    pub(crate) fn inline_groups(&self, id: NodeId) -> Option<&[Entry]> {
+        let NodeKind::Element { attrs, .. } = &self.nodes.get(id)?.kind else {
+            return None;
+        };
+        attrs.groups.as_deref()
+    }
+
+    pub(crate) fn set_attribute_data(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        value: &str,
+        entries: Option<Box<[Entry]>>,
+    ) -> Result<(), DomError> {
         let key = name.to_ascii_lowercase();
+        let entries = entries.filter(|_| key == "style");
+        let size = value.len() + inline_group_bytes(entries.as_deref());
         let old_len = match self.nodes.get(id).map(|n| &n.kind) {
-            Some(NodeKind::Element { attrs, .. }) => attrs.get(&key).map(str::len),
+            Some(NodeKind::Element { attrs, .. }) => attrs.stored_value_len(&key),
             _ => return Ok(()),
         };
         let (add_bytes, add_attrs) = match old_len {
-            Some(old) => (value.len().saturating_sub(old), 0),
-            None => (key.len() + value.len(), 1),
+            Some(old) => (size.saturating_sub(old), 0),
+            None => (key.len() + size, 1),
         };
         self.check_room(0, add_bytes, add_attrs)?;
+        self.frame_attribute_changed(id, &key);
         if let NodeKind::Element { attrs, .. } = &mut self.nodes[id].kind {
+            let style = key == "style";
             attrs.set(key, value.to_owned());
+            if style {
+                attrs.groups = entries;
+            }
         }
         match old_len {
-            Some(old) => self.string_bytes = self.string_bytes - old + value.len(),
+            Some(old) => self.string_bytes = self.string_bytes - old + size,
             None => {
                 self.string_bytes += add_bytes;
                 self.attributes += 1;
@@ -936,8 +1020,9 @@ impl ScriptDom {
     pub fn remove_attr(&mut self, id: NodeId, name: &str) {
         let key = name.to_ascii_lowercase();
         if let Some(NodeKind::Element { attrs, .. }) = self.nodes.get_mut(id).map(|n| &mut n.kind) {
-            if let Some(old) = attrs.get(&key).map(str::len) {
+            if let Some(old) = attrs.stored_value_len(&key) {
                 attrs.remove(&key);
+                self.frame_attribute_changed(id, &key);
                 self.string_bytes -= key.len() + old;
                 self.attributes -= 1;
                 self.sync_pool();
@@ -963,7 +1048,8 @@ impl ScriptDom {
     pub fn detach(&mut self, child: NodeId) {
         if let Some(old_parent) = self.nodes.get_mut(child).and_then(|n| n.parent.take()) {
             self.nodes[old_parent].children.retain(|&c| c != child);
-            self.forget_scroll_offsets(child);
+            self.disabled_styles.remove(&old_parent);
+            self.forget_detached_state(child);
         }
     }
 
@@ -1070,6 +1156,7 @@ impl ScriptDom {
             .unwrap_or(self.nodes[parent].children.len());
         self.nodes[node].parent = Some(parent);
         self.nodes[parent].children.insert(pos, node);
+        self.disabled_styles.remove(&parent);
     }
 
     /// 插入并返回实际挂到树上的节点（片段展开为其子节点）。
@@ -1225,6 +1312,9 @@ impl ScriptDom {
                 if let NodeKind::Text(s) | NodeKind::Comment(s) = &mut self.nodes[id].kind {
                     *s = value.to_owned();
                 }
+                if let Some(parent) = self.nodes[id].parent {
+                    self.disabled_styles.remove(&parent);
+                }
                 self.string_bytes = self.string_bytes - old_len + value.len();
                 self.sync_pool();
             }
@@ -1243,13 +1333,7 @@ impl ScriptDom {
                         0,
                     )?;
                 }
-                let old = std::mem::take(&mut self.nodes[id].children);
-                for &c in &old {
-                    self.nodes[c].parent = None;
-                }
-                for c in old {
-                    self.release_if_unreachable(c);
-                }
+                self.drop_children(id);
                 if !value.is_empty() {
                     let tid = self.create_text(value)?;
                     self.insert_raw(id, tid, None);
@@ -1258,6 +1342,14 @@ impl ScriptDom {
             NodeKind::Document => {}
         }
         Ok(())
+    }
+
+    /// 替换全部子节点的提交阶段。保持线性代价，并使持有脚本引用的旧子树也丢弃滚动状态。
+    fn drop_children(&mut self, id: NodeId) {
+        for child in std::mem::take(&mut self.nodes[id].children) {
+            self.detach(child);
+            self.release_if_unreachable(child);
+        }
     }
 
     /// 子树若可回收（无已暴露节点、无 `<script>`），回收能腾出的 `(节点数, 字符串字节数)`；否则 `(0, 0)`。
@@ -1314,13 +1406,7 @@ impl ScriptDom {
         }) {
             return Err(DomError::DepthLimit(self.limits.max_depth));
         }
-        let old = std::mem::take(&mut self.nodes[id].children);
-        for &c in &old {
-            self.nodes[c].parent = None;
-        }
-        for c in old {
-            self.release_if_unreachable(c);
-        }
+        self.drop_children(id);
         for &c in &parsed {
             self.insert_raw(id, c, None);
         }
@@ -1370,11 +1456,16 @@ impl ScriptDom {
     /// 文档没有 `<head>` 时写在根元素开始标签之后（重新解析时进入隐式的 `<head>`）；连根元素都没有时
     /// 写在末尾（DOCTYPE 之后）。
     pub fn serialize_document_with(&self, marker: Option<&str>) -> String {
+        self.serialize_snapshot(marker).into_html()
+    }
+
+    pub(crate) fn serialize_snapshot(&self, marker: Option<&str>) -> SerializedDocument {
         let mut out = match &self.doctype {
             Some((name, public_id, system_id)) => doctype_markup(name, public_id, system_id),
             None => String::new(),
         };
         let mut snapshot = Snapshot {
+            viewport: None,
             marker,
             head: self.head(),
             root: self.document_element(),
@@ -1385,7 +1476,15 @@ impl ScriptDom {
         if let Some(marker) = snapshot.marker.take() {
             out.push_str(marker);
         }
-        out
+        SerializedDocument {
+            offset: snapshot
+                .viewport
+                .as_ref()
+                .map(|_| self.viewport_scroll())
+                .unwrap_or_default(),
+            html: out,
+            viewport: snapshot.viewport,
+        }
     }
 
     /// HTML 重解析会拼接相邻文本并丢弃空节点。仅在确实需要时记录各直接子节点的
@@ -1503,6 +1602,12 @@ impl ScriptDom {
                                 crate::node_state::VIEWPORT_SCROLL_ATTR,
                             ),
                             crate::node_state::reserved_name(crate::node_state::TEXT_RUNS_ATTR),
+                            crate::node_state::reserved_name(
+                                crate::node_state::SHEET_DISABLED_ATTR,
+                            ),
+                            crate::node_state::reserved_name(
+                                crate::node_state::SCROLL_DECLARATIONS_ATTR,
+                            ),
                         ]
                     });
                     for (k, v) in attrs.iter() {
@@ -1521,14 +1626,31 @@ impl ScriptDom {
                             (names[0], self.scroll_offset_attr(id)),
                             (names[1], self.viewport_scroll_attr(id)),
                             (names[2], self.snapshot_text_runs(id)),
+                            (
+                                names[3],
+                                self.disabled_styles.contains(&id).then(String::new),
+                            ),
+                            (
+                                names[4],
+                                attrs
+                                    .groups
+                                    .as_deref()
+                                    .and_then(crate::scroll_view::boundary::snapshot),
+                            ),
                         ];
                         for (name, value) in reserved {
                             if let Some(value) = value {
+                                let start = out.len();
                                 out.push(' ');
                                 out.push_str(name);
                                 out.push_str("=\"");
-                                out.push_str(&value);
+                                escape_html_attr(&value, out);
                                 out.push('"');
+                                if name == names[1] {
+                                    if let Some(snap) = snapshot.as_deref_mut() {
+                                        snap.viewport = Some(start..out.len());
+                                    }
+                                }
                             }
                         }
                     }
@@ -1743,7 +1865,15 @@ impl ScriptDom {
     /// 同一级联，但简写按层叠顺序展开成长属性、补齐初始值（见 [`crate::shorthand`]），
     /// 供 `getComputedStyle` 读长属性与序列化简写。表里不含简写本身；`currentcolor` 尚未解析。
     pub fn computed_longhand_map(&self, id: NodeId) -> BTreeMap<String, String> {
-        let rules = self.compiled_stylesheet_rules();
+        self.longhands_for(id, None)
+    }
+
+    pub(crate) fn longhands_for(
+        &self,
+        id: NodeId,
+        provider: Option<&dyn crate::LayoutProvider>,
+    ) -> BTreeMap<String, String> {
+        let rules = self.rules_for(provider);
         let mut cx = MatchContext::new();
         let mut map = self.computed_style_with(id, &rules, &mut cx, true);
         crate::shorthand::add_initial_longhands(&mut map);
@@ -1799,8 +1929,66 @@ impl ScriptDom {
         map.insert("position".to_owned(), "static".to_owned());
         map.insert("opacity".to_owned(), "1".to_owned());
 
+        let rules_here = self.ordered_declarations(id, rules, cx);
+        self.transition_fields(id, rules, cx, &rules_here, &mut map);
+        for Cascaded {
+            name: k, value: v, ..
+        } in rules_here
+        {
+            if crate::transition::canonical(&k).is_some() {
+                continue;
+            }
+            if expand_shorthands {
+                crate::shorthand::apply_declaration(&mut map, &k, &v);
+            } else {
+                map.insert(k, v);
+            }
+        }
+        map
+    }
+
+    fn transition_fields(
+        &self,
+        id: NodeId,
+        rules: &[CompiledRule],
+        cx: &mut MatchContext,
+        declarations: &[Cascaded],
+        map: &mut BTreeMap<String, String>,
+    ) {
+        use crate::transition::{canonical, depends_on_parent, Inherited};
+        if !declarations.iter().any(|d| canonical(&d.name).is_some()) {
+            return;
+        }
+        let mut style = Inherited::default();
+        if declarations
+            .iter()
+            .any(|d| depends_on_parent(&d.name, &d.value))
+        {
+            // 只在显式继承或变量代入时访问祖先。迭代到根避免深 DOM 占满工作线程栈。
+            let mut ancestors = Vec::new();
+            let mut current = self.nodes[id].parent;
+            while let Some(parent) = current {
+                if self.tag_name(parent).is_some() {
+                    ancestors.push(parent);
+                }
+                current = self.nodes[parent].parent;
+            }
+            for parent in ancestors.into_iter().rev() {
+                style.cascade(&self.ordered_declarations(parent, rules, cx));
+            }
+        }
+        style.cascade(declarations);
+        style.publish(map);
+    }
+
+    fn ordered_declarations(
+        &self,
+        id: NodeId,
+        rules: &[CompiledRule],
+        cx: &mut MatchContext,
+    ) -> Vec<Cascaded> {
         // (层, 特异性, 顺序, 属性, 值)；层：0 样式表普通、1 行内普通、2 样式表 important、3 行内 important。
-        let mut cascade: Vec<(u8, Specificity, usize, String, String)> = Vec::new();
+        let mut cascade: Vec<(u8, Specificity, usize, Cascaded)> = Vec::new();
         let mut order = 0usize;
         for rule in rules {
             // 无效选择器的规则整条丢弃（与浏览器一致）。
@@ -1815,41 +2003,64 @@ impl ScriptDom {
                     if *important { 2 } else { 0 },
                     spec,
                     order,
-                    k.clone(),
-                    v.clone(),
+                    Cascaded {
+                        name: k.clone(),
+                        value: v.clone(),
+                        from_shorthand: false,
+                    },
                 ));
                 order += 1;
             }
         }
         if let Some(inline) = self.attr(id, "style") {
-            for (k, v, important) in parse_declarations(inline) {
+            let saved = self.inline_groups(id);
+            let mut push = |name, value, important, from_shorthand| {
                 cascade.push((
                     if important { 3 } else { 1 },
                     INLINE_SPECIFICITY,
                     order,
-                    k,
-                    v,
+                    Cascaded {
+                        name,
+                        value,
+                        from_shorthand,
+                    },
                 ));
                 order += 1;
+            };
+            for (k, v, important) in parse_declarations(inline) {
+                if saved.is_none()
+                    || (crate::transition::canonical(&k).is_none()
+                        && crate::scroll_view::boundary::axes(&k, false).is_none())
+                {
+                    push(k, v, important, false);
+                }
+            }
+            for entry in saved.unwrap_or_default() {
+                push(
+                    entry.name.clone(),
+                    entry.value.clone(),
+                    entry.important,
+                    entry.pending,
+                );
             }
         }
         cascade.sort_by_key(|a| (a.0, a.1, a.2));
-        for (_, _, _, k, v) in cascade {
-            if expand_shorthands {
-                crate::shorthand::apply_declaration(&mut map, &k, &v);
-            } else {
-                map.insert(k, v);
-            }
-        }
-        map
+        cascade.into_iter().map(|(_, _, _, d)| d).collect()
     }
 
-    fn collect_inline_css_rules(&self) -> Vec<CssRule> {
+    fn collect_inline_css_rules(
+        &self,
+        provider: Option<&dyn crate::LayoutProvider>,
+    ) -> Vec<CssRule> {
         let mut rules = Vec::new();
         self.walk_descendant_elements(self.document, false, &mut |nid| {
-            if self.tag_name(nid) == Some("style") {
+            if self.tag_name(nid) == Some("style")
+                && !self.disabled_styles.contains(&nid)
+                && crate::node_state::css_style_block(self.attr(nid, "type"))
+                && stylesheet::media(self.attr(nid, "media").unwrap_or_default(), provider)
+            {
                 let css = self.text_content(nid);
-                parse_simple_stylesheet(&css, &mut rules);
+                stylesheet::parse(&css, provider, &mut rules);
             }
         });
         rules
@@ -1858,9 +2069,16 @@ impl ScriptDom {
     /// 文档样式表规则，选择器按标准 CSS（`fl_selectors`，与样式侧同一解析器）
     /// 预先编译（非法选择器记为 `None`，整条规则丢弃）。
     pub(crate) fn compiled_stylesheet_rules(&self) -> Vec<CompiledRule> {
+        self.rules_for(None)
+    }
+
+    pub(crate) fn rules_for(
+        &self,
+        provider: Option<&dyn crate::LayoutProvider>,
+    ) -> Vec<CompiledRule> {
         let mut poll = Poller::new();
         let mut out = Vec::new();
-        for rule in self.collect_inline_css_rules() {
+        for rule in self.collect_inline_css_rules(provider) {
             if poll.tick() {
                 break;
             }
@@ -1925,15 +2143,21 @@ fn parse_declarations(raw: &str) -> Vec<Declaration> {
     let mut out: Vec<Declaration> = Vec::new();
     // 属性名 → `out` 下标，同名查找 O(1)（恶意的超长声明块不会退化成平方复杂度）。
     let mut index: HashMap<String, usize> = HashMap::new();
-    for part in raw.split(';') {
+    let raw = stylesheet::without_comments(raw);
+    for part in stylesheet::declarations(&raw) {
         let Some((k, v)) = part.trim().split_once(':') else {
             continue;
         };
-        let key = k.trim().to_ascii_lowercase();
+        let k = k.trim();
+        let key = if k.starts_with("--") {
+            k.to_owned()
+        } else {
+            k.to_ascii_lowercase()
+        };
         let value = v.trim();
         // 按 ASCII 分隔符定位，不能假设末尾十个字节从 UTF-8 字符边界开始。
         let (val, important) = match value.rsplit_once('!') {
-            Some((prefix, suffix)) if suffix.eq_ignore_ascii_case("important") => {
+            Some((prefix, suffix)) if suffix.trim().eq_ignore_ascii_case("important") => {
                 (prefix.trim_end(), true)
             }
             _ => (value, false),
@@ -1941,18 +2165,22 @@ fn parse_declarations(raw: &str) -> Vec<Declaration> {
         if key.is_empty() || val.is_empty() {
             continue;
         }
+        // 过渡的简写和长写相互覆盖。保留书写顺序，避免无效后值抹掉有效前值。
+        if crate::transition::canonical(&key).is_some() {
+            out.push((key, val.to_owned(), important));
+            continue;
+        }
         if let Some(&idx) = index.get(&key) {
             // 同一声明块内：important 不被后来的普通声明覆盖。
-            let existing: &mut Declaration = &mut out[idx];
-            if important || !existing.2 {
-                existing.1 = val.to_owned();
-                existing.2 = important;
+            if !important && out[idx].2 {
+                continue;
             }
-        } else {
-            index.insert(key.clone(), out.len());
-            out.push((key, val.to_owned(), important));
+            out[idx].0.clear();
         }
+        index.insert(key.clone(), out.len());
+        out.push((key, val.to_owned(), important));
     }
+    out.retain(|(name, _, _)| !name.is_empty());
     out
 }
 
@@ -1962,67 +2190,6 @@ pub fn parse_inline_style(raw: &str) -> Vec<(String, String)> {
         .into_iter()
         .map(|(k, v, _)| (k, v))
         .collect()
-}
-
-fn parse_simple_stylesheet(css: &str, out: &mut Vec<CssRule>) {
-    let cleaned = strip_css_comments(css);
-    let mut i = 0;
-    while i < cleaned.len() {
-        let Some(open_rel) = cleaned[i..].find('{') else {
-            break;
-        };
-        let header = cleaned[i..i + open_rel].trim();
-        let body_start = i + open_rel + 1;
-        let Some(body_len) = find_closing_brace(&cleaned[body_start..]) else {
-            break;
-        };
-        let body = cleaned[body_start..body_start + body_len].trim();
-        i = body_start + body_len + 1;
-
-        if header.is_empty() || header.starts_with('@') {
-            continue;
-        }
-        let decls = parse_declarations(body);
-        if !decls.is_empty() {
-            out.push(CssRule {
-                selector: header.to_owned(),
-                decls,
-            });
-        }
-    }
-}
-
-fn strip_css_comments(css: &str) -> String {
-    let mut out = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some(start) = rest.find("/*") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        if let Some(end) = after.find("*/") {
-            rest = &after[end + 2..];
-        } else {
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn find_closing_brace(s: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    for (idx, ch) in s.char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                if depth == 0 {
-                    return Some(idx);
-                }
-                depth -= 1;
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 fn ua_default_display(tag: &str) -> &'static str {
@@ -2083,8 +2250,45 @@ fn escape_html_text(s: &str, out: &mut String) {
     }
 }
 
+/// 同一时刻序列化的活动文档和视口。只有序列化器亲自写入的视口属性可从比较中排除，
+/// 其余内容（含脚本的字符串、样式状态、动画、嵌套滚动和文本节点边界）逐字节比较。
+pub struct SerializedDocument {
+    html: String,
+    offset: [f64; 2],
+    viewport: Option<std::ops::Range<usize>>,
+}
+
+impl SerializedDocument {
+    pub fn html(&self) -> &str {
+        &self.html
+    }
+
+    pub fn into_html(self) -> String {
+        self.html
+    }
+
+    /// 同一文档上次发布的排版输入。移动原有缓冲区，无须保留第二份 HTML。
+    pub fn into_content(mut self) -> String {
+        if let Some(span) = self.viewport {
+            self.html.replace_range(span, "");
+        }
+        self.html
+    }
+
+    pub fn is_scroll_of(&self, previous: &str, to: [f64; 2]) -> bool {
+        if self.offset != to {
+            return false;
+        }
+        let Some(span) = &self.viewport else {
+            return self.html == previous;
+        };
+        previous.strip_prefix(&self.html[..span.start]) == Some(&self.html[span.end..])
+    }
+}
+
 /// 完整文档序列化（排版快照）的附加状态：要写进 `<head>` 的标记与它的落点。
 struct Snapshot<'a> {
+    viewport: Option<std::ops::Range<usize>>,
     marker: Option<&'a str>,
     head: Option<NodeId>,
     root: Option<NodeId>,
@@ -2325,6 +2529,9 @@ impl TreeSink for ArenaSink {
             quirks_mode: self.quirks_mode.get(),
             template_contents: self.template_contents.into_inner(),
             scroll_offsets: BTreeMap::new(),
+            disabled_styles: BTreeSet::new(),
+            frame_revisions: BTreeMap::new(),
+            next_frame_revision: 0,
             pool: PoolLink::default(),
         };
         dom.recount();

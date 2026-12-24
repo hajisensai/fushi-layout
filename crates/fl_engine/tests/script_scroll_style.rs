@@ -9,6 +9,9 @@ use fl_engine::script_layout::EngineLayout;
 use fl_engine::{style::MatrixInjection, RenderOptions};
 use fl_script::{LayoutProvider, LayoutSnapshot, ScriptConfig, ScriptSession};
 
+#[path = "script/presentation.rs"]
+mod presentation;
+
 fn options() -> RenderOptions {
     RenderOptions {
         case_id: "script-scroll".into(),
@@ -491,3 +494,15 @@ fn damaged_text_boundary_records_never_split_only_half_a_document_element() {
         assert!(dom.attr(parent.id, marker).is_none());
     }
 }
+
+#[path = "script/point.rs"]
+mod point;
+
+#[path = "script/sheet.rs"]
+mod sheet;
+
+#[path = "script/pointer.rs"]
+mod pointer;
+
+#[path = "script/boundary.rs"]
+mod boundary;

@@ -239,14 +239,10 @@ impl Control {
 }
 
 /// 作者样式是否接手控件外观（`LayoutTheme::IsControlStyled`）。
-fn styled<'a>(kind: Kind, author: impl Iterator<Item = (&'a str, &'a str)>) -> (bool, bool) {
-    let mut appearance = true;
+fn styled<'a>(kind: Kind, author: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
     let mut styled = false;
-    for (key, value) in author {
+    for (key, _) in author {
         match key {
-            "appearance" | "-webkit-appearance" => {
-                appearance = !value.trim().eq_ignore_ascii_case("none")
-            }
             "background" | "background-color" | "background-image" => styled = true,
             "box-shadow"
                 if matches!(
@@ -270,8 +266,7 @@ fn styled<'a>(kind: Kind, author: impl Iterator<Item = (&'a str, &'a str)>) -> (
         }
     }
     // 复选框、单选框与滑块不受作者背景和边框影响，主题照常绘制。
-    let styled = styled && !matches!(kind, Kind::Checkbox | Kind::Radio | Kind::Range);
-    (appearance, styled)
+    styled && !matches!(kind, Kind::Checkbox | Kind::Radio | Kind::Range)
 }
 
 /// 控件 UA 声明（html.css / linux.css 中按类型与状态的规则）。以 UA 普通层、高于标签选择器的
@@ -457,7 +452,10 @@ pub(super) fn init<'a>(
     kind: Kind,
     author: impl Iterator<Item = (&'a str, &'a str)>,
 ) {
-    let (appearance, styled) = styled(kind, author);
+    let appearance = style.appearance != "none";
+    // menulist-button 保留下拉箭头，边框和底色按普通 CSS 盒绘制。
+    let styled =
+        styled(kind, author) || (kind == Kind::Select && style.appearance == "menulist-button");
     let disabled = button::disabled(dom, id);
     let checked = matches!(kind, Kind::Checkbox | Kind::Radio) && dom.attr(id, "checked").is_some();
     let (position, region) = match kind {
@@ -779,6 +777,14 @@ fn shadow_text(dom: &DomTree, id: NodeId, kind: Kind) -> Option<(String, bool)> 
     }
 }
 
+impl DomTree {
+    /// 按钮型 input 绘制的文字。不要把密码、文件或普通输入框的值当作按钮名称。
+    pub fn input_button_label(&self, id: NodeId) -> Option<String> {
+        (id < self.nodes.len() && Kind::of(self, id) == Some(Kind::InputButton))
+            .then(|| label(self, id))
+    }
+}
+
 /// 按钮型 input 的标签：value 属性；缺省时 submit / reset 用 Chromium 的默认文字。
 fn label(dom: &DomTree, id: NodeId) -> String {
     if let Some(value) = dom.attr(id, "value") {
@@ -952,7 +958,9 @@ pub(super) fn expand(tree: &mut DomTree, computed: &mut Styles, source: &Styles)
             _ => {
                 if let Some((text, placeholder)) = text {
                     // number 的内部编辑区位于装饰容器的视口里，调节按钮排在其后。
-                    let parent = if control.kind == Kind::Number {
+                    // textfield 隐藏数字控件的微调部件，固有尺寸仍按数字范围计算。
+                    let parent = if control.kind == Kind::Number && style.appearance != "textfield"
+                    {
                         widgets::spin_container(tree, computed, id, style, control)
                     } else {
                         id
