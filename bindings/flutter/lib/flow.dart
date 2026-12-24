@@ -22,7 +22,10 @@ final class FlFlowSlice {
 
 final class FlFlowViewport {
   const FlFlowViewport._(this.slices, this.section, this.sequence, this.atStart,
-      this.atEnd, this.offset);
+      this.atEnd, this.offset,
+      {this.fragment, this.target});
+  final String? fragment;
+  final FlFragmentPoint? target;
   final List<FlFlowSlice> slices;
   final int section, sequence;
   final bool atStart, atEnd;
@@ -67,10 +70,29 @@ final class _Leaf {
   _Leaf(this.session, this.page, this.length);
   final FlSession session;
   FlRaster page;
-  final double length;
+  double length;
   Future<void> close() async {
     page.image.dispose();
     await session.close();
+  }
+}
+
+/// 预取任务和它创建的会话属于同一批资源。换批后，迟到的应答只能写入旧缓存。
+final class _ChapterCache {
+  final leaves = <int, _Leaf>{};
+  final loading = <int, Future<_Leaf>>{};
+
+  Future<void> close() async {
+    final ready = leaves.values.toList();
+    leaves.clear();
+    // 先释放已用完的画面，不能被尚未完成的邻章预取占住。
+    await Future.wait<void>([
+      for (final leaf in ready) leaf.close(),
+      for (final entry in loading.entries.toList())
+        entry.value.then<void>((leaf) async {
+          if (leaves.remove(entry.key) != null) await leaf.close();
+        }, onError: (Object _, StackTrace __) {})
+    ]);
   }
 }
 
@@ -83,6 +105,7 @@ final class FlFlowReader {
       required this.connect,
       required this.load,
       required this.settings,
+      this.canJoin,
       this.hysteresis = 24}) {
     if (!hysteresis.isFinite ||
         hysteresis < 0 ||
@@ -94,6 +117,9 @@ final class FlFlowReader {
   final Future<FlChapterSource> Function(FlSpineItem item, FlSettings settings)
       load;
   final FlSettings settings;
+
+  /// 相邻章节能否共享连续滚动视口。分页、独立滚动或块轴改变时应在边界停下。
+  final bool Function(int from, int to)? canJoin;
   final double hysteresis;
   bool get vertical => settings.mode != 'horizontal-tb';
   bool get reverse => settings.mode == 'vertical-rl';
@@ -114,6 +140,12 @@ final class FlFlowReader {
   // 直接打开非线性条目时把本次引用暂时加入阅读序列，直到下一次显式跳转。
   int? _included;
   int? _neighbor(int section, bool forward) {
+    final target = _orderedNeighbor(section, forward);
+    if (target == null || canJoin?.call(section, target) == false) return null;
+    return target;
+  }
+
+  int? _orderedNeighbor(int section, bool forward) {
     final linear = spine.adjacent(section, forward);
     final n = _included;
     if (n != null &&
@@ -123,8 +155,9 @@ final class FlFlowReader {
     return linear;
   }
 
-  final Map<int, _Leaf> _cache = {};
-  final Map<int, Future<_Leaf>> _loading = {};
+  _ChapterCache _chapters = _ChapterCache();
+  Map<int, _Leaf> get _cache => _chapters.leaves;
+  final _retired = <Future<void>>{};
   FlFlowViewport? _current;
   FlFlowViewport? get current => _current;
   Future<void> _tail = Future.value();
@@ -151,14 +184,15 @@ final class FlFlowReader {
   Future<_Leaf> _ensure(int section) async {
     final existing = _cache[section];
     if (existing != null) return existing;
-    return _loading.putIfAbsent(
+    final batch = _chapters;
+    return batch.loading.putIfAbsent(
         section,
-        () => _load(section).whenComplete(() {
-              _loading.remove(section);
+        () => _load(section, batch).whenComplete(() {
+              batch.loading.remove(section);
             }));
   }
 
-  Future<_Leaf> _load(int section) async {
+  Future<_Leaf> _load(int section, _ChapterCache batch) async {
     final item = spine.items[section];
     final source = await load(item, settings);
     _checkOpen();
@@ -166,11 +200,10 @@ final class FlFlowReader {
     FlRaster? raster;
     try {
       _checkOpen();
-      raster = await s.loadChapter(source.html, settings,
-          chapter: item.key, units: source.units, entry: source.entry);
+      raster = await item.loadInto(s, source, settings);
       final length = await s.chapterExtent(raster);
       _checkOpen();
-      return _cache[section] = _Leaf(s, raster, length);
+      return batch.leaves[section] = _Leaf(s, raster, length);
     } catch (_) {
       raster?.image.dispose();
       await s.close();
@@ -292,8 +325,10 @@ final class FlFlowReader {
       final view = FlFlowViewport._(
           List.unmodifiable(slices), active, sequence, top, bottom, head.local);
       _current = view;
-      for (final prior in moved.values) {
-        prior.image.dispose();
+      for (final move in moved.entries) {
+        final leaf = move.key;
+        unawaited(leaf.session.prepareScroll(leaf.page, move.value.offset));
+        move.value.image.dispose();
       }
       return view;
     } catch (_) {
@@ -325,7 +360,8 @@ final class FlFlowReader {
     }
   }
 
-  Future<FlFlowViewport> open({int? section, FlFlowBookmark? bookmark}) =>
+  Future<FlFlowViewport> open(
+          {int? section, FlFlowBookmark? bookmark, bool end = false}) =>
       _serial(() async {
         final n = bookmark == null
             ? section ?? spine.adjacent(-1, true)!
@@ -333,24 +369,84 @@ final class FlFlowReader {
         final previous = _included;
         _included = spine.items[n].linear ? null : n;
         try {
-          double offset = 0;
+          var offset = 0.0;
           if (bookmark != null) {
-            if (!bookmark.inset.isFinite) throw ArgumentError('重开位置无效');
-            final leaf = await _ensure(n);
-            final point = (await leaf.session
-                    .chapterPoints(leaf.page.version, [bookmark.anchor.unit]))
-                .single;
-            if (point.anchor.codePoint != bookmark.anchor.codePoint)
-              throw StateError('书签内容不一致');
-            final size = vertical ? point.rect.width : point.rect.height;
-            final inset = bookmark.inset.clamp(-size / 2, extent - 0.5);
-            offset = _position(leaf.page.offset) + _leading(point.rect) - inset;
+            offset = await _bookmarkOffset(n, bookmark);
+          } else if (end) {
+            offset = math.max(0.0, (await _ensure(n)).length - extent);
           }
           return await _place(n, offset, explicit: n);
         } catch (_) {
           _included = previous;
           await _trim(_current?.slices.map((s) => s.section) ?? const []);
           rethrow;
+        }
+      });
+
+  Future<double> _bookmarkOffset(int section, FlFlowBookmark bookmark) async {
+    if (!bookmark.inset.isFinite) throw ArgumentError('重开位置无效');
+    final leaf = await _ensure(section);
+    final point = (await leaf.session
+            .chapterPoints(leaf.page.version, [bookmark.anchor.unit]))
+        .single;
+    if (point.anchor.codePoint != bookmark.anchor.codePoint ||
+        point.anchor.chapter != bookmark.anchor.chapter)
+      throw StateError('书签内容不一致');
+    final size = vertical ? point.rect.width : point.rect.height;
+    final inset = bookmark.inset.clamp(-size / 2, extent - 0.5);
+    return _position(leaf.page.offset) + _leading(point.rect) - inset;
+  }
+
+  void _retire(_ChapterCache old) {
+    late final Future<void> done;
+    done = old.close().catchError((Object e, StackTrace st) {
+      Zone.current.handleUncaughtError(e, st);
+    }).whenComplete(() => _retired.remove(done));
+    _retired.add(done);
+  }
+
+  /// 同屏可能有多章。用新会话准备全部切片，任一章失败时仍可使用原视口。
+  /// 只接受触发通知时的视口，过期通知不能重置用户后来选择的位置。
+  Future<FlFlowViewport> refreshResources(FlFlowViewport view) =>
+      _serial(() async {
+        _checkView(view);
+        if (view.fragment != null) {
+          return _navigate(
+              view, (section: view.section, fragment: view.fragment));
+        }
+        final active = view.active;
+        final window = await _cache[view.section]!
+            .session
+            .readingWindow(active.raster, visible: active.visible);
+        _checkOpen();
+        final draft = _draft(_included);
+        try {
+          final point = window.point;
+          final double offset;
+          int section = view.section;
+          if (view.atStart) {
+            section = view.slices.first.section;
+            offset = 0;
+          } else if (point != null) {
+            final mark = (
+              anchor: point.anchor,
+              inset: _leading(point.rect.shift(active.shift))
+            );
+            offset = await draft._bookmarkOffset(section, mark);
+          } else {
+            // 纯媒体章没有学习单位，尽量保持章内相同的逻辑位置。
+            final leaf = await draft._ensure(section);
+            offset = math.min(
+                leaf.length - math.min(leaf.length, active.end - active.start),
+                _position(active.raster.offset) +
+                    active.visible.start -
+                    active.start);
+          }
+          final next =
+              await draft._place(section, offset, explicit: view.section);
+          return _adopt(view, draft, next);
+        } finally {
+          await draft.close();
         }
       });
 
@@ -366,6 +462,86 @@ final class FlFlowReader {
             direction: delta.sign.toInt());
       });
 
+  /// 只从当前可见切片解释相对路径。独立候选会话先准备目标及相邻切片，
+  /// 以免跨章、内层滚动或重排中途失败后改变仍在屏幕上的文档。
+  Future<FlFlowViewport> follow(
+          FlFlowViewport view, int section, String href) =>
+      _serial(() async {
+        _checkView(view);
+        if (!view.slices.any((slice) => slice.section == section)) {
+          throw StateError('来源章节不在当前视口');
+        }
+        return _navigate(view, spine.resolve(section, href));
+      });
+
+  FlFlowReader _draft(int? included) => FlFlowReader(
+      spine: spine,
+      connect: connect,
+      load: load,
+      settings: settings,
+      canJoin: canJoin,
+      hysteresis: hysteresis)
+    .._included = included;
+
+  FlFlowViewport _adopt(
+      FlFlowViewport view, FlFlowReader draft, FlFlowViewport next,
+      {String? fragment, FlFragmentPoint? target}) {
+    _checkView(view);
+    final updated = FlFlowViewport._(
+        next.slices,
+        next.section,
+        view.sequence + (view.section == next.section ? 0 : 1),
+        next.atStart,
+        next.atEnd,
+        next.offset,
+        fragment: fragment,
+        target: target);
+    final old = _chapters;
+    _chapters = draft._chapters;
+    _included = draft._included;
+    draft._chapters = _ChapterCache();
+    _current = updated;
+    _retire(old);
+    return updated;
+  }
+
+  Future<FlFlowViewport> _navigate(
+      FlFlowViewport view, FlChapterTarget dest) async {
+    final section = dest.section;
+    final item = spine.items[section];
+    final draft = _draft(item.linear ? null : section);
+    try {
+      final fragment = dest.fragment;
+      final leaf = await draft._ensure(section);
+      _checkOpen();
+      FlFragmentPoint? target;
+      if (fragment != null) {
+        final result = await leaf.session.restoreFragment(leaf.page.version,
+            chapter: item.key, fragment: fragment);
+        final prior = leaf.page;
+        leaf.page = result.page;
+        prior.image.dispose();
+        target = result.point;
+        leaf.length = await leaf.session.chapterExtent(leaf.page);
+      }
+      final scroll = leaf.page.offset;
+      final next =
+          await draft._place(section, _position(scroll), explicit: section);
+      if (target != null) {
+        final slice = next.active;
+        final rect = target.rect
+            .shift(scroll - slice.raster.offset + slice.shift)
+            .intersect(slice.clip);
+        if (slice.section != section || rect.isEmpty)
+          throw StateError('片段在拼接后不可见');
+        target = (path: target.path, rect: rect, media: target.media);
+      }
+      return _adopt(view, draft, next, fragment: fragment, target: target);
+    } finally {
+      await draft.close();
+    }
+  }
+
   /// 预取不占用滚动队列。真正需要该章时共享同一个加载请求。
   Future<void> prepareNeighbor(bool forward) async {
     _checkOpen();
@@ -374,8 +550,9 @@ final class FlFlowReader {
     final next = _neighbor(
         (forward ? view.slices.last : view.slices.first).section, forward);
     if (next == null || _cache.containsKey(next)) return;
+    final batch = _chapters;
     await _ensure(next);
-    if (!_closed)
+    if (!_closed && identical(batch, _chapters))
       await _serial(
           () => _trim(_current?.slices.map((s) => s.section) ?? const []));
   }
@@ -482,13 +659,8 @@ final class FlFlowReader {
   Future<void> _shutdown() async {
     _closed = true;
     await _tail;
-    // 失败由发起加载的调用方接收。等待尚在创建的传输完成清理再返回。
-    await Future.wait([
-      for (final job in _loading.values.toList())
-        job.then<void>((_) {}, onError: (Object _, StackTrace __) {})
-    ]);
     _current = null;
-    await _trim(const []);
+    await Future.wait([_chapters.close(), ..._retired]);
   }
 }
 
@@ -499,6 +671,7 @@ class FlFlowView extends StatelessWidget {
       required this.reader,
       required this.viewport,
       required this.onScroll,
+      this.lockAxis = false,
       this.onTap,
       this.hit,
       this.selection,
@@ -507,6 +680,9 @@ class FlFlowView extends StatelessWidget {
   final FlFlowReader reader;
   final FlFlowViewport viewport;
   final ValueChanged<double> onScroll;
+
+  /// 锁定到章节块轴，让外层可在另一轴接收换章手势。
+  final bool lockAxis;
   final ValueChanged<Offset>? onTap;
   final FlFlowHit? hit;
   final FlFlowSelection? selection;
@@ -536,7 +712,15 @@ class FlFlowView extends StatelessWidget {
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   excludeFromSemantics: true,
-                  onPanUpdate: (d) => onScroll(-reader._position(d.delta)),
+                  onPanUpdate: lockAxis
+                      ? null
+                      : (d) => onScroll(-reader._position(d.delta)),
+                  onHorizontalDragUpdate: lockAxis && reader.vertical
+                      ? (d) => onScroll(-reader._position(d.delta))
+                      : null,
+                  onVerticalDragUpdate: lockAxis && !reader.vertical
+                      ? (d) => onScroll(-d.delta.dy)
+                      : null,
                   onTapUp:
                       onTap == null ? null : (d) => onTap!(d.localPosition),
                   onLongPressStart: onSelect == null
