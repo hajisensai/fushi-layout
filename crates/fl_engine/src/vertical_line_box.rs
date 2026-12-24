@@ -18,8 +18,8 @@ use std::collections::BTreeSet;
 use std::collections::BTreeMap;
 
 use super::{
-    pick_font_for_cluster, record_inline_bound, InlineEdge, InlineItem, InlinePayload,
-    LayoutContext, LineHeight, LineVisualOrder, NodeId, Rect,
+    record_inline_bound, InlineEdge, InlineItem, InlinePayload, LayoutContext, LineHeight,
+    LineVisualOrder, NodeId, Rect,
 };
 use crate::style::ComputedStyle;
 use crate::text::snap_layout_unit;
@@ -256,6 +256,9 @@ impl LayoutContext<'_> {
         let mut used: BTreeSet<(NodeId, String)> = BTreeSet::new();
         for it in items {
             match &it.payload {
+                InlinePayload::ListMarker { .. } => {
+                    ext.unite(self.vertical_marker_extent(container_id, baseline));
+                }
                 InlinePayload::Text { is_space, .. } => {
                     if *is_space || it.shaped_text.is_empty() {
                         continue;
@@ -266,7 +269,7 @@ impl LayoutContext<'_> {
                         if boxes.insert(cur) {
                             ext.unite(self.vertical_box_height(self.style(cur), baseline));
                         }
-                        match self.dom.node(cur).parent {
+                        match self.box_parent(cur) {
                             Some(p) => cur = p,
                             None => break,
                         }
@@ -276,7 +279,7 @@ impl LayoutContext<'_> {
                         continue;
                     }
                     let Some(font) =
-                        pick_font_for_cluster(self.fonts, &style.font_family, &it.shaped_text)
+                        style.pick_cluster(self.fonts, &it.shaped_text, Some(&self.face_pool))
                     else {
                         continue;
                     };
@@ -306,10 +309,8 @@ impl LayoutContext<'_> {
                         }
                     }
                 }
-                InlinePayload::TextCombine { elem_id, .. } => {
-                    if boxes.insert(*elem_id) {
-                        ext.unite(self.vertical_box_height(self.style(*elem_id), baseline));
-                    }
+                InlinePayload::TextCombine { elem_id, .. } if boxes.insert(*elem_id) => {
+                    ext.unite(self.vertical_box_height(self.style(*elem_id), baseline));
                 }
                 InlinePayload::Atomic { elem_id } => {
                     let w = self.atomic_boxes[elem_id].margin_width;
