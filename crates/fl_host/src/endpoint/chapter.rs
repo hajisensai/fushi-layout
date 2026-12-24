@@ -1,6 +1,11 @@
 //! 静态章节的学习单位索引。与 Fushi reader_engine/study_unit.js 的逐文本节点口径对照。
 //! 索引以源 DOM 为准，重排只重新解析字素矩形。精确定位不能顺延，只有旧进度按可绘制节点兜底。
+pub(crate) mod cfi;
+mod fragment;
+mod freeze;
 pub(crate) mod pages;
+mod refresh;
+mod source;
 use super::{Endpoint, Reply};
 use crate::{
     text::{Position, Span},
@@ -66,13 +71,6 @@ fn axis(s: &Snapshot) -> (f64, f64, f64, bool) {
 
 impl Geometry {
     fn build(index: &Index, s: &Snapshot) -> Self {
-        let spans = &s.text.body.spans;
-        let mut runs = std::collections::HashMap::new();
-        for (n, span) in spans.iter().enumerate() {
-            runs.entry((span.source.path.as_str(), span.source.node_index))
-                .or_insert(n..n + 1)
-                .end = n + 1;
-        }
         let mut g = Self {
             heads: vec![None; index.units.len()],
             edges: Vec::new(),
@@ -81,30 +79,17 @@ impl Geometry {
         let (scroll, _, _, _) = axis(s);
         let mut far = f64::NEG_INFINITY;
         let mut line_far = far;
-        for (i, u) in index.units.iter().enumerate() {
-            let Some(path) = s.text.paths.get(&u.parent) else {
+        for (i, placement) in index.placements(&s.text).enumerate() {
+            g.heads[i] = placement.head.map(|(index, _)| index);
+            let Some(tail) = placement.tail else {
                 continue;
             };
-            let Some(range) = runs.get(&(path.as_str(), u.node)) else {
-                continue;
-            };
-            let run = &spans[range.clone()];
-            let first = run.partition_point(|v| v.source.offset < u.start);
-            if run.get(first).is_some_and(|v| {
-                v.source.offset == u.start && v.rects.iter().any(|r| r.width > 0. && r.height > 0.)
-            }) {
-                g.heads[i] = Some(range.start + first);
-            }
-            // 跨行单词只在末字母完全越过边界后计数，透明后缀不参与结算。
-            let last = run.partition_point(|v| v.source.offset <= u.tail);
-            if last == 0 {
-                continue;
-            }
-            let tail = &run[last - 1];
-            if u.tail >= tail.source.offset + tail.range.len() as u32 {
-                continue;
-            }
-            let Some(r) = tail.rects.iter().find(|r| r.width > 0. && r.height > 0.) else {
+            // 视口可以沿章节平移，祖先裁剪则随其容器一起移动。不能用滚动口外的
+            // 隐藏文字抬高后续各段的末边，导致已读数与重开位置长期停在不可见段落。
+            let Some((r, leading)) = tail.rects.iter().find_map(|raw| {
+                let r = s.content_part(&tail.source.path, raw)?;
+                Some((r, tail.half_leading(raw)))
+            }) else {
                 continue;
             };
             let end = match effective_writing_mode(s) {
@@ -116,7 +101,7 @@ impl Geometry {
             far = far.max(scroll + end);
             g.edges.push((i, far));
             // 光标行框包含上下半行距，不能拿它替代已读数的字形判据。
-            line_far = line_far.max(scroll + end + tail.half_leading(r));
+            line_far = line_far.max(scroll + end + leading);
             g.caret_edges.push(line_far);
         }
         g
@@ -155,7 +140,7 @@ fn unspaced(c: char) -> bool {
 }
 
 impl Index {
-    fn new(dom: &DomTree, key: String, total: usize) -> Result<Self, Error> {
+    fn new(dom: &DomTree, key: String, total: Option<usize>) -> Result<Self, Error> {
         if key.trim().is_empty() || key.len() > 256 {
             return Err(Error::InvalidRequest);
         }
@@ -208,7 +193,7 @@ impl Index {
                 _ => {}
             }
         }
-        if index.units.len() != total {
+        if total.is_some_and(|expected| index.units.len() != expected) {
             return Err(Error::InvalidRange);
         }
         Ok(index)
@@ -250,12 +235,17 @@ impl Index {
     }
 
     pub(super) fn at(&self, model: &crate::text::Model, pos: &Position) -> Option<Value> {
-        let (unit, u) = self.units.iter().enumerate().find(|(_, u)| {
+        let unit = self.unit_at(model, pos)?;
+        let u = &self.units[unit];
+        Some(json!({"chapter":self.key,"unit":unit,"cp":u.cp as u32}))
+    }
+
+    fn unit_at(&self, model: &crate::text::Model, pos: &Position) -> Option<usize> {
+        self.units.iter().position(|u| {
             u.node == pos.node_index
                 && (u.start..u.end).contains(&pos.offset)
                 && model.paths.get(&u.parent) == Some(&pos.path)
-        })?;
-        Some(json!({"chapter":self.key,"unit":unit,"cp":u.cp as u32}))
+        })
     }
 
     fn geometry<'a>(&self, s: &'a Snapshot) -> &'a Geometry {
@@ -276,7 +266,9 @@ impl Index {
     // 再往后找有排版盒的正文节点，直到章末仍找不到才回看前一个。
     fn progress_unit(&self, s: &Snapshot, norm: u16) -> Option<usize> {
         let g = self.geometry(s);
-        self.estimate(norm, |i| g.heads[i].is_some())
+        self.estimate(norm, |i| {
+            g.heads[i].is_some_and(|head| s.reachable(&s.text.body.spans[head]))
+        })
     }
     fn estimate(&self, norm: u16, drawn: impl Fn(usize) -> bool) -> Option<usize> {
         // 保持 JS 先除后乘的浮点顺序，短章向上取整后可能没有目标。
@@ -298,6 +290,30 @@ impl Index {
             }
         }
         previous
+    }
+
+    fn first_visible(&self, s: &Snapshot) -> Option<usize> {
+        self.geometry(s).heads.iter().position(|head| {
+            head.is_some_and(|i| {
+                let span = &s.text.body.spans[i];
+                span.rects
+                    .iter()
+                    .find(|r| r.width > 0. && r.height > 0.)
+                    .is_some_and(|r| {
+                        s.visible_part(&span.source.path, r).is_some_and(|v| {
+                            (v.x..v.x + v.width).contains(&(r.x + r.width / 2.))
+                                && (v.y..v.y + v.height).contains(&(r.y + r.height / 2.))
+                        })
+                    })
+            })
+        })
+    }
+
+    fn check(&self, a: &Anchor) -> Result<usize, Error> {
+        if a.chapter != self.key || self.units.get(a.unit).map(|u| u.cp as u32) != Some(a.cp) {
+            return Err(Error::InvalidRange);
+        }
+        Ok(a.unit)
     }
 
     fn point(&self, s: &Snapshot, unit: usize) -> Result<Value, Error> {
@@ -326,6 +342,7 @@ impl Endpoint {
             return Err(Error::Closed);
         }
         let mut root = self.root.clone();
+        root.chapter = true;
         if let Some(key) = entry {
             if !root.dir.as_os_str().is_empty() {
                 return Err(Error::InvalidRequest);
@@ -333,7 +350,7 @@ impl Endpoint {
             root.dir = super::package_parent(&key)?;
         }
         let parsed = DomTree::parse_document_scripting(html, false);
-        let index = Index::new(&parsed.dom, chapter, units)?;
+        let index = Index::new(&parsed.dom, chapter, Some(units))?;
         let mut reply =
             self.session
                 .load_parsed(parsed, root, Some(index), None, view, Self::frame)?;
@@ -479,38 +496,25 @@ impl Endpoint {
         // 首边的光标采样包含正文内边距，进度分子则以实际视口边为准。
         let probe = scroll + from.max(padding) + 2.;
         let pos = g.caret_edges.partition_point(|&far| far <= probe);
-        let start = g
-            .edges
-            .get(pos)
-            .map(|&(i, _)| i)
-            .filter(|&i| i < total && g.heads[i].is_some());
+        let mode = effective_writing_mode(s);
+        let start = g.edges[pos..].iter().map(|&(i, _)| i).find(|&i| {
+            let Some(head) = g.heads[i] else { return false };
+            let span = &s.text.body.spans[head];
+            span.rects.iter().any(|raw| {
+                let Some(r) = s.visible_part(&span.source.path, raw) else {
+                    return false;
+                };
+                let (a, b) = match mode {
+                    "vertical-rl" => (s.view.width - r.x - r.width, s.view.width - r.x),
+                    "vertical-lr" => (r.x, r.x + r.width),
+                    _ => (r.y, r.y + r.height),
+                };
+                b > from && a < to
+            })
+        });
         metadata["read"] = json!(read);
         metadata["end"] = json!(end);
-        metadata["point"] = match start {
-            Some(i) => {
-                let span = index.span(s, i)?;
-                if span.rects.iter().any(|r| {
-                    let (a, b) = match effective_writing_mode(s) {
-                        "vertical-rl" => (s.view.width - r.x - r.width, s.view.width - r.x),
-                        "vertical-lr" => (r.x, r.x + r.width),
-                        _ => (r.y, r.y + r.height),
-                    };
-                    b > from
-                        && a < to
-                        && r.width > 0.
-                        && r.height > 0.
-                        && r.x < s.view.width
-                        && r.y < s.view.height
-                        && r.x + r.width > 0.
-                        && r.y + r.height > 0.
-                }) {
-                    index.point(s, i)?
-                } else {
-                    Value::Null
-                }
-            }
-            None => Value::Null,
-        };
+        metadata["point"] = json!(start.map(|i| index.point(s, i)).transpose()?);
         Ok(Reply {
             metadata,
             png: vec![],
@@ -522,18 +526,7 @@ impl Endpoint {
         let doc = self.session.current(version)?;
         let index = doc.chapter.as_ref().ok_or(Error::InvalidRequest)?;
         let s = &doc.snapshot;
-        let unit = index.geometry(s).heads.iter().position(|head| {
-            head.is_some_and(|i| {
-                s.text.body.spans[i]
-                    .rects
-                    .iter()
-                    .find(|r| r.width > 0. && r.height > 0.)
-                    .is_some_and(|r| {
-                        (0. ..s.view.width).contains(&(r.x + r.width / 2.))
-                            && (0. ..s.view.height).contains(&(r.y + r.height / 2.))
-                    })
-            })
-        });
+        let unit = index.first_visible(s);
         let point = unit.map(|i| index.point(s, i)).transpose()?;
         Ok(Reply {
             metadata: json!({"document":version.document,"revision":version.revision,"chapter":index.key,"point":point}),
@@ -574,6 +567,7 @@ impl Endpoint {
         }
         let s = &doc.snapshot;
         let unit = index.progress_unit(s, norm);
+        let mut elements = Vec::new();
         let mut target = s.layout.script_geometry.viewport_scroll;
         if let Some(i) = unit {
             let span = index.span(s, i)?;
@@ -587,14 +581,32 @@ impl Endpoint {
             }
             let r = &parent.rect;
             if r.width > 0. && r.height > 0. {
-                match effective_writing_mode(s) {
-                    "vertical-rl" => target[0] += r.x + r.width - s.view.width,
-                    "vertical-lr" => target[0] += r.x,
-                    _ => target[1] += r.y,
-                }
+                let plan = s.reveal(&span.source.path, r, false, Default::default());
+                target = plan.viewport.unwrap_or(target);
+                elements = plan.elements;
+            }
+            // 旧阅读器按整数 CSS 像素计算负向最左端。只处理进度跳转的视口边界，
+            // 精确锚点、内部滚动口、普通滚动和中途停靠都保留亚像素位置。
+            if effective_writing_mode(s) == "vertical-rl"
+                && target[0] != s.layout.script_geometry.viewport_scroll[0]
+            {
+                let [min, max] = s.layout.script_geometry.viewport_scroll_range[0];
+                target[0] = target[0].max(min.ceil().min(max));
+            }
+            // 旧阅读器按整数 CSS 像素计算负向最左端。只处理进度跳转的视口边界，
+            // 精确锚点、内部滚动口、普通滚动和中途停靠都保留亚像素位置。
+            if effective_writing_mode(s) == "vertical-rl"
+                && target[0] != s.layout.script_geometry.viewport_scroll[0]
+            {
+                let [min, max] = s.layout.script_geometry.viewport_scroll_range[0];
+                target[0] = target[0].max(min.ceil().min(max));
             }
         }
-        self.session.scroll_with(version, target, |next| {
+        let movement = fl_script::scroll_view::Movement {
+            elements,
+            viewport: Some(target),
+        };
+        self.session.reveal_with(version, movement, |next| {
             let point = unit.map(|i| index.point(next, i)).transpose()?;
             let mut reply = Self::frame(next)?;
             reply.metadata["point"] = json!(point);
@@ -606,9 +618,7 @@ impl Endpoint {
     pub(super) fn restore_anchor(&mut self, version: Version, a: Anchor) -> Result<Reply, Error> {
         let doc = self.session.current(version)?;
         let index = doc.chapter.clone().ok_or(Error::InvalidRequest)?;
-        if a.chapter != index.key || index.units.get(a.unit).map(|u| u.cp as u32) != Some(a.cp) {
-            return Err(Error::InvalidRange);
-        }
+        index.check(&a)?;
         let s = &doc.snapshot;
         let span = index.span(s, a.unit)?;
         let r = span
@@ -616,26 +626,23 @@ impl Endpoint {
             .iter()
             .find(|r| r.width > 0. && r.height > 0.)
             .ok_or(Error::InvalidRange)?;
-        let mut target = s.layout.script_geometry.viewport_scroll;
-        for (axis, (start, len, size)) in
-            [(r.x, r.width, s.view.width), (r.y, r.height, s.view.height)]
-                .into_iter()
-                .enumerate()
-        {
-            if start < 0. || start + len > size {
-                target[axis] += start + (len - size) / 2.;
-            }
-        }
-        self.session.scroll_with(version, target, |next| {
+        let movement = s.reveal(
+            &span.source.path,
+            r,
+            true,
+            fl_script::scroll_view::Options {
+                block: fl_script::scroll_view::Align::CenterIfNeeded,
+                inline: fl_script::scroll_view::Align::CenterIfNeeded,
+                nearest_only: false,
+            },
+        );
+        self.session.reveal_with(version, movement, |next| {
             let span = index.span(next, a.unit)?;
-            if !span.rects.iter().any(|r| {
-                r.width > 0.
-                    && r.height > 0.
-                    && r.x < next.view.width
-                    && r.y < next.view.height
-                    && r.x + r.width > 0.
-                    && r.y + r.height > 0.
-            }) {
+            if !span
+                .rects
+                .iter()
+                .any(|r| next.visible_part(&span.source.path, r).is_some())
+            {
                 return Err(Error::InvalidRange);
             }
             let mut reply = Self::frame(next)?;

@@ -23,9 +23,8 @@ use super::selector_match::parse_rule_selectors;
 use super::sheet_items::{at_name, declaration_parts, items, Item};
 use super::{animation::keyframes, page_style};
 use super::{
-    find_matching_paren, font_shorthand, load_font_face_rule, resolve_local_path,
-    split_top_level_ws, strip_css_comments, strip_prefix_ci, supports, Declaration, Origin,
-    PageRule, StyleEngine,
+    font_shorthand, load_font_face_rule, resolve_local_path, split_top_level_ws,
+    strip_css_comments, strip_prefix_ci, supports, Declaration, Origin, PageRule, StyleEngine,
 };
 use crate::counter_style::CounterStyleRule;
 use crate::data_url::{is_data_url, is_remote_or_unsupported_scheme, parse_data_url};
@@ -197,20 +196,7 @@ pub(super) fn declarations(body: &str) -> Vec<Declaration> {
         .collect()
 }
 
-/// 取 `url(...)` 或字符串形式的地址。
-fn import_url(token: &str) -> Option<String> {
-    let t = token.trim();
-    if let Some(inner) = strip_prefix_ci(t, "url(") {
-        let close = find_matching_paren(inner)?;
-        return Some(super::unquote(&inner[..close]).to_owned());
-    }
-    if (t.starts_with('"') && t.ends_with('"') || t.starts_with('\'') && t.ends_with('\''))
-        && t.len() >= 2
-    {
-        return Some(t[1..t.len() - 1].to_owned());
-    }
-    None
-}
+use super::css_url::url_or_string as import_url;
 
 /// 解析 `@namespace <prefix>? [ <string> | <url> ]`；有合法前缀时返回前缀名（默认命名空间返回 `None`）。
 fn parse_namespace_prefix(prelude: &str) -> Option<String> {
@@ -270,6 +256,20 @@ impl StyleEngine {
     /// 相对 `base_dir` 解析并限定在资源根之下（[`crate::local_resource`]）。返回文本、它所在目录（解析
     /// 其中相对地址用）与本地文件的规范路径（`data:` 为 `None`）。同一文件按规范路径缓存，只读一次。
     pub(super) fn fetch_stylesheet(
+        &mut self,
+        href: &str,
+        base_dir: &Path,
+    ) -> Option<(Rc<str>, PathBuf, Option<PathBuf>)> {
+        let result = self.read_sheet(href, base_dir);
+        if let Some(sheets) = self.sheet_inputs.as_mut() {
+            if sheets.record(result.as_ref()).is_none() {
+                self.sheet_inputs = None;
+            }
+        }
+        result
+    }
+
+    fn read_sheet(
         &mut self,
         href: &str,
         base_dir: &Path,
@@ -503,10 +503,8 @@ impl StyleEngine {
                     .push(self.add_condition(RuleCondition::Media(MediaQueryList::parse(rest))));
                 self.body(body, mode, &sub, fonts);
             }
-            AtRule::Supports => {
-                if supports::enabled(rest) {
-                    self.body(body, mode, &Self::deeper(ctx), fonts);
-                }
+            AtRule::Supports if supports::enabled(rest) => {
+                self.body(body, mode, &Self::deeper(ctx), fonts);
             }
             AtRule::Container => {
                 let Some(q) = ContainerQuery::parse(rest) else {
@@ -598,6 +596,10 @@ impl StyleEngine {
         let (top, nested) = page_style::split_page_body(body);
         let order = self.next_order;
         self.next_order += 1;
+        if ctx.origin == Origin::Author && self.resource_root.host_images() {
+            self.image_dirs
+                .insert(order, std::sync::Arc::new(ctx.css_dir.to_path_buf()));
+        }
         self.page_rules.push(PageRule {
             conds: ctx.conds.clone(),
             selectors,
