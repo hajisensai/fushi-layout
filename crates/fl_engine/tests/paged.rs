@@ -873,3 +873,50 @@ fn nested_first_column_break_stays_local_while_all_reaches_the_page() {
         assert_eq!(out.pages[0].side, side, "{at}");
     }
 }
+
+/// 页边距盒的 `content` 里，渐变色标的 `em` 相对该盒自身的字号，不是页面字号。
+#[test]
+fn margin_box_content_gradient_uses_the_boxs_own_font_size() {
+    use fl_engine::{
+        dom::DomTree,
+        frame::Command,
+        images::Image,
+        local_resource::ResourceRoot,
+        pipeline::{render_host_pages, Axes},
+        style::Pointers,
+    };
+    // 上边距盒 100x100，从左到右硬分界：红到 1em，其后为蓝。返回首行的红色像素数。
+    let red = |stop: &str| -> usize {
+        let html = format!(
+            "<!doctype html><style>@page{{size:100px 200px;margin:100px 0 0;@top-center{{\
+             content:linear-gradient(to right,red {stop},blue {stop});font-size:32px;\
+             width:100px;height:100px}}}}body{{margin:0}}</style><p>x"
+        );
+        let mut book = render_host_pages(
+            DomTree::parse_document(&html),
+            Path::new("."),
+            &options(),
+            &Axes::default(),
+            ResourceRoot::new(Path::new(".")),
+            Pointers::NONE,
+            &PageOptions::default(),
+        )
+        .unwrap();
+        let (frame, _) = book.paint.page_frame(0).unwrap();
+        let images: Vec<_> = frame
+            .commands
+            .iter()
+            .filter(|c| matches!(c, Command::Image { .. }))
+            .collect();
+        assert_eq!(images.len(), 1, "{stop}: {:?}", frame.commands);
+        assert_eq!(frame.images.len(), 1);
+        let map = Image::from_data_url(&frame.images[0])
+            .unwrap()
+            .rasterize(100, 100)
+            .unwrap();
+        let row = &map.data()[..400];
+        assert!(row.chunks(4).all(|p| p[3] == 255), "{stop}");
+        row.chunks(4).filter(|p| p[0] > p[2]).count()
+    };
+    assert_eq!([red("1em"), red("32px"), red("16px")], [32, 32, 16]);
+}
