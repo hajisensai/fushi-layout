@@ -304,6 +304,9 @@ impl LayoutContext<'_> {
                                 }
                             }
                         }
+                        if let Some(frame) = self.subframes.get_mut(id) {
+                            map.attach_frame(node, frame);
+                        }
                         break;
                     }
                     target = self.dom.node(node).parent;

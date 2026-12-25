@@ -172,6 +172,7 @@ struct Resources {
     dir: PathBuf,
     source: ResourceRoot,
     frames: Option<Vec<Option<fl_engine::subframe::SubframeDoc>>>,
+    frame_access: semantics::FrameAccess,
 }
 
 impl Resources {
@@ -181,6 +182,7 @@ impl Resources {
             dir,
             source,
             frames: None,
+            frame_access: Default::default(),
         })
     }
 
@@ -189,6 +191,7 @@ impl Resources {
             dir: PathBuf::new(),
             source: ResourceRoot::package(provider),
             frames: None,
+            frame_access: Default::default(),
         }
     }
 }
@@ -324,7 +327,12 @@ fn render(
         layout_revision: version.revision,
         rasters,
         scroll_plan,
-        text: text::Model::build(&parsed.dom, &layout.layout_dump.root, &styles),
+        text: text::Model::with_context(
+            &parsed.dom,
+            &layout.layout_dump.root,
+            &styles,
+            semantics::Context::for_frames(&layout.hit_map, &root.frame_access),
+        ),
         version,
         view,
         layout,
