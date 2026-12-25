@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::{collections::HashMap, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Position {
     pub path: String,
     pub node_index: u32,
@@ -21,6 +21,7 @@ pub struct Span {
     pub source: Position,
     pub rects: Vec<Rect>,
     axis: Axis,
+    syllable: Range<usize>,
     selection: Selection,
 }
 
@@ -37,6 +38,7 @@ struct Axis {
     vertical: bool,
     reversed: bool,
     line_height: f64,
+    annotation: bool,
 }
 
 impl Span {
@@ -74,6 +76,7 @@ impl Text {
         self.value.push_str(value);
         self.spans.push(Span {
             range: start..self.len,
+            syllable: self.spans.len()..self.spans.len() + 1,
             byte_start: self.value.len() - value.len(),
             source,
             rects: rects.to_vec(),
@@ -90,6 +93,25 @@ impl Text {
         }
         let byte_start = self.paragraph_byte_start;
         self.paragraph_byte_start = self.value.len();
+        // 在段落拼接完成后分簇，保留各 DOM 片段的路径与矩形，交互端点按整簇移动。
+        let paragraph = &self.value[byte_start..];
+        if !paragraph.is_ascii() {
+            let breaks = fl_engine::akshara::akshara_boundaries(paragraph);
+            let mut first = self.spans.partition_point(|s| s.range.end <= start);
+            for end in first + 1..=self.spans.len() {
+                if end == self.spans.len()
+                    || self.spans[end].selection != self.spans[first].selection
+                    || breaks
+                        .binary_search(&(self.spans[end].byte_start - byte_start))
+                        .is_ok()
+                {
+                    for s in &mut self.spans[first..end] {
+                        s.syllable = first..end;
+                    }
+                    first = end;
+                }
+            }
+        }
         let mut pos = start;
         for sentence in self.value[byte_start..].split_sentence_bounds() {
             let end = pos + sentence.encode_utf16().count();
@@ -171,7 +193,10 @@ impl Text {
                 self.spans[first].range.start..self.spans[last].range.end
             }
             Selection::Text if sentence => self.sentence(offset)?,
-            Selection::Text => span.range.clone(),
+            Selection::Text => {
+                self.spans[span.syllable.start].range.start
+                    ..self.spans[span.syllable.end - 1].range.end
+            }
         })
     }
 
@@ -200,14 +225,23 @@ impl Text {
             .spans
             .binary_search_by_key(&offset, |s| s.range.start)
             .ok()?;
-        Some(&self.spans[i].source)
+        (self.spans[i].syllable.start == i).then_some(&self.spans[i].source)
     }
 
     pub fn offset(&self, position: &Position) -> Option<usize> {
-        self.spans
-            .iter()
-            .find(|s| s.source == *position)
-            .map(|s| s.range.start)
+        self.cluster(position).map(|s| s.range.start)
+    }
+
+    fn cluster(&self, position: &Position) -> Option<&Span> {
+        let span = self.spans.iter().find(|s| s.source == *position)?;
+        Some(&self.spans[span.syllable.start])
+    }
+
+    pub(crate) fn cluster_end(&self, span: &Span) -> Position {
+        let tail = &self.spans[span.syllable.end - 1];
+        let mut end = tail.source.clone();
+        end.offset += tail.range.len() as u32;
+        end
     }
 
     /// 精确查找，不跨段落，不把代理对或组合字素切开。返回的范围可直接用于高亮。
@@ -223,7 +257,8 @@ impl Text {
             offset += self.value[byte..pos].encode_utf16().count();
             byte = pos;
             let end = offset + length;
-            if self.paragraph(offset).is_some_and(|p| end <= p.end)
+            if self.position(offset).is_some()
+                && self.paragraph(offset).is_some_and(|p| end <= p.end)
                 && (end == self.len || self.position(end).is_some())
             {
                 matches.push(offset..end);
@@ -331,6 +366,7 @@ impl Model {
                 vertical: s.writing_mode.is_vertical()
                     && s.text_combine_upright != TextCombineUpright::All,
                 reversed: s.direction == Direction::Rtl,
+                annotation: false,
                 line_height: match s.line_height {
                     fl_engine::style::LineHeight::Number(n) => n * s.font_size,
                     fl_engine::style::LineHeight::LengthPx(px) => px,
@@ -364,6 +400,7 @@ impl Model {
         }
         let ctx = parent.enter(dom, id, node, paragraph, visible, self);
         let annotation = ctx.annotation;
+        let axis = Axis { annotation, ..axis };
         if visible && node.tag == "br" && (node.rect.width > 0. || node.rect.height > 0.) {
             ctx.append(self, "\n", &[]);
             let text = if annotation {
@@ -469,6 +506,36 @@ pub(crate) fn page_owns(b: Rect, r: &Rect) -> bool {
 }
 
 impl Model {
+    pub(crate) fn track(&self, pos: &Position) -> Option<(&Text, &Span, bool)> {
+        if let Some(span) = self.body.cluster(pos) {
+            return Some((&self.body, span, false));
+        }
+        self.ruby.cluster(pos).map(|span| (&self.ruby, span, true))
+    }
+
+    /// 先由实际片段选中邻近边缘，再把端点扩展到该轨道的整个正字法音节。
+    fn snap_syllable<'a>(&'a self, span: &Span, hit: &mut Hit<'a>) {
+        if span.syllable.len() == 1 {
+            return;
+        }
+        let text = if span.axis.annotation {
+            &self.ruby
+        } else {
+            &self.body
+        };
+        let head = &text.spans[span.syllable.start];
+        let after = hit
+            .caret
+            .as_ref()
+            .is_some_and(|p| p.offset > span.source.offset);
+        hit.position = Some(&head.source);
+        hit.caret = Some(if after {
+            text.cluster_end(span)
+        } else {
+            head.source.clone()
+        });
+    }
+
     pub(crate) fn hit<'a>(
         &'a self,
         dom: &'a DomTree,
@@ -531,6 +598,7 @@ impl Model {
                 caret.offset += s.range.len() as u32;
             }
             hit.caret = Some(caret);
+            self.snap_syllable(s, &mut hit);
         }
         Some(hit)
     }
