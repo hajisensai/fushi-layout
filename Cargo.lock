@@ -348,6 +348,7 @@ dependencies = [
  "html5ever",
  "icu_properties",
  "icu_segmenter",
+ "kurbo",
  "libm",
  "miniz_oxide 0.8.9",
  "resvg",
@@ -382,6 +383,7 @@ dependencies = [
  "icu_properties",
  "serde",
  "serde_json",
+ "tiny-skia",
  "unicode-segmentation",
 ]
 

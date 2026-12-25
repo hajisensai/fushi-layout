@@ -351,6 +351,7 @@ pub enum Command {
 
 /// 竖排装饰线的矢量图样（虚线、圆点、波浪线）。资源与矩形在排版时生成，
 /// 物化时只按首个兼容矩形的最终位移平移，覆盖其后 `count` 个兼容矩形。
+#[derive(Clone)]
 pub(crate) struct VerticalPath {
     pub uri: String,
     pub rect: Rect,
@@ -371,7 +372,7 @@ fn is_zero_gap(gap: &[f64; 2]) -> bool {
 }
 
 type RasterResult = Result<Option<(Rect, tiny_skia::Pixmap)>, String>;
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) enum RasterMode {
     #[default]
     Portable,
@@ -383,6 +384,8 @@ type RasterTask = Box<dyn FnOnce(f64, [f64; 2], RasterMode) -> RasterResult>;
 // 旧的显示列表与新命令由同一次布局产生，旧调用方无需反序列化新格式。
 #[derive(Default)]
 pub(crate) struct Scene {
+    /// 生成内容的朗读片段。终排后移交宿主，不属于绘制命令。
+    pub(crate) speech: crate::style::generated::speech::Map,
     /// 不随视口平移的纯色画布前缀。只用于宿主保留的未分层帧，不进入帧协议。
     pub(crate) canvas_prefix: usize,
     pub(crate) mode: RasterMode,
@@ -1351,13 +1354,14 @@ impl Scene {
 }
 
 /// 区分常规装饰片段与首像素的部分遮挡，剪裁在最终设备坐标中进行。
+#[derive(Clone)]
 pub(crate) enum InkClip {
     Segment([bool; 2]),
     Leading(f64),
 }
 
 /// 以文本节点为单位索引，匿名块位移只影响块内的字形。试排可以按检查点撤回。
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct PaintRuns {
     #[cfg(all(windows, feature = "windows-skia"))]
     vertical_marks: BTreeMap<usize, [f64; 2]>,
@@ -1383,6 +1387,7 @@ pub(crate) struct PaintRuns {
 type GlyphStrokePaint = (f64, [u8; 4], Option<[f32; 4]>);
 
 /// 排版时的视觉顺序和两套输出中对应的槽位。不能跨越绘制层、延迟图片或行边界。
+#[derive(Clone)]
 struct EmittedGlyphs {
     line: usize,
     visual: usize,
