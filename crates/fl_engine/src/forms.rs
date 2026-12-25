@@ -239,14 +239,10 @@ impl Control {
 }
 
 /// 作者样式是否接手控件外观（`LayoutTheme::IsControlStyled`）。
-fn styled<'a>(kind: Kind, author: impl Iterator<Item = (&'a str, &'a str)>) -> (bool, bool) {
-    let mut appearance = true;
+fn styled<'a>(kind: Kind, author: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
     let mut styled = false;
-    for (key, value) in author {
+    for (key, _) in author {
         match key {
-            "appearance" | "-webkit-appearance" => {
-                appearance = !value.trim().eq_ignore_ascii_case("none")
-            }
             "background" | "background-color" | "background-image" => styled = true,
             "box-shadow"
                 if matches!(
@@ -270,8 +266,7 @@ fn styled<'a>(kind: Kind, author: impl Iterator<Item = (&'a str, &'a str)>) -> (
         }
     }
     // 复选框、单选框与滑块不受作者背景和边框影响，主题照常绘制。
-    let styled = styled && !matches!(kind, Kind::Checkbox | Kind::Radio | Kind::Range);
-    (appearance, styled)
+    styled && !matches!(kind, Kind::Checkbox | Kind::Radio | Kind::Range)
 }
 
 /// 控件 UA 声明（html.css / linux.css 中按类型与状态的规则）。以 UA 普通层、高于标签选择器的
@@ -457,7 +452,10 @@ pub(super) fn init<'a>(
     kind: Kind,
     author: impl Iterator<Item = (&'a str, &'a str)>,
 ) {
-    let (appearance, styled) = styled(kind, author);
+    let appearance = style.appearance != "none";
+    // menulist-button 保留下拉箭头，边框和底色按普通 CSS 盒绘制。
+    let styled =
+        styled(kind, author) || (kind == Kind::Select && style.appearance == "menulist-button");
     let disabled = button::disabled(dom, id);
     let checked = matches!(kind, Kind::Checkbox | Kind::Radio) && dom.attr(id, "checked").is_some();
     let (position, region) = match kind {
@@ -952,7 +950,9 @@ pub(super) fn expand(tree: &mut DomTree, computed: &mut Styles, source: &Styles)
             _ => {
                 if let Some((text, placeholder)) = text {
                     // number 的内部编辑区位于装饰容器的视口里，调节按钮排在其后。
-                    let parent = if control.kind == Kind::Number {
+                    // textfield 隐藏数字控件的微调部件，固有尺寸仍按数字范围计算。
+                    let parent = if control.kind == Kind::Number && style.appearance != "textfield"
+                    {
                         widgets::spin_container(tree, computed, id, style, control)
                     } else {
                         id
@@ -1023,25 +1023,27 @@ fn char_widths(fonts: &FontRegistry, style: &ComputedStyle) -> (f64, Option<f64>
     let Some(font) = fonts.primary_font(&style.font_family) else {
         return (style.font_size * 0.5, None);
     };
-    let zero = crate::text::shape_run(
-        "0",
-        font,
-        crate::text::ShapeOptions {
-            font_size: style.font_size,
-            font_weight: style.font_weight,
-            rtl: false,
-            vertical: false,
-            lang: None,
-            letter_spacing: 0.,
-            word_spacing: 0.,
-            han_kerning: false,
-            prev_char: None,
-            next_char: None,
-            extra_features: &[],
-            font: crate::font_features::FontContext::new(style, fonts),
-        },
-    )
-    .total_advance;
+    let zero = style
+        .font_emoji
+        .shape(
+            "0",
+            style.pick_cluster(fonts, "0", None).unwrap_or(font),
+            crate::text::ShapeOptions {
+                font_size: style.font_size,
+                font_weight: style.font_weight,
+                rtl: false,
+                vertical: false,
+                lang: None,
+                letter_spacing: 0.,
+                word_spacing: 0.,
+                han_kerning: false,
+                prev_char: None,
+                next_char: None,
+                extra_features: &[],
+                font: crate::font_features::FontContext::new(style, fonts),
+            },
+        )
+        .total_advance;
     let Ok(face) = ttf_parser::Face::parse(&font.data, font.face_index) else {
         return (zero, None);
     };
@@ -1071,31 +1073,33 @@ fn char_widths(fonts: &FontRegistry, style: &ComputedStyle) -> (f64, Option<f64>
     (f64::from(avg), Some(f64::from(max)))
 }
 
-/// `ComputeTextWidth`：以 `style` 的主字体排出 `text` 的前进宽度（应用 text-transform 与字距）。
+/// 控件固有宽度按变换后的文本、实际回退字体和呈现样式测量，保持跨簇字偶距。
 fn text_width(fonts: &FontRegistry, style: &ComputedStyle, text: &str) -> f64 {
-    let Some(font) = fonts.primary_font(&style.font_family) else {
-        return 0.;
-    };
     let text = crate::text::apply_text_transform(text, style.text_transform, None);
-    crate::text::shape_run(
-        &text,
-        font,
-        crate::text::ShapeOptions {
-            font_size: style.font_size,
-            font_weight: style.font_weight,
-            rtl: false,
-            vertical: false,
-            lang: None,
-            letter_spacing: style.letter_spacing,
-            word_spacing: style.word_spacing,
-            han_kerning: false,
-            prev_char: None,
-            next_char: None,
-            extra_features: &[],
-            font: crate::font_features::FontContext::new(style, fonts),
-        },
-    )
-    .total_advance
+    let opts = crate::text::ShapeOptions {
+        font_size: style.font_size,
+        font_weight: style.font_weight,
+        rtl: false,
+        vertical: false,
+        lang: None,
+        letter_spacing: style.letter_spacing,
+        word_spacing: style.word_spacing,
+        han_kerning: false,
+        prev_char: None,
+        next_char: None,
+        extra_features: &[],
+        font: crate::font_features::FontContext::new(style, fonts),
+    };
+    style
+        .cluster_fonts(fonts, &text, None, fonts.primary_font(&style.font_family))
+        .into_iter()
+        .map(|(range, font)| {
+            style
+                .font_emoji
+                .shape(&text[range], font, opts)
+                .total_advance
+        })
+        .sum()
 }
 
 /// 内容区的默认行向尺寸（`LayoutBox::DefaultIntrinsicContentInlineSize`）。
@@ -1163,37 +1167,9 @@ pub(crate) fn intrinsic_inline(
             Some(f64::from((avg as f32 * cols as f32).ceil()) + scrollbar)
         }
         Kind::Select => {
-            let font = fonts.primary_font(&style.font_family);
             let widest = options(dom, id)
                 .into_iter()
-                .map(|o| {
-                    let text = crate::text::apply_text_transform(
-                        &option_label(dom, o),
-                        style.text_transform,
-                        None,
-                    );
-                    font.map_or(0., |f| {
-                        crate::text::shape_run(
-                            &text,
-                            f,
-                            crate::text::ShapeOptions {
-                                font_size: style.font_size,
-                                font_weight: style.font_weight,
-                                rtl: false,
-                                vertical: false,
-                                lang: None,
-                                letter_spacing: style.letter_spacing,
-                                word_spacing: style.word_spacing,
-                                han_kerning: false,
-                                prev_char: None,
-                                next_char: None,
-                                extra_features: &[],
-                                font: crate::font_features::FontContext::new(style, fonts),
-                            },
-                        )
-                        .total_advance
-                    })
-                })
+                .map(|o| text_width(fonts, style, &option_label(dom, o)))
                 .fold(0., f64::max);
             let paddings = if control.appearance { 4. + 16. } else { 0. };
             Some(widest.ceil() + paddings)
