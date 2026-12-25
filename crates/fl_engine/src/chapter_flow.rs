@@ -188,11 +188,7 @@ macro_rules! flow_fields {
                 }
             }
             fn install(self, ctx: &mut LayoutContext<'_>) {
-                // 逐层换栏标记由连续媒体的预扫描写入，不是流内布局的结果。
-                // 沿用本次排版自己的值，避免把它带进原生分页。
-                let through = std::mem::take(&mut ctx.tracks.through);
                 $(ctx.$field = self.$field;)*
-                ctx.tracks.through = through;
                 ctx.overflow = self.overflow;
             }
         }
@@ -284,6 +280,11 @@ impl ChapterFlow {
     ) -> Option<(f64, f64)> {
         let saved = self.flow.lock().ok()?.take()?;
         if !ctx.image_sources.is_empty() || !saved.inputs.matches(env, ctx) {
+            return None;
+        }
+        // 逐层换栏标记决定栏高与后续内容的位置。只有连续媒体预扫描它，
+        // 两次排版的标记不同时整份块流都不能沿用。
+        if saved.flow.tracks.through != ctx.tracks.through {
             return None;
         }
         #[cfg(test)]
