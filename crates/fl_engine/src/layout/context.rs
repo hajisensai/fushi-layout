@@ -139,6 +139,7 @@ impl<'a> LayoutContext<'a> {
                     viewport,
                 },
                 env.resources.map(|r| (r.root, r.dir)),
+                env.generated_images,
             ),
             rotated: BTreeMap::new(),
             general: BTreeMap::new(),
