@@ -15,6 +15,9 @@
 //! 资源根的定义见 [`crate::RenderOptions::resource_root`]：缺省为顶层文档的基准目录，同一次渲染里的
 //! 子框架文档共用顶层的资源根。
 
+mod reload;
+pub use reload::{ReadHistory, StaticLoad, StaticRecording};
+
 use crate::style::unsupported::{denied, resource_error};
 use std::fs::File;
 use std::io::Read;
@@ -134,8 +137,10 @@ pub struct ResourceRoot {
     canonical: Option<PathBuf>,
     provider: Option<std::sync::Arc<dyn ResourceProvider>>,
     images: bool,
+    pub(crate) chapter_flow: Option<crate::layout::ChapterFlow>,
     validate_images: bool,
     tree_cache: bool,
+    pub(crate) package_fonts: Option<std::sync::Arc<crate::fonts::PackageFonts>>,
 }
 
 impl std::fmt::Debug for ResourceRoot {
@@ -147,6 +152,12 @@ impl std::fmt::Debug for ResourceRoot {
 }
 
 impl ResourceRoot {
+    /// 将静态章节的连续排版和随后一次原生分页配对。两次仍分别读取、授权资源。
+    pub fn with_chapter_flow(mut self, flow: crate::layout::ChapterFlow) -> Self {
+        self.chapter_flow = Some(flow);
+        self
+    }
+
     /// 以目录 `root` 为资源根。
     pub fn new(root: &Path) -> Self {
         let canonical = is_plain_local(root)
@@ -157,8 +168,10 @@ impl ResourceRoot {
             canonical,
             provider: None,
             images: false,
+            package_fonts: None,
             validate_images: false,
             tree_cache: false,
+            chapter_flow: None,
         }
     }
 
@@ -173,9 +186,11 @@ impl ResourceRoot {
         Self {
             canonical: None,
             provider: Some(provider),
+            package_fonts: Some(std::sync::Arc::default()),
             images: true,
             validate_images: false,
             tree_cache: false,
+            chapter_flow: None,
         }
     }
 
