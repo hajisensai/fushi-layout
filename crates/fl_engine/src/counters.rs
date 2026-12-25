@@ -4,7 +4,7 @@ use super::{generated, ComputedStyle, Display, DomTree, NodeId, Pseudo};
 use crate::counter_style::CounterStyleMap;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Counters {
     reset: Vec<(String, i32)>,
     increment: Vec<(String, i32)>,
@@ -197,7 +197,7 @@ pub(super) fn resolve(
                         quotes: &child_style.quotes,
                         lang: lang.as_deref(),
                     };
-                    *output = generated::text(&raw, w.dom, id, &mut env).unwrap_or_default();
+                    output.resolve(generated::text(&raw, w.dom, id, &mut env).unwrap_or_default());
                 }
             }
         }
