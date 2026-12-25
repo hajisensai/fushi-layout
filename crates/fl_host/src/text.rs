@@ -1,4 +1,7 @@
 //! 在布局转储与源 DOM 间建立文本映射。宿主偏移与 DOM Range 一样按 UTF-16 计数。
+#[path = "nearest.rs"]
+mod nearest;
+
 use crate::{Error, Session, Version};
 use fl_engine::dom::{DomTree, NodeId, NodeKind};
 use fl_engine::style::{ComputedStyle, Direction, TextCombineUpright, UserSelect, Visibility};
@@ -35,6 +38,7 @@ enum Selection {
 
 #[derive(Clone, Copy, Default, Debug)]
 struct Axis {
+    node: NodeId,
     vertical: bool,
     reversed: bool,
     line_height: f64,
@@ -42,6 +46,23 @@ struct Axis {
 }
 
 impl Span {
+    pub(crate) fn fragment(&self, i: usize) -> fl_engine::transform3d::CaretFragment {
+        let r = &self.rects[i];
+        fl_engine::transform3d::CaretFragment {
+            node: self.axis.node,
+            offset: self.source.offset,
+            fragment: i,
+            viewport: fl_engine::fragments::Rect {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+            },
+            vertical: self.axis.vertical,
+            reversed: self.axis.reversed,
+        }
+    }
+
     pub(crate) fn half_leading(&self, rect: &Rect) -> f64 {
         let size = if self.axis.vertical {
             rect.width
@@ -268,6 +289,15 @@ impl Text {
     }
 
     pub fn rects(&self, range: Range<usize>) -> Option<Vec<Rect>> {
+        Some(
+            self.spans_in(range)?
+                .iter()
+                .flat_map(|s| s.rects.iter().cloned())
+                .collect(),
+        )
+    }
+
+    pub(crate) fn spans_in(&self, range: Range<usize>) -> Option<&[Span]> {
         if range.start > range.end
             || [range.start, range.end]
                 .iter()
@@ -276,13 +306,8 @@ impl Text {
             return None;
         }
         let start = self.spans.partition_point(|s| s.range.end <= range.start);
-        Some(
-            self.spans[start..]
-                .iter()
-                .take_while(|s| s.range.start < range.end)
-                .flat_map(|s| s.rects.iter().cloned())
-                .collect(),
-        )
+        let end = self.spans.partition_point(|s| s.range.start < range.end);
+        self.spans.get(start..end)
     }
 }
 
@@ -344,7 +369,7 @@ impl Model {
         dom: &DomTree,
         id: NodeId,
         node: &'a BoxNode,
-        parent: crate::semantics::Context<'a>,
+        mut parent: crate::semantics::Context<'a>,
         styles: &BTreeMap<NodeId, ComputedStyle>,
         inherited: Selection,
     ) {
@@ -363,6 +388,7 @@ impl Model {
         let visible = style.is_none_or(|s| s.visibility == Visibility::Visible);
         let axis = style
             .map(|s| Axis {
+                node: id,
                 vertical: s.writing_mode.is_vertical()
                     && s.text_combine_upright != TextCombineUpright::All,
                 reversed: s.direction == Direction::Rtl,
@@ -378,23 +404,29 @@ impl Model {
         if node.tag == "body" {
             self.body_padding = style.map(|v| v.padding).unwrap_or_default();
         }
-        let paragraph = matches!(
-            node.tag.as_str(),
-            "p" | "div"
-                | "li"
-                | "blockquote"
-                | "section"
-                | "article"
-                | "h1"
-                | "h2"
-                | "h3"
-                | "h4"
-                | "h5"
-                | "h6"
-                | "pre"
-                | "td"
-                | "th"
-        );
+        // 双侧注音的第二轨可直接写在 rtc 内。CSS 生成的 ruby-text 也属于
+        // 注音，不能进入正文语义、阅读偏移或跨轨搜索。
+        let annotation_root = matches!(node.tag.as_str(), "rt" | "rtc")
+            || style.is_some_and(|s| s.display == fl_engine::style::Display::RubyText);
+        parent.annotation |= annotation_root;
+        let paragraph = !parent.annotation
+            && matches!(
+                node.tag.as_str(),
+                "p" | "div"
+                    | "li"
+                    | "blockquote"
+                    | "section"
+                    | "article"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "pre"
+                    | "td"
+                    | "th"
+            );
         if paragraph {
             self.body.finish_paragraph();
         }
@@ -452,7 +484,10 @@ impl Model {
                                     offset: cluster.offset,
                                 },
                                 &cluster.rects,
-                                axis,
+                                Axis {
+                                    node: child,
+                                    ..axis
+                                },
                                 selection,
                             );
                         }
@@ -464,7 +499,7 @@ impl Model {
         if paragraph {
             self.body.finish_paragraph();
         }
-        if node.tag == "rt" {
+        if annotation_root {
             self.ruby.finish_paragraph();
         }
     }
@@ -575,26 +610,18 @@ impl Model {
                 {
                     return None;
                 }
-                s.rects
-                    .iter()
-                    .find(|r| {
-                        x >= r.x
-                            && x < r.x + r.width
-                            && y >= r.y
-                            && y < r.y + r.height
-                            && page.is_none_or(|b| page_owns(b, r))
-                    })
-                    .map(|r| (s, r))
+                s.rects.iter().enumerate().find_map(|(i, r)| {
+                    if page.is_some_and(|b| !page_owns(b, r)) {
+                        return None;
+                    }
+                    map.caret_after(s.fragment(i), [x, y])
+                        .map(|after| (s, after))
+                })
             });
-        if let Some((s, r)) = span {
+        if let Some((s, after)) = span {
             hit.position = Some(&s.source);
             let mut caret = s.source.clone();
-            let after = if s.axis.vertical {
-                y >= r.y + r.height / 2.
-            } else {
-                x >= r.x + r.width / 2.
-            };
-            if after != s.axis.reversed {
+            if after {
                 caret.offset += s.range.len() as u32;
             }
             hit.caret = Some(caret);
