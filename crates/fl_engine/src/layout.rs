@@ -51,6 +51,8 @@ mod fieldset_layout;
 mod form_layout;
 #[path = "overflow_layout.rs"]
 mod overflow_layout;
+#[path = "scrollbar_paint.rs"]
+mod scrollbar_paint;
 #[path = "vertical_line_box.rs"]
 mod vertical_line_box;
 use vertical_line_box::vertical_pass_sides;
@@ -367,6 +369,8 @@ struct LayoutContext<'a> {
     box_rects: BTreeMap<NodeId, Rect>,
     /// 盒排版时按包含块行内尺寸解析出的物理 `(padding, margin)`（避免 `%` 在分页 / 滚动阶段读回 0）。
     resolved_insets: BTreeMap<NodeId, ([f64; 4], [f64; 4])>,
+    /// 包含块与分配宽度不同的项目只在含百分比边距时保留使用值，原始层叠结果不变。
+    item_styles: BTreeMap<NodeId, Box<ComputedStyle>>,
     /// 变换子树独立保留绘制盒。L1 使用未对齐像素的布局矩形。
     paint_boxes: BTreeMap<NodeId, Rect>,
     // 标记相对内容盒行进起点的偏移与首行基线。外边距折叠或 flex 平移后仍相对同一盒。
@@ -764,8 +768,13 @@ pub(crate) fn layout_scene(
     .map(|(output, scene, _)| (output, scene))
 }
 
+/// 仅同步脚本布局关心的 iframe 视口。按源节点回写，不依赖子文档是否命中绘制缓存。
+pub(crate) type FrameSizes<'a> = BTreeMap<NodeId, &'a std::cell::Cell<[f64; 2]>>;
+
 #[derive(Clone, Copy)]
 pub(crate) struct ImageResources<'a> {
+    pub host_bars: bool,
+    pub frame_sizes: &'a FrameSizes<'a>,
     pub root: &'a crate::local_resource::ResourceRoot,
     pub dir: &'a std::path::Path,
     pub pointers: crate::style::Pointers,
@@ -1078,12 +1087,20 @@ fn layout_run(
     // CSSOM View：脚本写入的元素滚动偏移（scroll_offset.rs）。在视觉变换之前平移被滚动的内容，
     // 与 Blink 的 ScrollTranslation 位于容器 transform 之内、后代 paint offset 之上一致。
     let scroll = ctx.apply_scroll_offsets(root_id, root_wm, viewport);
+    if fragments.is_none() {
+        ctx.prepare_bars(
+            root_id,
+            root_wm,
+            &scroll,
+            env.resources.is_some_and(|r| r.host_bars),
+        );
+    }
     // 替换元素的实际内容盒已确定，先把图形放回 CSS 坐标系，再让外层变换作用于整棵子树。
     ctx.vector_images =
         crate::inline_svg::layout(dom, styles, &ctx.image_sources, &mut ctx.box_rects);
     ctx.display_items.snap_line_origins();
     // 嵌套浏览上下文：内容盒确定后、视觉变换之前，子文档以内容盒为视口独立排版。
-    ctx.subframes = ctx.layout_subframes(embed)?;
+    ctx.subframes = ctx.layout_subframes(embed, env.resources.map(|r| r.frame_sizes))?;
     // 脚本的 offset* / client* 取变换前的布局盒（见 ScriptGeometry::layout_rects）。
     let layout_rects: BTreeMap<NodeId, Rect> = ctx
         .box_rects
@@ -1110,6 +1127,7 @@ fn layout_run(
         content_visibility: ctx.content_visibility_observations(),
     };
     let mut scene = ctx.finish_paint(root_id, doc_width, doc_height, env.dpr, env.mode);
+    ctx.paint_viewport_bars(&mut scene);
     // 一般变换的 L1 几何在绘制之后才映射：绘制始终使用变换前的局部坐标。
     let hit_map = ctx.map_general_geometry(
         root_id,
