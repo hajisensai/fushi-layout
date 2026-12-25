@@ -79,7 +79,7 @@ Q1 几何候选要求节点、字素偏移、矩形数量一致且每个分量�
 
 排查时需分别检查两页与浏览器的 L1，以及浏览器自行绘制的两页是否相同。Windows Chrome 158 本地观察到下列冲突。原始矩阵与隔离复核分别计分，保留全部失败项。
 
-- [available-size-001](../conformance/corpus/wpt/css-writing-modes/available-size-001.html) 的参考页使用固定白色边框。深色与纸色背景下，白色边框和透出的画布颜色不同。
+- [available-size-001](../conformance/corpus/wpt/css-writing-modes/available-size-001.html) 检验正交流中可用高度与断行。参考页的 1ch 上边框模拟测试页透出的画布，使用 `var(--fl-bg, white)`，避免深色和纸色主题下出现固定白带。保留边框与内边距各自的取整行为，Linux Chrome 的已知差异仍单独登记。
 - [font-face-unicode-range-2](../conformance/corpus/wpt/css-fonts/font-face-unicode-range-2.html) 的测试页限制字体范围，参考页用独立 span 切换字体。原改编下两页在 Chrome 158 中本就不等价：矩阵注入数值行高时，参考页 span 作为独立行内盒按自身字体度量与半行距参与行盒，测试页的 & 只是字体回退；即使行高为 normal，参考页 span 的宽度取整到 LayoutUnit，测试页同一文本串内不取整，& 之后的字形有亚像素错位。改编让两页的 div 固定 `line-height: normal`（上游的运行条件），并把测试页的 & 包进不设样式的 span（字体仍只由 unicode-range 选择），CfT 158 下全部 30 个矩阵组合两页像素全等，不登记已知失败。
 - [着重号字号裁定（2026-12-12）](wpt-emphasis-decision.md)保留 Chromium 逐页一致的字号处理，记录四项原始失败。另见 [WPT 隔离复核](../conformance/corpus/wpt/isolate_reftests.md)。
 
