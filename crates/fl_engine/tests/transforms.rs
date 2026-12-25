@@ -212,3 +212,118 @@ fn three_dimensional_functions_and_scenes_get_composited_layers() {
         [true, true]
     );
 }
+
+const AHEM: &str =
+    "@font-face{font-family:T; src:url(tests/corpus/assets/ahem.woff)} body{font-family:T}";
+
+#[test]
+fn first_letter_keeps_source_offsets_on_the_transformed_plane() {
+    use fl_engine::transform3d::CaretFragment;
+    // 首字母规则只改颜色，字形位置不变。命中图须与没有拆分时逐字素一致。
+    let planes = |rule: &str, content: &str| {
+        let out = render(
+            &format!("{AHEM} p{{margin:0; transform:rotate(10deg)}} {rule}"),
+            &format!("<p>{content}</p>"),
+        );
+        // 源节点编号在前，两次解析一致。只取有局部平面的文本节点。
+        let nodes: Vec<_> = (0..64)
+            .filter(|&node| out.hit_map.needs_text_groups(node))
+            .collect();
+        (nodes, out)
+    };
+    for content in ["Hello", "“<span>Hello</span>", "<span>“</span>Hello"] {
+        let (nodes, plain) = planes("", content);
+        let (split_nodes, split) = planes("p::first-letter{color:red}", content);
+        assert!(!nodes.is_empty(), "{content}");
+        assert_eq!(split_nodes, nodes, "{content}");
+        let mut compared = 0;
+        for &node in &nodes {
+            for offset in 0..5 {
+                let at = |out: &LayoutOutput| {
+                    out.hit_map.text_rect(CaretFragment {
+                        node,
+                        offset,
+                        fragment: 0,
+                        viewport: fl_engine::fragments::Rect::default(),
+                        vertical: false,
+                        reversed: false,
+                    })
+                };
+                let (a, b) = (at(&plain), at(&split));
+                assert_eq!(a.is_some(), b.is_some(), "{content} {node} {offset}");
+                if let (Some(a), Some(b)) = (a, b) {
+                    compared += 1;
+                    let same = [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height]
+                        .iter()
+                        .all(|d| d.abs() <= 1. / 32.);
+                    assert!(same, "{content} {node} {offset}: {a:?} {b:?}");
+                }
+            }
+        }
+        let visible = content.replace("<span>", "").replace("</span>", "");
+        assert_eq!(compared, visible.chars().count(), "{content}");
+    }
+}
+
+#[test]
+fn first_letter_keeps_the_mirrored_caret_side_of_an_emptied_text_node() {
+    use fl_engine::transform3d::CaretFragment;
+    fn texts<'a>(node: &'a fl_tree::BoxNode, out: &mut Vec<&'a fl_tree::TextRun>) {
+        out.extend(&node.texts);
+        for child in &node.children {
+            texts(child, out);
+        }
+    }
+    // 镜像后视口左半对应字素的后沿。首字母取空整个文本节点时也不例外。
+    for content in ["A", "AB", "<span>“</span>Hello"] {
+        let body = format!("<p>{content}</p>");
+        let sides = |rule: &str| {
+            let css = format!("{AHEM} p{{margin:0; transform:scaleX(-1)}} {rule}");
+            let out = render(&css, &body);
+            let mut found = Vec::new();
+            texts(&out.layout_dump.root, &mut found);
+            let mut sides = Vec::new();
+            for cluster in found.iter().flat_map(|text| &text.clusters) {
+                let Some(r) = cluster.rects.first() else {
+                    continue;
+                };
+                let viewport = fl_engine::fragments::Rect {
+                    x: r.x,
+                    y: r.y,
+                    width: r.width,
+                    height: r.height,
+                };
+                // 测试脚本的导出不含节点编号，按矩形逐个节点查询。
+                sides.push(
+                    (0..64)
+                        .map(|node| {
+                            [0.25, 0.75].map(|part| {
+                                out.hit_map.caret_after(
+                                    CaretFragment {
+                                        node,
+                                        offset: cluster.offset,
+                                        fragment: 0,
+                                        viewport,
+                                        vertical: false,
+                                        reversed: false,
+                                    },
+                                    [r.x + r.width * part, r.y + r.height / 2.],
+                                )
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+            sides
+        };
+        let split = sides("p::first-letter{color:red}");
+        let plain = sides("");
+        let visible = content.replace("<span>", "").replace("</span>", "");
+        assert_eq!(plain.len(), visible.chars().count(), "{content}");
+        for (plain, split) in plain.iter().zip(&split) {
+            let mirrored = [Some(true), Some(false)];
+            let node = plain.iter().position(|&s| s == mirrored).unwrap();
+            assert_eq!(split[node], mirrored, "{content}");
+        }
+    }
+}

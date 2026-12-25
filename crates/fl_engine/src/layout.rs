@@ -9,6 +9,8 @@
 //!   `text-align: start / end / left / right / center / justify`、`letter-spacing`、`word-spacing`；
 //! - 输出：同时产出平台无关 [`DisplayList`] 与符合公共契约的 L1 转储（`fl-tree/2`）。
 
+#[path = "column_rules.rs"]
+mod column_rules;
 #[path = "decoration_geometry.rs"]
 pub(crate) mod decoration_geometry;
 #[path = "decoration_paint.rs"]
@@ -22,15 +24,20 @@ mod text_stroke;
 #[path = "vertical_decoration.rs"]
 mod vertical_decoration;
 
+pub(crate) use column_layout::first_page_key;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "aspect_ratio.rs"]
 mod aspect_ratio;
 use aspect_ratio::InlineSpace;
+#[path = "chapter_flow.rs"]
+mod chapter_flow;
 #[path = "cjk_spacing_layout.rs"]
 mod cjk_spacing_layout;
+pub use chapter_flow::ChapterFlow;
 #[path = "column_layout.rs"]
 mod column_layout;
+pub(crate) use column_layout::principal_writing_mode;
 #[path = "inline_clone.rs"]
 mod inline_clone;
 #[path = "page_margin_layout.rs"]
@@ -51,6 +58,8 @@ mod fieldset_layout;
 mod form_layout;
 #[path = "overflow_layout.rs"]
 mod overflow_layout;
+#[path = "scrollbar_paint.rs"]
+mod scrollbar_paint;
 #[path = "vertical_line_box.rs"]
 mod vertical_line_box;
 use vertical_line_box::vertical_pass_sides;
@@ -81,6 +90,8 @@ use crate::ruby::{
 };
 #[path = "annotation_overflow.rs"]
 mod annotation_overflow;
+#[path = "column_span.rs"]
+mod column_span;
 #[path = "emphasis.rs"]
 mod emphasis;
 #[path = "flex_layout.rs"]
@@ -148,7 +159,7 @@ use crate::text::cjk_spacing::{should_trim_adjacent, should_trim_end};
 use crate::text::{
     bidi_visual_runs, capitalize_boundaries, capitalize_cluster, ceil_layout_unit,
     floor_layout_unit, is_vertical_upright, line_break_opportunities_with_white_space,
-    pick_font_for_cluster, segment_graphemes, shape_run, snap_layout_unit, ShapeOptions,
+    segment_graphemes, snap_layout_unit, ShapeOptions,
 };
 use text_wrap::BreakProbe;
 
@@ -172,7 +183,7 @@ pub struct LayoutConfig {
 }
 
 /// 逻辑行内格式化流里的单个项的载体。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum InlinePayload {
     /// 普通 DOM 文本字素簇。
     Text {
@@ -205,6 +216,8 @@ enum InlinePayload {
         root: NodeId,
         children: Vec<InlineItem>,
     },
+    /// HTML `<wbr>` 在断行与双向缓冲区里是零宽空格，不属于任何文本节点。
+    WordBreakOpportunity { elem_id: NodeId },
     /// `<br>` 强制断行。
     ForcedBreak {
         elem_id: NodeId,
@@ -212,14 +225,14 @@ enum InlinePayload {
     },
     /// 原子行内盒（`display: inline-block` / `inline-flex` / `<svg>`）。
     Atomic { elem_id: NodeId },
-    /// 行内列表标记（`display: list-item` + `list-style-position: inside` 的 disclosure marker）。
+    /// 行内列表标记（`display: list-item` + `list-style-position: inside` 的标记）。
     ListMarker { width: f64 },
 }
 
 /// 逻辑行内格式化流里的单个可见项（字素簇、Ruby 列或纵中横单元）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct InlineItem {
-    /// 附着在首尾可见项上的水平盒边。断成多行后只在元素的真正首尾占宽。
+    /// 行内盒的物理边。跨行断开时按逻辑方向补全 clone 片段的首尾。
     edges: Vec<InlineEdge>,
     /// 所属直接父元素（用于行内元素 `getBoundingClientRect` 合并与样式读取）。
     owner_elem: NodeId,
@@ -278,14 +291,33 @@ fn rejoin_cluster_fragments(items: &[InlineItem]) -> std::borrow::Cow<'_, [Inlin
     std::borrow::Cow::Owned(out)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct InlineEdge {
     elem: NodeId,
+    /// 原文逻辑起始侧，独立于横竖排、基方向和视觉重排。
+    start: bool,
     side: usize,
     advance: f64,
 }
 
 impl InlineItem {
+    /// 行内标记在断行、双向重排和内在尺寸计算中都占用一个对象替换字符。
+    fn with_marker(owner_elem: NodeId, marker: Option<f64>) -> (Vec<Self>, String) {
+        let Some(width) = marker else {
+            return (Vec::new(), String::new());
+        };
+        let text = "\u{fffc}".to_owned();
+        let item = Self {
+            edges: Vec::new(),
+            owner_elem,
+            buf_start: 0,
+            buf_end: text.len(),
+            shaped_text: text.clone(),
+            payload: InlinePayload::ListMarker { width },
+        };
+        (vec![item], text)
+    }
+
     fn edge_width(&self, side: usize) -> f64 {
         self.edges
             .iter()
@@ -298,6 +330,7 @@ impl InlineItem {
     fn paint_owner(&self) -> NodeId {
         match self.payload {
             InlinePayload::Text { text_node_id, .. } => text_node_id,
+            InlinePayload::WordBreakOpportunity { elem_id } => elem_id,
             _ => self.owner_elem,
         }
     }
@@ -335,6 +368,19 @@ impl InlineItem {
         )
     }
 
+    /// `<wbr>` 与同一文本中的 U+200B 一样随两侧字符一起整形。提前拆成三段
+    /// 会截断连写、改变字偶距，并在每段末尾分别取整。
+    #[inline]
+    fn is_shape_text(&self) -> bool {
+        self.is_plain_text() || self.is_word_break()
+    }
+
+    /// `<wbr>` 只提供断行机会。未在此处断行时，两侧文字在连写与对齐中仍然相邻。
+    #[inline]
+    fn is_word_break(&self) -> bool {
+        matches!(self.payload, InlinePayload::WordBreakOpportunity { .. })
+    }
+
     #[inline]
     fn is_plain_text(&self) -> bool {
         matches!(self.payload, InlinePayload::Text { .. })
@@ -343,9 +389,12 @@ impl InlineItem {
 
 /// 排版上下文（贯穿整棵树的盒几何、文本字素簇矩形与显示列表收集）。
 struct LayoutContext<'a> {
+    /// HTML 根盒采用 body 传播来的使用值，避免反过来改变继承或污染样式缓存。
+    principal: Option<(NodeId, Box<ComputedStyle>)>,
     ink: decoration_paint::InkSource,
     dom: &'a DomTree,
     styles: &'a BTreeMap<NodeId, ComputedStyle>,
+    boxes: &'a context::BoxRelations,
     fonts: &'a FontRegistry,
     face_pool: crate::text::FacePool<'a>,
     hyphenation: &'a HyphenationRegistry,
@@ -367,18 +416,23 @@ struct LayoutContext<'a> {
     box_rects: BTreeMap<NodeId, Rect>,
     /// 盒排版时按包含块行内尺寸解析出的物理 `(padding, margin)`（避免 `%` 在分页 / 滚动阶段读回 0）。
     resolved_insets: BTreeMap<NodeId, ([f64; 4], [f64; 4])>,
+    /// 包含块与分配宽度不同的项目只在含百分比边距时保留使用值，原始层叠结果不变。
+    item_styles: BTreeMap<NodeId, Box<ComputedStyle>>,
     /// 变换子树独立保留绘制盒。L1 使用未对齐像素的布局矩形。
     paint_boxes: BTreeMap<NodeId, Rect>,
-    // 标记相对内容盒行进起点的偏移与首行基线。外边距折叠或 flex 平移后仍相对同一盒。
+    // 标记相对内容盒行进起点的偏移与首行基线（竖排为距内容块起点的列中线）。外边距折叠或 flex 平移后仍相对同一盒。
     marker_edges: BTreeMap<NodeId, (f64, f64)>,
-    vector_images: BTreeMap<NodeId, String>,
+    vector_images: BTreeMap<NodeId, crate::inline_svg::VectorImage>,
     /// 已排版、绘制好的子框架文档（键为 `<iframe>` 元素）。
     subframes: BTreeMap<NodeId, crate::subframe::Subframe>,
     /// `img` 按 srcset / picture 选中的来源、`video` 的 poster 与内联 SVG `<image>` 的位图来源。
     image_sources: BTreeMap<NodeId, crate::images::srcset::Selected>,
     rotated: BTreeMap<NodeId, crate::rotated_surface::Surface>,
+    pointer_styles: crate::transform3d::Pointers,
     /// 一般变换（旋转、斜切、矩阵、3D、透视）元素的矩阵与绘制分组。
     general: BTreeMap<NodeId, transform_layout::General>,
+    /// 整页平移时保留文档原点。一般变换的行内片段先在同一坐标系求并集，再投到视口。
+    transform_scroll: [f64; 2],
     split_inlines: BTreeSet<NodeId>,
     /// `inline-block` 原子盒的外边距盒尺寸（行内排版前测得）。
     atomic_boxes: BTreeMap<NodeId, AtomicBox>,
@@ -393,10 +447,12 @@ struct LayoutContext<'a> {
     grid_subgrid: BTreeMap<NodeId, grid::Subgrid>,
     /// 网格项目的包含块（网格区域）物理高度，供项目自身与后代解析百分比高度（见 grid.rs）。
     grid_area_heights: BTreeMap<NodeId, f64>,
+    /// 正交横排项目以竖排网格分给本项目的区域宽度解析百分比，不能套用整个网格宽度。
+    grid_area_widths: BTreeMap<NodeId, f64>,
     /// 以网格容器为包含块的脱流子元素的网格区域（见 grid_oof.rs）。
     grid_oof_areas: BTreeMap<NodeId, grid::GridOofArea>,
     /// 行内轴 min / max 尺寸使用固有尺寸关键字的元素，其内容区 `(min-content, max-content)`
-    /// 行内尺寸（横排为宽度，竖排为高度）。排版前由 [`Self::prepare_size_keywords`] 求得。
+    /// 行内尺寸（横排为宽度，竖排为高度）。不缓存与可用空间有关的换算结果。
     size_intrinsic: BTreeMap<NodeId, (f64, f64)>,
     /// 当前水平行内格式化上下文收集时记下的折叠空白与空行内元素（见 [`CollapsedMark`]）。
     collapse_log: Option<Vec<CollapsedMark>>,
@@ -406,6 +462,13 @@ struct LayoutContext<'a> {
     /// 正在收集横排 ruby 基文（`<rb>` 等）的嵌套层数。基文里的流内块（block-in-inline）按 Blink
     /// 的行为像原子行内盒一样参与基文行（下外边距边落在基线上、按宽度参与列宽与对齐）。
     ruby_base_depth: usize,
+    /// 记录实际视觉段方向及直接改写矩形时丢失的两轴镜像符号。
+    caret_mirrors: BTreeMap<NodeId, [bool; 2]>,
+    /// 当前注音轨中被其他元素分隔的行内盒。提交行片段时取走。
+    ruby_fragments: BTreeMap<NodeId, Vec<Rect>>,
+    caret_runs: std::cell::RefCell<CaretRuns>,
+    /// 仅最后的横排行排布可以发布视觉方向，候选断点试排不得写入。
+    placing_horizontal_line: bool,
     /// 水平行内字素簇未取整的行内末端（逻辑方向），供折叠空白定位光标。
     cluster_caret_end: BTreeMap<(NodeId, usize), f64>,
     /// 竖排字素簇的逻辑起始光标位置（排版时的 y）：RTL 段的字素簇起始在行右（下边），
@@ -473,6 +536,7 @@ struct LayoutContext<'a> {
     reflow: Option<page_reflow::Reflow>,
     /// 首行样式替换、逐行浮动避让与首字下沉（inline_lines.rs）。
     lines: inline_lines::LineState,
+    paragraphs: Option<chapter_flow::paragraphs::Plans>,
 }
 
 /// 外边距折叠量（CSS 2.1 §8.3.1：相邻外边距中正值取最大、负值取最小，二者相加）。
@@ -669,7 +733,7 @@ struct OofStatic {
 /// 行内收集时没有生成行内项、但 Blink `getClientRects()` 仍给出零宽矩形的对象：
 /// 被折叠的空白字素簇（所在文本节点另有可见字符时）与不含可见内容的行内元素。
 /// 二者都落在其逻辑位置的光标处（前一个可见项的行内末端；没有时取下一个可见项的起点）。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CollapsedMark {
     Space {
         text_node: NodeId,
@@ -760,21 +824,44 @@ pub(crate) fn layout_scene(
         embed,
         None,
         None,
+        &[],
     )
-    .map(|(output, scene, _)| (output, scene))
+    .map(|(output, scene, _)| (output.export(cfg), scene))
 }
+
+/// 仅同步脚本布局关心的 iframe 视口。按源节点回写，不依赖子文档是否命中绘制缓存。
+pub(crate) type FrameSizes<'a> = BTreeMap<NodeId, &'a std::cell::Cell<[f64; 2]>>;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ImageResources<'a> {
+    pub host_bars: bool,
+    pub frame_sizes: &'a FrameSizes<'a>,
     pub root: &'a crate::local_resource::ResourceRoot,
     pub dir: &'a std::path::Path,
     pub pointers: crate::style::Pointers,
 }
 
+/// 只保留本轮布局使用的物理内外边距和查询尺寸。它们都不属于对照格式。
+#[derive(Default)]
+pub(crate) struct UsedBoxes {
+    pub insets: BTreeMap<NodeId, ([f64; 4], [f64; 4])>,
+    pub containers: crate::style::ContainerSizes,
+}
+
+/// 连续与分页排版共享的原生结果。脚本、容器查询直接读取源节点及其片段，
+/// 只有请求对照树的最终输出才导出字符串路径与字素簇。
+pub(crate) struct NativeLayout<'a> {
+    pub display_list: DisplayList,
+    pub tree: FragmentTree<'a>,
+    pub hit_map: crate::transform3d::HitMap,
+    pub script_geometry: ScriptGeometry,
+    pub boxes: UsedBoxes,
+}
+
 /// 同 [`layout_scene`]；给出 `page` 时按原生分页排版（视口即页面区域），并返回各页信息。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn layout_scene_paged(
-    source_dom: &DomTree,
+pub(crate) fn layout_scene_paged<'a>(
+    source_dom: &'a DomTree,
     source_styles: &BTreeMap<NodeId, ComputedStyle>,
     fonts: &FontRegistry,
     hyphenation: &HyphenationRegistry,
@@ -785,7 +872,8 @@ pub(crate) fn layout_scene_paged(
     ) -> Result<Option<crate::subframe::Subframe>, String>,
     page: Option<&crate::paged::PageModel>,
     resources: Option<ImageResources<'_>>,
-) -> Result<(LayoutOutput, Scene, Vec<crate::paged::Page>), String> {
+    containers: &[NodeId],
+) -> Result<(NativeLayout<'a>, Scene, Vec<crate::paged::Page>), String> {
     // 子框架按（树序下标, 视口）缓存：多遍排版中视口不变的 iframe 只排一次，
     // 不重复消耗框架预算（`subframe::MAX_FRAMES`）。
     let mut frames: BTreeMap<(usize, [u64; 2]), Option<crate::subframe::Subframe>> =
@@ -814,13 +902,10 @@ pub(crate) fn layout_scene_paged(
             &mut cached_embed,
             page,
             resources,
+            containers,
         )
     })
 }
-
-/// 「排版 → 观察 → 重排」外层循环的迭代上限。各观察者的累积状态单调增长，正常在此之前
-/// 收敛；达到上限时采用最后一遍的结果（安全阀，防止观察结果来回振荡）。
-const MAX_LAYOUT_PASSES: usize = 16;
 
 /// 单遍排版的跨遍输入：由此前各遍的观察结果累积而成，首遍为默认值。
 #[derive(Debug, Default, Clone)]
@@ -851,21 +936,18 @@ impl PassObservers {
     }
 }
 
-/// 唯一的多遍排版驱动：反复调用单遍排版 `pass`，直到观察结果不再改变输入或达到
-/// [`MAX_LAYOUT_PASSES`]。新的「排版后观察、再重排」机制（分页重排、`@container` 多轮等）
-/// 只需在 [`PassInputs`] / [`PassObservations`] / [`PassObservers`] 上各加一项。
+/// 只在有新节点解锁时重排。一次排版的 DOM 有限，解锁集合严格增长，
+/// 所以最多重排可解锁元素的总数次，不会截断深层的 content-visibility。
 fn settle_layout<T>(
     mut pass: impl FnMut(&PassInputs) -> Result<(T, PassObservations), String>,
 ) -> Result<T, String> {
     let mut inputs = PassInputs::default();
     let mut observers = PassObservers::default();
-    let mut passes = 1;
     loop {
         let (out, observed) = pass(&inputs)?;
-        if passes >= MAX_LAYOUT_PASSES || !observers.absorb(observed, &mut inputs) {
+        if !observers.absorb(observed, &mut inputs) {
             return Ok(out);
         }
-        passes += 1;
     }
 }
 
@@ -876,8 +958,8 @@ pub(super) type Embed<'f> = dyn FnMut(crate::subframe::FrameRequest<'_>) -> Resu
 /// 单遍完整排版。`inputs` 为此前各遍观察结果累积出的输入；返回值附带本遍的观察结果。
 /// 给出 `page` 时按原生分页逐段排版（`page_reflow.rs`），否则排版一次。
 #[allow(clippy::too_many_arguments)]
-fn layout_scene_pass(
-    source_dom: &DomTree,
+fn layout_scene_pass<'a>(
+    source_dom: &'a DomTree,
     source_styles: &BTreeMap<NodeId, ComputedStyle>,
     fonts: &FontRegistry,
     hyphenation: &HyphenationRegistry,
@@ -887,23 +969,31 @@ fn layout_scene_pass(
     embed: &mut Embed<'_>,
     page: Option<&crate::paged::PageModel>,
     resources: Option<ImageResources<'_>>,
-) -> Result<page_reflow::PagedPass, String> {
+    containers: &[NodeId],
+) -> Result<page_reflow::PagedPass<'a>, String> {
     let root_id = source_dom
         .document_element()
         .ok_or_else(|| "文档缺少 <html> 根元素".to_owned())?;
 
     // 生成内容使用独立的排版树；FragmentTree 继续引用未扩充的源 DOM。
-    let generated = crate::style::generated::expand(source_dom, source_styles);
+    let generated =
+        crate::style::generated::expand(source_dom, source_styles, cfg.device_pixel_ratio);
     let (dom, styles) = generated
         .as_ref()
-        .map_or((source_dom, source_styles), |(d, s, _)| (d, s));
+        .map_or((source_dom, source_styles), |g| (&g.dom, &g.styles));
     // 匿名表格对象同样只进排版树（CSS 2.2 §17.2.1）。
     let anonymous = table_anon::expand(dom, styles);
     let (dom, styles) = anonymous.as_ref().map_or((dom, styles), |(d, s)| (d, s));
-    let mixed = page.and_then(|_| page_anon::expand(dom, styles));
+    let spanning = column_span::expand(dom, styles);
+    let (dom, styles) = spanning.as_ref().map_or((dom, styles), |(d, s)| (d, s));
+    let mixed = (page.is_some() || styles.values().any(|s| s.columns.active()))
+        .then(|| page_anon::expand(dom, styles, page.is_some()))
+        .flatten();
     let (dom, styles) = mixed.as_ref().map_or((dom, styles), |(d, s)| (d, s));
     let env = RunEnv {
+        boxes: &context::BoxRelations::new(dom, styles),
         resources,
+        containers,
         dom,
         styles,
         fonts,
@@ -914,9 +1004,8 @@ fn layout_scene_pass(
         mode,
         root: root_id,
         source_len: source_dom.nodes.len(),
-        letter_splits: generated
-            .as_ref()
-            .map_or(&[], |(_, _, splits)| splits.as_slice()),
+        letter_splits: generated.as_ref().map_or(&[], |g| g.splits.as_slice()),
+        generated_images: generated.as_ref().map(|g| &g.images),
     };
     if let Some(model) = page {
         // 各页行内尺寸不同时逐段重排后拼接（Blink 每页按自己的页面区域排版）。
@@ -931,26 +1020,35 @@ fn layout_scene_pass(
     )?
     .expect("不分页的排版没有接续起点");
     let mut scene = run.scene;
+    crate::style::generated::speech::collect(
+        &mut scene.speech,
+        env.dom,
+        env.styles,
+        env.source_len,
+        crate::style::generated::speech::Geometry {
+            box_rects: &run.box_rects,
+            box_fragments: &run.fragments,
+            text_clusters: &run.text_clusters,
+        },
+    );
     let display_list = DisplayList {
         width: run.doc_size.0,
         height: run.doc_size.1,
         items: std::mem::take(&mut scene.legacy),
     };
-    let layout_dump = export::dump(
-        cfg,
-        FragmentTree {
-            dom: source_dom,
-            root: root_id,
-            box_rects: run.box_rects,
-            box_fragments: run.fragments,
-            text_clusters: run.text_clusters,
-        },
-    );
+    let tree = FragmentTree {
+        dom: source_dom,
+        root: root_id,
+        box_rects: run.box_rects,
+        box_fragments: run.fragments,
+        text_clusters: run.text_clusters,
+    };
     Ok((
         (
-            LayoutOutput {
+            NativeLayout {
                 display_list,
-                layout_dump,
+                tree,
+                boxes: run.boxes,
                 hit_map: run.hit_map,
                 script_geometry: run.script_geometry,
             },
@@ -963,9 +1061,11 @@ fn layout_scene_pass(
 
 /// 一次排版的共同输入。
 pub(super) struct RunEnv<'e> {
+    containers: &'e [NodeId],
     resources: Option<ImageResources<'e>>,
     dom: &'e DomTree,
     styles: &'e BTreeMap<NodeId, ComputedStyle>,
+    boxes: &'e context::BoxRelations,
     fonts: &'e FontRegistry,
     hyphenation: &'e HyphenationRegistry,
     cfg: &'e LayoutConfig,
@@ -977,6 +1077,7 @@ pub(super) struct RunEnv<'e> {
     source_len: usize,
     /// `::first-letter` 从源文本节点拆出的片段（排版后并回源节点的字素簇）。
     letter_splits: &'e [crate::style::first_letter::Split],
+    generated_images: Option<&'e BTreeMap<NodeId, crate::images::srcset::Selected>>,
 }
 
 /// 一次排版（分页时可能是从某一页起的接续排版）的产物。
@@ -990,9 +1091,40 @@ pub(super) struct RunOutput {
     paged: Option<column_layout::PagedFragments>,
     hit_map: crate::transform3d::HitMap,
     script_geometry: export::ScriptGeometry,
+    boxes: UsedBoxes,
     observations: PassObservations,
     /// 续排窗口截掉了块流末尾的兄弟（本次排版没有排到文档末尾）。
     cut: bool,
+}
+
+impl LayoutContext<'_> {
+    fn measure_missing_containers(
+        &self,
+        ids: &[NodeId],
+        containers: &mut crate::style::ContainerSizes,
+    ) {
+        for &id in ids {
+            if let std::collections::btree_map::Entry::Vacant(slot) = containers.entry(id) {
+                if let Some(size) = self.query_box(id) {
+                    slot.insert(size);
+                }
+            }
+        }
+    }
+
+    /// CSS Conditional 5 §6、CSS Transforms 1 §1：测未变换、未分片的内容盒。
+    /// 百分比内边距已经由包含块解析，滚动条与双边稳定槽均从可用内容尺寸扣除。
+    fn query_box(&self, id: NodeId) -> Option<(f64, f64)> {
+        let rect = self.box_rects.get(&id)?;
+        let style = self.style(id);
+        let pad = self.resolved_padding(id);
+        let bars = self.scrollbar_strut(id, style);
+        let inset = |i: usize| style.border_width[i] + pad[i] + bars[i];
+        Some((
+            (rect.width - inset(1) - inset(3)).max(0.),
+            (rect.height - inset(0) - inset(2)).max(0.),
+        ))
+    }
 }
 
 /// 按视口 `viewport` 排版整份文档。分页时（`env` 之外另给 `model`）碎片化到页，`resume` 给出时
@@ -1010,12 +1142,18 @@ fn layout_run(
     )>,
 ) -> Result<Option<RunOutput>, String> {
     let (dom, styles, root_id) = (env.dom, env.styles, env.root);
-    // 分栏（顺序填充或平衡）与原生分页都要记录行盒，供碎片化按行断开。
+    let flow = chapter_flow::candidate(env);
+    let full_page = matches!(paged, Some((_, None)))
+        && !reflow.as_ref().is_some_and(|(_, window)| window.is_some());
+    // 分栏、原生分页及为分页保留的连续排版都要记录行盒，供碎片化按行断开。
     let mut ctx = LayoutContext::new(
         env,
         viewport,
-        paged.is_some() || styles.values().any(|s| s.columns.active()),
+        paged.is_some() || flow.is_some() || styles.values().any(|s| s.columns.active()),
     );
+    if ctx.tracks.enabled && paged.is_none() {
+        ctx.link_nested_columns();
+    }
     // 接续排版在上一段排版断开的行首处强制断行（Blink 从 InlineBreakToken 的文本偏移续排）。
     if let Some((_, Some(resume))) = paged {
         if let column_layout::ResumeAt::Line(id, offset) = resume.at {
@@ -1023,35 +1161,32 @@ fn layout_run(
         }
     }
 
-    // CSS Writing Modes §8：若 <html> 为默认 horizontal-tb 而 <body> 为竖排，则将 <body> 的
-    // 书写方向传播到初始包含块（<html>）。分页时根元素按同一个使用值参与碎片化。
-    let root_wm = column_layout::principal_writing_mode(dom, styles, root_id).0;
+    // CSS Writing Modes 4 §8。初始包含块、根盒和分页采用相同的主书写模式。
+    let root_wm = ctx.style(root_id).writing_mode;
     if let Some((shared, window)) = reflow {
         ctx.attach_reflow(shared, window, root_id, root_wm);
     }
 
-    // 预切分文档中所有可见文本节点的原始字素簇（确保即使 display:none 或空白被折叠，
-    // fl-tree/2 中的 clusters 文本与 UTF-16 offset 也与 Chromium 完全一致）。
-    ctx.init_text_clusters(root_id, false);
-
-    let (doc_width, doc_height) = if root_wm.is_vertical() {
-        let res =
-            ctx.layout_vertical_block(root_id, 0.0, 0.0, viewport[1], true, true, None, root_wm);
-        if root_wm == WritingMode::VerticalRl {
-            let dx = viewport[0] - res.border_width;
-            if dx.abs() > 1e-6 {
-                ctx.shift_subtree_x(root_id, dx);
-            }
-        }
-        (res.border_width.max(viewport[0]), viewport[1])
-    } else {
-        let root_res = ctx.layout_block(root_id, 0.0, 0.0, viewport[0], true);
-        (viewport[0], root_res.border_height.max(viewport[1]))
-    };
+    // 滚动改变的是后续的平移和绘制相位。只取回分片前的连续流，
+    // 在放置定位后代、视口裁切和文字基线吸附之前重新保存它。
+    let restored = flow
+        .filter(|_| full_page || paged.is_none())
+        .and_then(|slot| slot.restore(env, &mut ctx));
+    if let Some(slot) = flow.filter(|_| paged.is_none() && restored.is_none()) {
+        slot.begin_paragraphs(env, &mut ctx);
+    }
+    let (doc_width, doc_height) =
+        restored.unwrap_or_else(|| layout_flow(&mut ctx, viewport, root_id, root_wm));
+    if let Some(slot) = flow.filter(|_| paged.is_none()) {
+        slot.save(env, &mut ctx, (doc_width, doc_height), restored.is_some());
+    }
 
     // CSS Transforms 1：transform 仅改变视觉与 getBoundingClientRect 坐标，不参与流内布局。
+    // 流内盒在分片前取值，避免把多列（多页）片段的包围盒当作容器。
+    let mut containers = crate::style::ContainerSizes::new();
+    ctx.measure_missing_containers(env.containers, &mut containers);
     ctx.seal_reflow();
-    ctx.fragment_columns();
+    ctx.fragment_columns(paged.map(|_| root_wm));
     let fragments = match paged {
         Some((model, resume)) => match ctx.fragment_pages(root_id, model, resume) {
             Some(f) => Some(f),
@@ -1061,6 +1196,8 @@ fn layout_run(
     };
     ctx.resolve_split_inlines();
     ctx.position_descendants(root_id);
+    // 绝对定位等脱流盒在定位后才有布局尺寸。
+    ctx.measure_missing_containers(env.containers, &mut containers);
     if let Some(f) = &fragments {
         // 页面区域在页盒内按页边距偏移（css-page-3 §3.2）。碎片化与定位都在参照页的坐标里
         // 完成（其余各页相对参照页的平移已在碎片化时施加），最后整体平移一次。
@@ -1078,19 +1215,31 @@ fn layout_run(
     // CSSOM View：脚本写入的元素滚动偏移（scroll_offset.rs）。在视觉变换之前平移被滚动的内容，
     // 与 Blink 的 ScrollTranslation 位于容器 transform 之内、后代 paint offset 之上一致。
     let scroll = ctx.apply_scroll_offsets(root_id, root_wm, viewport);
+    if fragments.is_none() {
+        ctx.prepare_bars(
+            root_id,
+            root_wm,
+            &scroll,
+            env.resources.is_some_and(|r| r.host_bars),
+        );
+    }
     // 替换元素的实际内容盒已确定，先把图形放回 CSS 坐标系，再让外层变换作用于整棵子树。
     ctx.vector_images =
         crate::inline_svg::layout(dom, styles, &ctx.image_sources, &mut ctx.box_rects);
     ctx.display_items.snap_line_origins();
     // 嵌套浏览上下文：内容盒确定后、视觉变换之前，子文档以内容盒为视口独立排版。
-    ctx.subframes = ctx.layout_subframes(embed)?;
+    ctx.subframes = ctx.layout_subframes(embed, env.resources.map(|r| r.frame_sizes))?;
     // 脚本的 offset* / client* 取变换前的布局盒（见 ScriptGeometry::layout_rects）。
+    let continued = ctx.column_layout_rects(env.source_len);
     let layout_rects: BTreeMap<NodeId, Rect> = ctx
         .box_rects
         .iter()
         .filter(|(id, _)| **id < env.source_len)
-        .map(|(id, r)| (*id, *r))
+        .map(|(id, r)| (*id, continued.get(id).copied().unwrap_or(*r)))
         .collect();
+    if scroll.viewport_offset != [0.; 2] && styles.values().all(|s| s.follows_viewport_scroll()) {
+        ctx.transform_scroll = scroll.viewport_offset;
+    }
     ctx.apply_visual_transforms(root_id);
     // 被剔除的行内盒改用后代片段项，须在所有几何调整之后取最终矩形。
     ctx.resolve_culled_inline_fragments();
@@ -1110,15 +1259,18 @@ fn layout_run(
         content_visibility: ctx.content_visibility_observations(),
     };
     let mut scene = ctx.finish_paint(root_id, doc_width, doc_height, env.dpr, env.mode);
+    ctx.paint_viewport_bars(&mut scene);
     // 一般变换的 L1 几何在绘制之后才映射：绘制始终使用变换前的局部坐标。
-    let hit_map = ctx.map_general_geometry(
+    let mut hit_map = ctx.map_general_geometry(
         root_id,
         &std::mem::take(&mut scene.paint_order),
         env.source_len,
+        &mut scene.speech,
     );
     // 生成内容节点接在源 DOM 之后编号，脚本几何只保留源 DOM 的节点。逐片段矩形与 fl-tree/2 的
     // `fragments` 是同一份（client_rects.rs，已经过一般变换映射），这里只复制一份给脚本按节点查。
     let source_len = env.source_len;
+    hit_map.ports = scroll.ports;
     let script_geometry = export::ScriptGeometry {
         fragments: ctx
             .tracks
@@ -1155,8 +1307,8 @@ fn layout_run(
     // 首字母拆出的片段并回源文本节点，导出仍按原文逐簇对应。
     crate::style::first_letter::merge_clusters(
         &mut ctx.text_clusters,
+        &mut hit_map,
         env.letter_splits,
-        env.source_len,
     );
     let cut = ctx.reflow.as_ref().is_some_and(|r| r.cut);
     Ok(Some(RunOutput {
@@ -1169,6 +1321,10 @@ fn layout_run(
         paged: fragments,
         hit_map,
         script_geometry,
+        boxes: UsedBoxes {
+            insets: ctx.resolved_insets,
+            containers,
+        },
         observations,
     }))
 }
@@ -1183,10 +1339,14 @@ mod horizontal_line;
 mod inline_flow;
 mod inline_items;
 mod intrinsic;
+mod korean;
+mod optimal;
 mod orthogonal_flow;
 mod paint;
+mod ruby_bidi;
 mod ruby_line;
 mod shaping;
+mod size_keywords;
 mod vertical_flow;
 mod vertical_line;
 
@@ -1241,6 +1401,33 @@ fn vertical_fragment_end(top: f64, bottom: f64) -> f64 {
 }
 
 /// 竖排字形片段：同一绘制归属的字形、各字形的首字符与装饰覆盖的行内范围。
+/// 建立连续流。至此没有应用分页、列碎片化、相对位移或视觉变换。
+fn layout_flow(
+    ctx: &mut LayoutContext<'_>,
+    viewport: [f64; 2],
+    root_id: NodeId,
+    root_wm: WritingMode,
+) -> (f64, f64) {
+    // 预切分文档中所有可见文本节点的原始字素簇（确保即使 display:none 或空白被折叠，
+    // fl-tree/2 中的 clusters 文本与 UTF-16 offset 也与 Chromium 完全一致）。
+    ctx.init_text_clusters(root_id, false);
+
+    if root_wm.is_vertical() {
+        let res =
+            ctx.layout_vertical_block(root_id, 0.0, 0.0, viewport[1], true, true, None, root_wm);
+        if root_wm == WritingMode::VerticalRl {
+            let dx = viewport[0] - res.border_width;
+            if dx.abs() > 1e-6 {
+                ctx.shift_subtree_x(root_id, dx);
+            }
+        }
+        (res.border_width.max(viewport[0]), viewport[1])
+    } else {
+        let root_res = ctx.layout_block(root_id, 0.0, 0.0, viewport[0], true);
+        (viewport[0], root_res.border_height.max(viewport[1]))
+    }
+}
+
 /// 竖排字形片段的归属：样式取 `owner_elem`，绘制命令挂在 `paint_owner`；
 /// `decorated` 为假时（生成的省略号）不画装饰线。
 #[derive(Clone, Copy)]
@@ -1273,6 +1460,51 @@ struct LineVisualRun {
 struct LineVisualOrder {
     runs: Vec<LineVisualRun>,
     has_rtl: bool,
+}
+
+#[derive(Default, Clone)]
+struct CaretRuns {
+    directions: BTreeMap<(NodeId, u32), bool>,
+    starts: BTreeSet<(NodeId, usize)>,
+}
+
+impl LayoutContext<'_> {
+    /// 保留最终视觉段的奇偶性。数字、孤立段与覆盖方向不能从字素自身推断。
+    fn record_caret_runs(&self, items: &[InlineItem], order: &LineVisualOrder) {
+        let mut record = self.caret_runs.borrow_mut();
+        for run in &order.runs {
+            for &i in &run.items {
+                let item = &items[i];
+                let InlinePayload::Text {
+                    text_node_id,
+                    cluster_idx,
+                    ..
+                } = item.payload
+                else {
+                    continue;
+                };
+                let Some(slice) = self
+                    .text_clusters
+                    .get(&text_node_id)
+                    .and_then(|v| v.slices.get(cluster_idx))
+                else {
+                    continue;
+                };
+                let start = (text_node_id, cluster_idx);
+                if order.runs.len() > 1 && run.items.first() == Some(&i) {
+                    record.starts.insert(start);
+                } else if !record.starts.is_empty() {
+                    record.starts.remove(&start);
+                }
+                let key = (text_node_id, slice.utf16_offset);
+                if run.rtl != (self.style(item.owner_elem).direction == Direction::Rtl) {
+                    record.directions.insert(key, run.rtl);
+                } else if !record.directions.is_empty() {
+                    record.directions.remove(&key);
+                }
+            }
+        }
+    }
 }
 
 impl LineVisualOrder {
@@ -1328,6 +1560,7 @@ fn parse_vertical_bopomofo(
 
 #[derive(Default)]
 struct RubyRun {
+    visual: Option<ruby_bidi::VisualTrack>,
     advances: Vec<f64>,
     inset: f64,
     shaped: Vec<(StyledFontSubrun, crate::text::ShapedRun)>,
@@ -1335,12 +1568,13 @@ struct RubyRun {
 
 impl RubyRun {
     /// `inset_cap`：注音（`JustificationTarget::kRubyText`）首尾合计内缩的上限，基文为 `None`。
-    fn justify(
+    fn justify_in_visual_order(
         &mut self,
         items: &[InlineItem],
         size: f64,
         align: crate::style::RubyAlign,
         inset_cap: Option<f64>,
+        slots: &[usize],
     ) {
         use crate::style::RubyAlign;
         if items.is_empty() {
@@ -1357,15 +1591,11 @@ impl RubyRun {
             self.advances[last] += extra;
             return;
         }
-        let gaps: Vec<_> = items
-            .windows(2)
-            .enumerate()
-            .filter_map(|(i, pair)| {
-                ruby_expansion_gap(&pair[0].shaped_text, &pair[1].shaped_text).then_some(i)
-            })
+        let at = |i| &items[slots.get(i).copied().unwrap_or(i)];
+        let gaps: Vec<_> = (0..items.len() - 1)
+            .filter(|&i| ruby_expansion_gap(&at(i).shaped_text, &at(i + 1).shaped_text))
             .collect();
-        // Blink 的 ApplyJustificationInternal 先按 LayoutUnit 整除得到首尾的合计
-        // 内缩，再分给两侧。奇数余量不能转移给末字，否则会把后续整行向后推。
+        // 先按 LayoutUnit 整除得到首尾的合计内缩，再分给两侧。
         let outer = if gaps.is_empty() || align == RubyAlign::Center {
             extra
         } else if align == RubyAlign::SpaceBetween {
@@ -1376,7 +1606,17 @@ impl RubyRun {
         };
         self.inset = floor_layout_unit(outer / 2.0);
         self.advances[0] += self.inset;
-        self.advances[items.len() - 1] += self.inset;
+        // Exact 按三轨最大宽度占位，末端补足奇数个布局单位的余量，
+        // 保持选择范围、占用框和后文的起点一致。首字笔尖和字间距不变。
+        // 平台对照模式沿用 Blink 两端分别向下取整的行为。
+        let trailing = if crate::glyph_metrics::backend()
+            == crate::glyph_metrics::GlyphMetricsBackend::Exact
+        {
+            outer - self.inset
+        } else {
+            self.inset
+        };
+        self.advances[items.len() - 1] += trailing;
         if !gaps.is_empty() {
             let step = (extra - outer) / gaps.len() as f64;
             for i in gaps {
@@ -1395,6 +1635,7 @@ struct RubySubLine {
     /// `breaks[j]`：第 `lead + j` 项之后是否为合法断点。
     breaks: Vec<bool>,
     glyphs: usize,
+    independent: bool,
 }
 
 impl RubySubLine {
@@ -1558,6 +1799,28 @@ fn line_indent(style: &ComputedStyle, inline_size: f64, first: bool) -> f64 {
     (value * 64.).trunc() / 64.
 }
 
+/// CSS Text 3 §6.4.3。实际扩展后仍未填满的行（含没有可用机会的行）
+/// 按末行规则放置。末行也指定两端对齐时改用居中，不能再次分配间距。
+fn alignment_after_justification(
+    style: &ComputedStyle,
+    align: TextAlign,
+    available: f64,
+    used: f64,
+) -> TextAlign {
+    if align != TextAlign::Justify
+        || !available.is_finite()
+        || ceil_layout_unit(used) >= available
+        || crate::glyph_metrics::backend() != crate::glyph_metrics::GlyphMetricsBackend::Exact
+    {
+        return align;
+    }
+    match style.text_align_last {
+        Some(TextAlign::Justify) => TextAlign::Center,
+        Some(other) => other,
+        None => TextAlign::Start,
+    }
+}
+
 fn compute_horizontal_start_x(
     origin_x: f64,
     max_width: f64,
@@ -1629,7 +1892,7 @@ fn next_line_char(items: &[InlineItem], next_idx: usize) -> Option<char> {
 // HarfBuzz 缓冲区前后文各最多保留的字符数，与整形缓存键的截断共用一个上限。
 use crate::text::SHAPE_CONTEXT_CHARS;
 
-/// 非文本项在 Blink 文本内容里的占位字符：`<br>` 为换行，其余原子项为 U+FFFC。
+/// 非文本项上下文与断行缓冲区一致。显式机会与强制换行分别处理。
 fn context_placeholder(item: &InlineItem) -> char {
     match item.payload {
         InlinePayload::ForcedBreak { .. } => '\n',
@@ -1679,7 +1942,8 @@ impl<'a> ParagraphContext<'a> {
 /// 对齐 Blink：`HarfBuzzShaper` 持有整个行内格式化上下文的文本内容，分段整形时段外字符
 /// 仍是 pre/post context，所以连写文字在不能合并整形的元素边界两侧照常取连接形。
 /// 行内项取完后接着取 `para` 里行外的项，行首 / 行尾因此与段中位置一致。
-/// 遇到非文本项时只放入它在文本内容里的占位字符并停止（占位字符不参与连写）。
+/// 非文本对象和强制换行只取占位字符，随后停止。可选断点对应的 U+200B
+/// 在阿拉伯连写中透明，不能挡住另一侧参与连写的字母（CSS Text 3 §7.3）。
 fn line_shape_context(
     items: &[InlineItem],
     first: usize,
@@ -1689,7 +1953,7 @@ fn line_shape_context(
     let mut before: Vec<char> = Vec::with_capacity(SHAPE_CONTEXT_CHARS);
     let line_before = items[..first.min(items.len())].iter().rev();
     'before: for item in line_before.chain(para.before.iter().rev()) {
-        if !item.is_plain_text() {
+        if !item.is_shape_text() {
             before.push(context_placeholder(item));
             break;
         }
@@ -1705,7 +1969,7 @@ fn line_shape_context(
     let mut after: Vec<char> = Vec::with_capacity(SHAPE_CONTEXT_CHARS);
     let line_after = items.get(end..).unwrap_or(&[]).iter();
     'after: for item in line_after.chain(para.after.iter()) {
-        if !item.is_plain_text() {
+        if !item.is_shape_text() {
             after.push(context_placeholder(item));
             break;
         }
@@ -1782,9 +2046,12 @@ fn distribute_glyph_advances(
 }
 
 fn find_sub_item_for_byte(ranges: &[(usize, usize)], byte: usize) -> Option<usize> {
+    // 子段按逻辑次序追加，空项与上一项共用末端。按上界找首个覆盖字节的项。
+    let index = ranges.partition_point(|&(_, end)| end <= byte);
     ranges
-        .iter()
-        .position(|&(s, e)| s < e && byte >= s && byte < e)
+        .get(index)
+        .filter(|&&(start, _)| start <= byte)
+        .map(|_| index)
         .or_else(|| ranges.iter().rposition(|&(s, e)| s < e))
 }
 

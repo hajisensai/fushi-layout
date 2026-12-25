@@ -26,7 +26,7 @@
 | `build.rs` | P0、P9 |
 | `quickjs/cutils.c`、`quickjs/cutils.h` | P7、P8 |
 | `quickjs/libregexp.c`、`quickjs/libregexp.h` | P7、P8、P13、P14 |
-| `quickjs/quickjs.c` | P1–P16 |
+| `quickjs/quickjs.c` | P1–P17 |
 | `quickjs/quickjs.h` | P12 |
 | `src/bindings/aarch64-linux-android.rs`、`src/bindings/x86_64-linux-android.rs`、`src/bindings/i686-linux-android.rs`、`src/bindings/armv7-linux-androideabi.rs` | B1（新增） |
 | `src/bindings/i686-pc-windows-msvc.rs`、`src/bindings/i686-unknown-linux-gnu.rs` | B1（新增 / P12 重新生成） |
@@ -416,7 +416,7 @@
 
 **宿主**：`JS_SetMaxStackSize()` 的参数仍是原生栈上限（兜底），确定性预算是它的 1/8。fl_script 的 `max_stack_size` 从 1 MiB 改为 32 MiB（预算 4 MiB：JS 递归 1015 层，与修改前 Windows x86_64 的 305 层、Linux 上更深的层数相比取了中间偏宽的值，能覆盖 `max_dom_depth` 512 层的递归遍历），工作线程栈从 16 MiB 改为 48 MiB：实测最大比值 3.59 时触顶处实际用栈约 14.4 MiB，兜底在 32 MiB，再留 16 MiB 给 JS 之外的 Rust 栈帧（HTML 解析、rquickjs 桥）。线程栈只保留地址空间、按需提交。
 
-**仍未覆盖**：模块链接 / 求值（`js_inner_module_linking` 等）与字节码读写（`JS_ReadObjectRec` / `JS_WriteObjectRec`）只有栈指针检查——fl_script 不加载模块也不读写字节码，脚本走不到；`next_token()` / `json_next_token()` / `get_proxy_method()` / `async_func_resume()` 里的检查保留为兜底。上游既没有栈检查、本补丁也没有发现的其他原生递归，仍只受线程栈约束。兜底倍数 8 是按本机 MSVC 实测定的，GCC / Clang 的 `-O0` 构建没有在本机测过（CI 跑 release）。
+**仍未覆盖**：模块链接 / 求值（`js_inner_module_linking` 等）与字节码读写（`JS_ReadObjectRec` / `JS_WriteObjectRec`）只有栈指针检查——fl_script 不加载模块，P18 只读写同进程生成的固定内置程序，页面不能提交字节码；`next_token()` / `json_next_token()` / `get_proxy_method()` / `async_func_resume()` 里的检查保留为兜底。上游既没有栈检查、本补丁也没有发现的其他原生递归，仍只受线程栈约束。兜底倍数 8 是按本机 MSVC 实测定的，GCC / Clang 的 `-O0` 构建没有在本机测过（CI 跑 release）。
 
 ## P14 `quickjs/quickjs.c`、`quickjs/libregexp.c`：内存计费按规范大小
 
@@ -467,6 +467,25 @@
 
 **结果**：垫片的编译与常驻都不再有随注释 / 空白变化的分配（注释不产生词法单元；局部标识符是共享 atom，88 字节以下的名字都按 128 规范字节计）。空文档会话装完垫片后的规范堆由 2 709 416 字节降到 2 215 056 字节（`js_func_size` 少了 338 429 字节源码，行号表少 14 953 字节，其余是这 961 个函数各两次分配的规范开销）。自动 GC 阈值与内存余量随之变化，`p14_*` 的期望值相应更新（x86_64 与 `--target i686-pc-windows-msvc` 相同）。回归测试 `gc_schedule_does_not_depend_on_shim_source_text` 在 DOM 垫片三处（只属外层闭包、常驻的嵌套函数开头、`installDom` 末尾）注入 6.5 万 / 78.6 万字符的注释与换行，断言 GC 探针、16 MiB 下链表的触顶长度与调用栈文本逐字不变；去掉本补丁时 GC 探针为 `3064,6374,9733`（无填充 `6787,10112,13870`）、触顶长度为 51445（无填充 51716）。
 
+## P17 `quickjs/quickjs.c` 主框架安装结束时隔离首个轮询区间
+
+主框架安装内建脚本有独立的执行步上限。原先归还页面额度时只恢复 Rust 的剩余步数，QuickJS 上下文仍沿用安装阶段的 `interrupt_counter`。在同一个空文档上连续求值同一段 107 次迭代的循环，仅切换宿主选项，首笔 1000 步就可能落在第 1 次或第 4 次调用。初始化的最后一个不完整区间也可能让下一段按块计费的原生工作多算一次轮询。
+
+主框架安装成功后，宿主在执行页面脚本前重绑同一个守卫。仅当运行时空闲、仅有一个上下文且用非空回调替换已有回调时，`JS_SetInterruptHandler` 把该上下文的轮询计数器恢复到新建时的 0。第一次可轮询操作立即检查守卫，之后仍每 1000 步检查一次。安装上限、剩余页面额度、墙钟、取消与累计计费不变。首次注册和卸载均不重置计数器。子框架复用运行时，安装开销从页面扣除，不重绑回调。
+
+`cargo test -p fl_script --test budget_boundary` 覆盖三项宿主开关的八种组合、跨多次脚本求值的累计序列和子框架安装前后的父框架进度。原有的计数排序、脚本耗尽、超时、回收与内存上限测试继续使用原断言。
+
+## P18 `quickjs/quickjs.c` 只复用内置程序的编译结果
+
+Rust 端只有主框架安装 DOM 与动画垫片时给 `JS_Eval` 传入保留名 `<host-prepared>`。入口要求全局非严格模式、无执行栈。页面、子框架、直接或间接 `eval`、`Function` 和模块都不走这个入口。该入口的输入仍是源码。程序只能由同一进程内本次构建的 QuickJS 自行生成，没有从宿主请求、脚本、文件、网络或共享内存接收二进制程序的路径。
+
+- 首次编译使用短命、独立的运行时，堆上限 16 MiB，只编译源码，不执行。用 P16 的文件名，保留文件名原子和起始位置。向内置表写入完整的源码及 `JS_WriteObject` 的结果，禁用共享缓冲区和对象引用选项。保存编译期间实际检查守卫的次数。取消后不再重入宿主，编译失败不发布条目。
+- 表有 14 项，覆盖 12 种 DOM 配置与两种动画配置。每项的源码和程序各有 384 KiB 上限，静态数据区最多 10.5 MiB 加固定元数据。按长度和全部源码字节比较。并发查找及发布使用 QuickJS 原有的跨平台互斥原语，发布后缓冲区不可变。锁外编译、检查守卫、读取及执行。表已满或程序较大时按同一流程临时编译和读取，页面的分配序列不变。
+- 每次安装在当前窗口读取程序、分配新函数和闭包。只在内部读入时还原 P16 标志，嵌套函数同样隐藏源码和行号。保留公开读写接口和序列化格式。P14 的函数头和局部变量规范尺寸由编译器和读取器共用。冷、热路径在安装阶段执行相同次数的守卫检查，主框架仍由 P17 隔离页面预算。子框架仍在共享运行时中按源码安装。
+- 低堆额度下，`Function.prototype.bind` 可能创建了对象，但后续的绑定记录分配失败。清理、标记与内存统计均须允许这个中间状态。窗口创建失败不会让后续窗口继承未完成的安装。
+
+`fl_script` 的 `builtin_sources_only_share_with_the_same_modules` 逐一核对组合、大小及实际二进制读取次数。`prepared_programs_replay_polls_and_keep_source_private` 检查取消、计费和普通源码的隔离。并发窗口、低堆额度、P14、P16 和 `budget_boundary` 分别约束权限、资源回收、分配序列和父子框架的执行预算。
+
 ## B1 `src/bindings/`：新增 Android 与 32 位 Windows 的预生成绑定
 
 发布包没有 Android 四个目标（`aarch64-linux-android`、`x86_64-linux-android`、`i686-linux-android`、`armv7-linux-androideabi`）与 `i686-pc-windows-msvc` 的绑定（`build.rs` 只打印「probably doesn't ship bindings」警告，随后 `src/lib.rs` 的 `include!` 编译失败）。五个文件都用本 crate 自己的 `update-bindings` 特性生成（`build.rs` 的 `bindgen()` 原样，bindgen 0.72.1——与现有文件头一致，libclang 22.1.6），换行归一为 LF 后入库：
@@ -476,7 +495,29 @@
 - `i686-pc-windows-msvc`：不能复用 `i686-unknown-linux-gnu.rs`。32 位 Windows 上 `uint64_t` / `double` 在结构体里按 8 字节对齐，i386 SysV 是 4 字节，生成结果里 `JSPropertyDescriptor` 为 32 字节（Linux 28 字节）、`value` / `getter` / `setter` 偏移为 8 / 16 / 24（Linux 4 / 12 / 20），`JSMemoryUsage` 对齐 8（Linux 4）；另外 MSVC 的枚举底层类型是 `int`（`JSTypedArrayEnum` 为 `c_int`，Linux 为 `c_uint`），`size_t` 为 `c_uint`。生成时清空了 `INCLUDE`（本机的 `INCLUDE` 只指向一个无关 SDK，会让 clang 找不到 UCRT 头）。
 - 验证：`cargo build -p fl_script --target {i686-pc-windows-msvc,aarch64-linux-android,x86_64-linux-android}` 通过（Android 用 NDK r28 的 `*-linux-android21-clang.cmd` 作 `CC_<target>`、`llvm-ar` 作 `AR_<target>`；只编库，不链接）；`cargo test -p fl_script --target i686-pc-windows-msvc` 在本机（64 位 Windows 直接运行 32 位测试）通过。
 - 32 位 Android（`i686-linux-android`、`armv7-linux-androideabi`）：同样方法，NDK r28.2.13676358 的 sysroot，libclang 22.1.6；同一次运行重新生成的 `x86_64-linux-android.rs` 与入库文件逐字节相同。`i686-linux-android.rs` 与 `i686-unknown-linux-gnu.rs` 只差匿名枚举编号（i386 SysV：`uint64_t` / `double` 在结构体里 4 字节对齐）；`armv7-linux-androideabi.rs` 与 i686 版只差 8 处对齐 / 偏移断言（AAPCS32 下 64 位类型 8 字节对齐：`JSPropertyDescriptor` 32 字节、`value` / `getter` / `setter` 偏移 8 / 16 / 24，`JSMemoryUsage`、`JSCFunctionListEntry` 对齐 8）。验证：本机用 NDK 的 `*-linux-android24-clang` 交叉编译并链接 `fl_engine` 通过；CI 的 `determinism-android` job 每次交叉编译四个 Android 目标的引擎（只有 x86_64 在模拟器里运行）。
-- 仍没有绑定的目标：`riscv64-linux-android`、iOS（`aarch64-apple-ios` 等）、`armv7-unknown-linux-gnueabihf` 等，引擎没有在这些目标上构建或测试（见 docs/conformance.md「跨平台确定性」）。
+- iOS 目标见 B2。仍没有绑定的目标包括 `riscv64-linux-android`、`armv7-unknown-linux-gnueabihf` 等，引擎没有在这些目标上构建或测试（见 docs/conformance.md「跨平台确定性」）。
+
+## B2 `src/bindings/` 的 iOS 三个目标
+
+新增 `src/bindings/aarch64-apple-ios.rs`、`src/bindings/aarch64-apple-ios-sim.rs` 与 `src/bindings/x86_64-apple-ios.rs`。各自在独立副本中用 B1 方法生成，和同架构的 Apple 绑定逐字节比较后共用文件。未修改 QuickJS 的 C 实现、Rust 内联函数和绑定生成器。更新 QuickJS、头文件或生成器时应对三个目标重新检查，出现差异时应使用目标自己的生成文件。
+
+在 macOS 上将本目录复制到仓库外，在副本中使用锁定的 bindgen 0.72.1。下面以 Xcode 26.2、iOS 最低版本 13 为例。Clang 接受的模拟器目标串使用带版本的 `-simulator`，Rust 目标名中的 `-sim` 不能原样传给 libclang。
+
+```sh
+set -eu
+export LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+export IPHONEOS_DEPLOYMENT_TARGET=13.0
+check_ios_binding() {
+  export BINDGEN_EXTRA_CLANG_ARGS="--target=$2 -isysroot $(xcrun --sdk "$3" --show-sdk-path)"
+  cargo build --features update-bindings --target "$1"
+  cmp "src/bindings/$1.rs" "src/bindings/${1%%-*}-apple-darwin.rs"
+}
+check_ios_binding aarch64-apple-ios arm64-apple-ios13.0 iphoneos
+check_ios_binding aarch64-apple-ios-sim arm64-apple-ios13.0-simulator iphonesimulator
+check_ios_binding x86_64-apple-ios x86_64-apple-ios13.0-simulator iphonesimulator
+```
+
+本次三个输出与对应绑定的 SHA-256 均为 `cfec349bbf429f1c690aed75b53306713fbef86c5066f334a7d2e3a7799de0ab`。
 
 ## 未处理（上游已有，与本补丁无关）
 

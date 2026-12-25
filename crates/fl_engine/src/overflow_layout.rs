@@ -30,7 +30,7 @@ use super::{
 };
 use crate::style::overflow_style::{ClipBox, ContentVisibility, ScrollbarWidth, TextOverflow};
 use crate::style::{ComputedStyle, Direction, LengthOrAuto, Overflow, WritingMode};
-use crate::text::{ceil_layout_unit, is_vertical_upright, shape_run, ShapeOptions};
+use crate::text::{ceil_layout_unit, is_vertical_upright, ShapeOptions};
 
 /// 滚动条主题。决定真实滚动条是否占位，以及 `scrollbar-gutter` 的预留厚度。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -133,6 +133,8 @@ fn unit_fits(start: f64, end: f64, limit: f64, rtl: bool) -> bool {
 #[derive(Debug, Default)]
 pub(super) struct OverflowState {
     pub(super) theme: ScrollbarTheme,
+    pub(super) bars: BTreeMap<NodeId, super::scrollbar_paint::Bars>,
+    pub(super) viewport_bars: Option<super::scrollbar_paint::Bars>,
     clamp: Option<Clamp>,
     /// 被 `text-overflow` / line-clamp 省略号隐藏的原子行内盒（Blink `SetIsTruncated`）。
     pub(super) truncated: BTreeSet<NodeId>,
@@ -154,6 +156,21 @@ pub(super) struct OverflowState {
 }
 
 impl OverflowState {
+    /// 仅保留成行所需的溢出信息。绘制滚动条等页内状态由新布局重新生成。
+    pub(super) fn copy_flow(&self) -> Self {
+        Self {
+            clamp: self.clamp,
+            truncated: self.truncated.clone(),
+            skipped: self.skipped.clone(),
+            cv_observed: self.cv_observed.clone(),
+            lock_depth: self.lock_depth,
+            auto_scrollbar: self.auto_scrollbar.clone(),
+            glyph_units: self.glyph_units.clone(),
+            truncated_copy_starts: self.truncated_copy_starts.clone(),
+            ..Self::new(self.theme, self.cv_unlocked.clone())
+        }
+    }
+
     /// 单遍排版的初始状态：滚动条主题与此前各遍累积解锁的 `content-visibility: auto` 元素。
     pub(super) fn new(theme: ScrollbarTheme, cv_unlocked: BTreeSet<NodeId>) -> Self {
         Self {
@@ -974,7 +991,10 @@ impl LayoutContext<'_> {
                     .find(|c| !c.is_control())
                     .is_some_and(is_vertical_upright));
         let lang = self.dom.effective_lang(line.container_id);
-        let run = shape_run(
+        let font = style
+            .pick_cluster(self.fonts, &text, Some(&self.face_pool))
+            .unwrap_or(font);
+        let run = style.font_emoji.shape(
             &text,
             font,
             ShapeOptions {

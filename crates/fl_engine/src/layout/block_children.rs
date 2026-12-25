@@ -39,6 +39,21 @@ impl<'a> LayoutContext<'a> {
         out
     }
 
+    /// CSS Lists 3 §3.5。inside 是第一个行内子盒，后接块盒时自身形成匿名行；
+    /// 在多个匿名行之间仅消费一次。横排、竖排和内在尺寸必须使用同一分组。
+    pub(super) fn flow_with_marker(
+        &self,
+        container_id: NodeId,
+        children: &[NodeId],
+    ) -> (Vec<FlowEntry>, Option<f64>) {
+        let mut entries = self.flow_entries(children);
+        let pending_marker = self.inside_marker_width(container_id);
+        if pending_marker.is_some() && !matches!(entries.first(), Some(FlowEntry::Anonymous(_))) {
+            entries.insert(0, FlowEntry::Anonymous(Vec::new()));
+        }
+        (entries, pending_marker)
+    }
+
     pub(super) fn flow_entries(&self, children: &[NodeId]) -> Vec<FlowEntry> {
         let mut entries: Vec<FlowEntry> = Vec::new();
         let mut run: Vec<NodeId> = Vec::new();
@@ -130,11 +145,7 @@ impl<'a> LayoutContext<'a> {
         // 最后放下的是带清除间隙的穿透空块：它的外边距不再与本盒的下外边距折叠（CSS 2.1 §8.3.1）。
         let mut cleared_through_last = false;
 
-        let mut entries = self.flow_entries(children);
-        let mut pending_marker = self.inside_marker_width(container_id);
-        if pending_marker.is_some() && !matches!(entries.first(), Some(FlowEntry::Anonymous(_))) {
-            entries.insert(0, FlowEntry::Anonymous(Vec::new()));
-        }
+        let (entries, mut pending_marker) = self.flow_with_marker(container_id, children);
 
         for entry in entries {
             // 分页接续排版的窗口末端：其后的兄弟属于后面的页，本段不排（page_reflow.rs）。
@@ -313,6 +324,16 @@ impl<'a> LayoutContext<'a> {
                 self.reflow_prepare(&entry);
                 let checkpoint = self.flow_checkpoint();
                 let floats_before = self.exclusions.len();
+                // 跨栏后的最后一条多栏行只占容器剩余的确定块尺寸。按流内游标扣除
+                // 前面的栏组、跨栏盒及已折叠的外边距，避免后半段重新从整栏高度计。
+                if let FlowEntry::Block(child) = &entry {
+                    if self.style(*child).columns.last_line() {
+                        if let Some(height) = self.containing_block_definite_height(*child) {
+                            self.height_override
+                                .insert(*child, (height - cursor - strut.value()).max(0.));
+                        }
+                    }
+                }
                 let (mut res, mut actual_top) = self.layout_flow_entry(
                     container_id,
                     &entry,

@@ -321,11 +321,13 @@ impl<'a> Axes<'a> {
 
     /// 行内轴 min/max 是否用到固有尺寸关键字。
     fn inline_keyword(self) -> bool {
-        matches!(self.min_inline(), MinSize::MinContent | MinSize::MaxContent)
-            || matches!(
-                self.max_inline(),
-                MaxSize::MinContent | MaxSize::MaxContent | MaxSize::FitContent
-            )
+        matches!(
+            self.min_inline(),
+            MinSize::MinContent | MinSize::MaxContent | MinSize::FitContent
+        ) || matches!(
+            self.max_inline(),
+            MaxSize::MinContent | MaxSize::MaxContent | MaxSize::FitContent
+        )
     }
 }
 
@@ -729,9 +731,7 @@ impl LayoutContext<'_> {
         space: InlineSpace,
     ) -> Option<f64> {
         let s = ax.s;
-        if !matches!(ax.inline_size(), LengthOrAuto::Auto)
-            || (!ax.vertical && s.width_keyword.is_some())
-        {
+        if !matches!(ax.inline_size(), LengthOrAuto::Auto) || s.inline_keyword().is_some() {
             return None;
         }
         let ip = asp.ip;
@@ -950,6 +950,29 @@ impl LayoutContext<'_> {
     ) -> f64 {
         self.aspect_height_from_width(id, style, content_width)
             .map_or(content_height, |h| h.max(content_height))
+    }
+
+    /// 固有尺寸关键字用内容尺寸，块轴已定时先按比例换算。
+    /// 首选尺寸才能取自动最小尺寸，显式的 min/max 不得反过来钳制自身。
+    pub(super) fn aspect_keyword_sizes(
+        &mut self,
+        id: NodeId,
+        style: &ComputedStyle,
+    ) -> Option<(f64, f64)> {
+        let asp = self.aspect_for(id, style)?;
+        let ax = Axes::of(style);
+        let block = self.aspect_definite_block(id, ax, &asp);
+        let c = self.aspect_content_sizes(id, ax, &asp, block);
+        let floor = if c.applied
+            && style.inline_keyword().is_some()
+            && matches!(ax.min_inline(), MinSize::Auto)
+            && !ax.overflow_inline().scrollable()
+        {
+            self.aspect_min_intrinsic(id, ax, &asp)
+        } else {
+            asp.ip
+        };
+        Some((c.min.max(floor) - asp.ip, c.max.max(floor) - asp.ip))
     }
 
     /// 子盒对父盒内在宽度的贡献（内容区，`width: auto`），见 [`Self::aspect_contribution_inline`]。
@@ -1177,6 +1200,20 @@ impl LayoutContext<'_> {
         let aspect = ratio.map(|r| Aspect::new(r, ax.vertical, border_box, ip, bp));
         // `ComputeNormalizedNaturalSize`：缺失的自然尺寸在没有比例时取默认 300×150（物理）。
         let [mut nw, mut nh] = natural.size();
+        if style.image.generated_gradient {
+            // 行内轴大小取包含块，块轴没有确定的百分比基准时取初始包含块。
+            // 与自然尺寸为零的失效图片区分开，也不能强加默认的 300×150 比例。
+            nw = Some(if ax.vertical {
+                self.viewport_width
+            } else {
+                containing
+            });
+            nh = Some(if ax.vertical {
+                containing
+            } else {
+                self.viewport_height
+            });
+        }
         if aspect.is_none() {
             nw = nw.or(Some(300.));
             nh = nh.or(Some(150.));
@@ -1204,7 +1241,7 @@ impl LayoutContext<'_> {
         };
         let limit_min = |m: MinSize, base: Option<f64>, pb: f64| match m {
             MinSize::Auto => Limit::Unset,
-            MinSize::MinContent | MinSize::MaxContent => Limit::Keyword,
+            MinSize::MinContent | MinSize::MaxContent | MinSize::FitContent => Limit::Keyword,
             other => self
                 .resolve_min_size_content(other, base.or(Some(0.)), pb, style.box_sizing, None)
                 .map_or(Limit::Unset, |v| Limit::Px(v + pb)),
@@ -1236,7 +1273,7 @@ impl LayoutContext<'_> {
             inline_len: self
                 .resolve_length_raw(ax.inline_size(), Some(containing))
                 .map(|v| border_box_length(v, ip, style.box_sizing)),
-            inline_keyword: !ax.vertical && style.width_keyword.is_some(),
+            inline_keyword: style.inline_keyword().is_some(),
             block_len: self
                 .resolve_length_raw(ax.block_size(), block_base)
                 .map(|v| border_box_length(v, bp, style.box_sizing)),

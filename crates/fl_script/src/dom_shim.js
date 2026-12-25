@@ -558,9 +558,10 @@ function installDom(global, native, options) {
   // 本来就交给脚本，按下标赋值即可。
   function wrapIdList(json) {
     const ids = jsonParse(json);
-    const out = new intrinsicArray(ids.length);
-    for (let i = 0; i < ids.length; i++) out[i] = wrapNode(ids[i]);
-    return out;
+    // JSON 数组的每个下标都是自有数据属性。直接替换，避免写入空槽时
+    // 意外执行页面安装在 Array.prototype 上的 setter 并改变原生命中结果。
+    for (let i = 0; i < ids.length; i++) ids[i] = wrapNode(ids[i]);
+    return ids;
   }
 
   function wrapNullable(id) {
@@ -943,12 +944,14 @@ function installDom(global, native, options) {
     if (target === activeElement || (target && target.disabled)) return;
     const previous = activeElement;
     activeElement = null;
+    /* HOST_ANCHOR_FOCUS */
     if (previous) {
       emit(previous, 'blur', false);
       emit(previous, 'focusout', true);
     }
     if (target) {
       activeElement = target;
+      /* HOST_ANCHOR_FOCUS */
       emit(target, 'focus', false);
       emit(target, 'focusin', true);
     }
@@ -3735,6 +3738,7 @@ function installDom(global, native, options) {
   // （选择器匹配在 Rust 侧完成）。
   const originalDispatch = EventTarget.prototype.dispatchEvent;
   return {
+    /* HOST_ANCHOR_ENTRY */
     /* HOST_VIEWPORT_ENTRY */
     fireDomContentLoaded() {
       readyStateValue = 'interactive';

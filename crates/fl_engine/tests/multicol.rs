@@ -170,6 +170,10 @@ fn forced_column_breaks_use_every_spelling_and_ignore_page_values() {
     let two = "columns:2;column-gap:20px";
     for (first, second, expected) in [
         ("", "break-before:column", (170., 0.)),
+        ("", "break-before:always", (170., 0.)),
+        ("break-after:all", "", (170., 0.)),
+        ("break-after:column", "break-before:right", (170., 0.)),
+        ("break-after:page", "break-before:always", (170., 0.)),
         ("break-after:column", "", (170., 0.)),
         ("-webkit-column-break-after:always", "", (170., 0.)),
         ("", "-webkit-column-break-before:always", (170., 0.)),
@@ -184,6 +188,20 @@ fn forced_column_breaks_use_every_spelling_and_ignore_page_values() {
             "<div style='height:20px;{first}'></div><div style='height:20px;{second}'></div>"
         );
         assert_eq!(positions(two, &html)[1], expected, "{first} | {second}");
+    }
+}
+
+#[test]
+fn nested_all_breaks_through_outer_columns_in_continuous_media() {
+    for (directive, expected) in [("always", 80.), ("all", 170.)] {
+        let fragment = format!(
+            "<article style='columns:2;column-gap:10px;column-fill:auto;height:100px'>\
+             <div style='height:20px'></div>\
+             <div style='height:20px;break-before:{directive}'></div></article>"
+        );
+        let out = layout("columns:2;column-gap:20px", &fragment);
+        let r = out.children[0].children[1].rect;
+        assert_eq!((r.x, r.y), (expected, 0.), "{directive}");
     }
 }
 
@@ -547,4 +565,72 @@ fn vertical_inline_boxes_follow_their_own_lines_across_columns() {
         (span.rect.x, span.rect.y, span.rect.width, span.rect.height),
         (0., 0., 40., 90.)
     );
+}
+
+#[test]
+fn three_line_paragraph_moves_intact_when_a_class_a_break_exists() {
+    // CSS Fragmentation 3 §4.4 规则 3。前一块后有合法断点，剩余 29.5px 虽能放下
+    // 两行，却不能给下一栏留下两行。只有显式降为 widows:1 才允许 2+1。
+    for (widows, expected) in [
+        (2, [(50., 0.), (50., 10.), (50., 20.)]),
+        (1, [(0., 10.5), (0., 20.5), (50., 0.)]),
+    ] {
+        let section = ahem_columns(
+            &format!("column-fill:auto;height:40px;orphans:2;widows:{widows}"),
+            "<div style='height:10.5px'></div><p>XXXXXXXXXXXX</p>",
+        );
+        let paragraph = &section.children[1];
+        let clusters = &paragraph.texts[0].clusters;
+        for (line, (x, y)) in expected.into_iter().enumerate() {
+            let rect = clusters[line * 4].rects[0];
+            assert_eq!(
+                (rect.x, rect.y),
+                (x, y),
+                "widows={widows}，第 {} 行",
+                line + 1
+            );
+        }
+        if widows == 2 {
+            assert!(paragraph.fragments.is_empty());
+            assert_eq!(
+                (paragraph.rect.x, paragraph.rect.y, paragraph.rect.height),
+                (50., 0., 30.)
+            );
+        } else {
+            assert_eq!(paragraph.fragments.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn all_break_inside_nested_auto_height_columns_keeps_a_finite_height() {
+    // CSS Fragmentation 4 §3.1：all 穿过内层栏，在最外层换栏。外层栏高由平衡得出，
+    // 强制断点两侧各占一栏，栏高等于较高的一段。
+    for (inner, height) in [
+        ("", 20.),
+        // slice 的内边距只落在首尾两段，clone 则每段都有。
+        ("padding:5px 0", 25.),
+        ("padding:5px 0;box-decoration-break:clone", 30.),
+    ] {
+        for depth in 1..=3 {
+            let section = layout(
+                "columns:2;height:auto;column-fill:balance",
+                &format!(
+                    "{}<div style='height:20px'></div>\
+                     <div style='height:20px;break-before:all'></div>{}",
+                    format!("<article style='columns:2;{inner}'>").repeat(depth),
+                    "</article>".repeat(depth),
+                ),
+            );
+            // 每层内边距逐层累加。
+            let height = 20. + (height - 20.) * depth as f64;
+            assert_eq!(section.rect.height, height, "{inner}，{depth} 层");
+            let mut node = &section;
+            for _ in 0..depth {
+                node = &node.children[0];
+            }
+            assert_eq!(node.children[0].rect.x, 0., "{inner}，{depth} 层");
+            assert_eq!(node.children[1].rect.x, 168., "{inner}，{depth} 层");
+        }
+    }
 }

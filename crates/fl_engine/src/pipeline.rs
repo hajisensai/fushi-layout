@@ -7,11 +7,11 @@ use crate::{
     fonts::{FontRegistry, LoadedFont},
     frame::{Frame, RasterMode, Scene},
     hyphenation::HyphenationRegistry,
-    layout::{layout_scene_paged, LayoutConfig, LayoutOutput},
+    layout::{layout_scene_paged, LayoutConfig, LayoutOutput, NativeLayout},
     paged::{Page, PageModel, PageOptions, PagedOutput},
     style::{
-        load_document_styles_in, measure_containers, AdoptedSheet, ComputedStyle, ContainerSizes,
-        MatrixInjection, StyleEngine,
+        load_document_styles_in, AdoptedSheet, ComputedStyle, ContainerSizes, MatrixInjection,
+        StyleEngine,
     },
     RenderOptions,
 };
@@ -251,6 +251,8 @@ pub fn render_host_tree_with_pointers(
         root
     };
     let mut env = FrameEnv::with_root(axes, RasterMode::Portable, opts, root)?;
+    env.keep_local_frames = true;
+    env.host_bars = true;
     env.pointers = pointers;
     let frames = match children {
         Some(list) => Frames::Given(list),
@@ -452,8 +454,16 @@ struct FrameEnv<'a> {
     axes: &'a Axes<'a>,
     raster: RasterMode,
     hyphenation: HyphenationRegistry,
+    /// 仅宿主还要在帧展示后定位包内的嵌套文档。普通对照转储不保留这份几何。
+    keep_local_frames: bool,
+    // 交互宿主显示作者配色的覆盖式滚动条。参考端与分页仍隐藏滚动条。
+    host_bars: bool,
     /// 还能加载的子框架数（[`crate::subframe::MAX_FRAMES`]）。
     frames_left: Cell<usize>,
+    /// 同步排版只读取 iframe 的内容盒，既不加载子文档，也不占用加载预算。
+    frame_sizes: crate::layout::FrameSizes<'a>,
+    /// 同步脚本只取本窗口终排的命中图，既不重建可视树也不复制命中区域。
+    script_hits: Option<&'a Cell<crate::transform3d::HitMap>>,
     /// 本次渲染的本地资源根（[`RenderOptions::resource_root`]，缺省为顶层文档的基准目录）：
     /// 子框架文档与全部文档的样式表、字体都限定在它之下。
     root: crate::local_resource::ResourceRoot,
@@ -481,22 +491,58 @@ struct Styled {
 pub(crate) fn layout_for_script(
     document: ParsedDocument,
     base_dir: &Path,
+    feedback: crate::script_layout::script_scroll::Feedback<'_>,
     opts: &RenderOptions,
     axes: &Axes<'_>,
     package: Option<&crate::local_resource::ResourceRoot>,
     pointers: crate::style::Pointers,
-) -> Result<(LayoutOutput, DomTree, BTreeMap<NodeId, ComputedStyle>), String> {
+) -> Result<fl_script::LayoutSnapshot, String> {
     check_matrix(opts, axes)?;
     let mut env = match package {
         Some(root) => FrameEnv::with_root(axes, RasterMode::Portable, opts, root.clone())?,
         None => FrameEnv::new(axes, RasterMode::Portable, opts, base_dir)?,
     };
     env.pointers = pointers;
+    env.script_hits = Some(feedback.hit_map);
+    if let Some(frames) = feedback.frames {
+        env.frame_sizes = crate::script_layout::frame_sizes(&document.dom, frames);
+    }
     let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), None)?;
+    crate::script_layout::script_scroll::capture(
+        feedback.rules,
+        feedback.paths,
+        &styled.dom,
+        &styled.styles,
+    );
     let computed = styled.styles.clone();
-    let (output, _scene, _) =
-        env.layout_styled(&mut styled, base_dir, opts, &Frames::Given(&[]))?;
-    Ok((output, styled.dom, computed))
+    let cfg = env.layout_config(opts, styled.viewport, styled.mode);
+    let (native, _, _) =
+        env.layout_native(&mut styled, base_dir, opts, &Frames::Given(&[]), &cfg)?;
+    Ok(crate::script_layout::snapshot(
+        &native,
+        &computed,
+        [opts.viewport_width, opts.viewport_height],
+    ))
+}
+
+/// 包括第一轮尚未建立容器的元素。只沿 DOM 子树走一次，避免递归栈深等于文档深度。
+fn element_depth(dom: &DomTree) -> usize {
+    let Some(root) = dom.document_element() else {
+        return 0;
+    };
+    let mut stack = vec![(root, 1)];
+    let mut depth = 0;
+    while let Some((id, level)) = stack.pop() {
+        depth = depth.max(level);
+        stack.extend(
+            dom.node(id)
+                .children
+                .iter()
+                .filter(|&&id| dom.tag_name(id).is_some())
+                .map(|&id| (id, level + 1)),
+        );
+    }
+    depth
 }
 
 /// 脚本 `matchMedia` 的媒体查询环境：与 [`layout_for_script`] 的样式级联同一份——级联不分页，视口取
@@ -562,12 +608,31 @@ pub fn render_host_pages(
     pointers: crate::style::Pointers,
     page: &PageOptions,
 ) -> Result<HostPages, String> {
+    render_host_pages_with_frames(document, base_dir, opts, axes, root, pointers, page, None)
+}
+
+/// 章节来自交互文档时，子框架和正文同时冻结。已拒绝的框架不能在分页时改按静态地址重新加载。
+#[allow(clippy::too_many_arguments)]
+pub fn render_host_pages_with_frames(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    root: crate::local_resource::ResourceRoot,
+    pointers: crate::style::Pointers,
+    page: &PageOptions,
+    subframes: Option<&[Option<crate::subframe::SubframeDoc>]>,
+) -> Result<HostPages, String> {
     check_matrix(opts, axes)?;
     let mut env = FrameEnv::with_root(axes, RasterMode::Portable, opts, root)?;
+    env.keep_local_frames = true;
     env.pointers = pointers;
-    let frames = Frames::Static {
-        ancestors: Vec::new(),
-        sandbox: crate::subframe::Sandbox::NONE,
+    let frames = match subframes {
+        Some(list) => Frames::Given(list),
+        None => Frames::Static {
+            ancestors: Vec::new(),
+            sandbox: crate::subframe::Sandbox::NONE,
+        },
     };
     let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), Some(page))?;
     let (layout, scene, pages) = env.layout_styled(&mut styled, base_dir, opts, &frames)?;
@@ -729,7 +794,11 @@ impl<'a> FrameEnv<'a> {
             raster,
             hyphenation,
             pointers: crate::style::Pointers::file_input(),
+            keep_local_frames: false,
+            host_bars: false,
             frames_left: Cell::new(crate::subframe::MAX_FRAMES),
+            frame_sizes: Default::default(),
+            script_hits: None,
             root,
         })
     }
@@ -814,10 +883,12 @@ impl<'a> FrameEnv<'a> {
         style_engine.pointers = self.pointers;
         // 分页时视口是首页的页面区域（css-page-3 §3.2；Blink 的初始包含块按首页求）。各页的页盒与
         // 页边距由页面选择器决定，先用调用方视口求一次样式，得到根元素样式、用到的页名与首页页名。
-        let mut styles = style_engine.compute_tree_with_viewport(
+        let mut styles = style_engine.initial_styles(
             &dom,
-            opts.viewport_width,
-            opts.viewport_height,
+            base_dir,
+            adopted.as_ref(),
+            [opts.viewport_width, opts.viewport_height],
+            page.is_some(),
         );
         let page_model = page.and_then(|options| {
             let root = dom.document_element()?;
@@ -838,7 +909,7 @@ impl<'a> FrameEnv<'a> {
         });
         let viewport = match (&page_model, dom.document_element()) {
             (Some(model), Some(root)) => {
-                let key = crate::paged::first_page_key(&dom, &styles, root);
+                let key = crate::layout::first_page_key(&dom, &styles, root);
                 model.setup(&key).area()
             }
             _ => [opts.viewport_width, opts.viewport_height],
@@ -854,15 +925,16 @@ impl<'a> FrameEnv<'a> {
             viewport,
             page_model,
         };
-        self.settle_containers(base_dir, &style_engine, &mut styled, opts)?;
-        style_engine.resolve_host_images(&mut styled.styles, base_dir);
+        let mut images = style_engine.image_loader(base_dir);
+        self.settle_containers(base_dir, &style_engine, &mut images, &mut styled, opts)?;
+        images.finish(&mut styled.styles, styled.page_model.as_mut());
         Ok(styled)
     }
 
-    /// 容器查询与容器单位（css-conditional-5 §2、§6）要用容器的排版尺寸：排版一遍，量出各容器
-    /// 内容盒，带着尺寸重新级联，直到尺寸不再变化。尺寸包含让容器尺寸只取决于祖先，每轮至少确定
-    /// 一层嵌套容器。轮数上限与脚本结算的静止轮数共用 [`fl_script::REST_MAX_ROUNDS`]，达到上限时
-    /// 以最后一轮的样式为准。
+    /// CSS Conditional 5 §6：只有祖先尺寸才能决定后代的样式。每轮至少稳定
+    /// 一层祖先，再用一轮确认不动点。取真实 DOM 高度（包括动态建立的容器也
+    /// 不会超过它），不借用脚本的轮数限制。若包含关系损坏，明确报错，避免
+    /// 发布未稳定的样式。未被查询的块轴改变也可在末轮反映到比较中。
     ///
     /// 量尺寸的各遍不嵌入子框架：iframe 的尺寸只由父文档的样式决定，子文档内容不影响容器尺寸，
     /// 也就不必消耗子框架预算（`subframe::MAX_FRAMES`）。最终排版由 [`Self::layout_styled`] 完成。
@@ -870,16 +942,31 @@ impl<'a> FrameEnv<'a> {
         &self,
         base_dir: &Path,
         engine: &StyleEngine,
+        images: &mut crate::style::CssImageLoader<'_>,
         styled: &mut Styled,
         opts: &RenderOptions,
     ) -> Result<(), String> {
+        if !engine.container_dependent() {
+            return Ok(());
+        }
         let env = engine.media_env(styled.viewport[0], styled.viewport[1]);
         let mut sizes = ContainerSizes::new();
-        for _ in 0..fl_script::REST_MAX_ROUNDS {
-            if !engine.container_dependent() {
-                break;
+        let depth = element_depth(&styled.dom);
+        for _ in 0..=depth {
+            let ids: Vec<_> = styled
+                .styles
+                .iter()
+                .filter_map(|(&id, style)| {
+                    (style.container_inline_size && style.eligible_for_size_containment())
+                        .then_some(id)
+                })
+                .collect();
+            if ids.is_empty() && sizes.is_empty() {
+                return Ok(());
             }
             let mut bound = styled.styles.clone();
+            // 生成内容、列表标记和浮动轮廓会改变容器尺寸。背景、边框与页边距留到终排。
+            images.measure(&mut bound);
             crate::fonts::font_match::bind_styles(&mut bound, &mut styled.fonts);
             let cfg = self.layout_config(opts, styled.viewport, styled.mode);
             let (output, _, _) = layout_scene_paged(
@@ -892,20 +979,25 @@ impl<'a> FrameEnv<'a> {
                 &mut |_| Ok(None),
                 styled.page_model.as_ref(),
                 Some(crate::layout::ImageResources {
+                    host_bars: self.host_bars,
+                    frame_sizes: &self.frame_sizes,
                     root: &self.root,
                     dir: base_dir,
                     pointers: self.pointers,
                 }),
+                &ids,
             )?;
-            let measured =
-                measure_containers(&styled.dom, &styled.styles, &output.layout_dump.root);
+            let measured = output.boxes.containers;
             if measured == sizes {
-                break;
+                return Ok(());
             }
             sizes = measured;
             styled.styles = engine.compute_tree_with_env(&styled.dom, &env, &sizes);
+            if !engine.container_dependent() {
+                return Ok(());
+            }
         }
-        Ok(())
+        Err(format!("容器尺寸未在文档的 {depth} 层祖先依赖内收敛"))
     }
 
     /// 排版参数：排版视口与文档模式随文档，其余取渲染参数与矩阵轴。
@@ -934,19 +1026,29 @@ impl<'a> FrameEnv<'a> {
         opts: &RenderOptions,
         frames: &Frames<'_>,
     ) -> Result<(LayoutOutput, Scene, Vec<Page>), String> {
+        let cfg = self.layout_config(opts, styled.viewport, styled.mode);
+        let (native, scene, pages) = self.layout_native(styled, base_dir, opts, frames, &cfg)?;
+        Ok((native.export(&cfg), scene, pages))
+    }
+
+    fn layout_native<'doc>(
+        &self,
+        styled: &'doc mut Styled,
+        base_dir: &Path,
+        opts: &RenderOptions,
+        frames: &Frames<'_>,
+        cfg: &LayoutConfig,
+    ) -> Result<(NativeLayout<'doc>, Scene, Vec<Page>), String> {
         let Styled {
             dom,
             styles,
             fonts: font_registry,
-            mode,
-            viewport,
             page_model,
+            ..
         } = styled;
-        let mode = *mode;
         // CSS Fonts 4 §5.2：按描述符选面并登记可变轴 / 合成实例，族栈改写为实例族。
         // 子文档有自己的注册表，在各自的样式上绑定。
         crate::fonts::font_match::bind_styles(styles, font_registry);
-        let cfg = self.layout_config(opts, *viewport, mode);
         let (output, mut scene, pages) = {
             let registry = &*font_registry;
             let mut embed = |request: FrameRequest<'_>| {
@@ -957,19 +1059,27 @@ impl<'a> FrameEnv<'a> {
                 styles,
                 registry,
                 &self.hyphenation,
-                &cfg,
+                cfg,
                 self.raster,
                 &mut embed,
                 page_model.as_ref(),
                 Some(crate::layout::ImageResources {
+                    host_bars: self.host_bars,
+                    frame_sizes: &self.frame_sizes,
                     root: &self.root,
                     dir: base_dir,
                     pointers: self.pointers,
                 }),
+                &[],
             )?
         };
+        crate::style::generated::speech::attach(std::mem::take(&mut scene.speech), styles);
         for (key, font) in std::mem::take(&mut scene.foreign_fonts) {
             font_registry.adopt(&key, &font);
+        }
+        let mut output = output;
+        if let Some(hits) = self.script_hits {
+            hits.set(std::mem::take(&mut output.hit_map));
         }
         Ok((output, scene, pages))
     }
@@ -1091,7 +1201,7 @@ impl<'a> FrameEnv<'a> {
             viewport_height: height,
             ..opts.clone()
         };
-        let (out, styled, scene) = self.layout_document(
+        let (mut out, styled, scene) = self.layout_document(
             document,
             &child_base,
             &child_opts,
@@ -1111,7 +1221,7 @@ impl<'a> FrameEnv<'a> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         // 旧显示列表按族键引用字体，嵌入时同样要换成父文档的键。
-        let legacy = out.display_list.items;
+        let legacy = std::mem::take(&mut out.display_list.items);
         let mut legacy_fonts: Vec<(String, LoadedFont)> = Vec::new();
         for item in &legacy {
             if let DisplayItem::GlyphRun { font_family, .. } = item {
@@ -1122,7 +1232,28 @@ impl<'a> FrameEnv<'a> {
                 }
             }
         }
+        // 静态文档只有通过资源根校验的本地文件才会扩充祖先路径。继承后的同源标志
+        // 同时约束所有祖先。交互文档另由脚本宿主逐级核对当前导航版本和访问权限。
+        let retain = match (frames, &child_frames) {
+            (Frames::Given(_), _) => true,
+            (
+                Frames::Static { ancestors, .. },
+                Frames::Static {
+                    ancestors: child,
+                    sandbox,
+                },
+            ) => self.keep_local_frames && sandbox.same_origin && child.len() > ancestors.len(),
+            _ => false,
+        };
+        let input = retain.then_some(crate::export::EmbeddedDocument {
+            ordinal: request.ordinal,
+            dom: styled.dom,
+            layout: out,
+            styles: styled.styles,
+        });
         Ok(Some(Subframe {
+            input,
+            placement: Default::default(),
             frame,
             fonts: faces,
             legacy,

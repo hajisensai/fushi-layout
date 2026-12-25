@@ -9,6 +9,13 @@ use fl_engine::script_layout::EngineLayout;
 use fl_engine::{style::MatrixInjection, RenderOptions};
 use fl_script::{LayoutProvider, LayoutSnapshot, ScriptConfig, ScriptSession};
 
+#[path = "script/anchoring.rs"]
+mod anchoring;
+#[path = "script/presentation.rs"]
+mod presentation;
+#[path = "script/scrollbar.rs"]
+mod scrollbar;
+
 fn options() -> RenderOptions {
     RenderOptions {
         case_id: "script-scroll".into(),
@@ -100,6 +107,44 @@ fn scripted(html: &str) -> ScriptSession {
         ..ScriptConfig::default()
     };
     ScriptSession::new(html, config).unwrap()
+}
+
+#[test]
+fn column_span_geometry_and_cssom_follow_live_changes() {
+    let mut s=scripted("<!doctype html><html><head><style>\
+        body{margin:0}section{width:210px;columns:2;column-gap:10px}\
+        div,h2{break-inside:avoid;height:20px;margin:0}h2{-webkit-column-span:all}\
+        </style></head><body><section id=s><article id=a><div></div><div></div><h2 id=h></h2><div></div><div></div></article></section></body></html>");
+    let out=s.eval_script(r#"
+        var sec=document.getElementById('s'),hd=document.getElementById('h'),art=document.getElementById('a');
+        var c=getComputedStyle(sec),hStyle=getComputedStyle(hd);
+        var out=[c.columns,c.columnWidth,c.columnCount,c.columnFill,c.columnGap,c.columnSpan,
+                 hStyle.columnSpan,hStyle.webkitColumnSpan,hd.offsetWidth,hd.offsetTop,sec.offsetHeight,
+                 Array.from(art.getClientRects(),r=>[r.x,r.y,r.width,r.height].join(',')).join('/')];
+        hd.style.columnSpan='none';
+        out.push(hStyle.columnSpan,hd.offsetWidth,sec.offsetHeight);
+        sec.style.cssText='columns: 5em 2;column-gap:10%;font-size:16px;column-fill:auto';
+        out.push(c.columns,c.columnGap,c.columnFill,c.webkitColumnCount);
+        out.join('|')
+    "#).unwrap();
+    assert_eq!(out,"2|auto|2|balance|10px|none|all|all|210|20|60|0,0,100,20/110,0,100,20/0,40,100,20/110,40,100,20|none|100|60|80px 2|10%|auto|2");
+}
+
+#[test]
+fn column_defaults_and_dynamic_inheritance_do_not_leak_anonymous_styles() {
+    let mut s=scripted("<!doctype html><style>main{columns:10em 3;column-gap:0;column-span:all}section{columns:inherit;column-gap:inherit;column-span:inherit}</style><main><section id=s></section></main>");
+    let out = s
+        .eval_script(
+            r#"
+        var sec=document.getElementById('s'),c=getComputedStyle(sec);
+        var result=[c.columns,c.columnGap,c.columnSpan];
+        sec.style.cssText='columns:unset;column-span:initial;column-gap:unset';
+        result.push(c.columns,c.columnWidth,c.columnCount,c.columnGap,c.columnSpan,c.columnFill);
+        result.join('|')
+    "#,
+        )
+        .unwrap();
+    assert_eq!(out, "160px 3|0px|all|auto|auto|auto|normal|none|balance");
 }
 
 #[test]
@@ -491,3 +536,18 @@ fn damaged_text_boundary_records_never_split_only_half_a_document_element() {
         assert!(dom.attr(parent.id, marker).is_none());
     }
 }
+
+#[path = "script/svg_input.rs"]
+mod svg_input;
+
+#[path = "script/point.rs"]
+mod point;
+
+#[path = "script/sheet.rs"]
+mod sheet;
+
+#[path = "script/pointer.rs"]
+mod pointer;
+
+#[path = "script/boundary.rs"]
+mod boundary;
