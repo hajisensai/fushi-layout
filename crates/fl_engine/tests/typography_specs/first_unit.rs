@@ -208,3 +208,78 @@ fn split_letter_keeps_the_line_origin_in_rtl_and_both_vertical_flows() {
         }
     }
 }
+
+/// CSS Pseudo 4 §2.2.1 的首字文本不含 U+3000。同一节点与单独包裹时版面相同。
+#[test]
+fn ideographic_indent_before_an_inline_first_letter_keeps_the_body_size() {
+    let Some(dir) = conformance_fonts_dir() else {
+        return;
+    };
+    for (mode, vertical) in [("horizontal-tb", false), ("vertical-rl", true)] {
+        for text in [
+            "　　从前有座山",
+            "\n 　　从前有座山",
+            "<b>　　</b>从前有座山",
+        ] {
+            let html = format!(
+                r#"<!doctype html><html lang="zh-Hans"><link rel="stylesheet" href="fonts.css">
+                <style>body{{margin:0;font:20px/40px "FL Noto Sans SC"}} b{{font-weight:inherit}}
+                p{{margin:0;height:400px;color:#111;writing-mode:{mode}}}
+                p::first-letter{{font-size:60px;line-height:60px;color:#e01010;background:#0f0}}</style>
+                <body><p>{text}</p>"#
+            );
+            let out = render_html(&html, &dir, &base_options("spec/letter-indent.html")).unwrap();
+            let clusters: Vec<_> = out.layout_dump.root.children[1].children[0]
+                .clone()
+                .texts_deep()
+                .into_iter()
+                .filter(|c| !matches!(c.0.as_str(), "\n" | " "))
+                .collect();
+            let mut along: Vec<_> = clusters
+                .iter()
+                .map(|(t, r)| {
+                    let (at, size) = if vertical {
+                        (r.y, r.height)
+                    } else {
+                        (r.x, r.width)
+                    };
+                    (t.as_str(), at, size)
+                })
+                .collect();
+            // 导出按 DOM 层级排列，行内标签里的文字排在后面。
+            along.sort_by(|a, b| a.1.total_cmp(&b.1));
+            assert_eq!(
+                along[..4],
+                [
+                    ("　", 0., 20.),
+                    ("　", 20., 20.),
+                    ("从", 40., 60.),
+                    ("前", 100., 20.)
+                ],
+                "{mode} {text:?}"
+            );
+            assert_eq!(
+                glyphs_with_color(&out.display_list, [224, 16, 16, 255]).len(),
+                1,
+                "{mode} {text:?}"
+            );
+        }
+    }
+}
+
+trait Texts {
+    fn texts_deep(&self) -> Vec<(String, fl_tree::Rect)>;
+}
+
+impl Texts for fl_tree::BoxNode {
+    fn texts_deep(&self) -> Vec<(String, fl_tree::Rect)> {
+        let mut out: Vec<_> = self
+            .texts
+            .iter()
+            .flat_map(|t| &t.clusters)
+            .filter_map(|c| Some((c.text.clone(), *c.rects.first()?)))
+            .collect();
+        out.extend(self.children.iter().flat_map(Texts::texts_deep));
+        out
+    }
+}

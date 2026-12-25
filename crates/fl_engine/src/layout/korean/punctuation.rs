@@ -6,6 +6,8 @@ use crate::style::TextTransform;
 use crate::writing_modes::TextOrientation;
 use icu_properties::{maps, Script};
 
+/// 句读双向替换。引号只在竖排由弯引号换成낫표：『』「」 在横排也用来标书名和篇名，
+/// 换成弯引号会与同句的引语混同。
 fn counterpart(mark: &str, vertical: bool) -> Option<&'static str> {
     Some(match (mark, vertical) {
         ("," | "，", true) => "、",
@@ -16,10 +18,6 @@ fn counterpart(mark: &str, vertical: bool) -> Option<&'static str> {
         ("”", true) => "』",
         ("、", false) => ",",
         ("。", false) => ".",
-        ("「", false) => "‘",
-        ("」", false) => "’",
-        ("『", false) => "“",
-        ("』", false) => "”",
         _ => return None,
     })
 }

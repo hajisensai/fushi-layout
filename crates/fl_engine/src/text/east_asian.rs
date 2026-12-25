@@ -1,5 +1,7 @@
 //! CLREQ §2、§5.2、KLREQ §6.1.3。按 BCP 47 中的语言、文字、地区
 //! 选取引号和 OpenType 语言系统。扩展及私用子标签不能充当地区。
+use crate::glyph_metrics::{backend, GlyphMetricsBackend};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Locale {
     Japanese,
@@ -36,14 +38,19 @@ impl Locale {
         match script {
             Some("hans") => return Some(Self::Simplified),
             Some("hant" | "hani") | None => {}
+            // 归档度量沿用只认 Hans、Hant、Hani 的旧表。
+            Some("hanb" | "bopo") if backend() == GlyphMetricsBackend::Exact => {}
             Some(_) => return None,
         }
+        // 汉字加注音及单用注音符号的正文默认按台湾惯例，除非标签写明简体地区。
+        let bopomofo = matches!(script, Some("hanb" | "bopo"));
         Some(match region {
             Some("hk") => Self::HongKong,
             Some("mo") => Self::Macao,
             Some("tw") => Self::Traditional,
             _ if primary == "yue" => Self::HongKong,
-            _ if script == Some("hant") => Self::Traditional,
+            Some("cn" | "sg" | "my") if bopomofo => Self::Simplified,
+            _ if bopomofo || script == Some("hant") => Self::Traditional,
             _ => Self::Simplified,
         })
     }
@@ -76,6 +83,12 @@ mod tests {
             ("zh-x-hk", b"ZHS "),
             ("yue-Hant", b"ZHH "),
             ("zh-cmn-Hant-TW", b"ZHT "),
+            ("zh-Hanb-TW", b"ZHT "),
+            ("zh-Hanb", b"ZHT "),
+            ("zh-Bopo-TW", b"ZHT "),
+            ("zh-Bopo-x-cn", b"ZHT "),
+            ("zh-Hanb-CN", b"ZHS "),
+            ("zh-Hani", b"ZHS "),
             ("KO-Kore-KR", b"KOR "),
             ("ja-Jpan-JP", b"JAN "),
         ] {

@@ -617,7 +617,6 @@ impl LayoutContext<'_> {
             text,
             ..
         } = para;
-        let loose = self.style(container).line_break == LineBreak::Loose;
         let mut points = BTreeMap::new();
         points.insert(first, None);
         points.extend(
@@ -639,7 +638,11 @@ impl LayoutContext<'_> {
             {
                 let pos = items[at].buf_start;
                 if bounds.is_some_and(|b| b.binary_search(&pos).is_ok())
-                    && !crate::text::protected_script_boundary(text, pos, loose)
+                    && !crate::text::protected_script_boundary(
+                        text,
+                        pos,
+                        self.boundary_line_break(container, items, at),
+                    )
                 {
                     points.insert(at, None);
                     emergency.insert(at);
@@ -1305,7 +1308,7 @@ impl LayoutContext<'_> {
             || (!terminal
                 && to == start + 1
                 && self.style(items[start].owner_elem).word_break == WordBreak::BreakAll
-                && style.line_break != LineBreak::Anywhere
+                && self.boundary_line_break(container, items, to) != LineBreak::Anywhere
                 && crate::text::joins_initial_hyphen(
                     &items[start].shaped_text,
                     &text[items[start].buf_end..],

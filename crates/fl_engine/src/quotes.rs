@@ -3,7 +3,7 @@
 //!
 //! 出版模式按 CLREQ §5.2 与 KLREQ §6.1.3 选择东亚语种的外、内引号。
 //! 归档度量和其他语言对齐 Blink `LayoutQuote` 与 `LayoutLocale::GetQuotesData`：
-//! - `quotes: auto` 按元素的内容语言取 CLDR 引号；语言标签把 `-` 换成 `_` 后大小写不敏感地匹配，
+//! - `quotes: auto` 按 [`content_lang`] 的语言取 CLDR 引号；语言标签把 `-` 换成 `_` 后大小写不敏感地匹配，
 //!   匹配不到就逐段去掉末尾子标签再试（`zh_Hant_TW` → `zh_Hant` → `zh`），最终回退 “ ” ‘ ’；
 //! - 深度超过引号对数时用最后一对；深度为 0 的 close-quote 不输出也不减深度；
 //! - no-open-quote / no-close-quote 只改深度不输出。
@@ -184,6 +184,19 @@ fn automatic(lang: Option<&str>, vertical: bool) -> [&'static str; 4] {
         }
     }
     for_lang(lang)
+}
+
+/// CSS Content 3 §2.4.1 的 auto 取周围文字的语言。`q` 的引号按父元素的内容语言选取，
+/// 没有父元素时才用自身。其他元素的生成内容以宿主为父元素，取宿主的语言。
+pub(super) fn content_lang(dom: &crate::dom::DomTree, host: crate::dom::NodeId) -> Option<String> {
+    use crate::glyph_metrics::{backend, GlyphMetricsBackend};
+    let quoted =
+        backend() == GlyphMetricsBackend::Exact && dom.tag_name(host).is_some_and(|tag| tag == "q");
+    let parent = quoted
+        .then(|| dom.node(host).parent)
+        .flatten()
+        .filter(|&parent| dom.tag_name(parent).is_some());
+    dom.effective_lang(parent.unwrap_or(host))
 }
 
 // CSS Content 3 §2.4.1。match-parent 要冻结父元素实际使用的引号系统。

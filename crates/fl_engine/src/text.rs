@@ -8,6 +8,7 @@
 //! - OpenType 整形使用 `rustybuzz`（纯 Rust HarfBuzz 实现）。
 
 mod archived_line_break;
+mod break_marks;
 mod burmese;
 pub(crate) mod cjk_spacing;
 mod dictbe;
@@ -1270,16 +1271,18 @@ pub(crate) fn keep_japanese_digits(lang: Option<&str>, line: LineBreak, word: Wo
 }
 
 /// 普通软换行与溢出应急换行都必须尊重的文字边界。调用方已检查字节与音节边界。
-pub(crate) fn protected_script_boundary(text: &str, pos: usize, loose: bool) -> bool {
+///
+/// CSS Text 3 §5.2 的 anywhere 只保留排印字符单元，loose 允许拆开相邻的不可分字符，
+/// 两者都不保护 cl-08 的成对字符。〳〵 是一个反复记号，只有 loose 放开。
+pub(crate) fn protected_script_boundary(text: &str, pos: usize, line_break: LineBreak) -> bool {
     let (Some(left), Some(right)) = (text[..pos].chars().next_back(), text[pos..].chars().next())
     else {
         return false;
     };
-    (!loose
-        && ((left == right
-            && cjk_spacing::jlreq_char_class(left)
-                == cjk_spacing::JlreqCharClass::Cl08Inseparable)
-            || matches!((left, right), ('〳' | '〴', '〵'))))
+    (!matches!(line_break, LineBreak::Loose | LineBreak::Anywhere)
+        && left == right
+        && cjk_spacing::jlreq_char_class(left) == cjk_spacing::JlreqCharClass::Cl08Inseparable)
+        || (line_break != LineBreak::Loose && matches!((left, right), ('〳' | '〴', '〵')))
         || crate::akshara::mongolian_forbids_break_or_spacing(left, right)
         || ((matches!(left, '\u{0F00}'..='\u{0FFF}') || matches!(right, '\u{0F00}'..='\u{0FFF}'))
             && crate::akshara::tibetan_allows_line_break_at(text, pos) == Some(false))
@@ -1293,7 +1296,11 @@ pub(crate) fn protected_script_boundary(text: &str, pos: usize, loose: bool) -> 
 /// 2. 保护传统蒙古文 `NNBS` / `MVS` / `FVS1..4` 词格后缀粘连不断行；
 /// 3. 邻接藏文区（`U+0F00..=U+0FFF`）时执行 TLREQ 断行禁则（`NB-tsek` 两侧、`shad` 前、
 ///    音节内部均禁断）。
-fn filter_exact_script_line_breaks(text: &str, breaks: &mut BTreeSet<usize>, loose: bool) {
+fn filter_exact_script_line_breaks(
+    text: &str,
+    breaks: &mut BTreeSet<usize>,
+    line_break: LineBreak,
+) {
     if crate::glyph_metrics::backend() != crate::glyph_metrics::GlyphMetricsBackend::Exact
         || text.is_ascii()
         || breaks.is_empty()
@@ -1312,7 +1319,7 @@ fn filter_exact_script_line_breaks(text: &str, breaks: &mut BTreeSet<usize>, loo
         let prev_ch = text[..pos].chars().next_back().unwrap();
         is_uax14_mandatory_break(lb_map.get(prev_ch))
             || (akshara_bounds.binary_search(&pos).is_ok()
-                && !protected_script_boundary(text, pos, loose))
+                && !protected_script_boundary(text, pos, line_break))
     });
 }
 
@@ -1376,7 +1383,7 @@ fn anywhere_line_break_opportunities(text: &str, white_space: WhiteSpace) -> BTr
             }
         })
         .collect();
-    filter_exact_script_line_breaks(text, &mut breaks, false);
+    filter_exact_script_line_breaks(text, &mut breaks, LineBreak::Anywhere);
     breaks
 }
 
@@ -1981,14 +1988,33 @@ mod tests {
     }
 
     #[test]
-    fn exact_inseparable_pairs_survive_break_all_and_anywhere() {
+    fn exact_inseparable_pairs_survive_break_all_but_not_anywhere() {
         use super::{line_break_opportunities_for_lang, LineBreak, WordBreak};
         for pair in ["——", "――", "……", "‥‥"] {
-            for mode in [LineBreak::Auto, LineBreak::Strict, LineBreak::Anywhere] {
+            for mode in [LineBreak::Auto, LineBreak::Strict] {
                 let breaks =
                     line_break_opportunities_for_lang(pair, mode, WordBreak::BreakAll, Some("zh"));
                 assert_eq!(breaks.into_iter().collect::<Vec<_>>(), [pair.len()]);
             }
+            // CSS Text 3 §5.2：anywhere 在每个排印字符单元周围都可断。
+            for lang in ["zh", "ja", "ko"] {
+                let breaks = line_break_opportunities_for_lang(
+                    pair,
+                    LineBreak::Anywhere,
+                    WordBreak::Normal,
+                    Some(lang),
+                );
+                assert_eq!(breaks.into_iter().collect::<Vec<_>>(), [3, 6], "{pair}");
+            }
+        }
+        for repeat in ["〳〵", "〴〵"] {
+            let breaks = line_break_opportunities_for_lang(
+                repeat,
+                LineBreak::Anywhere,
+                WordBreak::Normal,
+                Some("ja"),
+            );
+            assert_eq!(breaks.into_iter().collect::<Vec<_>>(), [6], "{repeat}");
         }
     }
 
@@ -2452,8 +2478,7 @@ fn icu_isolated_pair_breaks(left: char, right: char) -> bool {
 
 /// 同 [`line_break_opportunities`]，并按 CSS Text 3 `white-space` 调整：`nowrap` 只保留文本末尾，
 /// `pre` 只保留强制换行，`line-break: anywhere` 下按 [`anywhere_line_break_opportunities`]
-/// 区分悬挂空白。其余 `line-break` 取值不受 `white-space` 影响（`break-spaces` 在空白后追加的
-/// 断点未建模）。
+/// 区分悬挂空白。`break-spaces` 在每个保留空白之后追加断点。
 pub fn line_break_opportunities_with_white_space(
     text: &str,
     line_break: LineBreak,
@@ -2501,7 +2526,22 @@ pub fn line_break_opportunities_with_white_space(
     if word_break != WordBreak::BreakAll {
         dictbe::dictionary_breaks(text, &mut breaks);
     }
-    let units = collect_lb_units(text, profile, word_break);
+    let system = WritingSystem::of(lang);
+    let exact = crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
+    let chinese_quotes = exact && system == WritingSystem::Chinese && profile.is_cj();
+    let collect = |word_break| {
+        let mut units = collect_lb_units(text, profile, word_break);
+        if chinese_quotes {
+            break_marks::classify_single_quotes(&mut units);
+        }
+        units
+    };
+    let start_marks = if exact {
+        break_marks::forbidden_marks(line_break, system)
+    } else {
+        &[]
+    };
+    let units = collect(word_break);
     // break-all 回落到普通规则时使用的行断单元（按需建立）。
     let mut normal_units: Option<Vec<LbUnit>> = None;
     for i in 1..units.len() {
@@ -2516,6 +2556,18 @@ pub fn line_break_opportunities_with_white_space(
             && matches!(white_space, WhiteSpace::Normal | WhiteSpace::PreLine)
         {
             breaks.insert(pos);
+            continue;
+        }
+        // CSS Text 3 §3：break-spaces 的每个保留空白之后都可断，连续空格之间也不例外。
+        if exact
+            && white_space == WhiteSpace::BreakSpaces
+            && break_marks::breaks_after_preserved_space(left.base_char, right.raw_lb)
+        {
+            breaks.insert(pos);
+            continue;
+        }
+        if break_marks::forbids_mark(&units, i, start_marks) {
+            breaks.remove(&pos);
             continue;
         }
         // ICU4X 的词典在 SA 字串末尾额外报告一个边界。LB7 不允许在空格前断行。
@@ -2591,8 +2643,7 @@ pub fn line_break_opportunities_with_white_space(
             && !right.is_sa_mark()
             && !break_all_table_breaks(left, right, profile)
         {
-            let normal = normal_units
-                .get_or_insert_with(|| collect_lb_units(text, profile, WordBreak::Normal));
+            let normal = normal_units.get_or_insert_with(|| collect(WordBreak::Normal));
             if let Ok(j) = normal.binary_search_by_key(&pos, |unit| unit.byte_start) {
                 if allow_break_at(normal, j, profile, WordBreak::Normal) {
                     breaks.insert(pos);
@@ -2659,7 +2710,7 @@ pub fn line_break_opportunities_with_white_space(
             start = end;
         }
     }
-    filter_exact_script_line_breaks(text, &mut breaks, line_break == LineBreak::Loose);
+    filter_exact_script_line_breaks(text, &mut breaks, line_break);
     if keep_japanese_digits(lang, line_break, word_break) {
         breaks.retain(|&pos| !numeric_boundary(text[..pos].chars().rev(), text[pos..].chars()));
     }
@@ -2691,7 +2742,7 @@ pub fn resegment_dictionary_at_line_start(
     }
     let changed = dictbe::resegment_from(text, line_start, breaks);
     if changed.is_some() {
-        filter_exact_script_line_breaks(text, breaks, line_break == LineBreak::Loose);
+        filter_exact_script_line_breaks(text, breaks, line_break);
     }
     changed
 }

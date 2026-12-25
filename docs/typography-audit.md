@@ -29,6 +29,16 @@
 - `서울대학교에서부터` 在窄栏中原先从复合助词中间断开。横排 92px、竖排 100px 的断言均要求「교」和「에서부터」同排。`서울대학교<span>에서</span>부터는` 增加一层辅助词并跨元素，另检查分解字母形式及显式逐字换行。
 - `１２３４` 在日文默认断行中原有字节偏移 3、6、9、12 四个断点，修复后只有末尾 12。混合宽度的数字和数字内标点也要保持。横竖排另检查极窄栏的 `overflow-wrap:anywhere`，两端对齐逐字比较 `１，２３４．５６` 相对首位数字的偏移。
 
+### 行首禁则、引号外侧与行内取值
+
+以下规则只用于精确度量，归档度量不变。断言见 [cjk_breaks.rs](../crates/fl_engine/tests/typography_specs/cjk_breaks.rs)。
+
+- [CLREQ](https://www.w3.org/TR/clreq/) 行首禁则的基本级不允许连接号、间隔号、分隔号位于行首。[KLREQ](https://www.w3.org/TR/klreq/) 的行首禁则列出 cl-05 与 cl-07。UAX #14 把 U+00B7 按字母、把 U+FF5E 和 U+FF0F 按表意字处理，在这些符号前都给出断点。现在 `auto`、`normal`、`strict` 下，中文禁止在 `·`、`～`、`／` 和单个 `—` 前断行，韩文禁止在 `·`、`～` 和单个 `—` 前断行。只去掉符号前的断点，不改行断类，因此 `a·b` 仍整体不可断。`——` 是破折号，其前可断。`loose` 放开。JLREQ cl-03 未列 U+FF5E，日文不变。
+- CLREQ 只禁止开始引号在行尾、结束引号在行首。中文的 `‘’` 现与 `“”` 一样在外侧给出断点，`strict` 仍按 UAX #14 LB19a。U+2019 两侧都是西文字母或数字时是撇号。没有待闭合的开始引号而右侧为西文时（`’97`）也按撇号处理，两种情形都不断。
+- [CSS Text 3 §5.2](https://www.w3.org/TR/css-text-3/#line-break-property) 的 `anywhere` 在每个排印字符单元周围都可断，`……` 与 `——` 内部也不例外。`〳〵` 是一个反复记号，与正字法音节一样保持完整。`break-all` 和其余等级仍保护相同的不可分字符对。
+- 行内元素的 `line-break` 与内容语言决定自身文字的断点。[break_drafts.rs](../crates/fl_engine/src/layout/break_drafts.rs) 对实际出现的每种取值各求一份整段断点，保留跨元素的上下文。两侧属于不同元素时 CSS Text 3 未作规定，取最近公共祖先的 `line-break` 与语言，`word-break` 沿用左侧元素。
+- [CSS Text 3 §3](https://www.w3.org/TR/css-text-3/#white-space-property) 规定 `break-spaces` 的每个保留空白之后都可断，连续空格之间也不例外。WJ、ZW、GL 按 §5 优先，与之相邻时不追加断点。
+
 ### 作者指定的可选断点
 
 [HTML 的 wbr 元素](https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-wbr-element)与 [CSS Text 3 §5.2](https://www.w3.org/TR/css-text-3/#word-break-property) 允许作者在 `keep-all` 的连续文字中指定可折行的位置。原实现只遍历 `wbr` 的子节点，导致标记在收集行内项时消失。用 16 px 等宽字排 `AA<wbr>BB`，最小内容宽度由错误的 64 px 恢复为 32 px，最大内容宽度仍为 64 px。
@@ -46,6 +56,12 @@
 - 只要首字的开始属于起始元素，跨行内标签的后半部分仍参与一次整形。分别创建多个放大片段会在泰文、老挝文、缅甸文的标签处重复取整。独立标点分属不同元素时，按 §2.2.3 允许的起始元素范围取字。强制换行、显式分词标记、行内原子盒和其他注音轨会终止连续文字。
 - 版面拆分后恢复每个原始节点的 UTF-16 区间与字素矩形。同一字素的后续源片段保留零前进量的位置，不能重复累计字宽。首字后余文仍保留原 DOM 路径。
 - [规范用例](../crates/fl_engine/tests/typography_specs/first_unit.rs) 用同样的原文、同一组锁定字体，比较无标签与插入标签时的首字及后续字形位置。覆盖普通、浮动和下沉首字，横排、两种竖排及双向文字。[宿主用例](../crates/fl_host/tests/geometry.rs) 从三个节点组成的音节核对查找、选区、命中和光标端点。
+
+#### 段首全角空格
+
+首字文本由前置标点、字母和后随标点组成，标点之间可夹的空格排除 U+3000（§2.2.1）。U+3000 也不可折叠。因此首字是行内盒时，它前面的 U+3000 留在正文，字号、颜色和背景都不取首字样式，与单独包裹在行内标签中的结果相同。
+
+首字浮动或使用 `initial-letter` 时会移到行首。在 CSS Pseudo 4、CSS Inline 3 和 CLREQ 中都未找到规定段首全角空格此时去向的条款。留在正文会使它出现在首字与第二个字之间，消去则改变作者的内容。在找到规范依据之前保留原行为，U+3000 仍随首字拆出：浮动时按首字字号占位，`initial-letter` 时排在首字之前的版心外。需要首字下沉的段落应省去段首全角空格，或改用 `text-indent`。
 
 ### 无法撑满的行与强制换行前的对齐
 
@@ -132,7 +148,7 @@ cargo test -p fl_engine --test font_cascade
 | §2.1.2 日文字符类与间距 | `text/cjk_spacing.rs` 提供 JLREQ 字符分类，`cjk_spacing_layout.rs::jlreq_item_class` 补充数字、注释、纵中横和 Ruby 等上下文类别。行首字取、连续约物、句读悬挂分别见该文件和 `layout/breaking.rs`。保留 CSS 宽松断点。分类依据字符和排版上下文，并非所有字体都能显示对应的全角字形。 |
 | §2.1.3 Ruby 与着重号 | `ruby_overhang.rs` 限制本行邻字类别、可借宽度、同侧圈点与熟语兄弟柱余量。10px 注音居中单侧最多借 5px，双侧空间充足时各借 10px，肩付可向末端借 10px。以关闭探出的同字体段落核对实际位移。圈点在 `emphasis.rs` 取 0.5em，随注音偏移。 |
 | §2.1.4 混排与纵中横 | `autospace_inline_size` 从八分字宽改为精确模式四分字宽，旧后端保留原值，两种数值各有断言。`ruby.rs` 尝试 hwid、twid、qwid 并支持缩放。未验证所有窄字形组合的光学居中。 |
-| §2.1.5 禁则与行调整 | `text.rs` 和 `layout/breaking.rs` 保护不可分割对与音节边界。日文连数字按 Unicode 十进制数字及夹在数字间的全角或半角逗号、小数点识别，普通断行、应急断行和两端对齐均检查。作者指定逐字断行时尊重 `line-break:anywhere` 或 `word-break:break-all`。`compression_plan` 先挤约物，再缩和欧空隙与词间空格。候选与横竖排落位共享容量。横排含注音行与普通行共用悬挂边缘判定，横竖排均可在独立柱间分配余量，同一熟语内部禁止额外扩展。扩展按 `distribute_priority_justification` 分档分配，超过各档容量的剩余量按机会权重分摊。 |
+| §2.1.5 禁则与行调整 | `text.rs` 和 `layout/breaking.rs` 保护不可分割对与音节边界。日文连数字按 Unicode 十进制数字及夹在数字间的全角或半角逗号、小数点识别，普通断行、应急断行和两端对齐均检查。作者指定逐字断行时尊重 `line-break:anywhere` 或 `word-break:break-all`，前者连相同的不可分字符对也拆开。行首禁则与引号外侧的断点见[上文](#行首禁则引号外侧与行内取值)。`compression_plan` 先挤约物，再缩和欧空隙与词间空格。候选与横竖排落位共享容量。横排含注音行与普通行共用悬挂边缘判定，横竖排均可在独立柱间分配余量，同一熟语内部禁止额外扩展。扩展按 `distribute_priority_justification` 分档分配，超过各档容量的剩余量按机会权重分摊。 |
 | §2.2.1 简繁及港台 | `layout/font_runs.rs` 在语言变化处分开整形，`text.rs` 传递 OpenType 语言。开明制按标点集合收窄。区域定位依赖字体提供的字形，缺字时未证明可重建地区专属标点位置。 CSS 自动引号的地区选择见下文。 |
 | §2.2.2 台湾注音与双轨 | `layout/ruby_line.rs` 与 `layout/vertical_line.rs` 共用注音专列，声调置侧列，轻声点置顶。横排按台湾语种或 `ruby-position:inter-character` 启用，显式 over、under 保留上下位置。双轨分割同时检查基文、rt、rtc。 |
 | §2.2.3 专名号及连贯标点 | 横竖排存在相邻名称断口处理。断行和扩展现共同保护破折号、省略号对；字形本身能否无缝相接依赖字体。 |
@@ -151,7 +167,7 @@ cargo test -p fl_engine --test font_cascade
 
 ### §3.2 韩文句读与引号
 
-[KLREQ §6.1.2–6.1.3](https://www.w3.org/TR/klreq/) 区分横排半角句读、竖排全角句读与两套引号。精确度量时，`layout/korean/punctuation.rs` 在断行与整形前，按每个字素的有效语种和本行内格式化上下文的书写方向选用字形。横排采用逗号、句点和弯引号，保留源码已有的全角西式句读。竖排采用顿号、句号和单、双直角引号。原有词间空格按 CSS 规则折叠。既不补空格，也不替作者重写标点以外的内容。
+[KLREQ §6.1.2–6.1.3](https://www.w3.org/TR/klreq/) 区分横排半角句读、竖排全角句读与两套引号。精确度量时，`layout/korean/punctuation.rs` 在断行与整形前，按每个字素的有效语种和本行内格式化上下文的书写方向选用字形。横排采用逗号和句点，保留源码已有的全角西式句读。§6.1.1 默认使用 U+3008–U+300F，按方向替换的例外只有句读。横排的 『』「」 也用来标书名与篇名，因此保留原字符，不换成引语用的弯引号。竖排采用顿号、句号和单、双直角引号。原有词间空格按 CSS 规则折叠。既不补空格，也不替作者重写标点以外的内容。
 
 - 正文、注音基文、`rt` 与 `rtc` 按轨处理，独立更新断行缓冲区的字节位置。DOM 文字、字素序号和 UTF-16 区间保持不变。纵中横盒内部、侧排、显式全角转换及其他语种沿用作者的选择。生成内容在解析 CSS 时单独选取引号，正文排版不再改写作者指定的引号对、字面串或编号。
 - 词内判断跨行内标签查看邻字，保护小数、数字分组、连续点、域名和词内撇号。拉丁字母之后的点保守地按西文记号处理。这里没有根据词典猜测缩写。数字后的句末点仍可转成竖排句号。
@@ -166,7 +182,7 @@ cargo test -p fl_engine --test font_cascade
 
 ### §2.2.1 和 §3.2 的自动引号与字体语言
 
-[CLREQ §5.2](https://www.w3.org/TR/clreq/)、[KLREQ §6.1.3](https://www.w3.org/TR/klreq/) 和 [CSS Content §2.4](https://www.w3.org/TR/css-content-3/#quotes) 分别约束引号形状、书写方向和引号嵌套。精确模式下，`q` 以及伪元素中的 `open-quote` 和 `close-quote` 根据有效语言和方向选择引号。下表每格依次给出外、内两层。
+[CLREQ §5.2](https://www.w3.org/TR/clreq/)、[KLREQ §6.1.3](https://www.w3.org/TR/klreq/) 和 [CSS Content §2.4](https://www.w3.org/TR/css-content-3/#quotes) 分别约束引号形状、书写方向和引号嵌套。精确模式下，`q` 以及伪元素中的 `open-quote` 和 `close-quote` 根据语言和方向选择引号。`q` 按 §2.4.1 取父元素的内容语言，外语引文使用周围正文的引号。其他元素的伪元素取宿主的语言。下表每格依次给出外、内两层。
 
 | 行文环境 | 横排与整段侧排 | 竖排 |
 |---|---|---|
@@ -175,7 +191,7 @@ cargo test -p fl_engine --test font_cascade
 
 `quotes:match-parent` 保留父级使用的引号，即使后代切换语种。显式字符串对、`none` 和调整深度的两个无输出关键字各自按文档顺序生效。自动选形只针对生成的引号，保留作者手工输入的中文引文。归档后端保留原有的逐段回退查表。核对入口为 `tests/typography_specs/auto_quotes.rs`。
 
-`text/east_asian.rs` 分开识别语言、文字和地区，文字标签 `Hans` 优先于地区推断。按 [OpenType 的语言系统](https://learn.microsoft.com/en-us/typography/opentype/spec/languagetags) 选择 GPOS 可变字距余量。澳门优先查找 `ZHTM`，缺失时再查 `ZHH`。脚本读取的计算样式和 CSS 条件查询也覆盖自定义引号与父级匹配。
+`text/east_asian.rs` 分开识别语言、文字和地区，文字标签 `Hans` 优先于地区推断。`Hanb` 与 `Bopo` 未写地区时按台湾处理。按 [OpenType 的语言系统](https://learn.microsoft.com/en-us/typography/opentype/spec/languagetags) 选择 GPOS 可变字距余量。澳门优先查找 `ZHTM`，缺失时再查 `ZHH`。脚本读取的计算样式和 CSS 条件查询也覆盖自定义引号与父级匹配。
 
 #### 自动引号的对照增量
 

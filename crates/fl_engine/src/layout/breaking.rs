@@ -1,4 +1,5 @@
 //! 断行机会、断字符号与折行空格。
+use super::break_drafts::BreakDrafts;
 use super::cjk_spacing_layout::CompressionIndex;
 use super::*;
 
@@ -110,7 +111,6 @@ impl<'a> LayoutContext<'a> {
             }
             return lines;
         }
-        let lang = self.dom.effective_lang(container_id);
         let exact =
             crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
         // quirks 下 auto 宽单元格求内容尺寸时图片与相邻文字粘连（sticky_images.rs）。
@@ -119,9 +119,9 @@ impl<'a> LayoutContext<'a> {
         let sticky_text =
             sticky_images.then(|| self.text_content_for_sticky_images(items, logical_buf));
         let logical_buf: &str = sticky_text.as_deref().unwrap_or(logical_buf);
-        // CSS Text 的 word-break 适用于行内内容。保留整个段落的字符上下文，每种用到的取值
-        // 各求一份整段断点底稿（逐元素过滤之前，容器取值排第一），再按各行内元素的样式
-        // 过滤。行首重切词典段时只改底稿，再对受影响的区间重新过滤，过滤规则只有一处。
+        // 保留整个段落的字符上下文，每种用到的断行取值各求一份整段断点底稿（逐元素过滤
+        // 之前，容器取值排第一），再按各行内元素的样式过滤（见 break_drafts.rs）。行首
+        // 重切词典段时只改底稿，再对受影响的区间重新过滤，过滤规则只有一处。
         use crate::style::WordBreak;
         let effective_ws = if matches!(
             container_style.white_space,
@@ -139,28 +139,13 @@ impl<'a> LayoutContext<'a> {
         } else {
             container_style.white_space
         };
-        let opportunities = |mode: WordBreak| {
-            line_break_opportunities_with_white_space(
-                logical_buf,
-                container_style.line_break,
-                mode,
-                effective_ws,
-                lang.as_deref(),
-            )
-        };
-        let mut drafts = vec![(
-            container_style.word_break,
-            opportunities(container_style.word_break),
-        )];
-        for mode in [WordBreak::Normal, WordBreak::KeepAll, WordBreak::BreakAll] {
-            if mode != container_style.word_break
-                && items
-                    .iter()
-                    .any(|item| self.style(item.owner_elem).word_break == mode)
-            {
-                drafts.push((mode, opportunities(mode)));
-            }
-        }
+        let mut drafts = self.break_drafts(
+            container_id,
+            container_style,
+            items,
+            logical_buf,
+            effective_ws,
+        );
         let mut break_bytes = BTreeSet::new();
         self.apply_inline_break_styles(
             items,
@@ -386,23 +371,14 @@ impl<'a> LayoutContext<'a> {
                 break;
             }
             // Blink 在每行开头重设 ICU 断行器的起点，行首所在的词典段从这里重新切分。
-            // 重切的是各 word-break 底稿，受影响的区间再经同样的逐元素过滤。
+            // 重切的是各份底稿，受影响的区间再经同样的逐元素过滤。
             if !lines.is_empty() {
                 let at = items[line_start].buf_start;
                 let mut changed: Option<(usize, usize)> = None;
-                for (mode, draft) in &mut drafts {
-                    if let Some(range) = crate::text::resegment_dictionary_at_line_start(
-                        logical_buf,
-                        at,
-                        container_style.line_break,
-                        *mode,
-                        lang.as_deref(),
-                        draft,
-                    ) {
-                        changed = Some(changed.map_or((range.start, range.end), |(lo, hi)| {
-                            (lo.min(range.start), hi.max(range.end))
-                        }));
-                    }
+                for range in drafts.resegment(logical_buf, at) {
+                    changed = Some(changed.map_or((range.start, range.end), |(lo, hi)| {
+                        (lo.min(range.start), hi.max(range.end))
+                    }));
                 }
                 if let Some((lo, hi)) = changed {
                     self.apply_inline_break_styles(
@@ -466,7 +442,7 @@ impl<'a> LayoutContext<'a> {
                     && break_bytes.contains(&items[idx].buf_end)
                     && !(idx == line_start
                         && self.style(items[idx].owner_elem).word_break == WordBreak::BreakAll
-                        && container_style.line_break != crate::style::LineBreak::Anywhere
+                        && drafts.line_break_after(idx) != crate::style::LineBreak::Anywhere
                         && crate::text::joins_initial_hyphen(
                             &items[idx].shaped_text,
                             &logical_buf[items[idx].buf_end..],
@@ -624,7 +600,7 @@ impl<'a> LayoutContext<'a> {
             let mut known_overflow: Option<usize> = None;
             if best.is_none()
                 && clones.is_empty()
-                && container_style.line_break != crate::style::LineBreak::Anywhere
+                && !drafts.has_anywhere()
                 && items.len().saturating_sub(line_start) > 2
             {
                 if let Some(sd) = shape_data
@@ -729,7 +705,7 @@ impl<'a> LayoutContext<'a> {
                 // anywhere 可在 SHY 前断行，但已有更早合法断点时，应先把连字符的
                 // 宽度计入当前候选。放不下就退回前一断点，不把零宽 SHY 推到行首。
                 let defer_to_hyphen = best.is_some()
-                    && container_style.line_break == crate::style::LineBreak::Anywhere
+                    && drafts.line_break_after(idx) == crate::style::LineBreak::Anywhere
                     && items.get(next_idx).is_some_and(|next| {
                         next.is_soft_hyphen()
                             && self.style(next.owner_elem).hyphens != Hyphens::None
@@ -859,8 +835,7 @@ impl<'a> LayoutContext<'a> {
                                     || crate::text::protected_script_boundary(
                                         logical_buf,
                                         pos,
-                                        container_style.line_break
-                                            == crate::style::LineBreak::Loose,
+                                        drafts.line_break_after(idx - 1),
                                     ))
                         };
                         let mut fit_end = line_start + 1;
@@ -2196,15 +2171,15 @@ impl<'a> LayoutContext<'a> {
 
     /// 按各行内元素的样式过滤整段断点底稿，结果写入 `out` 在 `span` 内的部分。
     ///
-    /// `drafts` 是各 word-break 取值的整段断点（容器取值排第一）。断点只按其左侧元素的样式
-    /// 选用对应底稿，不能把 span 边界直接当成可断位置；容器允许换行时，相邻两项都禁止换行
-    /// （`nowrap` / `pre`）的边界不可断。`first` 是 `buf_end` 可能落在 `span` 内的第一个行内项
-    /// （行内项按逻辑顺序排列，`buf_end` 单调不减）。
+    /// `drafts` 是各种断行取值的整段断点（容器取值排第一），已按行内项选定。不能把 span 边界
+    /// 直接当成可断位置；容器允许换行时，相邻两项都禁止换行（`nowrap` / `pre`）
+    /// 的边界不可断。`first` 是 `buf_end` 可能落在 `span` 内的第一个行内项（行内项
+    /// 按逻辑顺序排列，`buf_end` 单调不减）。
     pub(super) fn apply_inline_break_styles(
         &self,
         items: &[InlineItem],
         container_style: &ComputedStyle,
-        drafts: &[(crate::style::WordBreak, BTreeSet<usize>)],
+        drafts: &BreakDrafts,
         first: usize,
         span: std::ops::RangeInclusive<usize>,
         out: &mut BTreeSet<usize>,
@@ -2214,18 +2189,17 @@ impl<'a> LayoutContext<'a> {
         for b in stale {
             out.remove(&b);
         }
-        out.extend(drafts[0].1.range(span.clone()).copied());
+        out.extend(drafts.container().range(span.clone()).copied());
         let end = first
             + items[first..]
                 .iter()
                 .take_while(|item| item.buf_end <= hi)
                 .count();
-        let affected = &items[first..end];
-        for (mode, draft) in &drafts[1..] {
-            for item in affected {
-                if item.buf_end < lo || self.style(item.owner_elem).word_break != *mode {
-                    continue;
-                }
+        for (idx, item) in items.iter().enumerate().take(end).skip(first) {
+            if item.buf_end < lo {
+                continue;
+            }
+            if let Some(draft) = drafts.override_after(idx) {
                 if draft.contains(&item.buf_end) {
                     out.insert(item.buf_end);
                 } else {

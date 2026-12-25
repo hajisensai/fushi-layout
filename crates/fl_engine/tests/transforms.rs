@@ -231,7 +231,13 @@ fn first_letter_keeps_source_offsets_on_the_transformed_plane() {
             .collect();
         (nodes, out)
     };
-    for content in ["Hello", "“<span>Hello</span>", "<span>“</span>Hello"] {
+    for content in [
+        "Hello",
+        "“<span>Hello</span>",
+        "<span>“</span>Hello",
+        "\u{3000}Hell",
+        "\u{3000}“<span>Hel</span>",
+    ] {
         let (nodes, plain) = planes("", content);
         let (split_nodes, split) = planes("p::first-letter{color:red}", content);
         assert!(!nodes.is_empty(), "{content}");
@@ -275,7 +281,7 @@ fn first_letter_keeps_the_mirrored_caret_side_of_an_emptied_text_node() {
         }
     }
     // 镜像后视口左半对应字素的后沿。首字母取空整个文本节点时也不例外。
-    for content in ["A", "AB", "<span>“</span>Hello"] {
+    for content in ["A", "AB", "<span>“</span>Hello", "\u{3000}AB"] {
         let body = format!("<p>{content}</p>");
         let sides = |rule: &str| {
             let css = format!("{AHEM} p{{margin:0; transform:scaleX(-1)}} {rule}");
