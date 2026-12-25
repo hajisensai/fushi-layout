@@ -1248,6 +1248,7 @@ impl LayoutContext<'_> {
                     text: text.clone(),
                     item_indices: Vec::new(),
                     local_ranges: vec![(0, text.len())],
+                    word_breaks: Vec::new(),
                 };
                 self.paint_vertical_run(&[], &sub, &run, center_x, start, None);
             }

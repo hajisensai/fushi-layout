@@ -29,19 +29,20 @@ struct PlacedVisualPiece {
     total_advance: f64,
 }
 
-/// 同一绘制段内经过连接性和行内样式双重筛选的接缝。
+/// 经过连接性和行内样式双重筛选的接缝。
 #[derive(Clone, Copy)]
 struct KashidaTarget {
+    /// 接缝右侧的前字母项，延展宽度归它的字素矩形。
     unit: usize,
     /// 自动延展受该处字号限制。显式请求在分配时使用本行剩余宽度。
     auto_limit: Option<f64>,
 }
 
 impl KashidaTarget {
-    fn at(unit: usize, style: &ComputedStyle) -> Option<Self> {
+    fn at(unit: usize, method: crate::style::TextJustify, font_size: f64) -> Option<Self> {
         use crate::style::TextJustify;
-        let auto_limit = match style.text_justify {
-            TextJustify::Auto => Some(0.75 * style.font_size),
+        let auto_limit = match method {
+            TextJustify::Auto => Some(0.75 * font_size),
             TextJustify::Kashida => None,
             _ => return None,
         };
@@ -294,6 +295,12 @@ impl<'a> LayoutContext<'a> {
                 ));
             }
             cjk_spacing_layout::push_kaiming_features(style, &sub.text, false, &mut feature);
+            let kern = cjk_spacing_layout::should_trim_adjacent_for_style(style);
+            let outer = (
+                prev_line_char(line_items, first_li),
+                next_line_char(line_items, last_li + 1),
+            );
+            self.push_word_break_kerning(&sub, font, false, kern, outer, &mut feature);
             let (before, after) = line_shape_context(line_items, first_li, last_li + 1, para);
             let mut shaped = style.font_emoji.shape_context(
                 &sub.text,
@@ -306,9 +313,9 @@ impl<'a> LayoutContext<'a> {
                     lang: lang.as_deref(),
                     letter_spacing: style.letter_spacing,
                     word_spacing: style.word_spacing,
-                    han_kerning: cjk_spacing_layout::should_trim_adjacent_for_style(style),
-                    prev_char: prev_line_char(line_items, first_li),
-                    next_char: next_line_char(line_items, last_li + 1),
+                    han_kerning: kern,
+                    prev_char: outer.0,
+                    next_char: outer.1,
                     extra_features: feature.as_slice(),
                     font: self.font_context_for_style(style),
                 },
@@ -443,26 +450,101 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
-    /// 只允许在同一绘制段内延展两个独立字形簇的连接。RTL 的相邻字母
-    /// 在从左到右的字形数组里按逻辑下标倒序出现。每行只遍历一次字形。
-    fn kashida_joins(pieces: &[VisualPiece], count: usize) -> Vec<bool> {
-        let mut joins = vec![false; count];
-        for (_, _, p) in pieces {
-            let PieceKind::Text {
-                glyph_items,
-                clusters,
-                ..
-            } = &p.kind
-            else {
+    /// 可延展的连写接缝，`joins[后字母项]` 为视觉上紧邻其右侧的前字母项。
+    ///
+    /// RTL 的相邻字母在从左到右的字形数组里按逻辑下标倒序出现，之间只可夹不可见项。
+    /// 接缝跨绘制段时，两段须同处一个双向段、没有盒边，并且墨迹一致。每行只遍历一次字形。
+    fn kashida_joins(
+        &self,
+        line_items: &[InlineItem],
+        pieces: &[VisualPiece],
+        container: NodeId,
+    ) -> Vec<Option<usize>> {
+        let mut joins = vec![None; line_items.len()];
+        let mut prev: Option<(usize, usize)> = None;
+        for (at, (starts_run, _, p)) in pieces.iter().enumerate() {
+            if *starts_run || p.edges[0] != 0. {
+                prev = None;
+            }
+            let PieceKind::Text { glyph_items, .. } = &p.kind else {
+                prev = None;
                 continue;
             };
-            for (pair, ids) in glyph_items.windows(2).zip(clusters.windows(2)) {
-                if pair[0] == pair[1] + 1 && ids[0] != ids[1] {
-                    joins[pair[0]] = true;
+            for &item in glyph_items {
+                if line_items[item].is_invisible() {
+                    continue;
                 }
+                if let Some((next, from)) = prev {
+                    if item < next
+                        && line_items[item + 1..next]
+                            .iter()
+                            .all(InlineItem::is_invisible)
+                        && (from == at || self.same_ink(&pieces[from].2.kind, &p.kind, container))
+                    {
+                        joins[next] = Some(item);
+                    }
+                }
+                prev = Some((item, at));
+            }
+            if p.edges[1] != 0. {
+                prev = None;
             }
         }
         joins
+    }
+
+    /// 两个绘制段的基线带能否无痕相接：字体、字号、颜色与基线相同，且中间的行内盒都不
+    /// 单独位移或合成。基线带只有一种颜色和粗细，不一致时没有正确的画法。
+    fn same_ink(&self, a: &PieceKind, b: &PieceKind, container: NodeId) -> bool {
+        let (
+            PieceKind::Text {
+                owner: left,
+                font_family: left_font,
+                font_size: left_size,
+                ..
+            },
+            PieceKind::Text {
+                owner: right,
+                font_family: right_font,
+                font_size: right_size,
+                ..
+            },
+        ) = (a, b)
+        else {
+            return false;
+        };
+        let (left, right) = (*left, *right);
+        if left_font != right_font || left_size != right_size {
+            return false;
+        }
+        if left == right {
+            return true;
+        }
+        let (sa, sb) = (self.style(left), self.style(right));
+        let Some(common) = self.shared_justify_owner(left, right) else {
+            return false;
+        };
+        let plain = |mut id: NodeId| {
+            while id != common {
+                if self.style(id).position != crate::style::Position::Static
+                    || self.is_stacking_context(id)
+                {
+                    return false;
+                }
+                let Some(parent) = self.dom.node(id).parent else {
+                    return false;
+                };
+                id = parent;
+            }
+            true
+        };
+        self.can_shape_across(left, right, false)
+            && sa.glyph_color() == sb.glyph_color()
+            && sa.glyph_paint().source == sb.glyph_paint().source
+            && sa.visibility == sb.visibility
+            && self.inline_shift(left, container, None) == self.inline_shift(right, container, None)
+            && plain(left)
+            && plain(right)
     }
 
     fn kashida_targets(
@@ -471,12 +553,13 @@ impl<'a> LayoutContext<'a> {
         pieces: &[VisualPiece],
         body_start: usize,
         body_end: usize,
+        container: NodeId,
     ) -> Vec<KashidaTarget> {
         use unicode_segmentation::UnicodeSegmentation;
 
         // 采用 ALREQ §7.2.5 所述的每词至多一处偏好。行内标签不产生词界；按 UAX #29
         // 对逻辑文本分词，保留标点、不可见连接控制及字母上的附标。
-        let joins = Self::kashida_joins(pieces, line_items.len());
+        let joins = self.kashida_joins(line_items, pieces, container);
         let mut text = String::new();
         let mut places = Vec::new();
         for i in body_start..body_end {
@@ -489,13 +572,17 @@ impl<'a> LayoutContext<'a> {
                 text.push('\u{fffc}');
                 continue;
             }
-            if i > body_start && joins[i] && !item.shaped_text.is_empty() {
-                // 真实连接必在同一文字绘制段内，依据这段的样式先排除不允许延展的接缝。
+            if let Some(unit) = joins[i].filter(|&unit| unit >= body_start) {
+                // 字间机会取两侧共同祖先的 `text-justify`（CSS Text 3 §6.4.1），先排除不允许延展的接缝。
                 // 被排除的文字仍参与整词分割、连接判定和附标定位。
-                let style = self.style(line_items[i - 1].owner_elem);
-                if let Some(target) = KashidaTarget::at(i - 1, style) {
-                    places.push((text.len(), target));
-                }
+                let owner = line_items[unit].owner_elem;
+                let target = self
+                    .shared_justify_owner(owner, item.owner_elem)
+                    .and_then(|common| {
+                        let method = self.style(common).text_justify;
+                        KashidaTarget::at(unit, method, self.style(owner).font_size)
+                    });
+                places.extend(target.map(|target| (text.len(), target)));
             }
             text.push_str(&item.shaped_text);
         }
@@ -845,7 +932,7 @@ impl<'a> LayoutContext<'a> {
                 });
             if has_arabic_rtl {
                 let kashida_targets =
-                    self.kashida_targets(line_items, &pieces, body_start, body_end);
+                    self.kashida_targets(line_items, &pieces, body_start, body_end, container_id);
                 kashida_total = Self::spread_kashida(
                     &kashida_targets,
                     !justify_slots.is_empty(),
@@ -1320,11 +1407,8 @@ impl<'a> LayoutContext<'a> {
                 let first = k == 0 || glyph_items[k - 1] != li;
                 // RTL 视觉从左到右扫描时，在首次进入目标右侧字母字素簇之前插入 Kashida 接缝，
                 // 使该簇的全部基字形与附标整体右移 `kashida_w`、左侧后继字母留在原位。
-                if kashida_before[li] > 0.0
-                    && k > 0
-                    && glyph_items[k - 1] == li + 1
-                    && clusters[k - 1] != cluster
-                {
+                // 后继字母可在前一绘制段，此时接缝从本段的起笔处开始。
+                if kashida_before[li] > 0.0 && first {
                     let shifted =
                         shifted_joins.get_or_insert_with(|| vec![false; line_items.len()]);
                     if !shifted[li] {

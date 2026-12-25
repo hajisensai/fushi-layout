@@ -347,6 +347,12 @@ impl<'a> LayoutContext<'a> {
                 shape_vert,
                 &mut start_feature,
             );
+            let kern = sub.upright && cjk_spacing_layout::should_trim_adjacent_for_style(style);
+            let outer = (
+                prev_line_char(col_items, first_li),
+                next_line_char(col_items, last_li + 1),
+            );
+            self.push_word_break_kerning(&sub, font, shape_vert, kern, outer, &mut start_feature);
             // 子段只是整形单位；不能合并的边界两侧和行首尾仍靠段外前后文维持连写。
             let (before, after) = line_shape_context(col_items, first_li, last_li + 1, para);
             let mut shaped = style.font_emoji.shape_context(
@@ -362,10 +368,9 @@ impl<'a> LayoutContext<'a> {
                     lang: lang.as_deref(),
                     letter_spacing: style.letter_spacing,
                     word_spacing: style.word_spacing,
-                    han_kerning: sub.upright
-                        && cjk_spacing_layout::should_trim_adjacent_for_style(style),
-                    prev_char: prev_line_char(col_items, first_li),
-                    next_char: next_line_char(col_items, last_li + 1),
+                    han_kerning: kern,
+                    prev_char: outer.0,
+                    next_char: outer.1,
                     extra_features: start_feature.as_slice(),
                     font: self.font_context_for_style(style),
                 },

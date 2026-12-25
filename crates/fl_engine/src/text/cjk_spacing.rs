@@ -506,13 +506,25 @@ pub(crate) fn autospace_boundary(left: &str, right: &str, is_chinese: bool) -> b
 /// 返回 `text` 内的字节偏移 `o`（`0 < o <= text.len()`），表示把间距加在 `text[..o]` 最后一个
 /// 字素的前进量上（跨项的最终归属由布局层按文本项游标调整）。`o == text.len()` 是本段与 `next` 之间的边界，
 /// 调用方须确认 `next` 所在的项同样启用了 `text-autospace`。段首与前文的边界归前一段，这里
-/// 不返回。组合标记（gc=M）跳过，不改变前一个字符的类别。
-pub(crate) fn autospace_offsets(text: &str, next: Option<char>, is_chinese: bool) -> Vec<usize> {
+/// 不返回。组合标记（gc=M）跳过，不改变前一个字符的类别。`skip` 是不计为字符的区间，
+/// 边界落在它两侧时偏移取区间之前，间距仍属于左侧文字。
+pub(crate) fn autospace_offsets(
+    text: &str,
+    skip: &[(usize, usize)],
+    next: Option<char>,
+    is_chinese: bool,
+) -> Vec<usize> {
     let mut out: Vec<usize> = Vec::new();
     let mut last_type = EastAsianSpacing::Other;
     let mut is_last_wide = false;
-    let tail = next.map(|ch| (text.len(), ch));
-    for (offset, ch) in text.char_indices().chain(tail) {
+    let mut skip = skip.iter().peekable();
+    let visible = text.char_indices().filter(|&(at, _)| {
+        while skip.next_if(|&&(_, hi)| hi <= at).is_some() {}
+        !skip.peek().is_some_and(|&&(lo, _)| lo <= at)
+    });
+    let mut end = 0;
+    for (at, ch) in visible.chain(next.map(|ch| (text.len(), ch))) {
+        let offset = std::mem::replace(&mut end, at + ch.len_utf8());
         if is_gc_mark(ch) {
             continue;
         }
@@ -757,12 +769,6 @@ impl JustificationContext {
             pending_inseparable_after: false,
             is_after_opportunity: true,
         }
-    }
-
-    /// 上一个参与判定的非忽略字符（行首为 `None`）。
-    #[inline]
-    pub(crate) fn previous_char(&self) -> Option<char> {
-        self.previous_char
     }
 
     /// 当前是否处于「刚有后置机会」的状态（决定行末那个后置机会是否要去掉）。
@@ -1077,14 +1083,25 @@ mod tests {
     fn autospace_positions() {
         // 「日本語abc日本」：語|a 与 c|日 两处。
         let text = "日本語abc日本";
-        assert_eq!(autospace_offsets(text, None, false), vec![9, 12]);
+        assert_eq!(autospace_offsets(text, &[], None, false), vec![9, 12]);
         // 与段后字符的边界。
-        assert_eq!(autospace_offsets("漢字", Some('A'), false), vec![6]);
+        assert_eq!(autospace_offsets("漢字", &[], Some('A'), false), vec![6]);
         // 条件标点：中文按 Narrow。
-        assert_eq!(autospace_offsets("漢!", None, true), vec![3]);
-        assert!(autospace_offsets("漢!", None, false).is_empty());
+        assert_eq!(autospace_offsets("漢!", &[], None, true), vec![3]);
+        assert!(autospace_offsets("漢!", &[], None, false).is_empty());
         // 组合标记不打断判定。
-        assert_eq!(autospace_offsets("e\u{301}漢", None, false), vec![3]);
+        assert_eq!(autospace_offsets("e\u{301}漢", &[], None, false), vec![3]);
+        // 不计为字符的区间不隔断两侧，间距归区间左侧的字。
+        let text = "漢\u{200b}\u{200b}A\u{200b}字";
+        assert_eq!(
+            autospace_offsets(text, &[(3, 9), (10, 13)], None, false),
+            vec![3, 10]
+        );
+        assert_eq!(
+            autospace_offsets("漢\u{200b}", &[(3, 6)], Some('A'), false),
+            vec![3]
+        );
+        assert!(autospace_offsets(text, &[], None, false).is_empty());
     }
 
     #[test]

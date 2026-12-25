@@ -444,11 +444,13 @@ impl<'a> LayoutContext<'a> {
         trim_line_start: bool,
     ) -> crate::text::ShapedRun {
         let style = self.style(sub.owner_elem);
-        let start_feature = trim_line_start
+        let mut extra: Vec<rustybuzz::Feature> = trim_line_start
             .then(|| {
                 cjk_spacing_layout::line_start_trim_feature(&sub.text, vertical && sub.upright)
             })
-            .flatten();
+            .flatten()
+            .into_iter()
+            .collect();
         let Some(font) = self.fonts.get(&sub.font_family) else {
             return crate::text::ShapedRun {
                 font_family: sub.font_family.clone(),
@@ -459,6 +461,10 @@ impl<'a> LayoutContext<'a> {
         let lang = self.dom.effective_lang(sub.owner_elem);
         let shape_vert = vertical && sub.upright;
         let effective_font_size = self.subrun_effective_font_size(style, &sub.font_family);
+        let kern =
+            (!vertical || sub.upright) && cjk_spacing_layout::should_trim_adjacent_for_style(style);
+        let outer = (prev_char, next_char);
+        self.push_word_break_kerning(sub, font, shape_vert, kern, outer, &mut extra);
         let script = if vertical {
             None
         } else {
@@ -490,8 +496,7 @@ impl<'a> LayoutContext<'a> {
                     lang: lang.as_deref(),
                     letter_spacing: style.letter_spacing,
                     word_spacing: style.word_spacing,
-                    han_kerning: (!vertical || sub.upright)
-                        && cjk_spacing_layout::should_trim_adjacent_for_style(style),
+                    han_kerning: kern,
                     prev_char,
                     next_char,
                     extra_features: features,
@@ -521,7 +526,7 @@ impl<'a> LayoutContext<'a> {
                 next_char,
                 context.0,
                 context.1,
-                start_feature.as_slice(),
+                extra.as_slice(),
             );
         }
         // 横排纯 LTR 文本免去 `bidi_visual_runs` 分配与 UAX #9 扫描。
@@ -533,7 +538,7 @@ impl<'a> LayoutContext<'a> {
                 next_char,
                 context.0,
                 context.1,
-                start_feature.as_slice(),
+                extra.as_slice(),
             );
         }
         // 横排按 UAX #9 解析出的方向逐段整形（Blink `InlineItemsBuilder` 在双向层级边界切分
@@ -549,7 +554,7 @@ impl<'a> LayoutContext<'a> {
                 next_char,
                 context.0,
                 context.1,
-                start_feature.as_slice(),
+                extra.as_slice(),
             );
         }
         runs.sort_by_key(|r| r.byte_start);
@@ -577,12 +582,18 @@ impl<'a> LayoutContext<'a> {
             } else {
                 &sub.text[b..]
             };
-            let features: &[rustybuzz::Feature] = if a == 0 {
-                start_feature.as_slice()
-            } else {
-                &[]
-            };
-            let mut part = shape(text, run.rtl, prev, next, before, after, features);
+            let features: Vec<_> = extra
+                .iter()
+                .filter(|f| f.start as usize >= a && f.end as usize <= b)
+                .map(|f| {
+                    rustybuzz::Feature::new(
+                        f.tag,
+                        f.value,
+                        f.start as usize - a..f.end as usize - a,
+                    )
+                })
+                .collect();
+            let mut part = shape(text, run.rtl, prev, next, before, after, &features);
             for g in &mut part.glyphs {
                 g.cluster_byte += a;
             }
@@ -664,6 +675,13 @@ impl<'a> LayoutContext<'a> {
                 ));
             }
             cjk_spacing_layout::push_kaiming_features(style, &sub.text, shape_vert, &mut features);
+            let kern = (!vertical || sub.upright)
+                && cjk_spacing_layout::should_trim_adjacent_for_style(style);
+            let outer = (
+                super::prev_line_char(items, first_li),
+                super::next_line_char(items, last_li + 1),
+            );
+            self.push_word_break_kerning(&sub, font, shape_vert, kern, outer, &mut features);
             let shape_rtl = rtl && !shape_vert;
             let mut shaped = style.font_emoji.shape_pooled(
                 &sub.text,
@@ -676,10 +694,9 @@ impl<'a> LayoutContext<'a> {
                     lang: lang.as_deref(),
                     letter_spacing: style.letter_spacing,
                     word_spacing: style.word_spacing,
-                    han_kerning: (!vertical || sub.upright)
-                        && cjk_spacing_layout::should_trim_adjacent_for_style(style),
-                    prev_char: super::prev_line_char(items, first_li),
-                    next_char: super::next_line_char(items, last_li + 1),
+                    han_kerning: kern,
+                    prev_char: outer.0,
+                    next_char: outer.1,
                     extra_features: features.as_slice(),
                     font: self.font_context_for_style(style),
                 },

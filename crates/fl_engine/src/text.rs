@@ -3029,6 +3029,40 @@ fn compute_han_kerning_features(
     (features, unsafe_boundaries)
 }
 
+/// `text` 中 `gaps` 各段不计为字符时，隔着它们相邻的两个标点应挤压的字节区间。
+///
+/// [`compute_han_kerning_features`] 按 `text` 逐字判定，看不到隔着占位字符的邻字，由此补上。
+/// 字体有 `chws` / `vchw` 时，段内的字形匹配本来就越过可忽略字符，只需补段首与段尾。
+pub(crate) fn han_kerning_across(
+    text: &str,
+    gaps: &[(usize, usize)],
+    data: &HanKerningFontData,
+    (prev, next): (Option<char>, Option<char>),
+) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    if !data.has_alternate_spacing {
+        return out;
+    }
+    for &(lo, hi) in gaps {
+        let left = text[..lo].char_indices().next_back();
+        let right = text[hi..].chars().next();
+        if data.has_contextual_spacing && left.is_some() && right.is_some() {
+            continue;
+        }
+        let class =
+            |ch: Option<char>| ch.map_or(HanPunctClass::Other, |ch| classify_han_punct(ch, data));
+        let l = class(left.map(|(_, ch)| ch).or(prev));
+        let r = class(right.or(next));
+        if let Some((at, _)) = left.filter(|_| should_kern_close(r, l)) {
+            out.push(at..lo);
+        }
+        if let Some(ch) = right.filter(|_| should_kern_open(r, l)) {
+            out.push(hi..hi + ch.len_utf8());
+        }
+    }
+    out
+}
+
 /// 连写文字的整形段（Blink `shape_result.cc` 的 `IsCursiveScript`）：字母之间不容许间隙。
 /// 按整段的文字系统判断，段内的数字、标点跟随所在段。
 fn is_cursive_shaping_script(sc: Script) -> bool {

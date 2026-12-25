@@ -381,6 +381,23 @@ impl InlineItem {
         matches!(self.payload, InlinePayload::WordBreakOpportunity { .. })
     }
 
+    /// `<wbr>` 与软连字符只标记断行机会，未在此处断行时不提供任何排印字符。
+    #[inline]
+    fn is_break_marker(&self) -> bool {
+        self.is_word_break() || self.is_soft_hyphen()
+    }
+
+    /// 断行标记以及只含 `Default_Ignorable` 字符（如 U+200B）的文本。
+    /// 它们不可见，两端对齐时两侧文字仍然相邻。
+    fn is_invisible(&self) -> bool {
+        self.is_word_break()
+            || self.is_plain_text()
+                && self
+                    .shaped_text
+                    .chars()
+                    .all(crate::text::cjk_spacing::is_default_ignorable)
+    }
+
     #[inline]
     fn is_plain_text(&self) -> bool {
         matches!(self.payload, InlinePayload::Text { .. })
@@ -1529,6 +1546,9 @@ struct StyledFontSubrun {
     text: String,
     item_indices: Vec<usize>,
     local_ranges: Vec<(usize, usize)>,
+    /// `<wbr>` 在 `text` 中的占位 U+200B，连续的合为一段。它们不是排印字符，
+    /// 和欧间距与标点挤压取邻字时越过；作者写的 U+200B 不在此列。
+    word_breaks: Vec<(usize, usize)>,
 }
 
 fn visible_ruby_text(mut items: &[InlineItem]) -> &[InlineItem] {
@@ -1878,15 +1898,25 @@ fn record_inline_bound(bounds: &mut BTreeMap<NodeId, Rect>, elem: NodeId, rect: 
 /// 缅、高棉文簇）远短于此，限制只用于避免长串无空格文本在每次溢出时整段重新整形。
 const OVERFLOW_CLUSTER_WINDOW: usize = 16;
 
+/// `end` 之前最近的邻项，越过满足 `skip` 的项。`items` 只含本行时，断行处自然没有邻项。
+fn item_before(items: &[InlineItem], end: usize, skip: fn(&InlineItem) -> bool) -> Option<usize> {
+    items[..end].iter().rposition(|it| !skip(it))
+}
+
+/// 从 `start` 起（含）最近的邻项，越过满足 `skip` 的项。
+fn item_after(items: &[InlineItem], start: usize, skip: fn(&InlineItem) -> bool) -> Option<usize> {
+    let rest = items.get(start..)?;
+    rest.iter().position(|it| !skip(it)).map(|k| start + k)
+}
+
 fn prev_line_char(items: &[InlineItem], idx: usize) -> Option<char> {
-    if idx == 0 {
-        return None;
-    }
-    items[idx - 1].shaped_text.chars().next_back()
+    let at = item_before(items, idx, InlineItem::is_break_marker)?;
+    items[at].shaped_text.chars().next_back()
 }
 
 fn next_line_char(items: &[InlineItem], next_idx: usize) -> Option<char> {
-    items.get(next_idx)?.shaped_text.chars().next()
+    let at = item_after(items, next_idx, InlineItem::is_break_marker)?;
+    items[at].shaped_text.chars().next()
 }
 
 // HarfBuzz 缓冲区前后文各最多保留的字符数，与整形缓存键的截断共用一个上限。
