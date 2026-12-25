@@ -116,6 +116,11 @@ impl Backgrounds {
 }
 
 fn image(token: &str, ctx: LengthContext) -> Option<Option<LayerImage>> {
+    image_at(token, ctx, 0)
+}
+
+/// `depth` 为外层图片函数的层数。
+fn image_at(token: &str, ctx: LengthContext, depth: usize) -> Option<Option<LayerImage>> {
     let lower = token.trim().to_ascii_lowercase();
     if lower == "none" {
         return Some(None);
@@ -127,7 +132,9 @@ fn image(token: &str, ctx: LengthContext) -> Option<Option<LayerImage>> {
         return Some(v.has_candidates().then_some(LayerImage::Url(v)));
     }
     // 其他图片函数暂不绘制，但仍是合法的层。无效的 url、image-set 和旧渐变则整条丢弃。
-    if legacy::valid(token, ctx, |t| image(t, ctx).is_some()) {
+    if legacy::valid(token, ctx, depth, |t, depth| {
+        image_at(t, ctx, depth).is_some()
+    }) {
         return Some(None);
     }
     for prefix in ["cross-fade(", "image("] {

@@ -157,6 +157,8 @@ pub(super) fn system_color(name: &str, dark: bool) -> Option<[u8; 4]> {
         "highlighttext" => 0xFFFFFF,
         "linktext" => hotlight,
         "visitedtext" => visited,
+        // 链接的预置颜色，与 `is_hyperlink` 的默认颜色一致，不取系统颜色。
+        "-webkit-link" => pick(0x0000EE, 0x9E9EFF),
         "canvas" | "activecaption" | "appworkspace" | "background" | "inactivecaption"
         | "infobackground" | "menu" | "scrollbar" | "window" => window,
         "canvastext" | "captiontext" | "infotext" | "menutext" | "windowtext" => window_text,
@@ -1376,12 +1378,14 @@ mod tests {
         let old = set_dark_scheme(true);
         assert_eq!(rgba("light-dark(white, black)"), Some([0, 0, 0, 255]));
         assert_eq!(rgba("Canvas"), Some([18, 18, 18, 255]));
+        assert_eq!(rgba("-webkit-link"), Some([158, 158, 255, 255]));
         assert_eq!(rgba("CanvasText"), Some([255, 255, 255, 255]));
         set_dark_scheme(false);
         assert_eq!(rgba("light-dark(white, black)"), Some([255, 255, 255, 255]));
         assert_eq!(rgba("Canvas"), Some([255, 255, 255, 255]));
         assert_eq!(rgba("Highlight"), Some([0, 65, 198, 204]));
         assert_eq!(rgba("LinkText"), Some([0, 0, 238, 255]));
+        assert_eq!(rgba("-webkit-link"), Some([0, 0, 238, 255]));
         set_dark_scheme(old);
     }
 }

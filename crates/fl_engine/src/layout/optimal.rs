@@ -1083,7 +1083,7 @@ impl LayoutContext<'_> {
             hyphen: None,
             terminal: true,
         };
-        let fit = self.candidate_fit_end(items, text, start, end, forced);
+        let fit = self.candidate_fit_end(items, text, start, end, forced, para.clones);
         let edge = Fragment {
             start,
             fit,

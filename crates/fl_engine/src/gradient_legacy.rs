@@ -5,13 +5,21 @@
 //! 对应 Blink `css_parsing_utils.cc` 的 `ConsumeDeprecatedGradient`、
 //! `ConsumeDeprecatedRadialGradient` 与 `ConsumeCrossFade`，逐条写法已用 `CSS.supports` 核对。
 use super::super::css_position::{self, Syntax};
+use super::super::presentation::{calculated_number, is_number_or_percentage, literal_number};
+use super::super::query_cond::MAX_DEPTH;
 use super::super::{
     parse_length_percentage, split_top_level, split_top_level_ws, LengthContext, LengthPercentage,
 };
 use super::color::StopColor;
 
-/// `image` 判断 `-webkit-cross-fade()` 的操作数是否为合法的 `<image> | none`。
-pub(super) fn valid(token: &str, ctx: LengthContext, image: impl Fn(&str) -> bool) -> bool {
+/// `depth` 为外层图片函数的层数。`image` 按给定层数判断 `-webkit-cross-fade()` 的操作数
+/// 是否为合法的 `<image> | none`。嵌套超过 [`MAX_DEPTH`] 层非法。
+pub(super) fn valid(
+    token: &str,
+    ctx: LengthContext,
+    depth: usize,
+    image: impl Fn(&str, usize) -> bool,
+) -> bool {
     let Some((name, args)) = token
         .trim()
         .strip_suffix(')')
@@ -23,21 +31,23 @@ pub(super) fn valid(token: &str, ctx: LengthContext, image: impl Fn(&str) -> boo
     match name.to_ascii_lowercase().as_str() {
         "-webkit-gradient" => gradient(&args),
         "-webkit-radial-gradient" | "-webkit-repeating-radial-gradient" => radial(&args, ctx),
-        "-webkit-cross-fade" => {
-            matches!(args.as_slice(), [a, b, ratio] if image(a) && image(b) && number_or_percentage(ratio))
+        "-webkit-cross-fade" if depth < MAX_DEPTH => {
+            matches!(args.as_slice(), [a, b, ratio] if number_or_percentage(ratio)
+                && image(a, depth + 1)
+                && image(b, depth + 1))
         }
         _ => false,
     }
 }
 
-fn number(token: &str) -> Option<f64> {
-    let t = token.trim();
-    t.parse::<f64>().ok().filter(|v| v.is_finite())
+fn number_or_percentage(token: &str) -> bool {
+    is_number_or_percentage(token.trim())
 }
 
-fn number_or_percentage(token: &str) -> bool {
+/// 负的字面值非法；计算式越界时钳制（CSS Values 4 §10.12）。
+fn nonnegative_number(token: &str) -> bool {
     let t = token.trim();
-    number(t.strip_suffix('%').unwrap_or(t)).is_some()
+    literal_number(t).is_some_and(|v| v >= 0.) || calculated_number(t).is_some()
 }
 
 fn one_of(token: Option<&&str>, keywords: &[&str]) -> bool {
@@ -54,7 +64,7 @@ fn gradient(args: &[&str]) -> bool {
         (Some("radial"), [_, from, r0, to, r1, stops @ ..]) => {
             point(from)
                 && point(to)
-                && [r0, r1].iter().all(|r| number(r).is_some_and(|v| v >= 0.))
+                && [r0, r1].iter().all(|r| nonnegative_number(r))
                 && stops.iter().all(|s| function_stop(s))
         }
         _ => false,
@@ -117,10 +127,12 @@ fn radial(args: &[&str], ctx: LengthContext) -> bool {
             used += 1;
         }
     }
+    // 只有字面值按符号判断，数学函数求值为负时钳制（CSS Values 4 §10.12）。
     let length = |t: &&str| {
-        parse_length_percentage(t, ctx).is_some_and(
-            |v| !matches!(v, LengthPercentage::Px(n) | LengthPercentage::Percent(n) if n < 0.),
-        )
+        parse_length_percentage(t, ctx).is_some_and(|v| {
+            t.ends_with(')')
+                || !matches!(v, LengthPercentage::Px(n) | LengthPercentage::Percent(n) if n < 0.)
+        })
     };
     if used == 0 && head.first().is_some_and(length) {
         if !head.get(1).is_some_and(length) {
@@ -181,6 +193,18 @@ mod tests {
             "-webkit-cross-fade(url(a.png), url(b.png), 50%)",
             "-webkit-cross-fade(none, linear-gradient(red, blue), 0.5)",
             "-webkit-cross-fade(url(b.png), -webkit-gradient(linear, 0 0, 0 0), 50%)",
+            // CSS Values 4 §10：数值与百分比可写成数学函数。
+            "-webkit-cross-fade(url(a.png), url(b.png), calc(1 / 2))",
+            "-webkit-cross-fade(url(a.png), url(b.png), CALC(25% + 25%))",
+            "-webkit-cross-fade(url(a.png), url(b.png), min(1, 2))",
+            "-webkit-cross-fade(url(a.png), url(b.png), +.5e0)",
+            "-webkit-gradient(linear, calc(1) calc(50%), 0 0, color-stop(calc(1 / 2), red))",
+            // CSS Values 4 §10.12：计算式越界时钳制，不使声明失效。
+            "-webkit-gradient(radial, 0 0, calc(0 - 1), 0 0, 5, from(red))",
+            "-webkit-radial-gradient(center, calc(0px - 5px) 20px, red, blue)",
+            "-webkit-radial-gradient(center, 20px min(-5px, 1px), red, blue)",
+            "-webkit-radial-gradient(-webkit-link, blue)",
+            "-webkit-repeating-radial-gradient(-webkit-link, blue)",
         ] {
             assert_eq!(
                 shorthand(css),
@@ -222,8 +246,36 @@ mod tests {
             "-webkit-cross-fade(url(a.png), url(b.png))",
             "-webkit-cross-fade(url(a.png), url(b.png), 50px)",
             "-webkit-cross-fade(red, url(b.png), 50%)",
+            // 百分号紧跟数字；小数点后必须有数字（CSS Syntax 3 §4.3.12）。
+            "-webkit-cross-fade(url(a.png), url(b.png), 50 %)",
+            "-webkit-cross-fade(url(a.png), url(b.png), 5.)",
+            "-webkit-cross-fade(url(a.png), url(b.png), calc(1px))",
+            "-webkit-cross-fade(url(a.png), url(b.png), calc(1 + 50%))",
+            "-webkit-gradient(linear, 0 0, 0 0, color-stop(50 %, red))",
+            "-webkit-gradient(linear, 5. 0, 0 0, from(red))",
+            "-webkit-gradient(radial, 0 0, calc(50%), 0 0, 5, from(red))",
+            "-webkit-radial-gradient(center, 20px -5px, red, blue)",
         ] {
             assert_eq!(shorthand(css), None, "{css}");
+        }
+    }
+
+    /// 嵌套 32 层合法，再深整条声明失效。两个操作数位置同样计数。
+    #[test]
+    fn cross_fade_nesting_is_bounded() {
+        let first = |n: usize| "-webkit-cross-fade(".repeat(n) + "none" + &", none, 1)".repeat(n);
+        let second = |n: usize| "-webkit-cross-fade(none, ".repeat(n) + "none" + &", 1)".repeat(n);
+        let kept = Some((
+            vec![false, true],
+            CascadedColor::Absolute([34, 34, 34, 255]),
+        ));
+        for n in [1, 31, 32] {
+            assert_eq!(shorthand(&first(n)), kept, "{n}");
+            assert_eq!(shorthand(&second(n)), kept, "{n}");
+        }
+        for n in [33, 10_000] {
+            assert!(shorthand(&first(n)).is_none(), "{n}");
+            assert!(shorthand(&second(n)).is_none(), "{n}");
         }
     }
 }

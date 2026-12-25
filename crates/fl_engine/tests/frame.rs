@@ -553,4 +553,54 @@ fn legacy_webkit_images_do_not_discard_the_background_color() {
     ] {
         assert_eq!(fill(image), [0, 255, 0, 255], "{image}");
     }
+    // 嵌套超过上限按非法处理，不能耗尽调用栈。
+    let nested = |n: usize| "-webkit-cross-fade(".repeat(n) + "none" + &",none,1)".repeat(n);
+    assert_eq!(fill(&nested(32)), [34, 34, 34, 255]);
+    assert_eq!(fill(&nested(10_000)), [0, 255, 0, 255]);
+}
+
+// 每个接受 <image> 的属性遇到深层嵌套的图片函数都要正常返回，并保留前一条声明的结果。
+#[test]
+fn deeply_nested_images_are_rejected_everywhere() {
+    let render = |style: &str| {
+        let html = format!(
+            "<!doctype html><style>body{{margin:0}}div{{float:left;width:50px;height:20px;\
+             background:lime}}div,div::before{{{style}}}</style><div></div>"
+        );
+        render_frame(
+            DomTree::parse(&html),
+            Path::new("."),
+            &options(),
+            &Axes::default(),
+        )
+        .unwrap()
+        .2
+        .commands
+    };
+    for name in ["-webkit-cross-fade", "image-set", "-webkit-image-set"] {
+        let tail = if name.ends_with("fade") {
+            ",none,1)"
+        } else {
+            " 1x)"
+        };
+        let image = format!("{name}(").repeat(10_000) + "url(a.png)" + &tail.repeat(10_000);
+        for property in [
+            "background-image",
+            "border-image-source",
+            "border-image",
+            "content",
+            "list-style-image",
+            "list-style",
+            "shape-outside",
+        ] {
+            let commands = render(&format!("{property}:{image}"));
+            assert_eq!(commands, render(""), "{name} {property}");
+            assert!(
+                commands
+                    .iter()
+                    .any(|c| matches!(c, Command::Box { color, .. } if *color == [0, 255, 0, 255])),
+                "{name} {property}: {commands:?}"
+            );
+        }
+    }
 }
