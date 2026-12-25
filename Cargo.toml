@@ -1,6 +1,17 @@
 [workspace]
 resolver = "2"
-members = ["crates/fl_tree", "crates/fl_conformance", "crates/fl_engine", "crates/fl_script"]
+members = ["crates/fl_tree", "crates/fl_conformance", "crates/fl_engine", "crates/fl_script", "crates/fl_blur", "crates/fl_aaa", "crates/fl_selectors", "crates/fl_host", "crates/fl_ffi"]
+# 内置的第三方 crate 只经下方 [patch] 使用，不作为工作区成员（不跑本仓的 fmt / clippy / lints）。
+exclude = [
+    "third_party/kurbo",
+    "third_party/pxfm",
+    "third_party/resvg",
+    "third_party/rquickjs-sys",
+    "third_party/svgtypes",
+    "third_party/tiny-skia",
+    "third_party/tiny-skia-path",
+    "third_party/usvg",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,7 +25,8 @@ html5ever = "0.29"
 icu_properties = "1.5"
 icu_segmenter = "1.5"
 png = "0.17"
-rustybuzz = "0.20"
+# 关掉默认的 `std` 特性：否则 ttf-parser 也开 std，COLR 变换的 cos / sin / tan 走平台 libm（见 third_party/dependency_audit.json）。
+rustybuzz = { version = "0.20", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 encoding_rs = "0.8"
@@ -31,3 +43,26 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# 内置的第三方 crate（third_party/<crate>/），修改逐条见各目录的 PATCHES.md，与 crates.io 原包的差异
+# 由 third_party/vendor.json 登记、third_party/check_vendor.mjs 校验。升级这些依赖时须同步重做补丁。
+# - rquickjs-sys 0.11.0：QuickJS-ng 的中断计费、BigInt 上限、确定性数学与浮点收缩等补丁；
+# - kurbo / svgtypes / usvg / resvg / tiny-skia / tiny-skia-path：超越函数改走纯 Rust 的 libm、
+#   tiny-skia 只保留标量实现（跨平台确定性，见 docs/conformance.md「跨平台确定性」）。
+[patch.crates-io]
+kurbo = { path = "third_party/kurbo" }
+pxfm = { path = "third_party/pxfm" }
+resvg = { path = "third_party/resvg" }
+rquickjs-sys = { path = "third_party/rquickjs-sys" }
+svgtypes = { path = "third_party/svgtypes" }
+tiny-skia = { path = "third_party/tiny-skia" }
+tiny-skia-path = { path = "third_party/tiny-skia-path" }
+usvg = { path = "third_party/usvg" }
+
+# QuickJS 解释器（rquickjs-sys 用 cc 编译的 C 代码）在开发 / 测试构建里也按优化级别编译。
+# 每个脚本会话都要从源码编译约 270 KB 的 DOM / Web API 垫片（dom_shim.js + web_shim.js；
+# 预编译字节码只能经 rquickjs 的 unsafe `Module::load` 载入，本仓库禁 unsafe），-O0 的解释器
+# 编译这份源码要 40 ms 以上，使调试构建的会话初始化逼近测试里的墙钟预算。只影响 C 代码的
+# 优化级别：浮点确定性由 build.rs 固定的 /fp:precise、-ffp-contract=off 等选项保证，与发布构建一致。
+[profile.dev.package.rquickjs-sys]
+opt-level = 3

@@ -1,7 +1,7 @@
 //! Windows 对照端直接在原生 Skia 画布上绘制纯色 SVG 路径。
 //! 结构和几何由受限 usvg 解析器提供，绘制器不打开文件或解析外链。
 use super::{ink, Bounds};
-use fl_engine::images::VectorImage;
+use crate::images::VectorImage;
 use resvg::usvg;
 use skia_safe::{paint, Canvas, Matrix, Paint, PathBuilder, PathFillType, Rect};
 use tiny_skia::PathSegment;
@@ -29,7 +29,6 @@ fn supported_at(group: &usvg::Group, depth: usize) -> bool {
                     .is_none_or(|f| matches!(f.paint(), usvg::Paint::Color(_)))
                     && p.stroke().is_none_or(|s| {
                         matches!(s.paint(), usvg::Paint::Color(_))
-                            && s.dasharray().is_none()
                             && s.linejoin() != usvg::LineJoin::MiterClip
                     })
             }
@@ -118,6 +117,13 @@ fn draw_path(canvas: &Canvas, path: &usvg::Path, img: &VectorImage) {
                     usvg::LineJoin::Bevel => paint::Join::Bevel,
                     _ => paint::Join::Miter,
                 });
+            // Blink `StrokeData::SetLineDash`：奇数个间隔重复一遍，交给 SkDashPathEffect；
+            // usvg 已按 SVG 规则把负值与全零的数组归为实线并补成偶数个。
+            if let Some(dashes) = s.dasharray() {
+                if let Some(effect) = skia_safe::PathEffect::dash(dashes, s.dashoffset()) {
+                    paint.set_path_effect(effect);
+                }
+            }
             canvas.draw_path(&geometry, &paint);
         }
     };
@@ -193,7 +199,7 @@ pub(super) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fl_engine::images::Image;
+    use crate::images::Image;
 
     fn parse(content: &str) -> Image {
         let svg = format!(

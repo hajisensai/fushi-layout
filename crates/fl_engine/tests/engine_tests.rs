@@ -16,9 +16,9 @@ use fl_engine::ruby::{
 };
 use fl_engine::style::{LineBreak, MatrixInjection, TextTransform, WhiteSpace, WordBreak};
 use fl_engine::text::{
-    apply_text_transform, is_vertical_upright, is_word_separator, line_break_opportunities,
-    line_break_opportunities_for_lang, line_break_opportunities_with_white_space,
-    segment_graphemes,
+    apply_overflow_cluster_floor, apply_text_transform, is_vertical_upright, is_word_separator,
+    line_break_opportunities, line_break_opportunities_for_lang,
+    line_break_opportunities_with_white_space, segment_graphemes,
 };
 use fl_engine::vertical_orientation::{vertical_orientation, VerticalOrientation};
 use fl_engine::{render_html, RenderOptions};
@@ -40,6 +40,10 @@ fn html5_parser_preserves_paths_entities_and_implicit_structure() {
         line_height: "normal".to_owned(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let out = render_html(
         "<!DOCTYPE html><html><head><title>T</title></head><body><p>Hello</p></body></html>",
@@ -118,12 +122,14 @@ fn text_graphemes_utf16_turkish_transform_and_thai_dictionary_break() {
 
 #[test]
 fn ruby_space_around_overhang_and_rt_cross_axis_metrics() {
-    // 「かんじ」(3 个 8px 假名) 在 32px 上均分：12 + 10.6667 + 9.3333 = 32。
+    // 「かんじ」(3 个 8px 假名) 在 32px 上均分：内部间隔 8/3 px，首尾 inset 按 Blink LayoutUnit
+    // 向零截断为 85/64 = 1.328125 px（与 Chromium 实测 じ 宽 9.328125 px 一致）。
     let (advs, inset) = distribute_ruby_space_around(&["か", "ん", "じ"], &[8.0, 8.0, 8.0], 32.0);
-    assert!((advs[0] - 12.0).abs() < 1e-6);
+    let expected_inset = 85.0 / 64.0;
+    assert!((inset - expected_inset).abs() < 1e-6);
+    assert!((advs[0] - (8.0 + 8.0 / 3.0 + expected_inset)).abs() < 1e-6);
     assert!((advs[1] - (8.0 + 8.0 / 3.0)).abs() < 1e-6);
-    assert!((advs[2] - (8.0 + 4.0 / 3.0)).abs() < 1e-6);
-    assert!((inset - 4.0 / 3.0).abs() < 1e-6);
+    assert!((advs[2] - (8.0 + expected_inset)).abs() < 1e-6);
 
     // 拉丁整词无内部机会：首尾各分得一半额外宽度。
     let (latin_advs, latin_inset) = distribute_ruby_space_around(&["z", "ì"], &[3.8, 2.2], 16.0);
@@ -131,10 +137,11 @@ fn ruby_space_around_overhang_and_rt_cross_axis_metrics() {
     assert!((latin_advs[0] - 8.8).abs() < 1e-6);
     assert!((latin_advs[1] - 7.2).abs() < 1e-6);
 
-    // 「東京」配「とうきょう」(40px > 32px)：base_inset = 2.0，首侧可探出 2.0，尾侧无邻接为 0。
-    let (start_oh, end_oh) = compute_ruby_overhang(2.0, 8.0, true, false);
+    // 「東京」配「とうきょう」(40px > 32px)：base_inset = 2.0，首尾上限各 2.0（是否探出由相邻文本决定）。
+    let (start_oh, end_oh) =
+        compute_ruby_overhang(fl_engine::style::RubyAlign::SpaceAround, 8.0, 2.0, 8.0);
     assert!((start_oh - 2.0).abs() < 1e-6);
-    assert!((end_oh - 0.0).abs() < 1e-6);
+    assert!((end_oh - 2.0).abs() < 1e-6);
 
     // 水平与竖排 <rt> 交叉轴定位（含空 <rt></rt> 基线高度为 0）。
     let base_m = FontMetrics {
@@ -182,6 +189,10 @@ fn vertical_rl_logical_margins_and_root_right_alignment() {
         line_height: "normal".to_owned(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let html = r#"<!DOCTYPE html><html><head><style>
         body { margin: 8px; writing-mode: vertical-rl; height: 20em; }
@@ -210,6 +221,10 @@ fn unit_opts(case_id: &str) -> RenderOptions {
         line_height: "normal".to_owned(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     }
 }
 
@@ -228,6 +243,152 @@ fn node<'a>(dump: &'a LayoutDump, path: &str) -> &'a BoxNode {
         n.children.iter().find_map(|c| find(c, path))
     }
     find(&dump.root, path).unwrap_or_else(|| panic!("找不到节点 {path}"))
+}
+
+#[test]
+fn flex_and_inline_block_respect_max_inline_size() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 300px; font-size: 16px; line-height: 20px }
+        .row { display: flex; width: 200px }
+        .row > div { flex: 1 1 0px }
+        .col { display: flex; flex-direction: column; width: 200px }
+        .ib { display: inline-block }
+        </style><body>
+        <div class="row"><div style="max-inline-size: 60px">a</div><div>b</div></div>
+        <div class="row"><div style="max-inline-size: 25%">a</div><div>b</div></div>
+        <div class="col"><div style="max-inline-size: 80px">a</div><div style="max-inline-size: 40%">b</div></div>
+        <div style="width: 200px"><span class="ib" style="width: 150px; max-inline-size: 70px">a</span><span class="ib" style="max-inline-size: 40%"><div style="width: 150px"></div></span></div>
+        <div style="width: 200px"><span class="ib"><div style="width: 150px; max-inline-size: 55px">x</div></span></div>
+        </body>"#,
+    );
+    // flex row：受 max-inline-size 钳制后，剩余主轴空间重新分配给未冻结的兄弟项。
+    assert_eq!(node(&dump, "1/0/0").rect.width, 60.0);
+    assert_eq!(node(&dump, "1/0/1").rect.width, 140.0);
+    assert_eq!(node(&dump, "1/1/0").rect.width, 50.0);
+    assert_eq!(node(&dump, "1/1/1").rect.width, 150.0);
+    // flex column：交叉轴宽度受 px / 百分比 max-inline-size 钳制。
+    assert_eq!(node(&dump, "1/2/0").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/2/1").rect.width, 80.0);
+    // inline-block：显式宽度、auto 收缩适应及子块内在宽度贡献均受钳制。
+    assert_eq!(node(&dump, "1/3/0").rect.width, 70.0);
+    assert_eq!(node(&dump, "1/3/1").rect.width, 80.0);
+    assert_eq!(node(&dump, "1/4/0").rect.width, 55.0);
+}
+
+#[test]
+fn max_inline_size_intrinsic_keywords_use_own_content_sizes() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 200px }
+        .w70 { width: 70px; height: 10px }
+        .w300 { width: 300px; height: 10px }
+        .ib { display: inline-block }
+        .row { display: flex; width: 200px }
+        .v { writing-mode: vertical-rl; height: 150px }
+        .h40 { width: 10px; height: 40px }
+        </style><body>
+        <div style="max-inline-size: min-content"><div class="w70"></div></div>
+        <div style="max-inline-size: max-content"><div class="w70"></div></div>
+        <div style="max-inline-size: fit-content"><div class="w300"></div></div>
+        <div style="width: 30px; max-inline-size: max-content"><div class="w70"></div></div>
+        <div style="max-inline-size: bogus"><div class="w70"></div></div>
+        <div class="row"><div style="flex: 1 1 0px; max-inline-size: max-content"><div class="w70"></div></div><div style="flex: 1 1 0px"></div></div>
+        <div><span class="ib" style="width: 150px; max-inline-size: min-content"><div class="w70"></div></span></div>
+        <div class="v"><div style="max-inline-size: max-content"><div class="h40"></div></div></div>
+        <div class="v" style="writing-mode: vertical-lr"><div style="max-inline-size: max-content"><div class="h40"></div></div></div>
+        </body>"#,
+    );
+    // 关键字按元素自身内容区的 min-content / max-content 解析。
+    assert_eq!(node(&dump, "1/0").rect.width, 70.0);
+    assert_eq!(node(&dump, "1/1").rect.width, 70.0);
+    // fit-content：内容比可用空间宽时取可用空间（min(max-content, max(min-content, 200))）。
+    assert_eq!(node(&dump, "1/2").rect.width, 200.0);
+    // 上限只收紧不放宽；不认识的值被忽略。
+    assert_eq!(node(&dump, "1/3").rect.width, 30.0);
+    assert_eq!(node(&dump, "1/4").rect.width, 200.0);
+    // flex 项受钳制后，剩余主轴空间分给兄弟项。
+    assert_eq!(node(&dump, "1/5/0").rect.width, 70.0);
+    assert_eq!(node(&dump, "1/5/1").rect.width, 130.0);
+    // inline-block 显式宽度受钳制。
+    assert_eq!(node(&dump, "1/6/0").rect.width, 70.0);
+    // vertical-rl：行内尺寸为物理高度。
+    assert_eq!(node(&dump, "1/7/0").rect.height, 40.0);
+    assert_eq!(node(&dump, "1/8/0").rect.height, 40.0);
+}
+
+#[test]
+fn orthogonal_flow_max_inline_size_uses_inline_axis_containing_size() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 300px; font-size: 16px; line-height: 20px }
+        .vdef { writing-mode: vertical-rl; width: 200px; height: 120px }
+        .vauto { writing-mode: vertical-rl; height: 120px }
+        .hchild { writing-mode: horizontal-tb; width: 250px }
+        .hdef { writing-mode: horizontal-tb; width: 200px; height: 160px }
+        .hauto { writing-mode: horizontal-tb; width: 200px }
+        .vchild { writing-mode: vertical-rl; height: 200px; width: 40px }
+        </style><body>
+        <div class="vdef"><div class="hchild" style="max-inline-size: 50%">x</div><div class="hchild" style="max-inline-size: 70px">y</div></div>
+        <div class="vauto"><div class="hchild" style="max-inline-size: 50%">x</div><div class="hchild" style="max-inline-size: 70px">y</div></div>
+        <div class="hdef"><div class="vchild" style="max-inline-size: 50%">x</div><div class="vchild" style="max-inline-size: 60px">y</div></div>
+        <div class="hauto"><div class="vchild" style="max-inline-size: 50%">x</div><div class="vchild" style="max-inline-size: 60px">y</div></div>
+        </body>"#,
+    );
+    // 竖排父盒内横排子块：有确定宽度按父盒宽度（200px）算百分比，auto 回退视口宽度（360px）。
+    assert_eq!(node(&dump, "1/0/0").rect.width, 100.0);
+    assert_eq!(node(&dump, "1/0/1").rect.width, 70.0);
+    assert_eq!(node(&dump, "1/1/0").rect.width, 180.0);
+    assert_eq!(node(&dump, "1/1/1").rect.width, 70.0);
+    assert_eq!(node(&dump, "1/1").rect.width, 250.0);
+    // 横排父盒内竖排子块：有确定高度按父盒高度（160px）算百分比；高度 auto 时百分比忽略、px 仍生效。
+    assert_eq!(node(&dump, "1/2/0").rect.height, 80.0);
+    assert_eq!(node(&dump, "1/2/1").rect.height, 60.0);
+    assert_eq!(node(&dump, "1/3/0").rect.height, 200.0);
+    assert_eq!(node(&dump, "1/3/1").rect.height, 60.0);
+}
+
+/// 百分比块尺寸以包含块的内容盒为基准（Blink `ComputeDefiniteBlockSize` /
+/// `ResolvePercentageHeight`）：`box-sizing: border-box` 的父盒要扣掉内边距与边框。块子盒、
+/// 弹性容器子盒与正交流子盒走同一个 `containing_block_definite_height`。
+/// CfT 158 实测：父盒 200px（内边距 20、边框 5）里 `height: 50%` 为 75；父盒 100px 里正交流
+/// `height: 50%` 为 25。
+#[test]
+fn percentage_block_size_resolves_against_border_box_parent_content_box() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; font-size: 16px; line-height: 20px }
+        .p { box-sizing: border-box; width: 200px; padding: 20px; border: 5px solid }
+        </style><body>
+        <div class="p" style="height: 200px"><div style="height: 50%"></div></div>
+        <div class="p" style="height: 200px"><div style="display: flex; height: 50%"></div></div>
+        <div class="p" style="height: 100px"><div style="writing-mode: vertical-rl; height: 50%"></div></div>
+        </body>"#,
+    );
+    assert_eq!(node(&dump, "1/0/0").rect.height, 75.0);
+    assert_eq!(node(&dump, "1/1/0").rect.height, 75.0);
+    assert_eq!(node(&dump, "1/2/0").rect.height, 25.0);
+}
+
+/// 百分比宽度同样以包含块的内容盒为基准（`containing_block_definite_width`）：
+/// `box-sizing: border-box` 的父盒扣掉内边距与边框。CfT 158 实测：父盒 200px（内边距 20、
+/// 边框 5）里，横排父盒中正交流子盒的 `width: 50%`、竖排父盒中子盒的 width / min-width /
+/// max-width 50% 都是 75。
+#[test]
+fn percentage_width_resolves_against_border_box_parent_content_box() {
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; font-size: 16px; line-height: 20px }
+        .p { box-sizing: border-box; width: 200px; padding: 20px; border: 5px solid }
+        </style><body>
+        <div class="p"><div style="writing-mode: vertical-rl; width: 50%; height: 10px"></div></div>
+        <div class="p" style="writing-mode: vertical-rl; height: 300px"><div style="width: 50%"></div><div style="min-width: 50%; width: 10px"></div><div style="max-width: 50%; width: 190px"></div></div>
+        </body>"#,
+    );
+    assert_eq!(node(&dump, "1/0/0").rect.width, 75.0);
+    assert_eq!(node(&dump, "1/1/0").rect.width, 75.0);
+    assert_eq!(node(&dump, "1/1/1").rect.width, 75.0);
+    assert_eq!(node(&dump, "1/1/2").rect.width, 75.0);
 }
 
 /// 审查项 4：块容器里文本与块兄弟并列时包进匿名块盒（CSS 2 §9.2.1.1），文本不丢、占行高。
@@ -771,7 +932,8 @@ fn css_math_selectors_important_button_and_popup_flex_chrome() {
 }
 
 /// 审查项 3：hyphens:auto 用 Chromium 自带的 `hyph-*.hyb`（minikin 格式）断字，规则同 Blink。
-/// 词典随 Chromium 发布、不进本仓库；用 `FL_HYPHEN_DATA=<chrome>/hyphen-data cargo test -- --ignored` 运行。
+/// 这里读参考端 Chromium 的整个目录（含俄语）；用 `FL_HYPHEN_DATA=<chrome>/hyphen-data cargo test -- --ignored` 运行。
+/// 内置词典（不含俄语）的同类检查见 `src/hyphenation.rs` 的单测。
 #[test]
 #[ignore = "需要 Chromium 的 hyphen-data 目录：设置 FL_HYPHEN_DATA 后用 --ignored 运行"]
 fn hyphenation_matches_blink_with_chromium_dictionaries() {
@@ -814,6 +976,23 @@ fn join_breaks(
     lang: Option<&str>,
 ) -> String {
     let breaks = line_break_opportunities_for_lang(text, line_break, word_break, lang);
+    join_at(text, breaks)
+}
+
+/// 同 [`join_breaks`]，但按每一行都溢出（`width: 0`）时 Blink 实际取用的断点拼接：
+/// 字形簇内只剩最后一个标量前可断（见 `apply_overflow_cluster_floor`）。
+fn join_zero_width_breaks(
+    text: &str,
+    line_break: LineBreak,
+    word_break: WordBreak,
+    lang: Option<&str>,
+) -> String {
+    let mut breaks = line_break_opportunities_for_lang(text, line_break, word_break, lang);
+    apply_overflow_cluster_floor(text, &mut breaks);
+    join_at(text, breaks)
+}
+
+fn join_at(text: &str, breaks: std::collections::BTreeSet<usize>) -> String {
     let mut parts: Vec<&str> = Vec::new();
     let mut prev: usize = 0;
     for pos in breaks {
@@ -1319,28 +1498,67 @@ fn break_all_sa_lb21a_and_anywhere_hanging_spaces() {
         join_breaks("co-operate", LineBreak::Auto, WordBreak::KeepAll, None),
         "co-|operate"
     );
+    // 默认 Exact 模式遵循 W3C SEALREQ：保护泰、老挝、缅、高棉完整正字法音节簇（前置元音、声调、
+    // Coeng 叠辅音与缅甸语闭音节韵尾），绝不把附标或杀音韵尾拆成孤立碎片。
     assert_eq!(
-        join_breaks("น้ำใจดีมาก", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
-        "น้|ำ|ใ|จ|ด|ี|ม|า|ก"
+        join_zero_width_breaks("น้ำใจดีมาก", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+        "น้ำ|ใจ|ดี|ม|า|ก"
     );
     assert_eq!(
-        join_breaks("กิ้", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
-        "กิ|้"
-    );
-    // SA 簇末标量单独换行（Chrome 160 width:0 实测）：老挝、缅文与 Chrome 一致。
-    assert_eq!(
-        join_breaks("မြန်မာ", LineBreak::Auto, WordBreak::BreakAll, Some("my")),
-        "မ|ြ|န|်|မ|ာ"
+        join_zero_width_breaks("กิ้", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+        "กิ้"
     );
     assert_eq!(
-        join_breaks("ນ້ຳໃຈ", LineBreak::Auto, WordBreak::BreakAll, Some("lo")),
-        "ນ້|ຳ|ໃ|ຈ"
+        join_zero_width_breaks("မြန်မာ", LineBreak::Auto, WordBreak::BreakAll, Some("my")),
+        "မြန်|မာ"
     );
-    // 高棉 coeng（隐形叠加符）前不断。原始候选仍含 coeng 后的断点，实际排版时
-    // 字素簇由 GB9c 合并，只在簇尾标量前拆分，得到 `ក្|ក|ខ្ម|ែ|រ`。
     assert_eq!(
-        join_breaks("ក្កខ្មែរ", LineBreak::Auto, WordBreak::BreakAll, Some("km")),
-        "ក្|ក|ខ្|ម|ែ|រ"
+        join_zero_width_breaks("ນ້ຳໃຈ", LineBreak::Auto, WordBreak::BreakAll, Some("lo")),
+        "ນ້ຳ|ໃຈ"
+    );
+    assert_eq!(
+        join_zero_width_breaks("ក្កខ្មែរ", LineBreak::Auto, WordBreak::BreakAll, Some("km")),
+        "ក្ក|ខ្មែ|រ"
+    );
+    assert_eq!(
+        join_breaks("ขี", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+        "ขี"
+    );
+
+    // 归档 Blink UTF-16 SA÷SA 探测行为保留在 FreeType 诊断后端下。
+    fl_engine::glyph_metrics::with_backend(
+        fl_engine::glyph_metrics::GlyphMetricsBackend::FreeType,
+        || {
+            assert_eq!(
+                join_zero_width_breaks(
+                    "น้ำใจดีมาก",
+                    LineBreak::Auto,
+                    WordBreak::BreakAll,
+                    Some("th")
+                ),
+                "น้|ำ|ใ|จ|ด|ี|ม|า|ก"
+            );
+            assert_eq!(
+                join_zero_width_breaks("กิ้", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+                "กิ|้"
+            );
+            assert_eq!(
+                join_zero_width_breaks("မြန်မာ", LineBreak::Auto, WordBreak::BreakAll, Some("my")),
+                "မ|ြ|န|်|မ|ာ"
+            );
+            assert_eq!(
+                join_zero_width_breaks("ນ້ຳໃຈ", LineBreak::Auto, WordBreak::BreakAll, Some("lo")),
+                "ນ້|ຳ|ໃ|ຈ"
+            );
+            assert_eq!(
+                join_zero_width_breaks("ក្កខ្មែរ", LineBreak::Auto, WordBreak::BreakAll, Some("km")),
+                "ក្|ក|ខ្ម|ែ|រ"
+            );
+            assert_eq!(
+                join_breaks("ขี", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
+                "ข|ี"
+            );
+        },
     );
     assert_eq!(
         join_breaks("ขี", LineBreak::Anywhere, WordBreak::BreakAll, Some("th")),
@@ -1354,13 +1572,6 @@ fn break_all_sa_lb21a_and_anywhere_hanging_spaces() {
     assert_eq!(
         join_breaks("中-文", LineBreak::Normal, WordBreak::BreakAll, Some("zh")),
         "中-|文"
-    );
-
-    // CSS Text 3 §5.2：原始类 SA（含 Mn/Mc 组合标记）在 break-all 下按 ID 处理，与 Blink 的
-    // break-all 表一致；原始类 CM 的组合标记与 ZWJ 仍由 LB9 附着在基字上。
-    assert_eq!(
-        join_breaks("ขี", LineBreak::Auto, WordBreak::BreakAll, Some("th")),
-        "ข|ี"
     );
     assert_eq!(
         join_breaks(
@@ -1478,6 +1689,337 @@ fn logical_sizes_and_orthogonal_vertical_auto_height() {
     assert_eq!(node(&dump, "1/6/0").rect.height, 200.0);
 }
 
+#[test]
+#[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+fn wrapped_space_rects_follow_text_node_line_presence() {
+    // 用确定宽度的 inline-block + U+2060 词连接符在空格处触发软换行。本引擎不回退系统字体，
+    // 无锁定字体时文字不产生字素矩形，因此链接对照字体：
+    // 1. 同一文本节点跨两行：在第一行尾与第二行首各产出 1 个矩形（共 2 个）；
+    // 2. `</u>` 后文本节点开头的空格：本节点只在第二行有文本，仅在第二行起点产出 1 个矩形；
+    // 3. `<span>` 前文本节点末尾的空格：本节点只在第一行有文本，仅在第一行尾产出 1 个矩形；
+    // 4. 两个行内元素之间的孤立空格文本节点：两行都无本节点文本，产出 0 个矩形。
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let html = r#"<!doctype html><link rel="stylesheet" href="conformance/fonts/fonts.css"><style>
+      body { margin: 0; font-family: var(--fl-font-latin); }
+      p { width: 100px; margin: 0; }
+      .b { display: inline-block; width: 70px; height: 10px; }
+    </style>
+    <p><span class="b"></span>x y&#x2060;<span class="b"></span></p>
+    <p><u><span class="b"></span>x</u> y&#x2060;<span class="b"></span></p>
+    <p><span class="b"></span>x <span>y&#x2060;<span class="b"></span></span></p>
+    <p><span><span class="b"></span>x</span> <span>y&#x2060;<span class="b"></span></span></p>"#;
+    let dump = render_html(html, &repo_root, &unit_opts("unit/wrapped-space.html"))
+        .unwrap()
+        .layout_dump;
+
+    let find_space = |p_path: &str| {
+        node(&dump, p_path)
+            .texts
+            .iter()
+            .flat_map(|t| t.clusters.iter())
+            .find(|c| c.text == " ")
+            .expect("段落应包含空格字素簇")
+            .rects
+            .clone()
+    };
+
+    let same_node = find_space("1/0");
+    let p0_y = node(&dump, "1/0").rect.y;
+    assert_eq!(
+        same_node.len(),
+        2,
+        "同节点跨行应产出 2 个矩形：{same_node:?}"
+    );
+    assert!(same_node[0].x >= 70.0 && same_node[0].y < p0_y + 10.0);
+    assert!(same_node[1].x == 0.0 && same_node[1].y > same_node[0].y);
+
+    let after_u = find_space("1/1");
+    let p1_y = node(&dump, "1/1").rect.y;
+    assert_eq!(after_u.len(), 1, "仅下一行有同节点文本时应只产出 1 个矩形");
+    assert_eq!(after_u[0].x, 0.0);
+    assert!(
+        after_u[0].y > p1_y + 10.0,
+        "矩形应位于第二行：p1_y={p1_y}, {after_u:?}"
+    );
+
+    let before_span = find_space("1/2");
+    let p2_y = node(&dump, "1/2").rect.y;
+    assert_eq!(
+        before_span.len(),
+        1,
+        "仅当前行有同节点文本时应只产出 1 个矩形"
+    );
+    assert!(
+        before_span[0].x >= 70.0,
+        "矩形应位于第一行尾：{before_span:?}"
+    );
+    assert!(
+        before_span[0].y < p2_y + 10.0,
+        "矩形应位于第一行：p2_y={p2_y}, {before_span:?}"
+    );
+
+    let isolated = find_space("1/3");
+    assert!(
+        isolated.is_empty(),
+        "两行都无同节点文本的孤立空格不应产出矩形：{isolated:?}"
+    );
+}
+
+#[test]
+fn text_emphasis_annotation_overflow_extends_line_box_and_column_gap() {
+    // 无外部字体时，20px 字号度量 ascent=16 / descent=4 / line-height=20px，
+    // norm=(16, 4)，over_diff=0 / under_diff=0，mark_h = round(20 * 0.5) = 10px：
+    // 1. margin: 0 + over：无前置边距吸收，行盒高度增至 20 + 10 = 30px；
+    // 2. margin-top: 16px + over：16px 前置边距吸收全部 10px 溢出，行盒保持 20px；
+    // 3. under：无论边距均计入块尾高度 20 + 10 = 30px。
+    let html = r#"<!doctype html><style>
+      body { margin: 0; font-size: 20px; line-height: 20px; }
+      p { margin: 0; }
+      .over { text-emphasis: filled sesame; }
+      .under { text-emphasis: filled circle; text-emphasis-position: under left; }
+    </style>
+    <p><span class="over">傍点</span></p>
+    <p style="margin-top: 16px"><span class="over">傍点</span></p>
+    <p style="margin-bottom: 16px"><span class="under">傍点</span></p>"#;
+    let dump = render(html);
+    assert_eq!(node(&dump, "1/0").rect.height, 30.0);
+    assert_eq!(node(&dump, "1/1").rect.height, 20.0);
+    assert_eq!(node(&dump, "1/2").rect.height, 30.0);
+}
+
+#[test]
+#[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+fn rtl_center_quantization_and_bidi_wrapped_space_end_caret() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let html = r#"<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+      <link rel="stylesheet" href="conformance/fonts/fonts.css">
+      <style>
+        body { margin: 8px; font-family: var(--fl-font-arabic); }
+        .j-center { width: 16em; text-align: justify; text-align-last: center; }
+        .rtl { width: 17em; direction: rtl; }
+        .ltr { width: 17em; direction: ltr; }
+      </style></head><body>
+      <p class="j-center">فقرة ثانية مضبوطة الطرفين يتوسّط سطرها الأخير بوضوح داخل العمود.</p>
+      <p class="rtl">المرجع الأساسي (CSS Writing Modes) يحتوي على نص إنجليزي مثل <bdi>OpenType Layout</bdi> داخل فقرة عربية.</p>
+      <p class="ltr">LTR sentence embedding <bdi dir="rtl">اللغة العربية الجميلة الرائعة</bdi> followed by Latin text.</p>
+    </body></html>"#;
+    let dump = render_html(html, &repo_root, &unit_opts("unit/bidi-caret.html"))
+        .unwrap()
+        .layout_dump;
+
+    // 居中对齐按 1/64px 向零截断：(max_width - aligned_width) / 2 应落在 1/64px 网格上。
+    let j_center = node(&dump, "1/0");
+    let last_line_y = j_center.texts[0]
+        .clusters
+        .iter()
+        .filter_map(|c| c.rects.first().map(|r| r.y))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let last_line_min_x = j_center.texts[0]
+        .clusters
+        .iter()
+        .filter_map(|c| c.rects.first())
+        .filter(|r| (r.y - last_line_y).abs() < 0.5 && r.width > 0.0)
+        .map(|r| r.x)
+        .fold(f64::INFINITY, f64::min);
+    let last_line_max_x = j_center.texts[0]
+        .clusters
+        .iter()
+        .filter_map(|c| c.rects.first())
+        .filter(|r| (r.y - last_line_y).abs() < 0.5 && r.width > 0.0)
+        .map(|r| r.x + r.width)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let expected_offset =
+        (((j_center.rect.width - (last_line_max_x - last_line_min_x)) * 0.5) * 64.0).trunc() / 64.0;
+    assert!(
+        (last_line_min_x - (j_center.rect.x + expected_offset)).abs() <= 1.0 / 32.0,
+        "RTL 居中末行应按 1/64px 向零截断：min_x={last_line_min_x}, expected={}",
+        j_center.rect.x + expected_offset
+    );
+
+    // RTL 段落内嵌入 LTR `<bdi>` 断行时，尾随空格行尾矩形应落在 LTR 词右缘（而非整行左缘）。
+    let rtl_bdi = node(&dump, "1/1/0");
+    let e_rect = rtl_bdi.texts[0].clusters[7].rects[0]; // 'e' in "OpenType"
+    let sp_rects = &rtl_bdi.texts[0].clusters[8].rects;
+    assert_eq!(sp_rects.len(), 2, "应产出当前行尾与下一行首两个零宽矩形");
+    assert!(
+        (sp_rects[0].x - (e_rect.x + e_rect.width)).abs() <= 1.0 / 32.0,
+        "RTL 段落内 LTR 嵌入段断行空格应落在 'e' 右缘：sp={:?}, e={:?}",
+        sp_rects[0],
+        e_rect
+    );
+
+    // LTR 段落内嵌入 RTL `<bdi dir="rtl">` 断行时，尾随空格行尾矩形应落在 RTL 词左缘（而非整行右缘）。
+    let ltr_bdi = node(&dump, "1/2/0");
+    let sp2 = ltr_bdi.texts[0]
+        .clusters
+        .iter()
+        .find(|c| c.text == " " && c.rects.len() == 2)
+        .expect("LTR 段落内的 RTL bdi 应发生断行");
+    let prev_word_min_x = ltr_bdi.texts[0]
+        .clusters
+        .iter()
+        .take_while(|c| c.offset < sp2.offset)
+        .filter_map(|c| c.rects.first().map(|r| r.x))
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        (sp2.rects[0].x - prev_word_min_x).abs() <= 1.0 / 32.0,
+        "LTR 段落内 RTL 嵌入段断行空格应落在词左缘：sp={:?}, min_x={prev_word_min_x}",
+        sp2.rects[0]
+    );
+}
+
+#[test]
+#[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+fn cross_inline_shaping_preserves_kerning_and_splits_paint_items() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let html = r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
+      <link rel="stylesheet" href="conformance/fonts/fonts.css">
+      <style>
+        body { margin: 0; font-family: var(--fl-font-latin); }
+        .u { color: #1d4e89; text-decoration: underline; text-decoration-skip-ink: none; }
+        .av { font-size: 40px; }
+        .av b, .av i { font-weight: 400; font-style: normal; }
+      </style></head><body>
+      <p>y.</p>
+      <p><span class="u">y</span>.</p>
+      <p><span style="letter-spacing: 2px">y</span>.</p>
+      <p>y</p>
+      <p class="av">AV</p>
+      <p class="av"><span>A</span>V</p>
+      <p class="av"><b style="padding-right:5px"><span>A</span></b>V</p>
+      <p class="av"><i style="margin-right:5px"><span>A</span></i>V</p>
+      <p class="av">A<b style="padding-left:5px"><span>V</span></b></p>
+      <p class="av">A<i style="margin-left:5px"><span>V</span></i></p>
+      <p class="av">A</p>
+    </body></html>"#;
+    let out = render_html(html, &repo_root, &unit_opts("unit/cross-inline.html")).unwrap();
+    let dump = &out.layout_dump;
+
+    let plain_dot = &node(dump, "1/0").texts[0].clusters[1].rects[0];
+    let span_dot = &node(dump, "1/1").texts[0].clusters[0].rects[0];
+    let spaced_dot = &node(dump, "1/2").texts[0].clusters[0].rects[0];
+    let lone_y = &node(dump, "1/3").texts[0].clusters[0].rects[0];
+
+    // 仅改变颜色/装饰线的行内边界保留 y. 字距调整（相对孤立 y 明显收紧，且与纯文本差不超过 1/64px 边界量化）。
+    assert!(
+        (span_dot.x - plain_dot.x).abs() <= 1.0 / 64.0,
+        "span_dot.x={} vs plain_dot.x={}",
+        span_dot.x,
+        plain_dot.x
+    );
+    assert!(
+        span_dot.x < lone_y.width - 1.0,
+        "跨 span 应触发 y. 字距调整：span_dot.x={} vs lone_y.width={}",
+        span_dot.x,
+        lone_y.width
+    );
+    // letter-spacing 不同时不得合并整形，句点位置明显右移。
+    assert!(spaced_dot.x > span_dot.x + 1.0);
+
+    // 嵌套祖先盒边（padding/margin，无论在起始侧还是结束侧）都应切断整形，不套用 AV 字距调整。
+    let av_plain_v = &node(dump, "1/4").texts[0].clusters[1].rects[0];
+    let av_span_v = &node(dump, "1/5").texts[0].clusters[0].rects[0];
+    let av_pad_r_v = &node(dump, "1/6").texts[0].clusters[0].rects[0];
+    let av_mar_r_v = &node(dump, "1/7").texts[0].clusters[0].rects[0];
+    let av_pad_l_v = &node(dump, "1/8/0/0").texts[0].clusters[0].rects[0];
+    let av_mar_l_v = &node(dump, "1/9/0/0").texts[0].clusters[0].rects[0];
+    let lone_a = &node(dump, "1/10").texts[0].clusters[0].rects[0];
+    assert!(
+        (av_span_v.x - av_plain_v.x).abs() <= 1.0 / 64.0,
+        "无间距跨 span 应保留 AV 字距：span={} vs plain={}",
+        av_span_v.x,
+        av_plain_v.x
+    );
+    for (label, v_rect) in [
+        ("padding-right ancestor", av_pad_r_v),
+        ("margin-right ancestor", av_mar_r_v),
+        ("padding-left ancestor", av_pad_l_v),
+        ("margin-left ancestor", av_mar_l_v),
+    ] {
+        assert!(
+            v_rect.x >= lone_a.width - 0.1 && v_rect.x > av_plain_v.x + 1.0,
+            "{label} 应切断整形而不套用 AV 字距：v.x={} vs lone_a.w={}, plain_v.x={}",
+            v_rect.x,
+            lone_a.width,
+            av_plain_v.x
+        );
+    }
+
+    // 合并整形后仍按 owner_elem 拆回显示项：蓝色文字和黑点分开，下划线只覆盖 span。
+    // `.u` 关闭 skip-ink，避免下划线在 y 的下伸部处断成两段，便于按单段核对宽度。
+    let blue = [0x1d, 0x4e, 0x89, 0xff];
+    let has_blue_run = out.display_list.items.iter().any(|it| {
+        matches!(
+            it,
+            fl_engine::display_list::DisplayItem::GlyphRun { color, .. } if *color == blue
+        )
+    });
+    let underline_widths: Vec<f64> = out
+        .display_list
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            fl_engine::display_list::DisplayItem::TextDecoration { width, color, .. }
+                if *color == blue =>
+            {
+                Some(*width)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(has_blue_run, "span 应保持独立颜色的 GlyphRun");
+    assert_eq!(underline_widths.len(), 1, "仅 span 产出下划线装饰");
+    assert!(
+        (underline_widths[0] - span_dot.x).abs() <= 0.1,
+        "下划线宽度应与 span 对齐而非延伸到句点：{underline_widths:?} vs {}",
+        span_dot.x
+    );
+}
+
+#[test]
+#[ignore = "需要 conformance/fonts/files 中的锁定字体"]
+fn breakable_ruby_column_splits_across_lines_with_over_overflow() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let html = r#"<!doctype html><html lang="zh-HK"><head><meta charset="utf-8">
+      <link rel="stylesheet" href="conformance/fonts/fonts.css">
+      <style>
+        body { margin: 8px; font-family: var(--fl-font-han-traditional); }
+        p { width: 16em; }
+      </style></head><body>
+      <p>常見詞彙：<ruby>早晨<rt>zou2 san4</rt></ruby>、<ruby>唔該<rt>m4 goi1</rt></ruby>、<ruby>維多利亞港<rt>wai4 do1 lei6 aa3 gong2</rt></ruby>。</p>
+    </body></html>"#;
+    let dump = render_html(html, &repo_root, &unit_opts("unit/breakable-ruby.html"))
+        .unwrap()
+        .layout_dump;
+    let ruby = node(&dump, "1/0/2");
+    let rt = node(&dump, "1/0/2/0");
+    let base_clusters = &ruby.texts[0].clusters;
+    assert_eq!(base_clusters.len(), 5);
+    // 前 4 字「維多利亞」在第 1 行，第 5 字「港」与句号一起折到第 2 行。
+    assert_eq!(base_clusters[0].rects[0].y, base_clusters[3].rects[0].y);
+    assert!(
+        base_clusters[4].rects[0].y > base_clusters[0].rects[0].y,
+        "多字 ruby 第 5 字应折到第 2 行：{:?}",
+        base_clusters
+    );
+    // 第 2 行因上置 <rt> 注解溢出而比纯单行高度下移 2px（24 -> 26）。
+    let line_gap = base_clusters[4].rects[0].y - base_clusters[0].rects[0].y;
+    assert_eq!(
+        line_gap,
+        base_clusters[0].rects[0].height + 2.0,
+        "第 2 行上置 <rt> 应计入 2px 注解溢出：line_gap={line_gap}"
+    );
+    // <rt> 跨行断行处的空格应产出 2 个零宽矩形（行 1 尾 + 行 2 首）。
+    let wrapped_sp = rt.texts[0]
+        .clusters
+        .iter()
+        .find(|c| c.text == " " && c.rects.len() == 2)
+        .expect("跨行拆分的 <rt> 折叠空格应产出两个零宽矩形");
+    assert_eq!(wrapped_sp.rects[0].width, 0.0);
+    assert_eq!(wrapped_sp.rects[1].width, 0.0);
+    assert!(wrapped_sp.rects[1].y > wrapped_sp.rects[0].y);
+}
+
 fn conformance_env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
 }
@@ -1489,7 +2031,10 @@ fn conformance_env(name: &str, default: &str) -> String {
 /// （`node crates/fl_engine/scripts/conformance.mjs` 生成；回归语料的答案在参考目录的
 /// `fl_engine-regression/` 下，由 extract.mjs 以 `--case-root crates/fl_engine/tests/corpus` 提取）。环境变量：
 /// `FL_REFERENCE_DIR`（默认 conformance/out/reference）、`FL_MATRIX_INJECTION`（默认 layer，
-/// 必须与生成参考答案的提取器一致）、`FL_HYPHEN_DATA`（Chromium hyphen-data 目录）。
+/// 必须与生成参考答案的提取器一致）、`FL_HYPHEN_DATA`（Chromium hyphen-data 目录）、
+/// `FL_GLYPH_METRICS`（字形度量后端 `directwrite` / `freetype`，等价于命令行 `--glyph-metrics`；
+/// 命令行显式参数优先于环境变量，都不给时取默认 freetype，与编译平台无关。后端表示「对齐哪个平台的
+/// Chromium 生成的参考答案」：参考答案在 Windows 上生成就设 `directwrite`，Linux 上生成用默认的 `freetype`）。
 /// 缺任何前置条件直接失败，不跳过。
 #[test]
 #[ignore = "需要锁定字体与参考端转储（Chromium），见 crates/fl_engine/README.md；用 cargo test -- --ignored 运行"]
@@ -1566,6 +2111,10 @@ fn conformance_all_cases_all_core_variants_strict() {
                 line_height: lh.to_owned(),
                 matrix_injection: injection,
                 hyphen_data_dir: hyphen_data_dir.clone(),
+                resource_root: Some(std::path::PathBuf::from(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../.."
+                ))),
             };
             let base = case.trim_end_matches(".html");
             let ref_path = case_ref_root.join(base).join(format!("{}.json", v.id));
@@ -1592,7 +2141,14 @@ fn conformance_all_cases_all_core_variants_strict() {
             }
         }
     }
-    assert!(failures.is_empty(), "L1 不一致：\n{}", failures.join("\n"));
+    if std::env::var("FL_BROWSER_DIAGNOSTIC").as_deref() == Ok("1") {
+        eprintln!("归档文字对照差异 {} 组", failures.len());
+        for failure in failures {
+            eprintln!("{failure}");
+        }
+    } else {
+        assert!(failures.is_empty(), "L1 不一致：\n{}", failures.join("\n"));
+    }
 }
 
 fn collect_html(dir: &Path, corpus: &Path, out: &mut Vec<String>) {
@@ -1867,4 +2423,526 @@ fn unitless_line_height_uses_the_childs_rounded_font_size() {
     assert_eq!(node(&dump, "1/1").rect.height, 3.0 * 32.1875);
     assert_eq!(node(&dump, "1/2").rect.height, 3.0 * 32.203125);
     assert_eq!(node(&dump, "1/3").rect.height, 56.0);
+}
+
+#[test]
+fn vertical_lr_block_flow_margins_max_inline_size_and_orthogonal_children() {
+    // 1. 根文档 vertical-lr：从左向右堆叠，x=0 左对齐，水平外边距折叠，max-inline-size 限制物理高度。
+    let html = r#"<!DOCTYPE html><html lang="ja"><head><style>
+        body { margin: 8px; writing-mode: vertical-lr; height: 240px; }
+        p { margin: 0 10px 0 6px; width: 30px; }
+        .px { max-inline-size: 100px; }
+        .pct { max-inline-size: 50%; }
+        .horiz { writing-mode: horizontal-tb; max-inline-size: 120px; width: 200px; height: 40px; }
+    </style></head><body>
+        <p class="px">A</p>
+        <p class="pct">B</p>
+        <div class="horiz">C</div>
+    </body></html>"#;
+    let out = render(html);
+    let root = &out.root;
+    assert_eq!(root.rect.x, 0.0, "vertical-lr 根盒应左对齐至 x=0");
+    let body = &root.children[1];
+    let p0 = &body.children[0];
+    let p1 = &body.children[1];
+    let horiz = &body.children[2];
+    assert_eq!(body.rect.x, 8.0);
+    assert_eq!(p0.rect.x, 8.0, "首块左外边距 6 与 body 8 折叠为 8");
+    assert_eq!(p0.rect.height, 100.0, "max-inline-size: 100px 钳制竖排高度");
+    assert_eq!(
+        p1.rect.x,
+        8.0 + 30.0 + 10.0,
+        "次块按 max(10, 6)=10 向右推进"
+    );
+    assert_eq!(
+        p1.rect.height, 120.0,
+        "max-inline-size: 50% 按 240px 钳制为 120px"
+    );
+    assert_eq!(horiz.rect.x, p1.rect.x + 30.0 + 10.0);
+    assert_eq!(
+        horiz.rect.width, 120.0,
+        "vertical-lr 内正交横排子块受 max-inline-size 限制"
+    );
+
+    // 2. 横排父盒内的正交 vertical-lr 块、inline-block 与 flex-direction: column 项。
+    let ortho_html = r#"<!DOCTYPE html><html lang="ja"><head><style>
+        body { margin: 8px; }
+        .wrap { height: 200px; }
+        .vlr { writing-mode: vertical-lr; max-inline-size: 50%; width: 40px; height: 180px; }
+        .flex { display: flex; flex-direction: column; width: 300px; height: 200px; }
+        .flex-vlr { writing-mode: vertical-lr; max-inline-size: 90px; height: 150px; }
+    </style></head><body>
+        <div class="wrap"><div class="vlr">A</div></div>
+        <div class="flex"><div class="flex-vlr">B</div></div>
+    </body></html>"#;
+    let ortho = render(ortho_html);
+    let ortho_body = &ortho.root.children[1];
+    let vlr = &ortho_body.children[0].children[0];
+    let flex_vlr = &ortho_body.children[1].children[0];
+    assert_eq!(
+        vlr.rect.height, 100.0,
+        "正交 vertical-lr 的 50% 按父高度 200px 算"
+    );
+    assert_eq!(
+        flex_vlr.rect.height, 90.0,
+        "flex 列容器内 vertical-lr 受 max-inline-size 钳制"
+    );
+    assert_eq!(flex_vlr.rect.width, 300.0, "flex 列容器交叉轴拉伸至 300px");
+}
+
+/// #60 补验证：`!important` 的 8 种层叠组合（CSS Cascade 5 §6.1 / §6.4）在 `cargo test` 下直接锁住，
+/// 不依赖参考端产物。回归语料 `cascade-important.html` 里每个方块的正确宽度都写在注释里
+/// （101、103 … 115px，content box），把 `!important` 当普通声明时会变成右侧的「错误值」。
+#[test]
+fn important_cascade_corpus_follows_cascade5_order() {
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let html = std::fs::read_to_string(corpus.join("cascade-important.html"))
+        .expect("读取 cascade-important.html");
+    let dump = render_html(
+        &html,
+        &corpus,
+        &unit_opts("fl_engine-regression/cascade-important.html"),
+    )
+    .unwrap()
+    .layout_dump;
+    for (i, label) in [
+        "k1 具名层 important：先声明的层胜出",
+        "k2 分层 important 胜过未分层 important",
+        "k3 较晚的层 important 也胜过未分层 important",
+        "k4 低特异度 important 胜过高特异度普通声明",
+        "k5 作者 important 胜过 style 属性普通声明",
+        "k6 同块内先写的 important 胜过后写的普通声明",
+        "k7 style 属性 important 胜过作者各层 important",
+        "k8 自定义属性的 important 胜过后写的普通声明",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let content = 101.0 + 2.0 * i as f64;
+        // `.k` 有 1px 边框，rect 是 border box。
+        assert_eq!(
+            node(&dump, &format!("1/{i}")).rect.width,
+            content + 2.0,
+            "{label}"
+        );
+    }
+    // k8 的字体族 important（值含非 ASCII 族名）胜过 style 属性与高特异度普通声明：
+    // 用锁定的 Ahem（1em 方块），10px 下 "A" 前进量正好 10px；回退到普通拉丁字体则不是。
+    let k8 = node(&dump, "1/7");
+    let first = &k8.texts[0].clusters[0];
+    assert_eq!(first.text, "A");
+    assert_eq!(first.rects[0].width, 10.0, "k8 字体族 important 未生效");
+}
+
+/// #60 补验证：`<button>` 的 UA 样式把 letter-spacing / word-spacing / text-transform 重置为初始值
+/// （HTML §15.5.4 的 button 呈现规则），作者写 `inherit` 或具体值时胜过 UA 重置；普通块照常继承。
+#[test]
+fn button_ua_resets_inherited_text_spacing_and_transform() {
+    let dom = DomTree::parse(
+        r#"<!DOCTYPE html><html><head><style>
+        .host { letter-spacing: 3px; word-spacing: 10px; text-transform: uppercase; }
+        .inh { letter-spacing: inherit; word-spacing: inherit; text-transform: inherit; }
+        .custom { letter-spacing: 2px; word-spacing: 6px; text-transform: capitalize; }
+        </style></head><body><div class="host">
+        <p id="p">x</p>
+        <button id="reset">x</button>
+        <button id="inh" class="inh">x</button>
+        <button id="custom" class="custom">x</button>
+        </div></body></html>"#,
+    );
+    let mut fonts = fl_engine::fonts::FontRegistry::new();
+    let engine =
+        fl_engine::style::load_document_styles(&dom, Path::new("."), None, &mut fonts).unwrap();
+    let styles = engine.compute_tree_with_viewport(&dom, 360.0, 640.0);
+    for (id, expected) in [
+        ("p", (3.0, 10.0, TextTransform::Uppercase)),
+        ("reset", (0.0, 0.0, TextTransform::None)),
+        ("inh", (3.0, 10.0, TextTransform::Uppercase)),
+        ("custom", (2.0, 6.0, TextTransform::Capitalize)),
+    ] {
+        let el = dom
+            .nodes
+            .iter()
+            .find(|n| dom.attr(n.id, "id") == Some(id))
+            .unwrap_or_else(|| panic!("缺元素 #{id}"));
+        let s = &styles[&el.id];
+        assert_eq!(
+            (s.letter_spacing, s.word_spacing, s.text_transform),
+            expected,
+            "#{id}"
+        );
+    }
+}
+
+/// #60 补验证：CSS Transforms 1 的百分比 translate 相对 border box（§6 transform-box 默认
+/// border-box），`scale()` 默认围绕 50% 50% 的 transform-origin，链式变换从右往左作用于点，
+/// 嵌套变换逐层复合。rect 与参考端 getBoundingClientRect 一致，是变换后 border box 的包围盒。
+/// 全部用空块，结果与字体无关，期望值按规范手算。
+#[test]
+fn percent_translate_scale_and_transform_origin() {
+    let dump = render(
+        r#"<!DOCTYPE html><html><head><style>
+        body { margin: 0; }
+        .pct { width: 80px; height: 20px; padding: 5px 10px; border: 5px solid; transform: translate(50%, -25%); }
+        .calc { width: 100px; height: 30px; border: 2px solid; transform: translateX(calc(25% + 4px)) translateY(-50%); }
+        .center { width: 100px; height: 40px; padding: 4px; border: 2px solid; transform: scale(1.5); }
+        .aniso { width: 80px; height: 20px; transform-origin: 0 0; transform: scale(0.5, 2); }
+        .ts { width: 60px; height: 20px; transform-origin: left top; transform: translate(20px, 0) scale(2); }
+        .st { width: 60px; height: 20px; transform-origin: left top; transform: scale(2) translate(20px, 0); }
+        .outer { width: 120px; height: 30px; transform-origin: top left; transform: scale(1.5); }
+        .inner { width: 40px; height: 20px; transform: translate(50%, 0); }
+        </style></head><body>
+        <div class="pct"></div>
+        <div class="calc"></div>
+        <div class="center"></div>
+        <div class="aniso"></div>
+        <div class="ts"></div>
+        <div class="st"></div>
+        <div class="outer"><div class="inner"></div></div>
+        </body></html>"#,
+    );
+    let rect = |path: &str| {
+        let r = &node(&dump, path).rect;
+        (r.x, r.y, r.width, r.height)
+    };
+    // 变换不影响流内位置：各块的布局 y 依次为 0、40、74、126、146、166、186。
+    // border box 110×40，translate(50%, -25%) = (+55, -10)。
+    assert_eq!(rect("1/0"), (55.0, -10.0, 110.0, 40.0));
+    // border box 104×34：translateX(26 + 4)、translateY(-17)。
+    assert_eq!(rect("1/1"), (30.0, 23.0, 104.0, 34.0));
+    // border box 112×52 绕中心 (56, 100) 放大 1.5 倍 → 168×78。
+    assert_eq!(rect("1/2"), (-28.0, 61.0, 168.0, 78.0));
+    // 原点 0 0 的非等比缩放。
+    assert_eq!(rect("1/3"), (0.0, 126.0, 40.0, 40.0));
+    // 先 translate 后 scale：x' = 2x + 20；先 scale 后 translate：x' = 2(x + 20)。
+    assert_eq!(rect("1/4"), (20.0, 146.0, 120.0, 40.0));
+    assert_eq!(rect("1/5"), (40.0, 166.0, 120.0, 40.0));
+    // 外层左上原点放大 1.5；内层先 translate(50%) = +20，再被外层放大到 +30、60×30。
+    assert_eq!(rect("1/6"), (0.0, 186.0, 180.0, 45.0));
+    assert_eq!(rect("1/6/0"), (30.0, 186.0, 60.0, 30.0));
+}
+
+/// 跨过禁用自动间距的文本和无机会的中间项，空隙随右侧数字进入新盒。
+#[test]
+fn autospace_tracks_the_owning_text_item_across_disabled_runs() {
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css"><style>body{font-family:var(--fl-font-japanese);text-autospace:normal}p{margin:0}.off{text-autospace:no-autospace}</style><body><p>山<span class="off">abc</span>林<b>123</b>海</p><p>林<b>123</b>海</p>"#;
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+    for backend in [
+        GlyphMetricsBackend::FreeType,
+        GlyphMetricsBackend::DirectWrite,
+    ] {
+        let d = with_backend(backend, || {
+            render_html(html, &fonts, &unit_opts("unit/spacing.html"))
+        })
+        .unwrap()
+        .layout_dump;
+        let after_disabled = node(&d, "1/0");
+        let direct = node(&d, "1/1");
+        let left = after_disabled.texts[1].clusters[0].rects[0].width;
+        let first = direct.texts[0].clusters[0].rects[0].width;
+        // 两种平台的标称前进量经 LayoutUnit 吸附后不同，间距归属转移恰好 1/8 em。
+        assert_eq!(first - left, 2.);
+        assert_eq!(
+            after_disabled.children[1].rect.width - direct.children[0].rect.width,
+            2.
+        );
+    }
+}
+
+#[test]
+fn vertical_justification_expands_the_wrapper_not_the_digits() {
+    let corpus =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/japanese");
+    let html = std::fs::read_to_string(corpus.join("text-justify.html")).unwrap();
+    let mut opts = unit_opts("features/japanese/text-justify.html");
+    opts.font_size_px = 20.;
+    opts.viewport_width = 390.;
+    opts.viewport_height = 844.;
+    opts.line_height = "1.5".into();
+    let d = render_html(&html, &corpus, &opts).unwrap().layout_dump;
+    assert_eq!(node(&d, "1/16/0").children.len(), 2);
+    for child in &node(&d, "1/16/0").children {
+        let digit = &child.texts[0].clusters[0].rects[0];
+        assert_eq!(digit.height, 20.);
+        assert_eq!(child.rect.height, 20.171875);
+        assert_eq!(child.rect.y, digit.y);
+    }
+}
+
+#[test]
+fn column_flex_reflows_vertical_children_to_the_final_main_size() {
+    let corpus =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/japanese");
+    let html = std::fs::read_to_string(corpus.join("orthogonal-max-inline-size.html")).unwrap();
+    let d = render_html(
+        &html,
+        &corpus,
+        &unit_opts("features/japanese/orthogonal-max-inline-size.html"),
+    )
+    .unwrap()
+    .layout_dump;
+    let root = node(&d, "1/4");
+    let children = &root.children;
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].rect.height, 74.);
+    assert_eq!(children[1].rect.height, 106.);
+    for child in children {
+        for c in &child.texts[0].clusters {
+            assert_eq!(c.rects.len(), 1);
+            let r = &c.rects[0];
+            assert!(r.y >= child.rect.y && r.y + r.height <= child.rect.y + child.rect.height);
+        }
+    }
+}
+
+/// Chrome 158，360 × 640，16px。检查断点本身，避免只比较行数而漏掉移词。
+#[test]
+fn balance_respects_nowrap_trailing_space_and_float_line_slots() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+    let corpus =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/latin");
+    let html = std::fs::read_to_string(corpus.join("text-wrap-balance.html")).unwrap();
+    let d = with_backend(GlyphMetricsBackend::DirectWrite, || {
+        render_html(
+            &html,
+            &corpus,
+            &unit_opts("features/latin/text-wrap-balance.html"),
+        )
+    })
+    .unwrap()
+    .layout_dump;
+    let starts = |path: &str, index: u32| -> Vec<u32> {
+        let mut prev = None;
+        node(&d, path)
+            .texts
+            .iter()
+            .find(|t| t.node_index == index)
+            .unwrap()
+            .clusters
+            .iter()
+            .filter_map(|c| {
+                let y = c.rects.first()?.y;
+                (prev.replace(y) != Some(y)).then_some(c.offset)
+            })
+            .collect()
+    };
+    assert_eq!(starts("1/9", 2), [0, 7, 32]);
+    assert_eq!(starts("1/11/1", 0), [0, 21, 40, 63]);
+}
+
+/// 段内字偶距会改变候选位置；真正断开后，行尾应独立重整形。
+#[test]
+fn balance_preserves_kerning_for_unbroken_offsets() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+    let corpus =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/japanese");
+    let html = std::fs::read_to_string(corpus.join("text-wrap-balance.html")).unwrap();
+    let d = with_backend(GlyphMetricsBackend::DirectWrite, || {
+        render_html(
+            &html,
+            &corpus,
+            &unit_opts("features/japanese/text-wrap-balance.html"),
+        )
+    })
+    .unwrap()
+    .layout_dump;
+    let clusters = &node(&d, "1/3").texts[0].clusters;
+    let mut y = None;
+    let starts: Vec<_> = clusters
+        .iter()
+        .filter_map(|c| {
+            let next = c.rects.first()?.y;
+            (y.replace(next) != Some(next)).then_some(c.offset)
+        })
+        .collect();
+    assert_eq!(starts, [0, 11, 21]);
+}
+
+/// 不安全断点处按 Blink `LineBreaker::AppendCandidates` 回退到最近安全点并叠加未取整的
+/// `ShapeResult::Width()`（`f32`），跨元素边界按 `SnappedPosition()` 对齐到 LayoutUnit。
+#[test]
+fn balance_unsafe_tail_keeps_unsnapped_width_and_snaps_span_boundaries() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+    let line_starts = |d: &fl_tree::LayoutDump, path: &str, index: u32| -> Vec<u32> {
+        let mut y = None;
+        node(d, path)
+            .texts
+            .iter()
+            .find(|t| t.node_index == index)
+            .unwrap()
+            .clusters
+            .iter()
+            .filter_map(|c| {
+                let next = c.rects.first()?.y;
+                (y.replace(next) != Some(next)).then_some(c.offset)
+            })
+            .collect()
+    };
+    let mut w1920 = unit_opts("features/japanese/text-wrap-balance.html");
+    w1920.viewport_width = 1920.0;
+    w1920.viewport_height = 1080.0;
+    w1920.device_pixel_ratio = 1.0;
+    w1920.font_size_px = 17.5;
+    w1920.line_height = "2.0".into();
+
+    let jp_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/japanese");
+    let jp_html = std::fs::read_to_string(jp_dir.join("text-wrap-balance.html")).unwrap();
+    let ft_1920 = with_backend(GlyphMetricsBackend::FreeType, || {
+        render_html(&jp_html, &jp_dir, &w1920)
+    })
+    .unwrap()
+    .layout_dump;
+    assert_eq!(line_starts(&ft_1920, "1/3", 0), [0, 9, 21]);
+
+    let dw_1920 = with_backend(GlyphMetricsBackend::DirectWrite, || {
+        render_html(&jp_html, &jp_dir, &w1920)
+    })
+    .unwrap()
+    .layout_dump;
+    assert_eq!(line_starts(&dw_1920, "1/3", 0), [0, 11, 21]);
+
+    let mut w390 = unit_opts("features/japanese/text-wrap-balance.html");
+    w390.viewport_width = 390.0;
+    w390.viewport_height = 844.0;
+    w390.device_pixel_ratio = 3.0;
+    w390.font_size_px = 20.0;
+    w390.line_height = "1.5".into();
+    let ft_390 = with_backend(GlyphMetricsBackend::FreeType, || {
+        render_html(&jp_html, &jp_dir, &w390)
+    })
+    .unwrap()
+    .layout_dump;
+    assert_eq!(line_starts(&ft_390, "1/3", 0), [0, 11, 21]);
+
+    // 跨多个 <span> 时，元素边界须按 SnappedPosition() 对齐，避免过早折行。
+    let lat_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/latin");
+    let lat_html = std::fs::read_to_string(lat_dir.join("text-wrap-balance.html")).unwrap();
+    let mut lat_1920 = w1920;
+    lat_1920.case_id = "features/latin/text-wrap-balance.html".into();
+    let lat_ft = with_backend(GlyphMetricsBackend::FreeType, || {
+        render_html(&lat_html, &lat_dir, &lat_1920)
+    })
+    .unwrap()
+    .layout_dump;
+    assert_eq!(line_starts(&lat_ft, "1/13", 5), [0, 14]);
+}
+
+#[test]
+fn calc_containing_block_grid_and_fixed_table_resolve_and_clamp() {
+    // 1. 包含块尺寸为 calc(% + px) 时，后代百分比高度/宽度须以其解析后的确定内容盒为基准，
+    //    负值 calc() 钳制为 0；
+    // 2. 网格项目高度为 calc(50% + 10px) 时，须在行轨道定下后以网格区域高度重算；
+    // 3. `table-layout: fixed` 表格宽度为 `calc(50% + 20px)` 时，内在最大宽与纯百分比一致。
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 200px; }
+        #outer { width: 200px; height: 200px; }
+        #cb { width: calc(100% - 40px); height: calc(100% - 40px); }
+        #child { width: 50%; height: 50%; }
+        #neg-cb { width: calc(10% - 100px); height: calc(10% - 100px); }
+        #neg-child { width: 50%; height: 50%; }
+        #grid { display: grid; grid-template-columns: 120px; grid-template-rows: 100px; }
+        #gitem { height: calc(50% + 10px); }
+        #wrap-pct, #wrap-calc { display: inline-block; }
+        .fixed-tbl { table-layout: fixed; border-collapse: collapse; }
+        #t-pct { width: 50%; }
+        #t-calc { width: calc(50% + 20px); }
+        </style><body>
+        <div id="outer"><div id="cb"><div id="child"></div></div><div id="neg-cb"><div id="neg-child"></div></div></div>
+        <div id="grid"><div id="gitem"></div></div>
+        <div id="wrap-pct"><table id="t-pct" class="fixed-tbl"><tr><td>a</td></tr></table></div>
+        <div id="wrap-calc"><table id="t-calc" class="fixed-tbl"><tr><td>a</td></tr></table></div>
+        </body>"#,
+    );
+    let cb = node(&dump, "1/0/0").rect;
+    let child = node(&dump, "1/0/0/0").rect;
+    assert_eq!(cb.width, 160.0);
+    assert_eq!(cb.height, 160.0);
+    assert_eq!(child.width, 80.0);
+    assert_eq!(child.height, 80.0);
+
+    let neg_cb = node(&dump, "1/0/1").rect;
+    let neg_child = node(&dump, "1/0/1/0").rect;
+    assert_eq!(neg_cb.width, 0.0);
+    assert_eq!(neg_cb.height, 0.0);
+    assert_eq!(neg_child.width, 0.0);
+    assert_eq!(neg_child.height, 0.0);
+
+    let gitem = node(&dump, "1/1/0").rect;
+    assert_eq!(gitem.height, 60.0);
+
+    let wrap_pct = node(&dump, "1/2").rect;
+    let wrap_calc = node(&dump, "1/3").rect;
+    assert_eq!(wrap_pct.width, 200.0);
+    assert_eq!(wrap_calc.width, 200.0);
+}
+
+#[test]
+fn atomic_and_float_width_keywords_and_float_box_percentages() {
+    // 使用固定宽度的子块确保 `min-content` 与 `max-content` 精确可测（不依赖外部字体）：
+    // 两个 30px 行内块之间以空格分隔 -> min-content = 30px，max-content > 60px。
+    let dump = render(
+        r#"<!doctype html><style>
+        body { margin: 0; width: 200px; font-size: 10px; line-height: 10px; }
+        .tok { display: inline-block; width: 30px; height: 10px; }
+        .row { width: 200px; clear: both; }
+        .narrow { width: 50px; clear: both; }
+        #ib-min { display: inline-block; width: min-content; }
+        #ib-max { display: inline-block; width: max-content; }
+        #if-min { display: inline-flex; flex-wrap: wrap; width: min-content; }
+        #if-max { display: inline-flex; flex-wrap: wrap; width: max-content; }
+        #fl-min { float: left; width: min-content; }
+        #fl-max { float: left; width: max-content; }
+        #fl-pct { float: left; width: 40px; height: 20px; margin-left: 10%; padding-left: 5%; padding-right: 5%; }
+        #beside { width: 20px; height: 10px; display: inline-block; }
+        </style><body>
+        <div class="row"><div id="ib-min"><span class="tok"></span> <span class="tok"></span></div></div>
+        <div class="narrow"><div id="ib-max"><span class="tok"></span> <span class="tok"></span></div></div>
+        <div class="row"><div id="if-min"><div class="tok"></div><div class="tok"></div></div></div>
+        <div class="narrow"><div id="if-max"><div class="tok"></div><div class="tok"></div></div></div>
+        <div class="row"><div id="fl-min"><span class="tok"></span> <span class="tok"></span></div></div>
+        <div class="narrow"><div id="fl-max"><span class="tok"></span> <span class="tok"></span></div></div>
+        <div class="row"><div id="fl-pct"></div><span id="beside"></span></div>
+        </body>"#,
+    );
+    let ib_min = node(&dump, "1/0/0").rect.width;
+    let ib_max = node(&dump, "1/1/0").rect.width;
+    assert_eq!(
+        ib_min, 30.0,
+        "inline-block width: min-content 应收缩至最小内容宽"
+    );
+    assert!(
+        ib_max >= 60.0,
+        "inline-block width: max-content 在 50px 窄容器中仍应展开至最大内容宽（>= 60px），实得 {ib_max}"
+    );
+
+    let if_min = node(&dump, "1/2/0").rect.width;
+    let if_max = node(&dump, "1/3/0").rect.width;
+    assert_eq!(
+        if_min, 30.0,
+        "可换行 inline-flex width: min-content 应收缩至单子项最小宽"
+    );
+    assert_eq!(
+        if_max, 60.0,
+        "inline-flex width: max-content 在窄容器中不得压窄到 50px"
+    );
+
+    let fl_min = node(&dump, "1/4/0").rect.width;
+    let fl_max = node(&dump, "1/5/0").rect.width;
+    assert_eq!(fl_min, 30.0, "float width: min-content 应收缩至最小内容宽");
+    assert!(
+        fl_max >= 60.0,
+        "float width: max-content 在 50px 窄容器中仍应展开至最大内容宽（>= 60px），实得 {fl_max}"
+    );
+
+    // 200px 包含块内：margin-left: 10% = 20px，padding-left/right 各 5% = 10px，内容宽 40px ->
+    // 浮动边框盒位于 x=20, width=60；外边距盒右缘在 80px，右侧流内元素应从 x=80 开始。
+    let fl_pct = node(&dump, "1/6/0").rect;
+    let beside = node(&dump, "1/6/1").rect;
+    assert_eq!(fl_pct.x, 20.0);
+    assert_eq!(fl_pct.width, 60.0);
+    assert_eq!(beside.x, 80.0);
 }

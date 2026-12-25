@@ -18,7 +18,11 @@ fn computed(html: &str) -> BTreeMap<String, ComputedStyle> {
         &mut fonts,
     )
     .unwrap();
-    let styles = engine.compute_tree_with_viewport(&tree, 600., 400.);
+    // 期望值按 DirectWrite 的整数前进宽度推导；FreeType 模型见 tests/glyph_metrics.rs。
+    let styles = fl_engine::glyph_metrics::with_backend(
+        fl_engine::glyph_metrics::GlyphMetricsBackend::DirectWrite,
+        || engine.compute_tree_with_viewport(&tree, 600., 400.),
+    );
     styles
         .into_iter()
         .filter_map(|(node, style)| Some((tree.attr(node, "id")?.to_owned(), style)))
@@ -91,6 +95,10 @@ fn emphasis_marks_are_separate_from_text_and_follow_axis_and_color() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let html = r#"<style>
         @font-face {font-family:square;src:url(ahem.woff)}
@@ -141,6 +149,10 @@ fn emphasis_overflow_reserves_only_the_missing_space() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let html = r#"<!doctype html><html lang="ja"><meta charset="utf-8">
         <style>

@@ -19,18 +19,28 @@
 //! - QuickJS C 内建里按 `length` 做纯 C 循环的数组 / 字符串方法由垫片包装（见 `dom_shim.js`
 //!   「C 内建长循环防护」）。
 //!
-//! 注意 QuickJS 每 1 万个轮询点才调用一次中断回调：单个轮询点之间的 C 操作越贵，超时后到
-//! 真正中断的延迟越长（受 JS 堆上限约束的操作，最坏为数十秒量级，见 `docs/script-engine.md` §4）。
-//! 宿主侧因此保留「限时等待 + 丢弃工作线程」兜底：被丢弃的线程在下一个检查点因取消标志退出，
-//! 同时存在的被丢弃线程数有上限（[`MAX_ABANDONED_WORKERS`]），超过时拒绝新建会话。
+//! QuickJS 每扣满 1000 个轮询点调用一次中断回调（内置补丁把上游的 1 万降到 1000）。BigInt 运算的耗时随操作数长度超线性增长，
+//! 内置的 `rquickjs-sys`（`third_party/rquickjs-sys`，见其 `PATCHES.md`）按代价折算轮询点
+//! （64 次 limb 运算 = 1 点，大运算内部按块扣减），并把 BigInt 上限降到 64K 位，任意 BigInt
+//! 运算从中断请求到返回的延迟有上界；与输入长度成正比的字符串 / 数字解析 / 正则编译 / 类型化
+//! 数组复制等原生操作同样按处理量扣减，词法单元也是轮询点；URI 编解码、`String.raw`、展开等
+//! 没有轮询点的 C 循环按块即时询问（`docs/script-engine.md` §4）。
+//! 宿主侧仍保留「限时等待 + 丢弃工作线程」兜底：被丢弃的线程在下一个检查点因取消标志退出，
+//! 同时存在的被丢弃线程数有上限（[`MAX_ABANDONED_WORKERS`]），名额经原子预占，达到时拒绝新建会话
+//! （[`SessionError::Saturated`]，宿主按无脚本渲染降级，见 [`ScriptSession::try_new`]）。
+//!
+//! 墙钟上限可以关闭（[`ScriptConfig::enforce_call_time_limit`]）：此时会话只受确定性的执行步
+//! 预算与宿主取消约束（Rust 侧长操作同样计入预算，见 [`crate::interrupt`]），同一输入在任何
+//! 机器上得到同样的结果，供需要逐字节可复现的场景（对照、测试）使用。
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -43,15 +53,47 @@ use rquickjs::{
 };
 use serde::Serialize;
 
-use crate::dom::{DomError, DomLimits, NodeId, ScriptDom};
+use crate::dom::{DomError, DomLimits, DomPool, NodeHandle, NodeId, ScriptDom};
 use crate::interrupt;
 use crate::steps::Step;
 
-const DOM_SHIM_JS: &str = include_str!("dom_shim.js");
+// 与排版引擎联动的几何 / 计算样式与 DOMParser（原生桥扩展，见 web_api.rs 与 web_shim.js）。
+mod web_api;
+
+// 以函数表达式求值，初始化函数的名字不会写入词典脚本的全局作用域。`web_shim.js` 定义的
+// `installWebApis` 与垫片初始化函数处在同一个外层闭包里，只有垫片能调用它。
+const DOM_SHIM_JS: &str = concat!(
+    "(function () {\n",
+    include_str!("web_shim.js"),
+    "\nreturn (",
+    include_str!("dom_shim.js"),
+    "\n);\n})()"
+);
+/// 垫片求值用的保留文件名（内置 QuickJS 补丁 PATCHES.md P16 的 `JS_STRIP_FILENAME`，两处必须一致）。
+/// 以此文件名求值的代码及其中的全部嵌套函数都不保留源码与行号表：垫片占用的堆、进而经
+/// `WeakRef` / `FinalizationRegistry` 可观察的自动 GC 时机，与垫片的注释、空白与排版无关；垫片函数的
+/// `toString()` 也像 Chrome 的内建函数一样给出 `[native code]`，不再泄露垫片源码。页面脚本用默认
+/// 文件名求值，`eval` / `Function` 用 `<input>`，都照常保留源码。
+const SHIM_FILENAME: &str = "<host-native>";
+/// Web Animations / CSS 动画与过渡垫片（见 `anim_shim.js` 与 [`crate::anim`]），在 DOM 垫片之后安装。
+const ANIM_SHIM_JS: &str = concat!("(", include_str!("anim_shim.js"), "\n)");
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
+/// 保证时间原点加上帧时间仍能在 JavaScript 中精确表示。
+pub const MAX_FRAME_MS: u64 = MAX_SAFE_INTEGER as u64 - VIRTUAL_EPOCH_MS;
 /// QuickJS 每经过这么多个轮询点（函数调用、循环回跳、正则回溯步）调用一次中断回调
-/// （`JS_INTERRUPT_COUNTER_INIT` / libregexp `INTERRUPT_COUNTER_INIT`），执行步预算按此粒度扣减。
-const STEPS_PER_INTERRUPT_POLL: u64 = 10_000;
+/// （`JS_INTERRUPT_COUNTER_INIT` / libregexp `INTERRUPT_COUNTER_INIT`，内置补丁 P8 从上游的 1 万
+/// 降到 1000，必须与这两个 C 常量一致），执行步预算按此粒度扣减。内置补丁把 BigInt 运算等原生
+/// 工作按代价折算成轮询点，计数器扣到 0 时同样回调一次，所以「一次回调 = 1000 执行步」的口径
+/// 不变；单次计费超过一个间隔的只按一个间隔扣预算。回调本身只做几次 `Cell` 读写和一次读时钟，
+/// 间隔降到 1000 后普通代码的开销仍在噪声内（`docs/script-engine.md` §4）。
+const STEPS_PER_INTERRUPT_POLL: u64 = 1_000;
+/// 垫片（dom_shim.js + web_shim.js）编译与安装的固定执行步上限。垫片是与输入无关的宿主自身
+/// 代码，不计入页面的 [`ScriptConfig::instruction_budget`]（安装期间换用这个独立额度，装完恢复
+/// 页面预算原值），但安装本身仍有界：超出即中断、会话作废，另受宿主取消约束。实测一次安装消耗
+/// 201 000 执行步（JS 轮询点与 Rust 侧计费合计，与平台、构建配置无关；dec63d0 上空文档的会话
+/// 初始化由 201 026 步降到 26 步），上限取约 10 倍，给垫片后续增长留余量，又远小于默认页面
+/// 预算（2 亿步）。
+const SHIM_INSTALL_STEP_LIMIT: u64 = 2_000_000;
 /// 宿主等待工作线程时在墙钟上限之外多给的宽限（让工作线程先在引擎内自行中断并报超时）。
 const HOST_WAIT_GRACE: Duration = Duration::from_millis(200);
 
@@ -59,8 +101,39 @@ const HOST_WAIT_GRACE: Duration = Duration::from_millis(200);
 /// 拒绝新建会话，避免失控脚本把 CPU 与内存堆积在后台线程里。
 pub const MAX_ABANDONED_WORKERS: usize = 4;
 
+/// 丢弃名额已满时，宿主等工作线程按取消标志自行退出的最长时间；退出了就不占名额。
+const FULL_SLOTS_EXIT_WAIT: Duration = Duration::from_secs(1);
+
 /// 当前已被丢弃、尚未退出的工作线程数。
 static ABANDONED_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// 原子预占一个「被丢弃线程」名额（计数未达上限时加一）；名额已满返回 `false`。
+/// 名额由工作线程退出时的 [`WorkerExitGuard`] 归还。
+fn try_reserve_abandon_slot() -> bool {
+    // 手写 CAS 循环：`fetch_update` 在新版 std 里已弃用（改名 `try_update`），而旧工具链还没有后者。
+    let mut n = ABANDONED_WORKERS.load(Ordering::SeqCst);
+    while n < MAX_ABANDONED_WORKERS {
+        match ABANDONED_WORKERS.compare_exchange_weak(n, n + 1, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => return true,
+            Err(current) => n = current,
+        }
+    }
+    false
+}
+
+/// 等工作线程退出至多 `wait`：退出了就 join 并返回 `true`，否则放手（detach）返回 `false`。
+fn wait_for_worker_exit(handle: thread::JoinHandle<()>, wait: Duration) -> bool {
+    let start = Instant::now();
+    while !handle.is_finished() {
+        if start.elapsed() >= wait {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let _ = handle.join();
+    true
+}
 
 /// 当前进程里已被宿主丢弃（超时未应答）且仍在运行的脚本工作线程数。
 pub fn abandoned_worker_count() -> usize {
@@ -100,6 +173,8 @@ pub enum HostAction {
     OpenEntry(String),
     /// 点击或跳转 `sound://...` 词典发音资源。
     PlaySound(String),
+    /// 由宿主预先登记的卡面命令。仅传回请求，不执行命令。
+    CardCommand(String),
 }
 
 /// 沙箱脚本执行配置。
@@ -112,17 +187,32 @@ pub struct ScriptConfig {
     /// 允许读取本地脚本的根目录上界（默认同 `base_dir`，防路径穿越）。
     pub allowed_script_root: Option<PathBuf>,
     /// 每次宿主调用（执行脚本、点击、结算定时器等）的墙钟上限；由 QuickJS 中断回调在引擎内执行，
-    /// 超时后会话作废。
+    /// 超时后会话作废。只在 [`Self::enforce_call_time_limit`] 为 `true` 时生效。
     pub call_time_limit: Duration,
+    /// 是否执行墙钟上限（默认 `true`）。墙钟是唯一与机器快慢有关的约束：同一脚本在慢机器 / 高负载
+    /// 下可能超时作废，在快机器上跑完，结果因机器而异。设为 `false` 时会话只受确定性的
+    /// [`Self::instruction_budget`]（JS 轮询点与 Rust 侧长循环共用）与宿主取消约束，宿主不限时
+    /// 等待应答、也不会丢弃工作线程；结果只取决于输入。
+    pub enforce_call_time_limit: bool,
     /// 整个会话生命周期内可执行的 QuickJS 执行步总数：引擎轮询中断的计数点（函数调用、循环回跳、
-    /// 正则回溯步），同步 / 异步、回调内外都计数，按 1 万步粒度扣减；耗尽后会话作废。
+    /// 正则回溯步），同步 / 异步、回调内外都计数，按 1000 步粒度扣减；Rust 侧长操作（HTML 解析按
+    /// 字节、选择器匹配与树遍历按迭代）按 1024 步粒度计入同一预算。耗尽后会话作废。
+    /// 主框架 DOM 子集垫片的编译与安装不计入（另受固定上限 `SHIM_INSTALL_STEP_LIMIT` 约束）；
+    /// 子框架（[`ScriptSession::open_frame`]）的垫片安装实际消耗从本预算扣除，所以框架数也受它约束。
+    /// 预算对整个页面（全部框架）共用。
     pub instruction_budget: u64,
     /// JS 堆上限（字节，`JS_SetMemoryLimit`）；超限抛 `InternalError: out of memory`。
     pub memory_limit: usize,
-    /// JS 栈上限（字节，`JS_SetMaxStackSize`）；超限抛 `RangeError`，须明显小于 `worker_stack_size`。
+    /// 原生栈兜底上限（字节，`JS_SetMaxStackSize`），须明显小于 `worker_stack_size`。
+    ///
+    /// 递归深度由确定性预算决定（`rquickjs-sys` PATCHES.md P13）：每层递归（JS 调用、解析器、
+    /// JSON、正则、Proxy 等）按与平台无关的规范字节数计费，累计超过本值的 1/8 时抛 `RangeError`，
+    /// 所以同一脚本在所有目标上于同一层抛错；按栈指针的检查只在某个构建的实际栈帧超过规范值
+    /// 8 倍时才会先触发，作为兜底。
     pub max_stack_size: usize,
     /// DOM 存活节点总数上限（含解析出的初始文档；脚本创建节点超限时抛 `QuotaExceededError`）。
-    /// 被 `textContent` / `innerHTML` 替换掉、脚本已无法触及的节点会回收。
+    /// 本项与 `max_dom_string_bytes`、`max_dom_attributes` 都是整个页面（主框架与全部子框架的文档合计）
+    /// 的上限。被 `textContent` / `innerHTML` 替换掉、脚本已无法触及的节点会回收。
     pub max_dom_nodes: usize,
     /// 脚本插入节点后允许的最大 DOM 嵌套深度。
     pub max_dom_depth: usize,
@@ -139,6 +229,11 @@ pub struct ScriptConfig {
     /// 待触发定时器（`setTimeout` / `setInterval` / `requestAnimationFrame`）个数上限；
     /// 超限时这些函数抛 `QuotaExceededError`。
     pub max_timers: usize,
+    /// 整个页面（全部框架）排队待投递的 `postMessage` 消息（结构化克隆的序列化结果与来源串）UTF-8
+    /// 字节总量上限：消息投递（或随框架销毁丢弃）后额度归还。超限时 `postMessage` 与 Chrome 的
+    /// 序列化器分配失败一样抛 `DataCloneError`（HTML §9.3.3 的 StructuredSerialize 失败）。
+    /// 这部分内存在 Rust 侧，不受 `memory_limit` 约束。
+    pub max_message_bytes: usize,
     /// 单个宿主动作链接（`entry://` / `sound://`）的最大字节数，超过的链接不记录。
     pub max_host_action_bytes: usize,
     /// 单个本地脚本文件的最大字节数。
@@ -146,14 +241,53 @@ pub struct ScriptConfig {
     /// 宿主动作队列上限（每次用户点击最多产生 1 个宿主动作）。
     pub max_host_actions: usize,
     /// 工作线程栈大小（字节）。所有 DOM 遍历都是迭代的；JS 侧递归受 `max_stack_size` 约束，
-    /// 余量留给原生桥与 HTML 解析的 Rust 栈帧。
+    /// 余量留给原生桥与 HTML 解析的 Rust 栈帧。只是保留地址空间，按需提交。
     pub worker_stack_size: usize,
     /// 虚拟时钟单次结算最大推进毫秒数（用于 jQuery 动画等定时器收尾）。
     pub settle_max_ms: u64,
     /// 虚拟时钟单次结算最大触发回调次数。
     pub settle_max_steps: usize,
-    /// `Math.random` 的固定种子（确定性）。
+    /// 单次结算（以及 load 前那一轮）最多执行的动态外链脚本数。外链脚本不计入 `settle_max_steps`，
+    /// 互相插入的脚本链靠它确定地截停（超出即记一条错误并停止本次结算），不依赖墙钟。
+    pub settle_max_scripts: usize,
+    /// `Math.random` 的固定种子（确定性）。加入共享时钟（[`Self::clock`]）时不使用，序列取自时钟。
     pub random_seed: u32,
+    /// 与同一页面里其它同源框架共用的虚拟时钟（同一条定时器队列、同一个 `Math.random` 序列）。
+    /// `None` 时会话自带一个以 `random_seed` 为种子的时钟。`performance.now()` 从会话创建时
+    /// 的时钟读数算起（子框架的文档创建时刻）。
+    pub clock: Option<SharedClock>,
+    /// 由宿主驱动 `load` 与结算（嵌套浏览上下文）：[`ScriptSession::run_document_scripts`] 只执行
+    /// 文档脚本、`DOMContentLoaded` 与之前插入的外链脚本，交互步骤也不自行结算；`load` 由宿主在
+    /// 子框架加载完之后经 [`ScriptSession::fire_load`] 派发，定时器由 [`settle_frames`] 在共用时钟的
+    /// 全部框架之间统一结算。
+    pub host_driven: bool,
+    /// 独立文档由宿主按单调时钟推进，不自动结算到终态。
+    pub realtime: bool,
+    /// 文档是否启用脚本（HTML「scripting flag」）。不带 `allow-scripts` 的沙箱子框架为假：文档照常
+    /// 建 DOM 与垫片（同源的父框架仍可经 `contentDocument` 访问、在其上监听事件），但文档里的
+    /// `<script>` 不执行、内联事件处理器不编译，`<noscript>` 的内容按标记解析。
+    pub scripting: bool,
+    /// 仅允许在宿主激活期间请求离线音频。默认不安装媒体接口，保持现有对照环境。
+    pub media_requests: bool,
+    /// 主文档可以在保留脚本会话的同时更新设备像素比。
+    pub live_viewport: bool,
+    /// 每个会话独立的 pycmd 精确白名单。空集不安装入口。
+    pub card_commands: std::collections::BTreeSet<String>,
+    /// 同步布局提供者（排版引擎）：设置后 `getBoundingClientRect` / `offset*` / `client*` /
+    /// `scroll*` / `getComputedStyle` 读引擎的真实排版结果（DOM 变过才重排），见
+    /// [`crate::layout_bridge`]；`None` 时退回近似几何与简化级联。
+    pub layout_provider: Option<Arc<dyn crate::layout_bridge::LayoutProvider>>,
+    /// 同一次宿主调用（一个脚本任务）里同步布局真正排版的次数上限。排版是不经 QuickJS 轮询点的
+    /// 原生代码，「改一次读一次」的循环每次都要整页重排；到上限后几何读取沿用最近一次布局并记一条
+    /// 错误，结果仍然确定（与墙钟无关），墙钟预算也不会耗在反复重排上。
+    pub max_sync_layouts: usize,
+    /// 设备像素比（`window.devicePixelRatio`），由宿主按当前渲染的设备像素比传入（对照里是矩阵的
+    /// `device_pixel_ratio`，即参考端 Chromium `Emulation.setDeviceMetricsOverride` 的
+    /// `deviceScaleFactor`）。非有限值或不是正数时按 1。
+    pub device_pixel_ratio: f64,
+    /// 仅测试构建：注入 DOM 垫片的注释 / 空白填充量（字符数，0 为不注入），见 [`dom_shim_source`]。
+    #[cfg(test)]
+    pub shim_padding: usize,
 }
 
 impl Default for ScriptConfig {
@@ -163,9 +297,10 @@ impl Default for ScriptConfig {
             script_sources: None,
             allowed_script_root: None,
             call_time_limit: Duration::from_secs(2),
+            enforce_call_time_limit: true,
             instruction_budget: 200_000_000,
             memory_limit: 64 * 1024 * 1024,
-            max_stack_size: 1024 * 1024,
+            max_stack_size: 32 * 1024 * 1024,
             max_dom_nodes: 200_000,
             max_dom_depth: 512,
             max_dom_string_bytes: 32 * 1024 * 1024,
@@ -173,40 +308,441 @@ impl Default for ScriptConfig {
             max_errors: 256,
             max_error_bytes: 1024 * 1024,
             max_timers: 10_000,
+            max_message_bytes: 32 * 1024 * 1024,
             max_host_action_bytes: 4096,
             max_script_bytes: 4 * 1024 * 1024,
             max_host_actions: 64,
-            worker_stack_size: 16 * 1024 * 1024,
+            worker_stack_size: 48 * 1024 * 1024,
             settle_max_ms: 2_000,
             settle_max_steps: 256,
+            settle_max_scripts: 256,
             random_seed: 0x5eed_f1a5,
+            clock: None,
+            host_driven: false,
+            realtime: false,
+            scripting: true,
+            media_requests: false,
+            live_viewport: false,
+            card_commands: Default::default(),
+            layout_provider: None,
+            max_sync_layouts: 64,
+            device_pixel_ratio: 1.0,
+            #[cfg(test)]
+            shim_padding: 0,
         }
+    }
+}
+
+/// 虚拟时钟（见 `docs/interaction-steps.md`「脚本时间模型」）：当前时刻、定时器注册序号与
+/// `Math.random` 状态。同一页面里同源的各框架共用一个（HTML 事件循环：同源框架共用一个事件循环），
+/// 定时器按（到期时刻, 全局排队序号）在这些框架之间交错触发。
+#[derive(Debug, Clone)]
+pub struct SharedClock(Arc<Mutex<ClockState>>);
+
+#[derive(Debug)]
+struct ClockState {
+    /// 当前虚拟时刻（毫秒，`Date.now()` 的取值）。
+    now_ms: u64,
+    /// 下一个脚本可见的定时器 id（`setTimeout` / `setInterval` 的返回值，只由定时器消耗）。
+    next_timer_id: u64,
+    /// 下一个任务的全局排队序号（定时器注册与 `postMessage` 发送都消耗；同刻任务按它排先后）。
+    /// 与定时器 id 分开计数：发送消息不改变页面看到的定时器 id（参考端在发送时刻无从同步得知
+    /// 一次调用，只能从目标窗口消息队列里的先后还原排队顺序，见「脚本时间模型」postMessage）。
+    next_seq: u64,
+    /// mulberry32 状态。
+    random_state: u32,
+}
+
+impl SharedClock {
+    /// 从虚拟起点开始的新时钟；`Math.random` 以 `random_seed` 为种子。
+    pub fn new(random_seed: u32) -> Self {
+        Self(Arc::new(Mutex::new(ClockState {
+            now_ms: VIRTUAL_EPOCH_MS,
+            next_timer_id: 1,
+            next_seq: 1,
+            random_state: random_seed,
+        })))
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut ClockState) -> R) -> R {
+        // 持锁期间不调用脚本，不会因脚本异常而中毒；中毒也只可能来自宿主自身的 panic。
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut state)
+    }
+
+    /// 当前虚拟时刻（毫秒）。
+    pub fn now_ms(&self) -> u64 {
+        self.with(|c| c.now_ms)
+    }
+
+    /// 时钟只前进不后退。
+    fn advance_to(&self, ms: u64) {
+        self.with(|c| c.now_ms = c.now_ms.max(ms));
+    }
+
+    /// 注册一个定时器：取（脚本可见的定时器 id, 全局排队序号）。
+    fn take_timer_id(&self) -> (u64, u64) {
+        self.with(|c| {
+            let id = c.next_timer_id;
+            c.next_timer_id += 1;
+            let seq = c.next_seq;
+            c.next_seq += 1;
+            (id, seq)
+        })
+    }
+
+    /// 排一个非定时器任务（`postMessage` 的消息任务）：只取全局排队序号。
+    fn take_seq(&self) -> u64 {
+        self.with(|c| {
+            let seq = c.next_seq;
+            c.next_seq += 1;
+            seq
+        })
+    }
+
+    /// mulberry32（纯 32 位整数运算加一次除以 2³²，各平台逐位相同）。
+    fn next_random(&self) -> f64 {
+        self.with(|c| {
+            c.random_state = c.random_state.wrapping_add(0x6d2b_79f5);
+            let mut t = c.random_state;
+            t = (t ^ (t >> 15)).wrapping_mul(t | 1);
+            t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
+            f64::from(t ^ (t >> 14)) / 4_294_967_296.0
+        })
+    }
+}
+
+/// 文档里一个连入文档的 `<iframe>` 元素（按树序列出，供宿主创建子框架）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameElement {
+    /// 节点句柄（[`ScriptSession::dispatch_load`] 用它在元素上派发 `load`）。
+    pub handle: u64,
+    pub srcdoc: Option<String>,
+    pub src: Option<String>,
+    pub sandbox: Option<String>,
+    /// `loading` 属性（延迟加载，见 `fl_engine::subframe::lazy_load_deferred`）。
+    pub loading: Option<String>,
+}
+
+/// [`ScriptSession::run_pending_external`] 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingScript {
+    /// 没有排队的动态外链脚本。
+    None,
+    /// 执行了一个。
+    Ran,
+    /// 有排队的脚本，但本次结算的外链脚本数已到上限：记一条错误，结算停止。
+    Blocked,
+}
+
+/// 共用一个时钟的一组框架（[`settle_frames`] 的宿主）。
+pub trait FrameSet {
+    /// 框架数（结算过程中可以增加：定时器回调插入的子框架加载后加入）。
+    fn len(&self) -> usize;
+    /// 是否没有框架。
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// 第 `index` 个框架的会话。
+    fn session(&mut self, index: usize) -> &mut ScriptSession;
+    /// 第 `index` 个框架执行完一个任务（定时器回调或外链脚本）之后调用：宿主据此加载新插入的子框架。
+    fn after_task(&mut self, index: usize) -> Result<(), String>;
+}
+
+/// 在共用 `clock` 的全部框架之间结算一次，语义与单个会话的 `settle_timers` 相同（同一个 [`settle`]，
+/// `docs/interaction-steps.md`「结算」）：先执行各框架排队的动态外链脚本；再按（到期时刻, 全局排队序号）
+/// 逐个触发到期时刻不晚于「本次结算起点 + `settle_max_ms`」的定时器，时钟跳到该时刻；没有这样的定时器、
+/// 或已触发 `settle_max_steps` 个即进入静止阶段。上限对整组框架、整次结算的各轮累计。返回触发的回调数。
+pub fn settle_frames(
+    frames: &mut dyn FrameSet,
+    clock: &SharedClock,
+    config: &ScriptConfig,
+) -> Result<usize, String> {
+    let deadline = clock.now_ms().saturating_add(config.settle_max_ms);
+    settle(
+        &mut FrameTasks { frames, clock },
+        deadline,
+        SettleLimits::of(config),
+    )
+}
+
+/// 一次结算的次数上限（取自 [`ScriptConfig`]）。
+#[derive(Debug, Clone, Copy)]
+struct SettleLimits {
+    /// `settle_max_steps`：定时器回调数。
+    max_steps: usize,
+    /// `settle_max_scripts`：动态外链脚本数。
+    max_scripts: usize,
+}
+
+impl SettleLimits {
+    fn of(config: &ScriptConfig) -> Self {
+        Self {
+            max_steps: config.settle_max_steps,
+            max_scripts: config.settle_max_scripts,
+        }
+    }
+}
+
+/// 一次结算里已触发的定时器回调数与已执行的动态外链脚本数（分别对照 `settle_max_steps` /
+/// `settle_max_scripts`）。
+#[derive(Debug, Default, Clone, Copy)]
+struct SettleCounts {
+    fired: usize,
+    scripts: usize,
+}
+
+/// 结算时执行任务的一方：单个会话的工作线程（[`Worker`]，`ScriptSession::settle_timers`）或共用时钟的
+/// 一组框架（[`settle_frames`]）。两者走同一个 [`fire_due_timers`]，只在「怎样执行一个任务」上不同。
+/// `index` 是框架下标；单个会话只有下标 0。
+trait TaskHost {
+    /// 框架数（结算中可以增加）。
+    fn frame_count(&self) -> usize;
+    /// 会话是否已作废（墙钟 / 执行步耗尽）；作废时返回致命错误。
+    fn check_live(&self) -> Result<(), String>;
+    /// 执行第 `index` 个框架排队的一个动态外链脚本（`allowed` 为假时只记错误、不执行）。
+    fn run_pending_external(
+        &mut self,
+        index: usize,
+        allowed: bool,
+    ) -> Result<PendingScript, String>;
+    /// 第 `index` 个框架里到期时刻不晚于 `deadline` 的最早定时器（到期时刻, 全局排队序号）。
+    fn next_timer(&mut self, index: usize, deadline: u64) -> Result<Option<(u64, u64)>, String>;
+    /// 把时钟推进到 `at` 并触发第 `index` 个框架的定时器 `id`。
+    fn fire_timer(&mut self, index: usize, at: u64, id: u64) -> Result<(), String>;
+    /// 第 `index` 个框架执行完一个任务之后（宿主据此加载新插入的子框架）。
+    fn after_task(&mut self, index: usize) -> Result<(), String>;
+    /// 第 `index` 个框架的静止阶段（[`ScriptSession::rest`]）：返回这期间页面是否有变化。
+    fn rest(&mut self, index: usize) -> Result<bool, String>;
+    /// 结算失败（静止阶段轮数用尽）记一条脚本错误，记在主框架上。
+    fn report(&mut self, message: String) -> Result<(), String>;
+}
+
+/// [`settle_frames`] 的 [`TaskHost`]：每个框架经自己的会话执行任务，时钟由宿主推进。
+struct FrameTasks<'a> {
+    frames: &'a mut dyn FrameSet,
+    clock: &'a SharedClock,
+}
+
+impl TaskHost for FrameTasks<'_> {
+    fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    fn check_live(&self) -> Result<(), String> {
+        // 每个会话调用自己检查工作线程是否作废（`ScriptSession::call`）。
+        Ok(())
+    }
+
+    fn run_pending_external(
+        &mut self,
+        index: usize,
+        allowed: bool,
+    ) -> Result<PendingScript, String> {
+        self.frames.session(index).run_pending_external(allowed)
+    }
+
+    fn next_timer(&mut self, index: usize, deadline: u64) -> Result<Option<(u64, u64)>, String> {
+        self.frames.session(index).next_timer(deadline)
+    }
+
+    fn fire_timer(&mut self, index: usize, at: u64, id: u64) -> Result<(), String> {
+        self.clock.advance_to(at);
+        self.frames.session(index).fire_timer(id)
+    }
+
+    fn after_task(&mut self, index: usize) -> Result<(), String> {
+        self.frames.after_task(index)
+    }
+
+    fn rest(&mut self, index: usize) -> Result<bool, String> {
+        self.frames.session(index).rest()
+    }
+
+    fn report(&mut self, message: String) -> Result<(), String> {
+        self.frames.session(0).report_error(message)
+    }
+}
+
+/// 一次结算（引擎与参考端 `settleScriptClock` 的共同语义，`docs/interaction-steps.md`「结算」）：
+/// 每一轮先 [`fire_due_timers`]，再进入静止阶段——各框架播完有限动画、派发动画事件（[`TaskHost::rest`]）；
+/// 静止阶段里页面有变化（DOM 变动、新动画、新的外链脚本、未达次数上限时截止前仍有到期的定时器），就再来
+/// 一轮，最多 [`crate::anim::REST_MAX_ROUNDS`] 轮，仍未静止记一条错误（参考端判失败）。截止时刻与次数上限
+/// 在各轮间共用。外链脚本超过上限时直接结束（错误已记，与参考端判失败一致）。返回触发的回调数。
+fn settle(host: &mut dyn TaskHost, deadline: u64, limits: SettleLimits) -> Result<usize, String> {
+    let mut counts = SettleCounts::default();
+    for _ in 0..crate::anim::REST_MAX_ROUNDS {
+        if fire_due_timers(host, deadline, limits, &mut counts)? {
+            return Ok(counts.fired);
+        }
+        let capped = counts.fired >= limits.max_steps;
+        if !rest_phase(host, deadline, capped)? {
+            return Ok(counts.fired);
+        }
+    }
+    host.report(format!(
+        "结算后页面在 {} 轮内仍未静止（动画结束事件等持续改动页面）",
+        crate::anim::REST_MAX_ROUNDS
+    ))?;
+    Ok(counts.fired)
+}
+
+/// 结算的静止阶段：逐个框架做 [`TaskHost::rest`]（之后照常加载新插入的子框架），再看截止前是否还有到期的
+/// 定时器（`capped` 时不算：已达次数上限，就地取样）。返回页面是否有变化（要不要再来一轮）。
+fn rest_phase(host: &mut dyn TaskHost, deadline: u64, capped: bool) -> Result<bool, String> {
+    let mut changed = false;
+    let mut index = 0;
+    while index < host.frame_count() {
+        changed |= host.rest(index)?;
+        host.after_task(index)?;
+        index += 1;
+    }
+    if !capped {
+        for index in 0..host.frame_count() {
+            changed |= host.next_timer(index, deadline)?.is_some();
+        }
+    }
+    Ok(changed)
+}
+
+/// 按（到期时刻, 全局排队序号）触发截止前到期的定时器，直到没有到期的或达到次数上限。
+/// 动态插入的外链脚本按「异步脚本」语义在下一个任务执行，先于推进虚拟时钟；与浏览器一致，脚本加载执行
+/// 不是定时器回调，不计入 `settle_max_steps`，达到上限后也照常执行。互相插入的脚本链由
+/// `settle_max_scripts` 确定地截停：超出即记错误并返回 `true`（本次结算终止）。
+fn fire_due_timers(
+    host: &mut dyn TaskHost,
+    deadline: u64,
+    limits: SettleLimits,
+    counts: &mut SettleCounts,
+) -> Result<bool, String> {
+    'settle: loop {
+        host.check_live()?;
+        for index in 0..host.frame_count() {
+            let allowed = counts.scripts < limits.max_scripts;
+            match host.run_pending_external(index, allowed)? {
+                PendingScript::None => {}
+                PendingScript::Ran => {
+                    counts.scripts += 1;
+                    host.after_task(index)?;
+                    continue 'settle;
+                }
+                PendingScript::Blocked => return Ok(true),
+            }
+        }
+        if counts.fired >= limits.max_steps {
+            return Ok(false);
+        }
+        let mut earliest: Option<(u64, u64, usize)> = None;
+        for index in 0..host.frame_count() {
+            if let Some((at, id)) = host.next_timer(index, deadline)? {
+                if earliest.is_none_or(|(a, i, _)| (at, id) < (a, i)) {
+                    earliest = Some((at, id, index));
+                }
+            }
+        }
+        let Some((at, id, index)) = earliest else {
+            return Ok(false);
+        };
+        host.fire_timer(index, at, id)?;
+        counts.fired += 1;
+        host.after_task(index)?;
     }
 }
 
 /// 一次文档脚本运行的结果：脚本 / 监听器 / 定时器报出的错误（不中断后续脚本，与浏览器一致）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScriptReport {
+    /// 顶层脚本异常中能按调用点定位的候选缺口。键限内置 API 名，无法识别的异常仍保留在 errors。
+    pub dom_gaps: BTreeMap<&'static str, usize>,
+    /// 脚本加载期间，未获宿主激活或来源不支持的媒体播放请求数。
+    pub media_denied: usize,
     /// 按发生顺序记录的错误文本。
     pub errors: Vec<String>,
+}
+
+/// 新建会话失败的原因。宿主据此降级（`docs/script-engine.md` §4「降级策略」）：
+/// 两种失败都按**无脚本**渲染原始 HTML（等同浏览器禁用 JavaScript），并把这次渲染标记为降级；
+/// 区别只在于 [`Self::Saturated`] 是进程级的暂时状态，名额归还后新建会话自动恢复，不需要重启进程。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionError {
+    /// 进程内被丢弃且仍在运行的工作线程达到 [`MAX_ABANDONED_WORKERS`]：本进程暂不运行新脚本。
+    /// 被丢弃的线程退出时（下一个检查点看到取消标志）名额归还，[`scripts_available`] 随之恢复。
+    Saturated {
+        /// 拒绝时被丢弃且仍在运行的线程数。
+        abandoned: usize,
+    },
+    /// 会话级失败：文档超出配额、初始化超时或耗尽预算、工作线程无法启动等。
+    Failed(String),
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Saturated { abandoned } => write!(
+                f,
+                "已有 {abandoned} 个被丢弃的脚本工作线程仍在运行（上限 {MAX_ABANDONED_WORKERS}），拒绝新建会话"
+            ),
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+impl From<SessionError> for String {
+    fn from(e: SessionError) -> Self {
+        e.to_string()
+    }
+}
+
+/// 当前进程能否新建脚本会话（被丢弃线程未达上限）。宿主可在排版前先查，名额已满时直接走无脚本渲染。
+pub fn scripts_available() -> bool {
+    abandoned_worker_count() < MAX_ABANDONED_WORKERS
+}
+
+/// 宿主等待工作线程应答：执行墙钟时按上限加宽限限时等待；不执行墙钟时一直等到应答或线程退出
+/// （工作线程此时只受确定性的执行步预算约束，必然返回）。
+fn wait_reply<T>(
+    rx: &mpsc::Receiver<T>,
+    limit: Option<Duration>,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    match limit {
+        Some(limit) => rx.recv_timeout(limit + HOST_WAIT_GRACE),
+        None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+    }
 }
 
 /// 绑定单篇词典 HTML 文档的沙箱脚本执行会话（宿主侧句柄，可跨线程移动）。
 pub struct ScriptSession {
     requests: Option<mpsc::Sender<Envelope>>,
+    /// 只有主框架（[`Self::new`] 建立的会话）持有工作线程；子框架会话（[`Self::open_frame`]）
+    /// 与它共用同一个线程与 QuickJS `Runtime`。
     worker: Option<thread::JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
     life: Arc<AtomicU8>,
     dead: Option<String>,
-    call_time_limit: Duration,
+    /// 执行墙钟时的每次调用上限；`None` 表示不执行墙钟（不限时等待）。
+    call_time_limit: Option<Duration>,
+    /// 本会话在工作线程里的 realm 编号（主框架为 0）。
+    realm: usize,
 }
 
 impl Drop for ScriptSession {
     fn drop(&mut self) {
+        let Some(requests) = self.requests.take() else {
+            return;
+        };
+        if self.worker.is_none() {
+            // 子框架句柄：只放下自己的发送端，线程由主框架会话关闭。
+            return;
+        }
         self.cancel.store(true, Ordering::Relaxed);
-        // 关闭请求通道，空闲的工作线程会随之退出；已超时作废的线程不等待（detach）。
-        self.requests.take();
-        if self.dead.is_none() {
+        // 子框架会话可能还持有发送端，通道不会因主框架放手而断开：显式请求线程退出。
+        let (reply, _) = mpsc::channel();
+        let _ = requests.send((self.realm, Request::Shutdown, reply));
+        drop(requests);
+        // 已超时作废的线程不等待（detach）。
+        if self.dead.is_none() && self.life.load(Ordering::SeqCst) != WORKER_ABANDONED {
             if let Some(handle) = self.worker.take() {
                 let _ = handle.join();
             }
@@ -218,12 +754,22 @@ impl ScriptSession {
     /// 解析 HTML5 文档并在专属工作线程中初始化沙箱 QuickJS 运行时与 DOM 子集。
     ///
     /// 已被丢弃且仍在运行的工作线程达到 [`MAX_ABANDONED_WORKERS`] 时拒绝新建会话。
+    /// 错误文本同 [`Self::try_new`]；需要区分降级原因的宿主用 `try_new`。
     pub fn new(html: &str, config: ScriptConfig) -> Result<Self, String> {
+        Self::try_new(html, config).map_err(String::from)
+    }
+
+    /// 同 [`Self::new`]，失败时给出可供宿主选择降级方式的 [`SessionError`]。
+    ///
+    /// 名额已满返回 [`SessionError::Saturated`]（这里只是准入检查；名额在真正丢弃线程时原子预占，
+    /// 见 [`Self::abandon`]，所以并发新建、并发超时都不会让计数越过上限）。
+    pub fn try_new(html: &str, config: ScriptConfig) -> Result<Self, SessionError> {
+        if config.realtime && (config.host_driven || config.clock.is_some()) {
+            return Err(SessionError::Failed("实时会话需要独立时钟".into()));
+        }
         let abandoned = abandoned_worker_count();
         if abandoned >= MAX_ABANDONED_WORKERS {
-            return Err(format!(
-                "已有 {abandoned} 个被丢弃的脚本工作线程仍在运行（上限 {MAX_ABANDONED_WORKERS}），拒绝新建会话"
-            ));
+            return Err(SessionError::Saturated { abandoned });
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let life = Arc::new(AtomicU8::new(WORKER_RUNNING));
@@ -240,7 +786,7 @@ impl ScriptSession {
                 let _exit = WorkerExitGuard(worker_life);
                 worker_main(html_owned, worker_config, worker_cancel, init_tx, req_rx);
             })
-            .map_err(|e| format!("无法启动脚本工作线程：{e}"))?;
+            .map_err(|e| SessionError::Failed(format!("无法启动脚本工作线程：{e}")))?;
 
         let mut session = Self {
             requests: Some(req_tx),
@@ -248,23 +794,62 @@ impl ScriptSession {
             cancel,
             life,
             dead: None,
-            call_time_limit: config.call_time_limit,
+            call_time_limit: config
+                .enforce_call_time_limit
+                .then_some(config.call_time_limit),
+            realm: 0,
         };
-        match init_rx.recv_timeout(config.call_time_limit + HOST_WAIT_GRACE) {
+        match wait_reply(&init_rx, session.call_time_limit) {
             Ok(Ok(())) => Ok(session),
             Ok(Err(e)) => {
                 session.dead = Some(e.clone());
-                Err(e)
+                Err(SessionError::Failed(e))
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let msg = session.abandon("初始化");
-                Err(msg)
+                Err(SessionError::Failed(msg))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 session.dead = Some("脚本工作线程异常退出".to_owned());
-                Err("脚本工作线程异常退出".to_owned())
+                Err(SessionError::Failed("脚本工作线程异常退出".to_owned()))
             }
         }
+    }
+
+    /// 在本会话的工作线程（同一个 QuickJS `Runtime`）里为 `owner` 元素（本文档里的 `<iframe>`，
+    /// 见 [`FrameElement::handle`]）建立嵌套浏览上下文：新的 realm 有自己的全局对象、DOM 与垫片，
+    /// 同源的框架之间经 `contentWindow` / `parent` 直接交换对象，跨源只能经跨源窗口代理与
+    /// `postMessage`（HTML「类源窗口代理集群」：同一页面的框架共用一个 JS 堆）。`config` 的执行
+    /// 预算与堆上限以主框架为准（共用同一个运行时）。
+    pub fn open_frame(
+        &mut self,
+        owner: u64,
+        html: &str,
+        config: ScriptConfig,
+        origin: OriginPolicy,
+    ) -> Result<ScriptSession, String> {
+        let call_time_limit = config
+            .enforce_call_time_limit
+            .then_some(config.call_time_limit);
+        let request = Request::OpenRealm {
+            owner,
+            html: html.to_owned(),
+            config: Box::new(config),
+            origin,
+        };
+        let realm = match self.call(request)? {
+            Reply::Realm(result) => result?,
+            _ => return Err("脚本工作线程返回了意外结果".to_owned()),
+        };
+        Ok(ScriptSession {
+            requests: self.requests.clone(),
+            worker: None,
+            cancel: Arc::clone(&self.cancel),
+            life: Arc::clone(&self.life),
+            dead: None,
+            call_time_limit,
+            realm,
+        })
     }
 
     /// 按文档顺序执行所有 `<script>`（含本地沙箱 `<script src>`），随后派发
@@ -298,6 +883,65 @@ impl ScriptSession {
         }
     }
 
+    /// 提交控件最终值，派发 input 和 change。输入不授予用户点击权限。
+    pub fn set_value(&mut self, selector: &str, value: &str) -> Result<bool, String> {
+        match self.call(Request::SetValue(selector.to_owned(), value.to_owned()))? {
+            Reply::Bool(result) => result,
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
+    /// 在下次脚本任务前更新宿主布局环境，避免纯视口变化复用旧 DOM 代的几何。
+    pub fn sync_layout(
+        &mut self,
+        provider: Arc<dyn crate::layout_bridge::LayoutProvider>,
+        dpr: f64,
+    ) -> Result<(), String> {
+        if !dpr.is_finite() || dpr <= 0. {
+            return Err("像素比无效".into());
+        }
+        match self.call(Request::SyncLayout(provider, dpr))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
+    /// 同步已绘制视口。供没有同步排版提供者的宿主使用，不产生滚动事件。
+    pub fn sync_viewport(
+        &mut self,
+        size: [f64; 2],
+        range: [[f64; 2]; 2],
+        offset: [f64; 2],
+    ) -> Result<(), String> {
+        if !size.iter().all(|s| s.is_finite() && *s > 0.)
+            || !range
+                .iter()
+                .zip(offset)
+                .all(|([min, max], v)| min.is_finite() && max.is_finite() && *min <= v && v <= *max)
+        {
+            return Err("视口参数无效".into());
+        }
+        match self.call(Request::SyncViewport {
+            size,
+            range,
+            offset,
+        })? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
+    /// 由宿主驱动视口滚动。复用 CSSOM 的夹取、失效与滚动事件调度。
+    pub fn scroll_to(&mut self, offset: [f64; 2]) -> Result<(), String> {
+        if !offset.iter().all(|v| v.is_finite()) {
+            return Err("滚动坐标无效".into());
+        }
+        match self.call(Request::ScrollTo(offset))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
     /// 读取并验证加载后 DOM 里的交互声明。使用同一解析器计算预期步数和回放动作。
     pub fn step_count(&mut self) -> Result<usize, String> {
         match self.call(Request::StepCount)? {
@@ -314,11 +958,103 @@ impl ScriptSession {
         }
     }
 
+    /// 执行第 `index` 步（从 0 起）声明的交互，不结算（[`ScriptConfig::host_driven`]）。
+    /// 选择器未命中、元素类型不符等步骤错误以内层 `Err` 返回。
+    pub fn run_step(&mut self, index: usize) -> Result<Result<(), String>, String> {
+        match self.call(Request::Step(index))? {
+            Reply::Bool(result) => Ok(result.map(|_| ())),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 派发 window 的 `load`（[`ScriptConfig::host_driven`]：子框架都加载完之后由宿主调用）。
+    pub fn fire_load(&mut self) -> Result<(), String> {
+        match self.call(Request::FireLoad)? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 更新布局提供者之后派发视口事件，不取得用户激活。
+    pub fn fire_viewport(&mut self, resized: bool) -> Result<(), String> {
+        match self.call(Request::ViewportChange(resized))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
+    /// 按树序列出连入文档的 `<iframe>` 元素。
+    pub fn frame_elements(&mut self) -> Result<Vec<FrameElement>, String> {
+        match self.call(Request::Frames)? {
+            Reply::Frames(frames) => Ok(frames),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 在句柄所指的元素上派发不冒泡的 `load`（子框架加载完成）。句柄已失效时什么都不做。
+    pub fn dispatch_load(&mut self, handle: u64) -> Result<(), String> {
+        match self.call(Request::DispatchLoad(handle))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 到期时刻不晚于 `deadline_ms` 的最早定时器（到期时刻, 全局排队序号）。
+    pub fn next_timer(&mut self, deadline_ms: u64) -> Result<Option<(u64, u64)>, String> {
+        match self.call(Request::NextTimer(deadline_ms))? {
+            Reply::Timer(t) => Ok(t),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 触发一个定时器（时钟已由宿主推进到它的到期时刻）：一次性的移出队列，周期性的按当前时刻重排。
+    pub fn fire_timer(&mut self, id: u64) -> Result<(), String> {
+        match self.call(Request::FireTimer(id))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 执行一个排队的动态外链脚本；`allowed` 为假（本次结算已达上限）且有排队脚本时记错误并返回
+    /// [`PendingScript::Blocked`]。
+    pub fn run_pending_external(&mut self, allowed: bool) -> Result<PendingScript, String> {
+        match self.call(Request::PendingExternal(allowed))? {
+            Reply::Pending(p) => Ok(p),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 结算的静止阶段（[`settle_frames`] 对每个框架调用）：做一次样式变更事件，把有限动画播完
+    /// （`finish()`，兑现 `finished`），再派发排队的动画事件。返回这期间页面是否有变化：DOM 变动、
+    /// 出现了新动画，或有新排队的动态外链脚本。
+    pub fn rest(&mut self) -> Result<bool, String> {
+        match self.call(Request::Rest)? {
+            Reply::Bool(Ok(changed)) => Ok(changed),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 记一条脚本错误（宿主驱动的结算失败时由 [`settle_frames`] 记在主框架上）。
+    pub fn report_error(&mut self, message: String) -> Result<(), String> {
+        match self.call(Request::ReportError(message))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
     /// 推进虚拟时钟以确定性结算待执行的 `setTimeout` / `requestAnimationFrame` / 动画。
     pub fn settle_timers(&mut self) -> Result<usize, String> {
         match self.call(Request::Settle)? {
             Reply::Count(n) => Ok(n),
             _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 推进到加载后的绝对毫秒数，返回下一次需唤醒的毫秒数。空闲返回 None。
+    pub fn advance_frame(&mut self, elapsed_ms: u64) -> Result<Option<u64>, String> {
+        match self.call(Request::AdvanceFrame(elapsed_ms))? {
+            Reply::NextFrame(result) => result,
+            _ => Err("脚本会话协议错误".into()),
         }
     }
 
@@ -372,19 +1108,34 @@ impl ScriptSession {
         WorkerMonitor(Arc::clone(&self.life))
     }
 
+    /// 会话至今已消耗的执行步（[`ScriptConfig::instruction_budget`] 减去剩余）。只取决于输入，
+    /// 与机器快慢无关：宿主可据此观察脚本的开销，测试用它代替墙钟断言「工作量有界」。
+    /// JS 侧按中断回调粒度（1000 步）结算，Rust 侧按 1024 步粒度结算。
+    pub fn steps_used(&mut self) -> Result<u64, String> {
+        match self.call(Request::StepsUsed)? {
+            Reply::Steps(n) => Ok(n),
+            _ => Err("脚本会话协议错误".to_owned()),
+        }
+    }
+
     fn call(&mut self, request: Request) -> Result<Reply, String> {
         if let Some(reason) = &self.dead {
             return Err(format!("脚本会话已作废：{reason}"));
+        }
+        if self.life.load(Ordering::SeqCst) == WORKER_ABANDONED {
+            // 同一线程上的另一个框架会话已超时丢弃了线程。
+            self.dead = Some("同一页面的脚本工作线程已被丢弃".to_owned());
+            return Err("脚本会话已作废：同一页面的脚本工作线程已被丢弃".to_owned());
         }
         let Some(requests) = &self.requests else {
             return Err("脚本会话已关闭".to_owned());
         };
         let (reply_tx, reply_rx) = mpsc::channel();
-        if requests.send((request, reply_tx)).is_err() {
+        if requests.send((self.realm, request, reply_tx)).is_err() {
             self.dead = Some("脚本工作线程已退出".to_owned());
             return Err("脚本工作线程已退出".to_owned());
         }
-        match reply_rx.recv_timeout(self.call_time_limit + HOST_WAIT_GRACE) {
+        match wait_reply(&reply_rx, self.call_time_limit) {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(fatal)) => {
                 self.dead = Some(fatal.clone());
@@ -399,28 +1150,41 @@ impl ScriptSession {
     }
 
     /// 宿主侧超时：通知工作线程取消并丢弃它（不 join），会话作废。
+    ///
+    /// 丢弃前原子预占一个名额（[`try_reserve_abandon_slot`]）。名额已满时先等工作线程按取消标志
+    /// 自行退出（至多 [`FULL_SLOTS_EXIT_WAIT`]；BigInt 等引擎内运算的中断延迟已有上界，正常情况
+    /// 下毫秒级退出），退出了就不占名额；仍未退出（卡在不检查取消的路径里）才超额计入，此后
+    /// [`Self::new`] 一直拒绝，直到计数回落。
     fn abandon(&mut self, what: &str) -> String {
         self.cancel.store(true, Ordering::Relaxed);
         self.requests.take();
-        self.worker.take();
-        // 线程仍在运行时计入「被丢弃」，它退出时（WorkerExitGuard）归还。先加后标记，
+        let handle = self.worker.take();
+        let counted = if try_reserve_abandon_slot() {
+            true
+        } else if handle.is_some_and(|h| wait_for_worker_exit(h, FULL_SLOTS_EXIT_WAIT)) {
+            false
+        } else {
+            ABANDONED_WORKERS.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+        // 线程仍在运行时计入「被丢弃」，它退出时（WorkerExitGuard）归还。先计数后标记，
         // 保证退出方看到「已丢弃」时计数已经加上；线程恰好已结束则撤销。
-        ABANDONED_WORKERS.fetch_add(1, Ordering::SeqCst);
-        if self
-            .life
-            .compare_exchange(
-                WORKER_RUNNING,
-                WORKER_ABANDONED,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_err()
+        if counted
+            && self
+                .life
+                .compare_exchange(
+                    WORKER_RUNNING,
+                    WORKER_ABANDONED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
         {
             ABANDONED_WORKERS.fetch_sub(1, Ordering::SeqCst);
         }
         let msg = format!(
             "脚本{what}超过墙钟上限 {} ms，会话已作废",
-            self.call_time_limit.as_millis()
+            self.call_time_limit.map_or(0, |d| d.as_millis())
         );
         self.dead = Some(msg.clone());
         msg
@@ -431,16 +1195,66 @@ enum Request {
     Eval(String),
     RunDocumentScripts,
     Click(String),
+    SetValue(String, String),
+    SyncLayout(Arc<dyn crate::layout_bridge::LayoutProvider>, f64),
+    SyncViewport {
+        size: [f64; 2],
+        range: [[f64; 2]; 2],
+        offset: [f64; 2],
+    },
+    ScrollTo([f64; 2]),
     Steps(usize),
+    Step(usize),
     StepCount,
     Settle,
+    AdvanceFrame(u64),
+    FireLoad,
+    ViewportChange(bool),
+    Frames,
+    DispatchLoad(u64),
+    NextTimer(u64),
+    FireTimer(u64),
+    PendingExternal(bool),
+    /// 结算的静止阶段（[`ScriptSession::rest`]）。
+    Rest,
+    /// 记一条脚本错误（[`ScriptSession::report_error`]）。
+    ReportError(String),
+    /// 在同一运行时里为子框架建立新的 realm（[`ScriptSession::open_frame`]）。
+    OpenRealm {
+        owner: u64,
+        html: String,
+        config: Box<ScriptConfig>,
+        origin: OriginPolicy,
+    },
+    /// 主框架会话析构：线程退出。
+    Shutdown,
     Serialize,
     Snapshot,
-    HostActions { take: bool },
+    HostActions {
+        take: bool,
+    },
     TakeErrors,
+    StepsUsed,
+    /// 测试用：本 realm 垫片安装消耗的执行步。
+    #[cfg(test)]
+    ShimSteps,
+    /// 测试用：工作线程按 [`Stall`] 卡住，模拟卡在原生路径里。
+    #[cfg(test)]
+    Stall(Stall),
+}
+
+/// 测试用的卡住方式。两种都只由事件（放行 / 取消标志）结束，不依赖睡眠时长，
+/// 测试结果与机器快慢无关。
+#[cfg(test)]
+enum Stall {
+    /// 不检查取消，直到测试经通道放行（或丢弃发送端）：模拟卡在不经过检查点的原生路径里。
+    UntilReleased(mpsc::Receiver<()>),
+    /// 只等宿主的取消标志：模拟在下一个检查点因取消而退出的线程。
+    UntilCancelled,
 }
 
 enum Reply {
+    NextFrame(Result<Option<u64>, String>),
     Text(Result<String, String>),
     Report(ScriptReport),
     Bool(Result<bool, String>),
@@ -450,16 +1264,201 @@ enum Reply {
     Dom(Box<ScriptDom>),
     Actions(Vec<HostAction>),
     Errors(Vec<String>),
+    Frames(Vec<FrameElement>),
+    Timer(Option<(u64, u64)>),
+    Pending(PendingScript),
+    Steps(u64),
+    /// 新 realm 的编号；内层 `Err` 是普通失败（如文档超出配额），不让线程作废。
+    Realm(Result<usize, String>),
 }
 
-/// 请求与其应答通道；应答 `Err` 表示会话级致命错误（工作线程随即退出）。
-type Envelope = (Request, mpsc::Sender<Result<Reply, String>>);
+/// 目标 realm、请求与其应答通道；应答 `Err` 表示会话级致命错误（工作线程随即退出）。
+type Envelope = (usize, Request, mpsc::Sender<Result<Reply, String>>);
 
 #[derive(Debug, Clone)]
 struct TimerEntry {
+    /// 脚本可见的定时器 id（消息任务为 0，`clearTimeout` 取消不到）。
+    handle: u64,
     fire_at_ms: u64,
     interval_ms: u64,
     repeat: bool,
+    /// `postMessage` 排进目标窗口事件循环的消息任务（不是定时器回调）：与定时器同一条队列，
+    /// 按（到期时刻, 全局排队序号）交错，到期时刻是发送那一刻的虚拟时间。
+    message: Option<MessageTask>,
+}
+
+/// 一条待投递的 `message` 事件（HTML `window.postMessage` 的「排队一个全局任务」）。
+#[derive(Debug, Clone)]
+struct MessageTask {
+    /// 结构化克隆的序列化结果（垫片的 `serializeMessage`，跨 realm 由目标垫片反序列化）。
+    data: String,
+    /// 来源窗口的源（序列化后：本地文件同源组为 `file://`，不透明源为 `null`）。
+    origin: String,
+    /// 来源窗口的 realm。
+    source: usize,
+    /// 占用的页面消息额度（[`ScriptConfig::max_message_bytes`]）：最后一份引用释放时归还。
+    _quota: Rc<MessageQuota>,
+}
+
+/// 一条排队消息占用的页面消息额度；析构（投递完毕、被取消或随框架销毁）时归还。
+#[derive(Debug)]
+struct MessageQuota {
+    bytes: usize,
+    pool: Rc<Cell<usize>>,
+}
+
+impl Drop for MessageQuota {
+    fn drop(&mut self) {
+        self.pool.set(self.pool.get().saturating_sub(self.bytes));
+    }
+}
+
+/// 子框架文档的源（[`ScriptSession::open_frame`]）。参考端 Chromium 带
+/// `--allow-file-access-from-files`，本地文件文档彼此同源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginPolicy {
+    /// 继承父文档的源（iframe srcdoc 文档与 `about:blank`）。
+    Inherit,
+    /// 本地文件（与主文档同源）。
+    File,
+    /// 新的不透明源（`data:` URL，或不带 `allow-same-origin` 的沙箱）。
+    Opaque,
+}
+
+/// realm 的源：`Tuple` 是本地文件同源组，`Opaque(n)` 是第 n 个不透明源（各不相同）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameOrigin {
+    Tuple,
+    Opaque(u32),
+}
+
+impl FrameOrigin {
+    /// HTML「源的序列化」：不透明源为 `null`；Chromium 的本地文件源序列化为 `file://`。
+    fn serialize(self) -> &'static str {
+        match self {
+            Self::Tuple => "file://",
+            Self::Opaque(_) => "null",
+        }
+    }
+}
+
+/// 同一页面（同一工作线程、同一 QuickJS `Runtime`）里全部浏览上下文的登记表。
+struct AgentState {
+    realms: RefCell<Vec<RealmLink>>,
+    /// 当前宿主请求所在的 realm：`postMessage` 的来源窗口（近似 HTML 的 incumbent settings object：
+    /// 宿主一次请求只驱动一个框架的任务，任务里的脚本调用谁的 `postMessage`，来源都是这个框架）。
+    current: Cell<usize>,
+    next_opaque: Cell<u32>,
+    /// 全部框架里排队待投递的消息占用的字节数（[`MessageQuota`]）。
+    message_bytes: Rc<Cell<usize>>,
+    /// [`ScriptConfig::max_message_bytes`]（取主框架的配置）。
+    max_message_bytes: usize,
+    /// 全部框架的 DOM 共用的配额记账：`max_dom_nodes` / `max_dom_string_bytes` / `max_dom_attributes`
+    /// 是整个页面的上限，子框架不各拿一整份。
+    dom_pool: Arc<DomPool>,
+    /// 整个页面的 DOM 上限（取主框架的配置）。
+    page_dom_limits: DomLimits,
+}
+
+/// 一个 realm 的登记项。
+struct RealmLink {
+    shared: Weak<Shared>,
+    /// realm 的全局对象（WindowProxy）；线程退出前清空（持久引用须先于运行时释放）。
+    global: Option<Persistent<Object<'static>>>,
+    /// 垫片的 `wrapNode`（把本 realm 的节点句柄包装成本 realm 的节点对象，供 `frameElement`）。
+    wrap_node: Option<Persistent<Function<'static>>>,
+    parent: Option<usize>,
+    /// 父文档里承载本框架的 `<iframe>` 元素。
+    owner: Option<NodeId>,
+    origin: FrameOrigin,
+}
+
+impl AgentState {
+    fn origin(&self, realm: usize) -> Option<FrameOrigin> {
+        self.realms.borrow().get(realm).map(|r| r.origin)
+    }
+
+    fn same_origin(&self, a: usize, b: usize) -> bool {
+        matches!((self.origin(a), self.origin(b)), (Some(x), Some(y)) if x == y)
+    }
+
+    fn parent(&self, realm: usize) -> Option<usize> {
+        self.realms.borrow().get(realm).and_then(|r| r.parent)
+    }
+
+    fn top(&self, mut realm: usize) -> usize {
+        while let Some(p) = self.parent(realm) {
+            realm = p;
+        }
+        realm
+    }
+
+    /// 框架的文档是否完全活跃（HTML「fully active」）：顶层框架总是；子框架要求承载它的 iframe 仍在
+    /// 父文档里，且父框架完全活跃。父文档状态正被借用（重入）时按活跃处理。
+    fn fully_active(&self, mut realm: usize) -> bool {
+        loop {
+            let (parent, owner) = {
+                let realms = self.realms.borrow();
+                match realms.get(realm) {
+                    Some(link) => (link.parent, link.owner),
+                    None => return false,
+                }
+            };
+            let Some(parent) = parent else {
+                return true;
+            };
+            let Some(owner) = owner else {
+                return false;
+            };
+            let Some(parent_shared) = self.shared(parent) else {
+                return false;
+            };
+            if let Ok(inner) = parent_shared.state.try_borrow() {
+                if !inner.dom.is_connected(owner) {
+                    return false;
+                }
+            }
+            realm = parent;
+        }
+    }
+
+    fn shared(&self, realm: usize) -> Option<Rc<Shared>> {
+        self.realms
+            .borrow()
+            .get(realm)
+            .and_then(|r| r.shared.upgrade())
+    }
+
+    /// `owner` 元素（`parent` 文档里）承载的子框架。
+    fn child_by_owner(&self, parent: usize, owner: NodeId) -> Option<usize> {
+        self.realms
+            .borrow()
+            .iter()
+            .position(|r| r.parent == Some(parent) && r.owner == Some(owner))
+    }
+
+    /// 子框架按承载元素的树序排列（HTML「文档树子可导航对象」，`window[i]` / `frames.length`）。
+    fn children_in_tree_order(&self, realm: usize) -> Vec<usize> {
+        let Some(shared) = self.shared(realm) else {
+            return Vec::new();
+        };
+        let Ok(inner) = shared.state.try_borrow() else {
+            return Vec::new();
+        };
+        let dom = &inner.dom;
+        dom.get_elements_by_tag_name(dom.document, "iframe")
+            .into_iter()
+            .filter_map(|id| self.child_by_owner(realm, id))
+            .collect()
+    }
+
+    /// 清空全部持久引用（运行时释放前）。
+    fn release(&self) {
+        for link in self.realms.borrow_mut().iter_mut() {
+            link.global = None;
+            link.wrap_node = None;
+        }
+    }
 }
 
 /// 工作线程内的宿主状态（只在该线程内访问）。
@@ -472,15 +1471,22 @@ struct HostInner {
     error_bytes: usize,
     /// 因 `max_errors` / `max_error_bytes` 被丢弃、尚未报告的错误条数。
     errors_dropped: usize,
-    virtual_now_ms: u64,
-    next_timer_id: u64,
+    clock: SharedClock,
+    /// 待执行任务，按全局排队序号索引。
     timers: BTreeMap<u64, TimerEntry>,
+    /// 定时器 id → 排队序号（`clearTimeout` / `clearInterval` 按 id 取消）。
+    timer_handles: HashMap<u64, u64>,
     /// 已开始执行（或按规范不应再执行）的 `<script>` 元素。
     started_scripts: HashSet<NodeId>,
     /// 动态插入、待异步执行的外链 `<script src>`。
     pending_external: VecDeque<NodeId>,
     /// 当前用户激活剩余可产生的宿主动作数；`None` 表示不在用户点击中。
     activation: Option<usize>,
+    viewport_size: [f64; 2],
+    viewport_range: [[f64; 2]; 2],
+    media_denied: usize,
+    /// 样式变更事件之间保存的动画 / 过渡状态。
+    anim: crate::anim::AnimState,
 }
 
 impl HostInner {
@@ -519,6 +1525,34 @@ impl HostInner {
     }
 
     /// 清空并返回错误列表（含丢弃汇总），额度随之恢复。
+    /// 从队列取出将要触发的定时器：一次性的移除，周期性的从当前时刻起按周期重排。
+    fn dequeue_timer(&mut self, seq: u64, entry: &TimerEntry) {
+        if entry.repeat {
+            let now = self.clock.now_ms();
+            if let Some(slot) = self.timers.get_mut(&seq) {
+                slot.fire_at_ms = now.saturating_add(entry.interval_ms);
+            }
+        } else {
+            self.remove_task(seq);
+        }
+    }
+
+    /// 移出一个任务（连同它的定时器 id 登记）。
+    fn remove_task(&mut self, seq: u64) {
+        if let Some(entry) = self.timers.remove(&seq) {
+            if entry.message.is_none() {
+                self.timer_handles.remove(&entry.handle);
+            }
+        }
+    }
+
+    /// 按脚本可见的定时器 id 取消定时器（消息任务没有 id，取消不到）。
+    fn cancel_timer(&mut self, handle: u64) {
+        if let Some(seq) = self.timer_handles.remove(&handle) {
+            self.timers.remove(&seq);
+        }
+    }
+
     fn take_errors(&mut self) -> Vec<String> {
         let mut out = std::mem::take(&mut self.errors);
         out.extend(Self::dropped_note(std::mem::take(&mut self.errors_dropped)));
@@ -532,6 +1566,8 @@ impl HostInner {
 enum Trip {
     Deadline,
     Budget,
+    /// 垫片安装超出 [`SHIM_INSTALL_STEP_LIMIT`]。
+    ShimLimit,
     Cancelled,
 }
 
@@ -540,6 +1576,7 @@ impl Trip {
         match self {
             Trip::Deadline => "脚本执行超过墙钟上限，会话已作废".to_owned(),
             Trip::Budget => "脚本耗尽会话指令预算，会话已作废".to_owned(),
+            Trip::ShimLimit => "DOM 子集垫片安装超出固定执行步上限，会话已作废".to_owned(),
             Trip::Cancelled => "脚本会话已被宿主取消".to_owned(),
         }
     }
@@ -548,6 +1585,9 @@ impl Trip {
 /// 执行预算守卫：由 QuickJS 中断回调与原生桥共同检查。
 struct Guard {
     deadline: Cell<Option<Instant>>,
+    /// 宿主任务序号：工作线程每处理一个宿主请求加一（单调，与墙钟是否执行无关）。
+    /// 「每任务」的配额（如同步布局次数）以它区分任务。
+    task: Cell<u64>,
     cancel: Arc<AtomicBool>,
     steps_left: Cell<u64>,
     tripped: Cell<Option<Trip>>,
@@ -569,6 +1609,22 @@ impl Guard {
         self.expired()
     }
 
+    /// Rust 侧长操作的工作计入执行步预算（与 JS 轮询点共用同一预算，确定性）；预算不足时
+    /// 记录原因并返回 `true`。
+    fn charge_native(&self, steps: u64) -> bool {
+        if self.tripped.get().is_some() {
+            return true;
+        }
+        let left = self.steps_left.get();
+        if left < steps {
+            self.steps_left.set(0);
+            self.tripped.set(Some(Trip::Budget));
+            return true;
+        }
+        self.steps_left.set(left - steps);
+        false
+    }
+
     /// 检查墙钟截止与宿主取消（不扣预算）；超限时记录原因。
     fn expired(&self) -> bool {
         if self.tripped.get().is_some() {
@@ -588,19 +1644,44 @@ impl Guard {
 
 /// 工作线程内原生桥与 Rust 宿主共享的状态。
 struct Shared {
+    layout_cache: RefCell<crate::layout_bridge::LayoutCache>,
     state: RefCell<HostInner>,
     guard: Rc<Guard>,
+    /// 垫片交出的 `(message) => new DOMException(message, 'InvalidStateError')`，原生函数遇到
+    /// 无效句柄时用它抛异常。`Worker` 析构时先清空：原生桥闭包持有 `Rc<Shared>`，不清空会与
+    /// 这个 JS 函数成环，运行时释放时仍有存活对象。
+    invalid_node_error: RefCell<Option<Persistent<Function<'static>>>>,
+    /// 同一页面全部 realm 的登记表（跨框架访问与 `postMessage` 路由）。
+    agent: Rc<AgentState>,
+    /// 本 realm 在登记表里的编号。
+    realm: usize,
+    /// 本 realm 垫片安装消耗的执行步（从 [`SHIM_INSTALL_STEP_LIMIT`] 里扣的部分，不计入页面预算）。
+    shim_steps: Cell<u64>,
 }
 
 /// 宿主入口（由垫片闭包返回、Rust 持有引用，不在任何全局对象上）。
 struct HostEntry {
     fire_dom_content_loaded: Persistent<Function<'static>>,
     fire_load: Persistent<Function<'static>>,
+    fire_viewport: Option<Persistent<Function<'static>>>,
     dispatch_click: Persistent<Function<'static>>,
     dispatch_focus: Persistent<Function<'static>>,
     dispatch_details: Persistent<Function<'static>>,
     dispatch_value: Persistent<Function<'static>>,
+    scroll_to: Persistent<Function<'static>>,
     invoke_timer: Persistent<Function<'static>>,
+    dispatch_script_event: Persistent<Function<'static>>,
+    /// 投递一条 `message` 事件（`postMessage` 排队的任务到期）。
+    deliver_message: Persistent<Function<'static>>,
+    /// 样式变更事件（CSS 动画 / 过渡对账）。
+    animations_sync: Persistent<Function<'static>>,
+    /// 结算的静止阶段：有限动画 finish()（兑现 finished promise）。
+    animations_rest: Persistent<Function<'static>>,
+    /// 静止阶段里排队的动画事件派发；返回出现过的动画数。
+    animations_flush: Persistent<Function<'static>>,
+    animations_sample: Option<Persistent<Function<'static>>>,
+    /// 快照用的动画导出（JSON，节点以句柄标识；没有动画时为空串）。
+    export_animations: Persistent<Function<'static>>,
 }
 
 /// 脚本执行失败的分类。
@@ -612,11 +1693,21 @@ enum ExecError {
 }
 
 /// 字段按声明顺序析构：持久化的 JS 引用必须先于 `Context` / `Runtime` 释放。
+mod dom_gaps;
+
 struct Worker {
+    gaps: BTreeMap<&'static str, usize>,
     entry: HostEntry,
     context: Context,
     runtime: Runtime,
     shared: Rc<Shared>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // 先释放 Shared 里持有的 JS 函数，之后字段按声明顺序析构（入口、上下文、运行时）。
+        self.shared.invalid_node_error.borrow_mut().take();
+    }
 }
 
 /// 求值选项：全局代码、非严格模式（词典脚本按经典脚本执行）。
@@ -627,6 +1718,106 @@ fn script_eval_options() -> EvalOptions {
     options
 }
 
+/// 垫片的求值选项：同 [`script_eval_options`]，另用保留文件名 [`SHIM_FILENAME`]（不保留源码与行号表）。
+fn shim_eval_options() -> EvalOptions {
+    let mut options = script_eval_options();
+    options.filename = Some(SHIM_FILENAME.to_owned());
+    options
+}
+
+/// 压缩内置垫片源码：进程内仅执行一次，删去空行、行首尾缩进以及纯整行 `//` 与块注释
+/// （保留 `/* HOST_* */` 占位符与换行符以保证 ASI 语义不变）。QuickJS 在 `SHIM_FILENAME`
+/// 下本就不保留源码与行号表（PATCHES.md P16），因此对 GC 时机、错误栈和 `toString()` 均不可观察，
+/// 但可减少 QuickJS 词法扫描与输入复制的字节量。
+fn compact_shim_js(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut in_block = false;
+    for raw_line in src.lines() {
+        let mut s = raw_line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if in_block {
+            if let Some(end) = s.find("*/") {
+                in_block = false;
+                s = s[end + 2..].trim();
+                if s.is_empty() {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        if s.starts_with("//") {
+            continue;
+        }
+        if s.starts_with("/*") && !s.starts_with("/* HOST_") {
+            if let Some(end) = s.find("*/") {
+                s = s[end + 2..].trim();
+                if s.is_empty() {
+                    continue;
+                }
+            } else {
+                in_block = true;
+                continue;
+            }
+        }
+        out.push_str(s);
+        out.push('\n');
+    }
+    out
+}
+
+fn compact_dom_shim() -> &'static str {
+    static COMPACT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    COMPACT.get_or_init(|| compact_shim_js(DOM_SHIM_JS))
+}
+
+fn compact_anim_shim() -> &'static str {
+    static COMPACT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    COMPACT.get_or_init(|| compact_shim_js(ANIM_SHIM_JS))
+}
+
+/// DOM 垫片源码。测试构建可以在垫片里注入只含注释与空白的填充（[`ScriptConfig::shim_padding`]），
+/// 验证页面可观察的 GC 时机与垫片源码文本无关；产品构建复用压缩后的 [`DOM_SHIM_JS`]。
+#[cfg(not(test))]
+fn dom_shim_source(_config: &ScriptConfig) -> std::borrow::Cow<'static, str> {
+    std::borrow::Cow::Borrowed(compact_dom_shim())
+}
+
+/// 见上。填充插在三处：外层闭包里 `return (` 之后（只在外层闭包之内，安装完即随外层闭包释放）、
+/// `installDom` 里第一个嵌套函数声明的函数体开头（该函数被垫片闭包长期引用）和 `installDom` 函数体的
+/// 结尾；填充里的换行也平移其后各行的行号。
+#[cfg(test)]
+fn dom_shim_source(config: &ScriptConfig) -> std::borrow::Cow<'static, str> {
+    let n = config.shim_padding;
+    if n == 0 {
+        return std::borrow::Cow::Borrowed(compact_dom_shim());
+    }
+    let pad = format!("\n/* {} */\n{}\n", "x".repeat(n), " \n".repeat(n / 16 + 1));
+    let ret = DOM_SHIM_JS
+        .find("\nreturn (")
+        .expect("外层闭包返回 installDom")
+        + "\nreturn (".len();
+    let inner = DOM_SHIM_JS[ret..]
+        .find("\n  function ")
+        .and_then(|f| DOM_SHIM_JS[ret + f..].find("{\n").map(|b| ret + f + b + 1))
+        .expect("installDom 里有嵌套函数声明");
+    let body_end = DOM_SHIM_JS
+        .strip_suffix("\n);\n})()")
+        .and_then(|head| head.rfind('}'))
+        .expect("DOM 垫片以 installDom 的右花括号结尾");
+    let mut out = String::with_capacity(DOM_SHIM_JS.len() + 3 * pad.len());
+    out.push_str(&DOM_SHIM_JS[..ret]);
+    out.push_str(&pad);
+    out.push_str(&DOM_SHIM_JS[ret..inner]);
+    out.push_str(&pad);
+    out.push_str(&DOM_SHIM_JS[inner..body_end]);
+    out.push_str(&pad);
+    out.push_str(&DOM_SHIM_JS[body_end..]);
+    std::borrow::Cow::Owned(out)
+}
+
 fn worker_main(
     html: String,
     config: ScriptConfig,
@@ -634,59 +1825,233 @@ fn worker_main(
     init_tx: mpsc::Sender<Result<(), String>>,
     requests: mpsc::Receiver<Envelope>,
 ) {
-    let mut worker = match Worker::new(&html, config, cancel) {
+    let agent = Rc::new(AgentState {
+        realms: RefCell::new(Vec::new()),
+        current: Cell::new(0),
+        next_opaque: Cell::new(0),
+        message_bytes: Rc::new(Cell::new(0)),
+        max_message_bytes: config.max_message_bytes,
+        dom_pool: Arc::new(DomPool::default()),
+        page_dom_limits: DomLimits {
+            max_nodes: config.max_dom_nodes,
+            max_depth: config.max_dom_depth,
+            max_string_bytes: config.max_dom_string_bytes,
+            max_attributes: config.max_dom_attributes,
+        },
+    });
+    let root = match Worker::new(&html, config, cancel, &agent, None) {
         Ok(w) => w,
         Err(e) => {
+            agent.release();
             interrupt::install(None);
             let _ = init_tx.send(Err(e));
             return;
         }
     };
-    worker.shared.guard.deadline.set(None);
+    root.shared.guard.deadline.set(None);
+    let mut realms = Realms {
+        agent,
+        list: vec![Some(root)],
+    };
     if init_tx.send(Ok(())).is_err() {
         return;
     }
     drop(html);
 
-    while let Ok((request, reply)) = requests.recv() {
-        let limit = worker.shared.state.borrow().config.call_time_limit;
-        worker
-            .shared
-            .guard
-            .deadline
-            .set(Some(Instant::now() + limit));
-        let result = worker.handle(request);
-        worker.shared.guard.deadline.set(None);
+    while let Ok((realm, request, reply)) = requests.recv() {
+        if matches!(request, Request::Shutdown) {
+            break;
+        }
+        let Some(deadline) = realms
+            .get(realm)
+            .map(|w| call_deadline(&w.shared.state.borrow().config))
+        else {
+            let _ = reply.send(Err("脚本会话的 realm 不存在".to_owned()));
+            continue;
+        };
+        let guard = Rc::clone(&realms.root().shared.guard);
+        guard.deadline.set(deadline);
+        guard.task.set(guard.task.get().wrapping_add(1));
+        realms.agent.current.set(realm);
+        let result = realms.handle(realm, request);
+        guard.deadline.set(None);
         let fatal = result.is_err();
         if reply.send(result).is_err() || fatal {
             break;
         }
     }
+    drop(realms);
     interrupt::install(None);
 }
 
-impl Worker {
-    fn new(html: &str, config: ScriptConfig, cancel: Arc<AtomicBool>) -> Result<Self, String> {
-        let guard = Rc::new(Guard {
-            deadline: Cell::new(Some(Instant::now() + config.call_time_limit)),
-            cancel,
-            steps_left: Cell::new(config.instruction_budget),
-            tripped: Cell::new(None),
-        });
-        // Rust 侧长操作（HTML 解析、选择器匹配、样式级联）经此询问墙钟截止 / 宿主取消。
-        let check_guard = Rc::clone(&guard);
-        interrupt::install(Some(Rc::new(move || check_guard.expired())));
+/// 本次宿主调用的墙钟截止；不执行墙钟时为 `None`。
+fn call_deadline(config: &ScriptConfig) -> Option<Instant> {
+    config
+        .enforce_call_time_limit
+        .then(|| Instant::now() + config.call_time_limit)
+}
 
-        let limits = DomLimits {
-            max_nodes: config.max_dom_nodes,
-            max_depth: config.max_dom_depth,
-            max_string_bytes: config.max_dom_string_bytes,
-            max_attributes: config.max_dom_attributes,
+/// 一个工作线程里的全部 realm（主框架为 0）。析构时先清空登记表里的持久引用，再由后往前释放 realm，
+/// 共用的 `Runtime` 随最后一个 realm 释放。
+struct Realms {
+    agent: Rc<AgentState>,
+    /// 下标与 [`AgentState::realms`] 一致；初始化失败的 realm 为 `None`。
+    list: Vec<Option<Worker>>,
+}
+
+impl Drop for Realms {
+    fn drop(&mut self) {
+        self.agent.release();
+        while let Some(worker) = self.list.pop() {
+            drop(worker);
+        }
+    }
+}
+
+impl Realms {
+    fn root(&self) -> &Worker {
+        self.list[0].as_ref().expect("主框架 realm 始终存在")
+    }
+
+    fn get(&self, realm: usize) -> Option<&Worker> {
+        self.list.get(realm).and_then(Option::as_ref)
+    }
+
+    fn handle(&mut self, realm: usize, request: Request) -> Result<Reply, String> {
+        match request {
+            Request::OpenRealm {
+                owner,
+                html,
+                config,
+                origin,
+            } => self.open_realm(realm, owner, &html, *config, origin),
+            other => match self.list.get_mut(realm).and_then(Option::as_mut) {
+                Some(worker) => worker.handle(other),
+                None => Err("脚本会话的 realm 不存在".to_owned()),
+            },
+        }
+    }
+
+    fn open_realm(
+        &mut self,
+        parent: usize,
+        owner: u64,
+        html: &str,
+        config: ScriptConfig,
+        origin: OriginPolicy,
+    ) -> Result<Reply, String> {
+        let Some(parent_worker) = self.get(parent) else {
+            return Ok(Reply::Realm(Err("父框架 realm 不存在".to_owned())));
         };
-        let mut dom = ScriptDom::parse_document_limited(html, &limits).map_err(|e| match e {
-            DomError::Interrupted => guard.tripped.get().unwrap_or(Trip::Deadline).message(),
-            other => format!("文档超出会话配额：{other}"),
-        })?;
+        let owner_id = {
+            let inner = parent_worker.shared.state.borrow();
+            match inner.dom.resolve(owner) {
+                Ok(id) => id,
+                Err(_) => return Ok(Reply::Realm(Err("子框架的承载元素已失效".to_owned()))),
+            }
+        };
+        let origin = match origin {
+            OriginPolicy::Inherit => self.agent.origin(parent).unwrap_or(FrameOrigin::Tuple),
+            OriginPolicy::File => FrameOrigin::Tuple,
+            OriginPolicy::Opaque => {
+                let n = self.agent.next_opaque.get();
+                self.agent.next_opaque.set(n + 1);
+                FrameOrigin::Opaque(n)
+            }
+        };
+        let base = {
+            let root = self.root();
+            RealmBase {
+                runtime: root.runtime.clone(),
+                guard: Rc::clone(&root.shared.guard),
+                parent,
+                owner: owner_id,
+                origin,
+            }
+        };
+        let cancel = Arc::clone(&self.root().shared.guard.cancel);
+        let result = Worker::new(html, config, cancel, &self.agent, Some(base));
+        // 已登记却初始化失败的 realm 占一个空位，保持下标与登记表一致。
+        match result {
+            Ok(worker) => {
+                let index = worker.shared.realm;
+                while self.list.len() < index {
+                    self.list.push(None);
+                }
+                self.list.push(Some(worker));
+                Ok(Reply::Realm(Ok(index)))
+            }
+            Err(e) => {
+                while self.list.len() < self.agent.realms.borrow().len() {
+                    self.list.push(None);
+                }
+                match self.root().fatal() {
+                    Some(msg) => Err(msg),
+                    None => Ok(Reply::Realm(Err(e))),
+                }
+            }
+        }
+    }
+}
+
+/// 子框架 realm 与主框架共用的部分。
+struct RealmBase {
+    runtime: Runtime,
+    guard: Rc<Guard>,
+    parent: usize,
+    owner: NodeId,
+    origin: FrameOrigin,
+}
+
+impl Worker {
+    /// `base` 为 `None` 时建立主框架（新的运行时与执行预算）；否则在主框架的运行时里建立子框架 realm。
+    fn new(
+        html: &str,
+        config: ScriptConfig,
+        cancel: Arc<AtomicBool>,
+        agent: &Rc<AgentState>,
+        base: Option<RealmBase>,
+    ) -> Result<Self, String> {
+        let guard = match &base {
+            Some(base) => Rc::clone(&base.guard),
+            None => {
+                let guard = Rc::new(Guard {
+                    deadline: Cell::new(call_deadline(&config)),
+                    task: Cell::new(0),
+                    cancel,
+                    steps_left: Cell::new(config.instruction_budget),
+                    tripped: Cell::new(None),
+                });
+                // Rust 侧长操作（HTML 解析、选择器匹配、样式级联）经此把工作量计入执行步预算，
+                // 并询问墙钟截止 / 宿主取消。
+                let check_guard = Rc::clone(&guard);
+                interrupt::install(Some(Rc::new(move |steps| {
+                    check_guard.charge_native(steps) || check_guard.expired()
+                })));
+                guard
+            }
+        };
+
+        // 整个页面共用主框架配置的 DOM 上限（子框架的配置不能放宽它）。
+        let limits = agent.page_dom_limits;
+        // DOM 配额按整个页面记账：子框架文档只能用其余框架剩下的额度。
+        let [used_nodes, used_bytes, used_attrs] = agent.dom_pool.usage();
+        let parse_limits = DomLimits {
+            max_nodes: limits.max_nodes.saturating_sub(used_nodes),
+            max_string_bytes: limits.max_string_bytes.saturating_sub(used_bytes),
+            max_attributes: limits.max_attributes.saturating_sub(used_attrs),
+            ..limits
+        };
+        let mut dom =
+            ScriptDom::parse_document_limited_scripting(html, &parse_limits, config.scripting)
+                .map_err(|e| match e {
+                    DomError::Interrupted => {
+                        guard.tripped.get().unwrap_or(Trip::Deadline).message()
+                    }
+                    other => format!("文档超出会话配额：{other}"),
+                })?;
+        dom.set_dom_limits(limits);
+        dom.join_pool(Arc::clone(&agent.dom_pool));
         // 文档节点（脚本经 `document` 持有）永不回收。
         let document = dom.document;
         dom.mark_exposed(document);
@@ -694,15 +2059,32 @@ impl Worker {
         let started_scripts: HashSet<NodeId> =
             dom.script_elements_in(dom.document).into_iter().collect();
 
-        let runtime = Runtime::new_with_alloc(RustAllocator)
-            .map_err(|e| format!("创建 JS 运行时失败：{e}"))?;
-        runtime.set_memory_limit(config.memory_limit);
-        runtime.set_max_stack_size(config.max_stack_size);
+        let runtime = match &base {
+            Some(base) => base.runtime.clone(),
+            None => {
+                let runtime = Runtime::new_with_alloc(RustAllocator)
+                    .map_err(|e| format!("创建 JS 运行时失败：{e}"))?;
+                runtime.set_memory_limit(config.memory_limit);
+                runtime.set_max_stack_size(config.max_stack_size);
+                runtime
+            }
+        };
+        let realm = agent.realms.borrow().len();
 
-        let random_seed = config.random_seed;
+        let clock = config
+            .clock
+            .clone()
+            .unwrap_or_else(|| SharedClock::new(config.random_seed));
+        // performance.now() / timeOrigin：文档创建时刻（独立会话即虚拟起点）。
+        let time_origin = clock.now_ms();
         let max_error_bytes = config.max_error_bytes;
         let shared = Rc::new(Shared {
+            layout_cache: Default::default(),
             guard,
+            invalid_node_error: RefCell::new(None),
+            agent: Rc::clone(agent),
+            realm,
+            shim_steps: Cell::new(0),
             state: RefCell::new(HostInner {
                 dom,
                 config,
@@ -710,18 +2092,25 @@ impl Worker {
                 errors: Vec::new(),
                 error_bytes: 0,
                 errors_dropped: 0,
-                virtual_now_ms: VIRTUAL_EPOCH_MS,
-                next_timer_id: 1,
+                clock,
                 timers: BTreeMap::new(),
+                timer_handles: HashMap::new(),
                 started_scripts,
                 pending_external: VecDeque::new(),
                 activation: None,
+                viewport_size: [360., 640.],
+                viewport_range: [[0.; 2]; 2],
+                media_denied: 0,
+                anim: crate::anim::AnimState::default(),
             }),
         });
-        let handler_shared = Rc::clone(&shared);
-        runtime.set_interrupt_handler(Some(Box::new(move || {
-            handler_shared.guard.on_interrupt_poll()
-        })));
+        if base.is_none() {
+            // 中断回调属于整个运行时，子框架 realm 共用主框架的执行预算与墙钟守卫。
+            let handler_shared = Rc::clone(&shared);
+            runtime.set_interrupt_handler(Some(Box::new(move || {
+                handler_shared.guard.on_interrupt_poll()
+            })));
+        }
 
         // 不注册 `Performance`（`performance.now()` 读真实时钟，破坏确定性）；其余标准内建全开。
         let context = Context::custom::<(
@@ -739,19 +2128,77 @@ impl Worker {
         )>(&runtime)
         .map_err(|e| format!("创建 JS 上下文失败：{e}"))?;
 
-        let entry = context
-            .with(
-                |ctx| match install_shim(&ctx, &shared, random_seed, max_error_bytes) {
-                    Ok(entry) => Ok(entry),
+        // 先登记 realm（垫片初始化时就可能查询父框架），初始化失败再标记为不可用。
+        agent.realms.borrow_mut().push(RealmLink {
+            shared: Rc::downgrade(&shared),
+            global: None,
+            wrap_node: None,
+            parent: base.as_ref().map(|b| b.parent),
+            owner: base.as_ref().map(|b| b.owner),
+            origin: base.as_ref().map_or(FrameOrigin::Tuple, |b| b.origin),
+        });
+        // 垫片（dom_shim.js + web_shim.js，约 270 KB 源码）的编译与安装是与输入无关的固定开销，
+        // 不计入本次宿主调用的墙钟：期间暂停墙钟截止，装完把截止时刻顺延所用时间。墙钟只约束
+        // 文档解析与页面脚本；垫片仍受确定性的执行步预算与宿主取消约束。否则垫片编译在机器高负载
+        // 时就能单独吃满一次调用的墙钟上限（会话初始化与 open_frame 都经过这里）。
+        // 执行步预算按同一原则处理：安装期间换用独立的固定额度 SHIM_INSTALL_STEP_LIMIT（JS 轮询点与
+        // Rust 侧计费都从它扣），装完恢复页面预算原值；超出固定额度时中断并作废会话（Trip::ShimLimit）。
+        // 主框架的垫片是会话的固定开销，不计入页面预算；子框架的垫片由页面（建 iframe）引起，实际消耗
+        // 装完后从页面预算扣除，预算不够时与页面脚本耗尽预算一样作废会话（Trip::Budget）。所以框架数
+        // 受 instruction_budget 约束，整页的执行步总量不超过 instruction_budget + 一次垫片安装。
+        let is_subframe = base.is_some();
+        let shim_started = Instant::now();
+        let paused_deadline = shared.guard.deadline.take();
+        let page_steps = shared.guard.steps_left.replace(SHIM_INSTALL_STEP_LIMIT);
+        let tripped_before = shared.guard.tripped.get();
+        let installed =
+            context.with(
+                |ctx| match install_shim(&ctx, &shared, time_origin, max_error_bytes) {
+                    Ok((entry, wrap_node)) => {
+                        let global = Persistent::save(&ctx, ctx.globals());
+                        Ok((entry, wrap_node, global))
+                    }
                     Err(e) if e.is_exception() => {
                         let exc = ctx.catch();
                         Err(error_text(&ctx, exc))
                     }
                     Err(e) => Err(e.to_string()),
                 },
-            )
-            .map_err(|detail| format!("初始化 DOM 子集垫片失败：{detail}"))?;
+            );
+        if let Some(deadline) = paused_deadline {
+            shared
+                .guard
+                .deadline
+                .set(Some(deadline + shim_started.elapsed()));
+        }
+        let shim_steps = SHIM_INSTALL_STEP_LIMIT - shared.guard.steps_left.get();
+        shared.shim_steps.set(shim_steps);
+        shared.guard.steps_left.set(page_steps);
+        if tripped_before.is_none() && shared.guard.tripped.get() == Some(Trip::Budget) {
+            shared.guard.tripped.set(Some(Trip::ShimLimit));
+        }
+        if is_subframe {
+            // 预算不足时 charge_native 记下 Trip::Budget，会话随即作废。
+            let _exhausted = shared.guard.charge_native(shim_steps);
+        }
+        let (entry, wrap_node, global) = match installed {
+            Ok(parts) => parts,
+            Err(detail) => {
+                // 登记项保留（编号不复用），但不再指向任何对象；它没有承载元素，不会被找到。
+                if let Some(link) = agent.realms.borrow_mut().get_mut(realm) {
+                    link.owner = None;
+                    link.parent = None;
+                }
+                shared.invalid_node_error.borrow_mut().take();
+                return Err(format!("初始化 DOM 子集垫片失败：{detail}"));
+            }
+        };
+        if let Some(link) = agent.realms.borrow_mut().get_mut(realm) {
+            link.global = Some(global);
+            link.wrap_node = Some(wrap_node);
+        }
         Ok(Self {
+            gaps: BTreeMap::new(),
             entry,
             context,
             runtime,
@@ -770,14 +2217,100 @@ impl Worker {
             Request::Click(selector) => self
                 .interact(&Step::Click { click: selector }, true)
                 .map(Reply::Bool),
+            Request::SetValue(set_value, value) => self
+                .interact(&Step::SetValue { set_value, value }, false)
+                .map(Reply::Bool),
+            Request::SyncLayout(provider, dpr) => {
+                let mut inner = self.shared.state.borrow_mut();
+                inner.config.layout_provider = Some(provider);
+                inner.config.device_pixel_ratio = dpr;
+                self.shared.layout_cache.replace(Default::default());
+                Ok(Reply::Count(0))
+            }
+            Request::SyncViewport {
+                size,
+                range,
+                offset,
+            } => {
+                let mut inner = self.shared.state.borrow_mut();
+                inner.viewport_size = size;
+                inner.viewport_range = range;
+                inner.dom.set_viewport_scroll(offset);
+                Ok(Reply::Count(0))
+            }
+            Request::ScrollTo(offset) => {
+                let scroll = self.entry.scroll_to.clone();
+                self.call_entry(&scroll, &offset)?;
+                if self.auto_settle() {
+                    self.settle_timers()?;
+                }
+                Ok(Reply::Count(0))
+            }
             Request::Steps(count) => self.run_steps(count).map(Reply::Bool),
+            Request::Step(index) => self.run_step(index).map(Reply::Bool),
+            Request::ViewportChange(resized) => {
+                let f = self.entry.fire_viewport.clone().ok_or("未启用视口事件")?;
+                self.call_entry(&f, &[if resized { 1. } else { 0. }])?;
+                if self.auto_settle() {
+                    self.settle_timers()?;
+                }
+                Ok(Reply::Count(0))
+            }
+            Request::FireLoad => {
+                let load = self.entry.fire_load.clone();
+                self.call_entry(&load, &[]).map(|()| Reply::Count(0))
+            }
+            Request::Frames => {
+                let inner = self.shared.state.borrow();
+                let dom = &inner.dom;
+                let frames = dom
+                    .get_elements_by_tag_name(dom.document, "iframe")
+                    .into_iter()
+                    .map(|id| FrameElement {
+                        handle: dom.handle_of(id),
+                        srcdoc: dom.attr(id, "srcdoc").map(str::to_owned),
+                        src: dom.attr(id, "src").map(str::to_owned),
+                        sandbox: dom.attr(id, "sandbox").map(str::to_owned),
+                        loading: dom.attr(id, "loading").map(str::to_owned),
+                    })
+                    .collect();
+                Ok(Reply::Frames(frames))
+            }
+            Request::DispatchLoad(handle) => {
+                let live = {
+                    let inner = self.shared.state.borrow();
+                    inner
+                        .dom
+                        .resolve(handle)
+                        .is_ok_and(|id| inner.dom.is_connected(id))
+                };
+                if live {
+                    let func = self.entry.dispatch_script_event.clone();
+                    self.call_entry(&func, &[handle as f64, 1.0])?;
+                }
+                Ok(Reply::Count(0))
+            }
+            Request::NextTimer(deadline) => Ok(Reply::Timer(self.earliest_timer(deadline))),
+            Request::FireTimer(id) => self.fire_queued_timer(id).map(|()| Reply::Count(0)),
+            Request::OpenRealm { .. } | Request::Shutdown => {
+                Err("脚本工作线程收到了错位的请求".to_owned())
+            }
+            Request::PendingExternal(allowed) => {
+                self.pending_external_step(allowed).map(Reply::Pending)
+            }
+            Request::Rest => self
+                .animations_rest()
+                .map(|changed| Reply::Bool(Ok(changed))),
+            Request::ReportError(message) => {
+                self.push_error(message);
+                Ok(Reply::Count(0))
+            }
             Request::StepCount => Ok(Reply::StepCount(
                 crate::steps::read(&self.shared.state.borrow().dom).map(|steps| steps.len()),
             )),
             Request::Settle => self.settle_timers().map(Reply::Count),
-            Request::Serialize => Ok(Reply::Html(
-                self.shared.state.borrow().dom.serialize_document(),
-            )),
+            Request::AdvanceFrame(ms) => self.advance_frame(ms).map(Reply::NextFrame),
+            Request::Serialize => self.serialize_with_animations().map(Reply::Html),
             Request::Snapshot => Ok(Reply::Dom(Box::new(self.shared.state.borrow().dom.clone()))),
             Request::HostActions { take } => {
                 let mut inner = self.shared.state.borrow_mut();
@@ -788,6 +2321,28 @@ impl Worker {
                 }))
             }
             Request::TakeErrors => Ok(Reply::Errors(self.shared.state.borrow_mut().take_errors())),
+            Request::StepsUsed => {
+                let budget = self.shared.state.borrow().config.instruction_budget;
+                Ok(Reply::Steps(
+                    budget.saturating_sub(self.shared.guard.steps_left.get()),
+                ))
+            }
+            #[cfg(test)]
+            Request::ShimSteps => Ok(Reply::Steps(self.shared.shim_steps.get())),
+            #[cfg(test)]
+            Request::Stall(how) => {
+                match how {
+                    Stall::UntilReleased(release) => {
+                        let _ = release.recv();
+                    }
+                    Stall::UntilCancelled => {
+                        while !self.shared.guard.cancel.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                }
+                Ok(Reply::Count(0))
+            }
         }
     }
 
@@ -844,12 +2399,62 @@ impl Worker {
         self.call_entry_with_value(func, args, None)
     }
 
+    /// 调用一个宿主入口（一个宿主任务），任务结束后做一次样式变更事件（CSS 动画 / 过渡对账）。
     fn call_entry_with_value(
         &mut self,
         func: &Persistent<Function<'static>>,
         args: &[f64],
         value: Option<&str>,
     ) -> Result<(), String> {
+        let strings: Vec<&str> = value.into_iter().collect();
+        self.call_entry_strings(func, args, &strings)
+    }
+
+    /// 定时器队列里到期的一项：定时器回调，或 `postMessage` 排队的消息任务。
+    fn run_task(&mut self, handle: u64, message: Option<MessageTask>) -> Result<(), String> {
+        match message {
+            None => {
+                let func = self.entry.invoke_timer.clone();
+                self.call_entry(&func, &[handle as f64])
+            }
+            Some(task) => {
+                let func = self.entry.deliver_message.clone();
+                self.call_entry_strings(&func, &[task.source as f64], &[&task.data, &task.origin])
+            }
+        }
+    }
+
+    /// 调用一个宿主入口（一个宿主任务），任务结束后做一次样式变更事件（CSS 动画 / 过渡对账）。
+    fn call_entry_strings(
+        &mut self,
+        func: &Persistent<Function<'static>>,
+        args: &[f64],
+        strings: &[&str],
+    ) -> Result<(), String> {
+        self.invoke_entry::<()>(func, args, strings)?;
+        let sync = self.entry.animations_sync.clone();
+        self.invoke_entry::<()>(&sync, &[], &[]).map(drop)
+    }
+
+    /// 调用一个无参宿主入口并取回字符串结果（不做样式变更事件）；脚本异常记错误后返回空串。
+    fn call_entry_text(&mut self, func: &Persistent<Function<'static>>) -> Result<String, String> {
+        Ok(self
+            .invoke_entry::<Coerced<String>>(func, &[], &[])?
+            .map(|text| text.0)
+            .unwrap_or_default())
+    }
+
+    /// 调用宿主入口（先传数值参数，再传字符串参数），之后跑完微任务。所有宿主入口调用都经过这里。
+    /// 脚本异常（入口或微任务里）记进错误列表：入口抛出时返回 `Ok(None)`；会话作废时返回 `Err`。
+    fn invoke_entry<R>(
+        &mut self,
+        func: &Persistent<Function<'static>>,
+        args: &[f64],
+        strings: &[&str],
+    ) -> Result<Option<R>, String>
+    where
+        R: for<'js> FromJs<'js>,
+    {
         let shared = Rc::clone(&self.shared);
         let outcome = self.context.with(|ctx| {
             let result = func.clone().restore(&ctx).and_then(|f| {
@@ -857,33 +2462,56 @@ impl Worker {
                     .iter()
                     .map(|&n| Value::new_number(ctx.clone(), n))
                     .collect();
-                if let Some(value) = value {
+                for value in strings {
                     args.push(js_string(&ctx, value)?);
                 }
-                f.call::<_, ()>((Rest(args),))
+                f.call::<_, R>((Rest(args),))
             });
             result.map_err(|e| classify(&ctx, &shared, e))
         });
-        let outcome = match outcome {
-            Ok(()) => Ok(()),
+        let value = match outcome {
+            Ok(value) => Some(value),
             Err(ExecError::Script(msg)) => {
                 self.push_error(msg);
-                Ok(())
+                None
             }
-            Err(ExecError::Fatal(msg)) => Err(msg),
+            Err(ExecError::Fatal(msg)) => return Err(msg),
         };
-        outcome?;
         match self.run_jobs() {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(value),
             Err(ExecError::Fatal(msg)) => Err(msg),
             Err(ExecError::Script(msg)) => {
                 self.push_error(msg);
-                Ok(())
+                Ok(value)
             }
         }
     }
 
+    /// 本 realm 的静止阶段（与参考端 `script_clock.mjs` 的 `rest` 同语义）：播完有限动画、派发动画事件，
+    /// 报告这期间页面是否有变化（DOM 变动、出现新动画、新的外链脚本）。「截止前仍有到期的定时器」
+    /// 由 [`rest_phase`] 对整组框架统一判断。
+    fn animations_rest(&mut self) -> Result<bool, String> {
+        let before = self.shared.state.borrow().dom.serialize_document();
+        let rest = self.entry.animations_rest.clone();
+        self.call_entry_text(&rest)?;
+        let flush = self.entry.animations_flush.clone();
+        let seen = self.call_entry_text(&flush)?.parse::<f64>().unwrap_or(0.0);
+        let inner = self.shared.state.borrow();
+        let mutated = inner.dom.serialize_document() != before;
+        Ok(mutated || seen > 0.0 || !inner.pending_external.is_empty())
+    }
+
+    /// 导出 HTML，并把仍有效果的动画写进 `<head>` 末尾的快照标记（见 [`crate::anim::marker_json`]）。
+    fn serialize_with_animations(&mut self) -> Result<String, String> {
+        let func = self.entry.export_animations.clone();
+        let exported = self.call_entry_text(&func)?;
+        let inner = self.shared.state.borrow();
+        Ok(crate::anim::document_with_marker(&inner.dom, &exported))
+    }
+
     fn run_document_scripts(&mut self) -> Result<ScriptReport, String> {
+        self.gaps.clear();
+        self.shared.state.borrow_mut().media_denied = 0;
         let (errors_before, dropped_before) = {
             let inner = self.shared.state.borrow();
             (inner.errors.len(), inner.errors_dropped)
@@ -906,9 +2534,16 @@ impl Worker {
 
         let dcl = self.entry.fire_dom_content_loaded.clone();
         self.call_entry(&dcl, &[])?;
-        let load = self.entry.fire_load.clone();
-        self.call_entry(&load, &[])?;
-        self.settle_timers()?;
+        // 与 Chromium 一致（实测 chrome-headless-shell 160：解析期间与 DOMContentLoaded 里动态插入的
+        // 外链脚本都在 DOMContentLoaded 之后、load 之前执行，它们推迟 load 事件）。
+        self.run_pending_external()?;
+        if !self.shared.state.borrow().config.host_driven {
+            let load = self.entry.fire_load.clone();
+            self.call_entry(&load, &[])?;
+            if self.auto_settle() {
+                self.settle_timers()?;
+            }
+        }
         let mut errors = {
             let inner = self.shared.state.borrow();
             inner.errors[errors_before.min(inner.errors.len())..].to_vec()
@@ -917,7 +2552,11 @@ impl Worker {
         errors.extend(HostInner::dropped_note(
             dropped.saturating_sub(dropped_before),
         ));
-        Ok(ScriptReport { errors })
+        Ok(ScriptReport {
+            errors,
+            dom_gaps: std::mem::take(&mut self.gaps),
+            media_denied: self.shared.state.borrow().media_denied,
+        })
     }
 
     /// 执行一段脚本源码；普通错误记录，致命错误上抛。
@@ -931,6 +2570,9 @@ impl Worker {
             ScriptSource::Code(code) => match self.eval_top_level(&code) {
                 Ok(_) => Ok(()),
                 Err(ExecError::Script(msg)) => {
+                    if let Some(name) = dom_gaps::missing_call(&code, &msg) {
+                        *self.gaps.entry(name).or_default() += 1;
+                    }
                     self.push_error(msg);
                     Ok(())
                 }
@@ -965,6 +2607,25 @@ impl Worker {
         Ok(Ok(true))
     }
 
+    fn run_step(&mut self, index: usize) -> Result<Result<bool, String>, String> {
+        let steps = match crate::steps::read(&self.shared.state.borrow().dom) {
+            Ok(steps) => steps,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some(step) = steps.get(index) else {
+            return Ok(Err(format!(
+                "请求第 {} 步，只有 {} 步",
+                index + 1,
+                steps.len()
+            )));
+        };
+        Ok(match self.interact(step, false)? {
+            Ok(true) => Ok(true),
+            Ok(false) => Err(format!("第 {} 步未匹配元素", index + 1)),
+            Err(e) => Err(format!("第 {} 步失败：{e}", index + 1)),
+        })
+    }
+
     fn interact(&mut self, step: &Step, user_click: bool) -> Result<Result<bool, String>, String> {
         // 选择器和元素类型由宿主持有的 DOM 判断，脚本无法通过改写全局查询方法绕过校验。
         let (id, func, value) = {
@@ -992,70 +2653,200 @@ impl Worker {
                 _ => return Ok(Err("交互元素类型不符".into())),
             }
         };
-        if user_click {
-            self.shared.state.borrow_mut().activation = Some(1);
-        }
-        let outcome = self.call_entry_with_value(&func, &[f64::from(node_to_js(id))], value);
+        let handle = {
+            let mut inner = self.shared.state.borrow_mut();
+            if user_click {
+                inner.activation = Some(1);
+            }
+            inner.dom.handle_of(id)
+        };
+        let outcome = self.call_entry_with_value(&func, &[handle as f64], value);
         self.shared.state.borrow_mut().activation = None;
         outcome?;
-        self.settle_timers()?;
+        if self.auto_settle() {
+            self.settle_timers()?;
+        }
         Ok(Ok(true))
     }
 
-    fn settle_timers(&mut self) -> Result<usize, String> {
-        let (start_ms, max_ms, max_steps) = {
+    /// 按插入顺序执行已排队的动态外链脚本（执行中再插入的也排在后面一并执行）。
+    /// 超过 `settle_max_scripts` 个即记一条错误、停止执行余下的脚本（留在队列里）。
+    fn run_pending_external(&mut self) -> Result<(), String> {
+        let max_scripts = self.shared.state.borrow().config.settle_max_scripts;
+        let mut ran = 0usize;
+        loop {
+            self.check_live()?;
+            match self.pending_external_step(ran < max_scripts)? {
+                PendingScript::Ran => ran += 1,
+                PendingScript::None | PendingScript::Blocked => return Ok(()),
+            }
+        }
+    }
+
+    /// 取出一个排队的动态外链脚本执行；`allowed` 为假（已到上限）时放回队首、记一条错误。
+    fn pending_external_step(&mut self, allowed: bool) -> Result<PendingScript, String> {
+        let pending = self.shared.state.borrow_mut().pending_external.pop_front();
+        let Some(script_id) = pending else {
+            return Ok(PendingScript::None);
+        };
+        if !allowed {
+            let mut inner = self.shared.state.borrow_mut();
+            inner.pending_external.push_front(script_id);
+            let max = inner.config.settle_max_scripts;
+            inner.push_error(format!("一次结算执行的动态外链脚本超过上限 {max}"));
+            return Ok(PendingScript::Blocked);
+        }
+        self.run_external(script_id)?;
+        Ok(PendingScript::Ran)
+    }
+
+    /// 本 realm 到期时刻不晚于 `deadline` 的最早定时器（到期时刻, 全局排队序号）。
+    fn earliest_timer(&self, deadline: u64) -> Option<(u64, u64)> {
+        // 不再完全活跃的文档（承载它的 iframe 已移出文档）不再执行任务：定时器与消息都丢弃
+        // （HTML 事件循环只执行完全活跃文档的任务；参考端的 `alive()`）。
+        if !self.shared.agent.fully_active(self.shared.realm) {
+            let mut inner = self.shared.state.borrow_mut();
+            inner.timers.clear();
+            inner.timer_handles.clear();
+            return None;
+        }
+        self.shared
+            .state
+            .borrow()
+            .timers
+            .iter()
+            .filter(|(_, t)| t.fire_at_ms <= deadline)
+            .map(|(&seq, t)| (t.fire_at_ms, seq))
+            .min()
+    }
+
+    /// 触发一个定时器（时钟已推进到它的到期时刻）：一次性的移出队列，周期性的按当前时刻重排。
+    /// 已被取消的什么都不做。
+    fn fire_queued_timer(&mut self, seq: u64) -> Result<(), String> {
+        let due = {
+            let mut inner = self.shared.state.borrow_mut();
+            let entry = inner.timers.get(&seq).cloned();
+            if let Some(entry) = &entry {
+                inner.dequeue_timer(seq, entry);
+            }
+            entry
+        };
+        match due {
+            Some(entry) => self.run_task(entry.handle, entry.message),
+            None => Ok(()),
+        }
+    }
+
+    /// 执行一个动态外链脚本，然后与浏览器一样在该元素上派发 `load`（取到源码）或 `error`（取不到）。
+    /// 脚本本身抛异常仍算加载成功（浏览器同样派发 load）。
+    fn run_external(&mut self, script_id: NodeId) -> Result<(), String> {
+        let (source, handle) = {
             let inner = self.shared.state.borrow();
             (
-                inner.virtual_now_ms,
-                inner.config.settle_max_ms,
-                inner.config.settle_max_steps,
+                script_source(&inner, script_id),
+                inner.dom.handle_of(script_id),
             )
         };
-        let deadline = start_ms.saturating_add(max_ms);
-        let mut fired = 0usize;
+        let loaded = !matches!(source, ScriptSource::Error(_));
+        self.run_source(source)?;
+        let func = self.entry.dispatch_script_event.clone();
+        self.call_entry(&func, &[handle as f64, if loaded { 1.0 } else { 0.0 }])
+    }
 
-        while fired < max_steps {
-            if self.shared.guard.expired() {
-                return Err(self.fatal().unwrap_or_else(|| Trip::Deadline.message()));
-            }
-            // 动态插入的外链脚本按「异步脚本」语义在下一个任务执行。
-            let pending = self.shared.state.borrow_mut().pending_external.pop_front();
-            if let Some(script_id) = pending {
-                let source = script_source(&self.shared.state.borrow(), script_id);
-                self.run_source(source)?;
-                fired += 1;
-                continue;
-            }
-            let next = {
-                let mut inner = self.shared.state.borrow_mut();
-                let earliest = inner
-                    .timers
-                    .iter()
-                    .filter(|(_, t)| t.fire_at_ms <= deadline)
-                    .min_by_key(|(&id, t)| (t.fire_at_ms, id))
-                    .map(|(&id, t)| (id, t.clone()));
-                let Some((id, entry)) = earliest else {
-                    break;
-                };
-                if entry.fire_at_ms > inner.virtual_now_ms {
-                    inner.virtual_now_ms = entry.fire_at_ms;
-                }
-                let current_now = inner.virtual_now_ms;
-                if entry.repeat {
-                    if let Some(slot) = inner.timers.get_mut(&id) {
-                        slot.fire_at_ms = current_now.saturating_add(entry.interval_ms);
-                    }
-                } else {
-                    inner.timers.remove(&id);
-                }
-                (id, current_now)
-            };
+    fn auto_settle(&self) -> bool {
+        let inner = self.shared.state.borrow();
+        !inner.config.host_driven && !inner.config.realtime
+    }
 
-            let func = self.entry.invoke_timer.clone();
-            self.call_entry(&func, &[next.0 as f64, next.1 as f64])?;
-            fired += 1;
+    fn advance_frame(&mut self, elapsed: u64) -> Result<Result<Option<u64>, String>, String> {
+        let Some(sample) = self.entry.animations_sample.clone() else {
+            return Ok(Err("未启用实时模式".into()));
+        };
+        let (clock, limits) = {
+            let inner = self.shared.state.borrow();
+            (inner.clock.clone(), SettleLimits::of(&inner.config))
+        };
+        let deadline = VIRTUAL_EPOCH_MS.saturating_add(elapsed);
+        if deadline < clock.now_ms() || elapsed > MAX_FRAME_MS {
+            return Ok(Err("帧时间越界或回退".into()));
         }
-        Ok(fired)
+        let mut counts = SettleCounts::default();
+        if fire_due_timers(self, deadline, limits, &mut counts)?
+            || self.earliest_timer(deadline).is_some()
+        {
+            return Err("单帧任务超过预算".into());
+        }
+        clock.advance_to(deadline);
+        let active = self.call_entry_text(&sample)? == "1";
+        let flush = self.entry.animations_flush.clone();
+        self.call_entry_text(&flush)?;
+        let pending = !self.shared.state.borrow().pending_external.is_empty();
+        let next = if active || pending {
+            Some(elapsed + 1)
+        } else {
+            self.earliest_timer(u64::MAX)
+                .map(|(at, _)| at.saturating_sub(VIRTUAL_EPOCH_MS).max(elapsed + 1))
+        };
+        Ok(Ok(next))
+    }
+
+    /// 一次结算（[`settle`]，与 [`settle_frames`] 同一套流程）：本 realm 是唯一的框架。
+    fn settle_timers(&mut self) -> Result<usize, String> {
+        let (deadline, limits) = {
+            let inner = self.shared.state.borrow();
+            (
+                inner
+                    .clock
+                    .now_ms()
+                    .saturating_add(inner.config.settle_max_ms),
+                SettleLimits::of(&inner.config),
+            )
+        };
+        settle(self, deadline, limits)
+    }
+}
+
+/// 单个会话的结算：只有本 realm 一个框架，时钟是本会话的（可能与其它框架共用）。
+impl TaskHost for Worker {
+    fn frame_count(&self) -> usize {
+        1
+    }
+
+    fn check_live(&self) -> Result<(), String> {
+        if self.shared.guard.expired() {
+            return Err(self.fatal().unwrap_or_else(|| Trip::Deadline.message()));
+        }
+        Ok(())
+    }
+
+    fn run_pending_external(
+        &mut self,
+        _index: usize,
+        allowed: bool,
+    ) -> Result<PendingScript, String> {
+        self.pending_external_step(allowed)
+    }
+
+    fn next_timer(&mut self, _index: usize, deadline: u64) -> Result<Option<(u64, u64)>, String> {
+        Ok(self.earliest_timer(deadline))
+    }
+
+    fn fire_timer(&mut self, _index: usize, at: u64, id: u64) -> Result<(), String> {
+        self.shared.state.borrow().clock.advance_to(at);
+        self.fire_queued_timer(id)
+    }
+
+    fn after_task(&mut self, _index: usize) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn rest(&mut self, _index: usize) -> Result<bool, String> {
+        self.animations_rest()
+    }
+
+    fn report(&mut self, message: String) -> Result<(), String> {
+        self.push_error(message);
+        Ok(())
     }
 }
 
@@ -1124,7 +2915,8 @@ enum ScriptSource {
 
 /// 取 `<script>` 元素要执行的源码（类型不可执行则跳过，外链按沙箱规则读本地文件）。
 fn script_source(inner: &HostInner, id: NodeId) -> ScriptSource {
-    if !is_executable_script_type(inner.dom.attr(id, "type")) {
+    // 禁用脚本的文档（沙箱）里，任何脚本都不执行（HTML「准备脚本元素」：scripting 禁用即返回）。
+    if !inner.config.scripting || !is_executable_script_type(inner.dom.attr(id, "type")) {
         return ScriptSource::Skip;
     }
     if let Some(src) = inner.dom.attr(id, "src") {
@@ -1175,9 +2967,25 @@ fn is_windows_device_name(segment: &str) -> bool {
         })
 }
 
-/// 把 `<script src>` 解析为本地文件路径：先做纯字符串层面的校验与规范化（不触碰文件系统），
-/// 拒绝任何协议、盘符、绝对路径、UNC、设备名与越出根目录的 `..`，之后才 canonicalize。
-fn resolve_local_script(config: &ScriptConfig, src: &str) -> Result<PathBuf, String> {
+/// 本地脚本的位置：规范化后的根目录，加上根目录以下逐段的路径（最后一段是脚本文件）。
+#[derive(Debug)]
+struct ConfinedPath {
+    root: PathBuf,
+    components: Vec<std::ffi::OsString>,
+}
+
+impl ConfinedPath {
+    fn full(&self) -> PathBuf {
+        let mut p = self.root.clone();
+        p.extend(&self.components);
+        p
+    }
+}
+
+/// 把 `<script src>` 解析为根目录内的逐段路径：先做纯字符串层面的校验与规范化（不触碰文件系统），
+/// 拒绝任何协议、盘符、绝对路径、UNC、设备名与越出根目录的 `..`，之后才规范化宿主给的根目录与
+/// 脚本目录。文件本身不在这里检查：先打开、再校验打开的句柄（[`open_confined`]）。
+fn resolve_local_script(config: &ScriptConfig, src: &str) -> Result<ConfinedPath, String> {
     let trimmed = src.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("//")
@@ -1231,19 +3039,161 @@ fn resolve_local_script(config: &ScriptConfig, src: &str) -> Result<PathBuf, Str
             root.display()
         ));
     }
-    let canon = fs::canonicalize(&joined)
-        .map_err(|e| format!("找不到本地脚本 {}：{e}", joined.display()))?;
+    // 根目录与脚本目录由宿主给出（不受词典内容控制），规范化后得到脚本目录在根目录下的相对位置；
+    // 词典给出的各段（segments）不经 canonicalize，逐段由 open_confined 校验。
     let canon_root =
         fs::canonicalize(root).map_err(|e| format!("脚本根目录无效 {}：{e}", root.display()))?;
-    // 解析符号链接后再查一次。
-    if !canon.starts_with(&canon_root) {
+    let canon_base = fs::canonicalize(base_dir)
+        .map_err(|e| format!("脚本目录无效 {}：{e}", base_dir.display()))?;
+    let Ok(base_rel) = canon_base.strip_prefix(&canon_root) else {
+        return Err(format!(
+            "沙箱拒绝越界路径脚本：{} 不在 {} 内",
+            canon_base.display(),
+            canon_root.display()
+        ));
+    };
+    let mut components: Vec<std::ffi::OsString> = Vec::new();
+    for c in base_rel.components() {
+        match c {
+            std::path::Component::Normal(name) => components.push(name.to_owned()),
+            _ => return Err(format!("脚本目录无效：{}", canon_base.display())),
+        }
+    }
+    components.extend(segments.iter().map(std::ffi::OsString::from));
+    Ok(ConfinedPath {
+        root: canon_root,
+        components,
+    })
+}
+
+/// 先打开、再校验打开的句柄（issue #70 TOCTOU）：校验的对象就是之后读取的那个文件，
+/// 「校验路径」与「读取文件」之间不存在可以把路径换成指向根目录外的窗口。
+///
+/// 两个平台的行为相同：根目录以下的任何一段是符号链接 / 重解析点（Windows 的目录联接等）都拒绝，
+/// 同一份词典在各平台加载到同一组脚本。机制不同：
+/// - Windows：从根目录起逐段打开并持有句柄（不共享删除权限，这些目录在持有期间不能被改名、删除
+///   或替换），每段以「不跟随重解析点」打开并检查属性，最后同样方式打开文件本身。整条路径在打开
+///   文件时被钉住，打开到的必然是根目录内的那个文件；
+/// - Unix：逐段拒绝符号链接后打开文件，再把打开的句柄与「此刻根目录内该路径」上的文件比对
+///   （设备号 + inode）：两次之间路径被换过就对不上，拒绝。
+#[cfg(windows)]
+fn open_confined(path: &ConfinedPath) -> Result<fs::File, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    // 不共享删除权限：持有期间别人不能改名 / 删除 / 替换这一段。目录要带 BACKUP_SEMANTICS 才能打开。
+    let open = |p: &Path, dir: bool| -> std::io::Result<fs::File> {
+        let mut options = fs::OpenOptions::new();
+        if dir {
+            options
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+        } else {
+            options
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        options
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(p)
+    };
+    let full = path.full();
+    let fail = |e: std::io::Error| format!("找不到本地脚本 {}：{e}", full.display());
+    let Some((file_name, dirs)) = path.components.split_last() else {
+        return Err(format!("脚本路径为空：{}", full.display()));
+    };
+    // 不跟随重解析点打开后，这一段本身是链接 / 联接时属性里带 REPARSE_POINT。
+    let reject_reparse = |handle: &fs::File, at: &Path| -> Result<fs::Metadata, String> {
+        let meta = handle.metadata().map_err(fail)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!(
+                "沙箱拒绝经符号链接 / 重解析点的脚本路径：{}",
+                at.display()
+            ));
+        }
+        Ok(meta)
+    };
+    let mut prefix = path.root.clone();
+    let mut pinned = vec![open(&prefix, true).map_err(fail)?];
+    for name in dirs {
+        prefix.push(name);
+        let handle = open(&prefix, true).map_err(fail)?;
+        if !reject_reparse(&handle, &prefix)?.is_dir() {
+            return Err(format!("本地脚本路径不是目录：{}", prefix.display()));
+        }
+        pinned.push(handle);
+    }
+    prefix.push(file_name);
+    let file = open(&prefix, false).map_err(fail)?;
+    reject_reparse(&file, &prefix)?;
+    // 已拿到文件句柄，之后只从句柄读取；路径上的钉子到此放开。
+    drop(pinned);
+    Ok(file)
+}
+
+#[cfg(not(windows))]
+fn open_confined(path: &ConfinedPath) -> Result<fs::File, String> {
+    let full = path.full();
+    let fail = |e: std::io::Error| format!("找不到本地脚本 {}：{e}", full.display());
+    let mut prefix = path.root.clone();
+    for name in &path.components {
+        prefix.push(name);
+        if fs::symlink_metadata(&prefix)
+            .map_err(fail)?
+            .file_type()
+            .is_symlink()
+        {
+            return Err(format!(
+                "沙箱拒绝经符号链接 / 重解析点的脚本路径：{}",
+                prefix.display()
+            ));
+        }
+    }
+    let file = fs::File::open(&full).map_err(fail)?;
+    verify_opened(&file, path, &full)?;
+    Ok(file)
+}
+
+/// 打开之后的校验：句柄指向的文件必须就是此刻根目录内该路径上的文件。
+#[cfg(unix)]
+fn verify_opened(file: &fs::File, path: &ConfinedPath, full: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let replaced = || format!("沙箱拒绝在校验期间被替换的脚本路径：{}", full.display());
+    let canon = fs::canonicalize(full).map_err(|_| replaced())?;
+    if !canon.starts_with(&path.root) {
         return Err(format!(
             "沙箱拒绝越界路径脚本：{} 不在 {} 内",
             canon.display(),
-            canon_root.display()
+            path.root.display()
         ));
     }
-    Ok(canon)
+    let opened = file.metadata().map_err(|_| replaced())?;
+    let at_path = fs::metadata(&canon).map_err(|_| replaced())?;
+    if opened.dev() != at_path.dev() || opened.ino() != at_path.ino() {
+        return Err(replaced());
+    }
+    Ok(())
+}
+
+/// 既非 Unix 也非 Windows 的目标（本仓库不构建）：标准库给不出文件身份，只能先校验路径后读取，
+/// 保留 TOCTOU 窗口。
+#[cfg(not(any(unix, windows)))]
+fn verify_opened(_: &fs::File, path: &ConfinedPath, full: &Path) -> Result<(), String> {
+    let canon =
+        fs::canonicalize(full).map_err(|e| format!("找不到本地脚本 {}：{e}", full.display()))?;
+    if !canon.starts_with(&path.root) {
+        return Err(format!(
+            "沙箱拒绝越界路径脚本：{} 不在 {} 内",
+            canon.display(),
+            path.root.display()
+        ));
+    }
+    Ok(())
 }
 
 fn load_local_script(config: &ScriptConfig, src: &str) -> Result<String, String> {
@@ -1254,9 +3204,13 @@ fn load_local_script(config: &ScriptConfig, src: &str) -> Result<String, String>
         }
         return Ok(code.clone());
     }
-    let path = resolve_local_script(config, src)?;
-    let meta =
-        fs::metadata(&path).map_err(|e| format!("读取本地脚本 {} 失败：{e}", path.display()))?;
+    let confined = resolve_local_script(config, src)?;
+    let path = confined.full();
+    // 先打开、再校验句柄；类型与大小也从同一个句柄读，不再经路径二次查询。
+    let file = open_confined(&confined)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("读取本地脚本 {} 失败：{e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("本地脚本不是普通文件：{}", path.display()));
     }
@@ -1270,11 +3224,8 @@ fn load_local_script(config: &ScriptConfig, src: &str) -> Result<String, String>
     // 文件可能在 metadata 与读取之间增长，实际读取也要受限。
     use std::io::Read;
     let mut code = String::new();
-    fs::File::open(&path)
-        .and_then(|file| {
-            file.take(config.max_script_bytes.saturating_add(1))
-                .read_to_string(&mut code)
-        })
+    file.take(config.max_script_bytes.saturating_add(1))
+        .read_to_string(&mut code)
         .map_err(|e| format!("读取本地脚本 {} 失败：{e}", path.display()))?;
     if code.len() as u64 > config.max_script_bytes {
         return Err("本地脚本超过大小上限".into());
@@ -1309,19 +3260,23 @@ fn record_host_action(inner: &mut HostInner, href: &str) {
     let Some(action) = parse_host_href(href) else {
         return;
     };
+    queue_action(inner, action);
+}
+
+fn queue_action(inner: &mut HostInner, action: HostAction) -> bool {
     let Some(remaining) = inner.activation.as_mut() else {
-        return;
+        return false;
     };
     if *remaining == 0 || inner.host_actions.len() >= inner.config.max_host_actions {
-        return;
+        return false;
     }
     *remaining -= 1;
     inner.host_actions.push(action);
+    true
 }
 
-fn node_to_js(id: NodeId) -> i32 {
-    i32::try_from(id).unwrap_or(i32::MAX)
-}
+/// JS 数值能精确表示的最大整数（2^53 - 1）；节点句柄不会超过它。
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
 type JsResult<T> = rquickjs::Result<T>;
 
@@ -1333,12 +3288,19 @@ fn dom_error_to_js<'js>(ctx: &Ctx<'js>, err: &DomError) -> JsResult<Value<'js>> 
     js_string(ctx, &format!("{}:{err}", err.dom_exception_name()))
 }
 
-fn id_value<'js>(ctx: &Ctx<'js>, id: NodeId) -> Value<'js> {
-    Value::new_int(ctx.clone(), node_to_js(id))
+/// 节点句柄转 JS 数值（不超过 2^53，精确表示）。
+fn handle_value<'js>(ctx: &Ctx<'js>, handle: NodeHandle) -> Value<'js> {
+    Value::new_number(ctx.clone(), handle as f64)
 }
 
-fn opt_id_value<'js>(ctx: &Ctx<'js>, id: Option<NodeId>) -> Value<'js> {
-    Value::new_int(ctx.clone(), id.map_or(-1, node_to_js))
+/// 可空节点句柄：`None` 为 -1（垫片据此返回 `null`）。
+fn opt_handle_value<'js>(ctx: &Ctx<'js>, handle: Option<NodeHandle>) -> Value<'js> {
+    handle.map_or_else(|| Value::new_int(ctx.clone(), -1), |h| handle_value(ctx, h))
+}
+
+/// 一组节点 ID 的当前句柄（交给垫片的 JSON 列表）。
+fn handles_of(dom: &ScriptDom, ids: &[NodeId]) -> Vec<NodeHandle> {
+    ids.iter().map(|&id| dom.handle_of(id)).collect()
 }
 
 fn json_value<'js, T: Serialize>(ctx: &Ctx<'js>, v: &T, fallback: &str) -> JsResult<Value<'js>> {
@@ -1368,13 +3330,14 @@ fn arg_str<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], idx: usize) -> JsResult<Str
     Coerced::<String>::from_js(ctx, arg(ctx, args, idx)).map(|c| c.0)
 }
 
-/// 读取节点 ID 参数（只接受非负整数，范围校验在取到 DOM 后进行）。
-fn arg_node<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], idx: usize) -> JsResult<NodeId> {
+/// 读取节点句柄参数（只接受不超过 2^53 - 1 的非负整数；是否指向存活节点在取到 DOM 后
+/// 由 [`ScriptDom::resolve`] 校验）。
+fn arg_node<'js>(ctx: &Ctx<'js>, args: &[Value<'js>], idx: usize) -> JsResult<NodeHandle> {
     let n = arg_num(ctx, args, idx)?;
-    if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= f64::from(i32::MAX) {
-        Ok(n as NodeId)
+    if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= MAX_SAFE_INTEGER {
+        Ok(n as NodeHandle)
     } else {
-        Err(Exception::throw_range(ctx, "无效 NodeId"))
+        Err(Exception::throw_range(ctx, "无效节点句柄"))
     }
 }
 
@@ -1402,27 +3365,71 @@ fn with_inner<'js, R>(
     Ok(result)
 }
 
-/// 读取型原生函数：校验节点后在只读 DOM 上计算结果（纯 Rust 数据，JS 值在借用结束后再创建）。
+/// 句柄无效（伪造、越界、节点已回收或代际不符）时抛出的异常：垫片的
+/// `DOMException('…', 'InvalidStateError')`；垫片尚未交出构造函数时退回 `TypeError`。
+fn invalid_node_error<'js>(ctx: &Ctx<'js>, shared: &Shared, handle: NodeHandle) -> rquickjs::Error {
+    let msg = format!("节点句柄 {handle} 无效（伪造、越界或节点已被回收）");
+    let factory = shared.invalid_node_error.borrow().clone();
+    if let Some(factory) = factory {
+        return match factory
+            .restore(ctx)
+            .and_then(|f| f.call::<_, Value>((msg.as_str(),)))
+        {
+            Ok(exception) => ctx.throw(exception),
+            // 构造途中被中断等：原样上抛。
+            Err(e) => e,
+        };
+    }
+    Exception::throw_type(ctx, &msg)
+}
+
+/// 解析一组句柄后在宿主状态上执行闭包；任一句柄无效时抛 [`invalid_node_error`]，闭包不执行。
+fn with_nodes<'js, const N: usize, R>(
+    ctx: &Ctx<'js>,
+    shared: &Shared,
+    handles: [NodeHandle; N],
+    f: impl FnOnce(&mut HostInner, [NodeId; N]) -> R,
+) -> JsResult<R> {
+    let result = with_inner(ctx, shared, |inner| {
+        let mut ids = [0; N];
+        for (slot, &h) in ids.iter_mut().zip(handles.iter()) {
+            *slot = inner.dom.resolve(h).map_err(|_| h)?;
+        }
+        Ok(f(inner, ids))
+    })?;
+    result.map_err(|bad| invalid_node_error(ctx, shared, bad))
+}
+
+/// 单个句柄的 [`with_nodes`]。
+fn with_node<'js, R>(
+    ctx: &Ctx<'js>,
+    shared: &Shared,
+    handle: NodeHandle,
+    f: impl FnOnce(&mut HostInner, NodeId) -> R,
+) -> JsResult<R> {
+    with_nodes(ctx, shared, [handle], |inner, [id]| f(inner, id))
+}
+
+/// 读取型原生函数：解析句柄后在只读 DOM 上计算结果（纯 Rust 数据，JS 值在借用结束后再创建）。
 fn read_node<'js, R>(
     ctx: &Ctx<'js>,
     shared: &Shared,
-    id: NodeId,
-    f: impl FnOnce(&ScriptDom) -> R,
+    handle: NodeHandle,
+    f: impl FnOnce(&ScriptDom, NodeId) -> R,
 ) -> JsResult<R> {
-    with_inner(ctx, shared, |inner| {
-        inner.dom.check_id(id).ok().map(|_| f(&inner.dom))
-    })?
-    .ok_or_else(|| Exception::throw_type(ctx, &format!("节点 {id} 不存在")))
+    with_node(ctx, shared, handle, |inner, id| f(&inner.dom, id))
 }
 
-/// 创建型原生函数：成功返回新节点 ID，失败返回 `"Name:message"` 由垫片抛 DOMException。
+/// 创建型原生函数：成功返回新节点句柄，失败返回 `"Name:message"` 由垫片抛 DOMException。
 fn create_with<'js>(
     ctx: &Ctx<'js>,
     shared: &Shared,
     f: impl FnOnce(&mut ScriptDom) -> Result<NodeId, DomError>,
 ) -> JsResult<Value<'js>> {
-    match with_inner(ctx, shared, |inner| f(&mut inner.dom))? {
-        Ok(id) => Ok(id_value(ctx, id)),
+    match with_inner(ctx, shared, |inner| {
+        f(&mut inner.dom).map(|id| inner.dom.handle_of(id))
+    })? {
+        Ok(handle) => Ok(handle_value(ctx, handle)),
         Err(e) => dom_error_to_js(ctx, &e),
     }
 }
@@ -1439,29 +3446,130 @@ fn unit_or_dom_error<'js, T>(ctx: &Ctx<'js>, r: Result<T, DomError>) -> JsResult
 fn install_shim<'js>(
     ctx: &Ctx<'js>,
     shared: &Rc<Shared>,
-    random_seed: u32,
+    time_origin: u64,
     max_error_bytes: usize,
-) -> JsResult<HostEntry> {
+) -> JsResult<(HostEntry, Persistent<Function<'static>>)> {
     let bridge = build_native_bridge(ctx, shared)?;
-    let init: Function = ctx.eval_with_options(DOM_SHIM_JS, script_eval_options())?;
+    let mut source = dom_shim_source(&shared.state.borrow().config);
+    // 只组合编译时内置的代码。未启用的会话不分配新增类、闭包或原生桥。
+    if shared.state.borrow().config.live_viewport {
+        source = std::borrow::Cow::Owned(
+            source
+                .replace("/* HOST_VIEWPORT */", include_str!("viewport_shim.js"))
+                .replace("/* HOST_QUERY */", "observeQuery(this, media);")
+                .replace(
+                    "/* HOST_REMOVE_EMPTY */",
+                    r#"
+                    if (!kept.length) {
+                      mapDelete(map, type);
+                      let active = false;
+                      mapForEach(map, () => { active = true; });
+                      if (!active) mapDelete(listenerMap, target);
+                    }
+                "#,
+                )
+                .replace("/* HOST_VIEWPORT_HOOK */", "fireViewport,")
+                .replace(
+                    "/* HOST_VIEWPORT_ENTRY */",
+                    "fireViewport: webHooks.fireViewport,",
+                ),
+        );
+    }
+    if shared.state.borrow().config.media_requests {
+        source = std::borrow::Cow::Owned(
+            source
+                .replace("/* HOST_MEDIA_INTERFACES */", include_str!("media_shim.js"))
+                .replace(
+                    "/* HOST_MEDIA_WRAPPER */",
+                    r#"
+              if (info.tag === 'audio') objectSetPrototypeOf(inst, HTMLAudioElement.prototype);
+              if (info.tag === 'video') objectSetPrototypeOf(inst, HTMLVideoElement.prototype);
+            "#,
+                ),
+        );
+    }
+    if !shared.state.borrow().config.card_commands.is_empty() {
+        source = std::borrow::Cow::Owned(source.replace(
+            "/* HOST_CARD_COMMAND */",
+            r#"
+          global.pycmd = function pycmd(command) {
+            if (typeof command === 'string') native.cardCommand(command);
+          };
+        "#,
+        ));
+    }
+    let init: Function = ctx.eval_with_options(&*source, shim_eval_options())?;
+    drop(source);
     let options = Object::new(ctx.clone())?;
-    options.set("randomSeed", f64::from(random_seed))?;
+    options.set("virtualEpoch", time_origin as f64)?;
     // 垫片上报错误前先按这个 UTF-16 长度截断，避免把超大异常文本整份复制进 Rust。
     options.set("maxErrorChars", max_error_bytes as f64)?;
-    let entry: Object = init.call((ctx.globals(), bridge, options))?;
+    let document = {
+        let inner = shared.state.borrow();
+        inner.dom.handle_of(inner.dom.document)
+    };
+    options.set("documentHandle", document as f64)?;
+    options.set("scripting", shared.state.borrow().config.scripting)?;
+    let dpr = shared.state.borrow().config.device_pixel_ratio;
+    options.set(
+        "devicePixelRatio",
+        if dpr.is_finite() && dpr > 0.0 {
+            dpr
+        } else {
+            1.0
+        },
+    )?;
+    let entry: Object = init.call((ctx.globals(), bridge.clone(), options))?;
+    let hooks: Object = entry.get("animationHooks")?;
+    let realtime = shared.state.borrow().config.realtime;
+    let anim_base = compact_anim_shim();
+    let animation_source = if realtime {
+        std::borrow::Cow::Owned(anim_base.replace(
+            "/* HOST_ANIMATION_FRAME */",
+            concat!("sample:", include_str!("frame_sample.js"), ","),
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(anim_base)
+    };
+    let anim_init: Function = ctx.eval_with_options(&*animation_source, shim_eval_options())?;
+    let anim_entry: Object = anim_init.call((ctx.globals(), bridge, hooks))?;
+    let get_anim_fn = |name: &str| -> JsResult<Persistent<Function<'static>>> {
+        let f: Function = anim_entry.get(name)?;
+        Ok(Persistent::save(ctx, f))
+    };
     let get_fn = |name: &str| -> JsResult<Persistent<Function<'static>>> {
         let f: Function = entry.get(name)?;
         Ok(Persistent::save(ctx, f))
     };
-    Ok(HostEntry {
+    let host_entry = HostEntry {
         fire_dom_content_loaded: get_fn("fireDomContentLoaded")?,
         fire_load: get_fn("fireLoad")?,
+        fire_viewport: shared
+            .state
+            .borrow()
+            .config
+            .live_viewport
+            .then(|| get_fn("fireViewport"))
+            .transpose()?,
         dispatch_click: get_fn("dispatchClick")?,
         dispatch_focus: get_fn("dispatchFocus")?,
         dispatch_details: get_fn("dispatchDetails")?,
         dispatch_value: get_fn("dispatchValue")?,
+        // 在页面脚本运行前保存原始 scrollTo，页面重写全局绑定不能改变宿主操作。
+        scroll_to: Persistent::save(ctx, ctx.globals().get::<_, Function>("scrollTo")?),
         invoke_timer: get_fn("invokeTimer")?,
-    })
+        dispatch_script_event: get_fn("dispatchScriptEvent")?,
+        deliver_message: get_fn("deliverMessage")?,
+        animations_sync: get_anim_fn("sync")?,
+        animations_rest: get_anim_fn("rest")?,
+        animations_flush: get_anim_fn("flush")?,
+        animations_sample: realtime.then(|| get_anim_fn("sample")).transpose()?,
+        export_animations: get_anim_fn("exportJson")?,
+    };
+    let wrap_node = get_fn("wrapNode")?;
+    // 最后一步才存进 Shared：之后 Worker 一定建成，由它的 Drop 负责清空。
+    *shared.invalid_node_error.borrow_mut() = Some(get_fn("invalidNodeError")?);
+    Ok((host_entry, wrap_node))
 }
 
 type NativeFn = for<'js> fn(&Ctx<'js>, &Shared, &[Value<'js>]) -> JsResult<Value<'js>>;
@@ -1480,6 +3588,7 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         ("setAttr", native_set_attr),
         ("removeAttr", native_remove_attr),
         ("hasAttr", native_has_attr),
+        ("getCompatMode", native_get_compat_mode),
         ("getAttrsJson", native_get_attrs_json),
         ("getText", native_get_text),
         ("setText", native_set_text),
@@ -1505,6 +3614,7 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         ("queryAllJson", native_query_all_json),
         ("matches", native_matches),
         ("getComputedStyleJson", native_get_computed_style_json),
+        ("animSyncJson", native_anim_sync_json),
         ("getRectJson", native_get_rect_json),
         ("activateAnchor", native_activate_anchor),
         ("navigate", native_navigate),
@@ -1512,11 +3622,29 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         ("scheduleTimer", native_schedule_timer),
         ("cancelTimer", native_cancel_timer),
         ("now", native_now),
+        ("random", native_random),
         ("arrayLength", native_array_length),
         ("checkpoint", native_checkpoint),
+        ("frameRealm", native_frame_realm),
+        ("selfRealm", native_self_realm),
+        ("parentRealm", native_parent_realm),
+        ("topRealm", native_top_realm),
+        ("childRealmsJson", native_child_realms_json),
+        ("realmWindow", native_realm_window),
+        ("realmOrigin", native_realm_origin),
+        ("frameElement", native_frame_element),
+        ("postMessage", native_post_message),
     ];
     let bridge = Object::new(ctx.clone())?;
-    for &(name, f) in functions {
+    let media = shared
+        .state
+        .borrow()
+        .config
+        .media_requests
+        .then_some(("playMedia", native_play_media as NativeFn));
+    let card = (!shared.state.borrow().config.card_commands.is_empty())
+        .then_some(("cardCommand", native_card_command as NativeFn));
+    for (name, f) in functions.iter().copied().chain(media).chain(card) {
         let sh = Rc::clone(shared);
         let func = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             f(&ctx, &sh, &args.0)
@@ -1524,6 +3652,7 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         .with_name(name)?;
         bridge.set(name, func)?;
     }
+    web_api::extend_bridge(ctx, shared, &bridge)?;
     Ok(bridge)
 }
 
@@ -1534,20 +3663,16 @@ fn native_get_node_info<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
-    let json = with_inner(ctx, sh, |inner| {
-        inner.dom.check_id(id).ok()?;
+    let h = arg_node(ctx, args, 0)?;
+    let json = with_node(ctx, sh, h, |inner, id| {
         inner.dom.mark_exposed(id);
         let dom = &inner.dom;
-        Some(
-            serde_json::json!({
-                "nodeType": dom.nodes[id].kind.node_type(),
-                "tag": dom.tag_name(id).unwrap_or(""),
-            })
-            .to_string(),
-        )
-    })?
-    .ok_or_else(|| Exception::throw_type(ctx, &format!("节点 {id} 不存在")))?;
+        serde_json::json!({
+            "nodeType": dom.nodes[id].kind.node_type(),
+            "tag": dom.tag_name(id).unwrap_or(""),
+        })
+        .to_string()
+    })?;
     js_string(ctx, &json)
 }
 
@@ -1556,10 +3681,12 @@ fn native_get_special_node<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let doc_id = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     let name = arg_str(ctx, args, 1)?;
-    let found = read_node(ctx, sh, doc_id, |dom| dom.special_node(doc_id, &name))?;
-    Ok(opt_id_value(ctx, found))
+    let found = read_node(ctx, sh, h, |dom, id| {
+        dom.special_node(id, &name).map(|n| dom.handle_of(n))
+    })?;
+    Ok(opt_handle_value(ctx, found))
 }
 
 fn native_create_sub_document<'js>(
@@ -1606,23 +3733,19 @@ fn native_create_fragment<'js>(
 }
 
 fn native_get_attr<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     let name = arg_str(ctx, args, 1)?;
-    match read_node(ctx, sh, id, |dom| dom.attr(id, &name).map(str::to_owned))? {
+    match read_node(ctx, sh, h, |dom, id| dom.attr(id, &name).map(str::to_owned))? {
         Some(v) => js_string(ctx, &v),
         None => Ok(Value::new_null(ctx.clone())),
     }
 }
 
 fn native_set_attr<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     let name = arg_str(ctx, args, 1)?;
     let val = arg_str(ctx, args, 2)?;
-    let r = with_inner(ctx, sh, |inner| {
-        inner.dom.check_id(id).ok()?;
-        Some(inner.dom.set_attr(id, &name, &val))
-    })?
-    .ok_or_else(|| Exception::throw_type(ctx, &format!("节点 {id} 不存在")))?;
+    let r = with_node(ctx, sh, h, |inner, id| inner.dom.set_attr(id, &name, &val))?;
     unit_or_dom_error(ctx, r)
 }
 
@@ -1631,26 +3754,31 @@ fn native_remove_attr<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     let name = arg_str(ctx, args, 1)?;
-    let ok = with_inner(ctx, sh, |inner| {
-        let ok = inner.dom.check_id(id).is_ok();
-        if ok {
-            inner.dom.remove_attr(id, &name);
-        }
-        ok
-    })?;
-    if !ok {
-        return Err(Exception::throw_type(ctx, &format!("节点 {id} 不存在")));
-    }
+    with_node(ctx, sh, h, |inner, id| inner.dom.remove_attr(id, &name))?;
     Ok(Value::new_undefined(ctx.clone()))
 }
 
 fn native_has_attr<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     let name = arg_str(ctx, args, 1)?;
-    let has = read_node(ctx, sh, id, |dom| dom.has_attr(id, &name))?;
+    let has = read_node(ctx, sh, h, |dom, id| dom.has_attr(id, &name))?;
     Ok(Value::new_bool(ctx.clone(), has))
+}
+
+/// `document.compatMode`（DOM §4.5）：主文档处于完整 quirks 模式时为 `BackCompat`，
+/// 其余（no-quirks、limited-quirks、`createHTMLDocument` 建的子文档）为 `CSS1Compat`。
+fn native_get_compat_mode<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let h = arg_node(ctx, args, 0)?;
+    let back = read_node(ctx, sh, h, |dom, id| {
+        id == dom.document && dom.in_quirks_mode()
+    })?;
+    js_string(ctx, if back { "BackCompat" } else { "CSS1Compat" })
 }
 
 fn native_get_attrs_json<'js>(
@@ -1658,21 +3786,21 @@ fn native_get_attrs_json<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
-    let pairs = read_node(ctx, sh, id, |dom| dom.attrs_pairs(id))?;
+    let h = arg_node(ctx, args, 0)?;
+    let pairs = read_node(ctx, sh, h, |dom, id| dom.attrs_pairs(id))?;
     json_value(ctx, &pairs, "[]")
 }
 
 fn native_get_text<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
-    let text = read_node(ctx, sh, id, |dom| dom.text_content(id))?;
+    let h = arg_node(ctx, args, 0)?;
+    let text = read_node(ctx, sh, h, |dom, id| dom.text_content(id))?;
     js_string(ctx, &text)
 }
 
 fn native_set_text<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     let val = arg_str(ctx, args, 1)?;
-    let r = with_inner(ctx, sh, |inner| inner.dom.set_text_content(id, &val))?;
+    let r = with_node(ctx, sh, h, |inner, id| inner.dom.set_text_content(id, &val))?;
     unit_or_dom_error(ctx, r)
 }
 
@@ -1681,8 +3809,8 @@ fn native_get_inner_html<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
-    let html = read_node(ctx, sh, id, |dom| dom.inner_html(id))?;
+    let h = arg_node(ctx, args, 0)?;
+    let html = read_node(ctx, sh, h, |dom, id| dom.inner_html(id))?;
     js_string(ctx, &html)
 }
 
@@ -1691,9 +3819,9 @@ fn native_set_inner_html<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     let html = arg_str(ctx, args, 1)?;
-    let r = with_inner(ctx, sh, |inner| {
+    let r = with_node(ctx, sh, h, |inner, id| {
         inner.dom.set_inner_html(id, &html).map(|inserted| {
             // innerHTML 插入的脚本按规范永不执行（即使之后被移动）。
             for root in inserted {
@@ -1711,8 +3839,8 @@ fn native_get_outer_html<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
-    let html = read_node(ctx, sh, id, |dom| dom.outer_html(id))?;
+    let h = arg_node(ctx, args, 0)?;
+    let html = read_node(ctx, sh, h, |dom, id| dom.outer_html(id))?;
     js_string(ctx, &html)
 }
 
@@ -1721,9 +3849,11 @@ fn native_get_parent<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
-    let parent = read_node(ctx, sh, id, |dom| dom.nodes[id].parent)?;
-    Ok(opt_id_value(ctx, parent))
+    let h = arg_node(ctx, args, 0)?;
+    let parent = read_node(ctx, sh, h, |dom, id| {
+        dom.nodes[id].parent.map(|p| dom.handle_of(p))
+    })?;
+    Ok(opt_handle_value(ctx, parent))
 }
 
 fn native_get_sibling<'js>(
@@ -1731,11 +3861,13 @@ fn native_get_sibling<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     let delta = arg_i32(ctx, args, 1)?;
     let elems_only = arg_bool(ctx, args, 2)?;
-    let sib = read_node(ctx, sh, id, |dom| dom.sibling(id, delta, elems_only))?;
-    Ok(opt_id_value(ctx, sib))
+    let sib = read_node(ctx, sh, h, |dom, id| {
+        dom.sibling(id, delta, elems_only).map(|s| dom.handle_of(s))
+    })?;
+    Ok(opt_handle_value(ctx, sib))
 }
 
 fn native_get_child_nodes_json<'js>(
@@ -1743,8 +3875,10 @@ fn native_get_child_nodes_json<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
-    let ids = read_node(ctx, sh, id, |dom| dom.nodes[id].children.clone())?;
+    let h = arg_node(ctx, args, 0)?;
+    let ids = read_node(ctx, sh, h, |dom, id| {
+        handles_of(dom, &dom.nodes[id].children)
+    })?;
     json_value(ctx, &ids, "[]")
 }
 
@@ -1753,8 +3887,10 @@ fn native_get_children_json<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
-    let ids = read_node(ctx, sh, id, |dom| dom.element_children(id))?;
+    let h = arg_node(ctx, args, 0)?;
+    let ids = read_node(ctx, sh, h, |dom, id| {
+        handles_of(dom, &dom.element_children(id))
+    })?;
     json_value(ctx, &ids, "[]")
 }
 
@@ -1789,7 +3925,8 @@ fn finish_insertion<'js>(
             if !inner.dom.is_connected(script_id) {
                 return ScriptSource::Skip;
             }
-            if inner.dom.attr(script_id, "src").is_some()
+            if inner.config.scripting
+                && inner.dom.attr(script_id, "src").is_some()
                 && is_executable_script_type(inner.dom.attr(script_id, "type"))
             {
                 inner.pending_external.push_back(script_id);
@@ -1830,7 +3967,9 @@ fn native_append_child<'js>(
 ) -> JsResult<Value<'js>> {
     let parent = arg_node(ctx, args, 0)?;
     let child = arg_node(ctx, args, 1)?;
-    let result = with_inner(ctx, sh, |inner| inner.dom.append_child(parent, child))?;
+    let result = with_nodes(ctx, sh, [parent, child], |inner, [p, c]| {
+        inner.dom.append_child(p, c)
+    })?;
     finish_insertion(ctx, sh, result)
 }
 
@@ -1842,14 +3981,16 @@ fn native_insert_before<'js>(
     let parent = arg_node(ctx, args, 0)?;
     let child = arg_node(ctx, args, 1)?;
     let ref_raw = arg_num(ctx, args, 2)?;
-    let ref_child = if ref_raw < 0.0 {
-        None
+    let result = if ref_raw < 0.0 {
+        with_nodes(ctx, sh, [parent, child], |inner, [p, c]| {
+            inner.dom.insert_before(p, c, None)
+        })?
     } else {
-        Some(arg_node(ctx, args, 2)?)
+        let ref_child = arg_node(ctx, args, 2)?;
+        with_nodes(ctx, sh, [parent, child, ref_child], |inner, [p, c, r]| {
+            inner.dom.insert_before(p, c, Some(r))
+        })?
     };
-    let result = with_inner(ctx, sh, |inner| {
-        inner.dom.insert_before(parent, child, ref_child)
-    })?;
     finish_insertion(ctx, sh, result)
 }
 
@@ -1860,7 +4001,9 @@ fn native_remove_child<'js>(
 ) -> JsResult<Value<'js>> {
     let parent = arg_node(ctx, args, 0)?;
     let child = arg_node(ctx, args, 1)?;
-    let r = with_inner(ctx, sh, |inner| inner.dom.remove_child(parent, child))?;
+    let r = with_nodes(ctx, sh, [parent, child], |inner, [p, c]| {
+        inner.dom.remove_child(p, c)
+    })?;
     unit_or_dom_error(ctx, r)
 }
 
@@ -1872,8 +4015,8 @@ fn native_replace_child<'js>(
     let parent = arg_node(ctx, args, 0)?;
     let new_c = arg_node(ctx, args, 1)?;
     let old_c = arg_node(ctx, args, 2)?;
-    let result = with_inner(ctx, sh, |inner| {
-        inner.dom.replace_child(parent, new_c, old_c)
+    let result = with_nodes(ctx, sh, [parent, new_c, old_c], |inner, [p, n, o]| {
+        inner.dom.replace_child(p, n, o)
     })?;
     finish_insertion(ctx, sh, result)
 }
@@ -1883,17 +4026,22 @@ fn native_clone_node<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     let deep = arg_bool(ctx, args, 1)?;
-    create_with(ctx, sh, |dom| dom.clone_node(id, deep))
+    let r = with_node(ctx, sh, h, |inner, id| {
+        let dom = &mut inner.dom;
+        dom.clone_node(id, deep).map(|c| dom.handle_of(c))
+    })?;
+    match r {
+        Ok(handle) => Ok(handle_value(ctx, handle)),
+        Err(e) => dom_error_to_js(ctx, &e),
+    }
 }
 
 fn native_contains<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
     let a = arg_node(ctx, args, 0)?;
     let b = arg_node(ctx, args, 1)?;
-    let r = read_node(ctx, sh, a, |dom| {
-        dom.check_id(b).is_ok() && dom.contains(a, b)
-    })?;
+    let r = with_nodes(ctx, sh, [a, b], |inner, [a, b]| inner.dom.contains(a, b))?;
     Ok(Value::new_bool(ctx.clone(), r))
 }
 
@@ -1902,8 +4050,8 @@ fn native_is_connected<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
-    let r = read_node(ctx, sh, id, |dom| dom.is_connected(id))?;
+    let h = arg_node(ctx, args, 0)?;
+    let r = read_node(ctx, sh, h, |dom, id| dom.is_connected(id))?;
     Ok(Value::new_bool(ctx.clone(), r))
 }
 
@@ -1914,21 +4062,20 @@ fn native_compare_pos<'js>(
 ) -> JsResult<Value<'js>> {
     let a = arg_node(ctx, args, 0)?;
     let b = arg_node(ctx, args, 1)?;
-    let r = read_node(ctx, sh, a, |dom| {
-        if dom.check_id(b).is_err() {
-            1
-        } else {
-            i32::from(dom.compare_document_position(a, b))
-        }
+    let r = with_nodes(ctx, sh, [a, b], |inner, [a, b]| {
+        i32::from(inner.dom.compare_document_position(a, b))
     })?;
     Ok(Value::new_int(ctx.clone(), r))
 }
 
 fn native_get_by_id<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
-    let root = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     let target = arg_str(ctx, args, 1)?;
-    let found = read_node(ctx, sh, root, |dom| dom.get_element_by_id(root, &target))?;
-    Ok(opt_id_value(ctx, found))
+    let found = read_node(ctx, sh, h, |dom, root| {
+        dom.get_element_by_id(root, &target)
+            .map(|n| dom.handle_of(n))
+    })?;
+    Ok(opt_handle_value(ctx, found))
 }
 
 fn native_get_by_tag_json<'js>(
@@ -1936,10 +4083,10 @@ fn native_get_by_tag_json<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let root = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     let tag = arg_str(ctx, args, 1)?;
-    let ids = read_node(ctx, sh, root, |dom| {
-        dom.get_elements_by_tag_name(root, &tag)
+    let ids = read_node(ctx, sh, h, |dom, root| {
+        handles_of(dom, &dom.get_elements_by_tag_name(root, &tag))
     })?;
     json_value(ctx, &ids, "[]")
 }
@@ -1949,19 +4096,22 @@ fn native_get_by_class_json<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let root = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     let cls = arg_str(ctx, args, 1)?;
-    let ids = read_node(ctx, sh, root, |dom| {
-        dom.get_elements_by_class_name(root, &cls)
+    let ids = read_node(ctx, sh, h, |dom, root| {
+        handles_of(dom, &dom.get_elements_by_class_name(root, &cls))
     })?;
     json_value(ctx, &ids, "[]")
 }
 
 fn native_query_one<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
-    let root = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     let sel = arg_str(ctx, args, 1)?;
-    match read_node(ctx, sh, root, |dom| dom.query_selector(root, &sel))? {
-        Ok(found) => Ok(opt_id_value(ctx, found)),
+    match read_node(ctx, sh, h, |dom, root| {
+        dom.query_selector(root, &sel)
+            .map(|found| found.map(|n| dom.handle_of(n)))
+    })? {
+        Ok(found) => Ok(opt_handle_value(ctx, found)),
         Err(e) => Err(Exception::throw_syntax(ctx, &e)),
     }
 }
@@ -1971,18 +4121,21 @@ fn native_query_all_json<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let root = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     let sel = arg_str(ctx, args, 1)?;
-    match read_node(ctx, sh, root, |dom| dom.query_selector_all(root, &sel))? {
+    match read_node(ctx, sh, h, |dom, root| {
+        dom.query_selector_all(root, &sel)
+            .map(|ids| handles_of(dom, &ids))
+    })? {
         Ok(ids) => json_value(ctx, &ids, "[]"),
         Err(e) => Err(Exception::throw_syntax(ctx, &e)),
     }
 }
 
 fn native_matches<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     let sel = arg_str(ctx, args, 1)?;
-    match read_node(ctx, sh, id, |dom| {
+    match read_node(ctx, sh, h, |dom, id| {
         crate::selector::matches_selector_list(dom, id, &sel)
     })? {
         Ok(m) => Ok(Value::new_bool(ctx.clone(), m)),
@@ -1995,9 +4148,21 @@ fn native_get_computed_style_json<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
-    let map = read_node(ctx, sh, id, |dom| dom.computed_style_map(id))?;
+    let h = arg_node(ctx, args, 0)?;
+    let map = read_node(ctx, sh, h, |dom, id| dom.computed_style_map(id))?;
     json_value(ctx, &map, "{}")
+}
+
+/// 样式变更事件：全文档级联一次，返回 CSS 动画列表与新触发的过渡（见 [`crate::anim::sync`]）。
+fn native_anim_sync_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    _args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let report = with_inner(ctx, sh, |inner| {
+        crate::anim::sync(&inner.dom, &mut inner.anim)
+    })?;
+    json_value(ctx, &report, "{\"unchanged\":true}")
 }
 
 fn native_get_rect_json<'js>(
@@ -2005,9 +4170,9 @@ fn native_get_rect_json<'js>(
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
+    let h = arg_node(ctx, args, 0)?;
     // 若节点未挂树或自身/祖先 display: none 则返回全零框（对齐 jQuery `:visible` 判定）。
-    let visible = read_node(ctx, sh, id, |dom| dom.is_rendered(id))?;
+    let visible = read_node(ctx, sh, h, |dom, id| dom.is_rendered(id))?;
     let (w, h) = if visible { (100.0, 20.0) } else { (0.0, 0.0) };
     let json = serde_json::json!({
         "x": 0.0, "y": 0.0, "top": 0.0, "left": 0.0,
@@ -2017,23 +4182,23 @@ fn native_get_rect_json<'js>(
     js_string(ctx, &json)
 }
 
-/// 点击事件未被取消时的 `<a href>` 默认动作：沿祖先找最近的 `<a>`，在用户激活期间记录宿主动作。
+/// 点击事件未被取消时超链接（`<a href>` / `<area href>`）的默认动作：沿祖先找最近的 `<a>` / `<area>`，
+/// 它是超链接时在用户激活期间记录宿主动作。
 fn native_activate_anchor<'js>(
     ctx: &Ctx<'js>,
     sh: &Shared,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
-    let id = arg_node(ctx, args, 0)?;
-    let ok = with_inner(ctx, sh, |inner| {
-        if inner.dom.check_id(id).is_err() {
-            return false;
-        }
+    let h = arg_node(ctx, args, 0)?;
+    with_node(ctx, sh, h, |inner, id| {
         let mut cur = Some(id);
         while let Some(nid) = cur {
             match inner.dom.tag_name(nid) {
-                Some("a") => {
-                    if let Some(href) = inner.dom.attr(nid, "href").map(str::to_owned) {
-                        record_host_action(inner, &href);
+                Some("a" | "area") => {
+                    if fl_selectors::tree::is_hyperlink(&inner.dom, nid) {
+                        if let Some(href) = inner.dom.attr(nid, "href").map(str::to_owned) {
+                            record_host_action(inner, &href);
+                        }
                     }
                     break;
                 }
@@ -2041,11 +4206,63 @@ fn native_activate_anchor<'js>(
                 None => break,
             }
         }
-        true
     })?;
-    if !ok {
-        return Err(Exception::throw_type(ctx, &format!("节点 {id} 不存在")));
+    Ok(Value::new_undefined(ctx.clone()))
+}
+
+/// 只允许音频元素在宿主点击中提交一个 sound:// 动作。页面给出的 URL 不用于打开文件或网络。
+fn native_play_media<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let handle = arg_node(ctx, args, 0)?;
+    let accepted = with_node(ctx, sh, handle, |inner, id| {
+        let accepted = media_action(inner, id).is_some_and(|action| queue_action(inner, action));
+        if !accepted {
+            inner.media_denied = inner.media_denied.saturating_add(1);
+        }
+        accepted
+    })?;
+    Ok(Value::new_bool(ctx.clone(), accepted))
+}
+
+fn media_action(inner: &HostInner, id: NodeId) -> Option<HostAction> {
+    if inner.activation? == 0 || inner.dom.tag_name(id) != Some("audio") {
+        return None;
     }
+    let src = inner.dom.attr(id, "src").or_else(|| {
+        inner.dom.nodes[id]
+            .children
+            .iter()
+            .filter(|&&child| inner.dom.tag_name(child) == Some("source"))
+            .find_map(|&child| inner.dom.attr(child, "src"))
+    })?;
+    if src.len() > inner.config.max_host_action_bytes {
+        return None;
+    }
+    match parse_host_href(src)? {
+        HostAction::PlaySound(sound) if !sound.trim().is_empty() => {
+            Some(HostAction::PlaySound(sound))
+        }
+        _ => None,
+    }
+}
+
+fn native_card_command<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let command = arg_str(ctx, args, 0)?;
+    with_inner(ctx, sh, |inner| {
+        if !command.is_empty()
+            && command.len() <= inner.config.max_host_action_bytes
+            && inner.config.card_commands.contains(&command)
+        {
+            queue_action(inner, HostAction::CardCommand(command));
+        }
+    })?;
     Ok(Value::new_undefined(ctx.clone()))
 }
 
@@ -2081,15 +4298,17 @@ fn native_schedule_timer<'js>(
         if inner.timers.len() >= inner.config.max_timers {
             return None;
         }
-        let id = inner.next_timer_id;
-        inner.next_timer_id += 1;
-        let fire_at_ms = inner.virtual_now_ms.saturating_add(delay_ms);
+        let (id, seq) = inner.clock.take_timer_id();
+        let fire_at_ms = inner.clock.now_ms().saturating_add(delay_ms);
+        inner.timer_handles.insert(id, seq);
         inner.timers.insert(
-            id,
+            seq,
             TimerEntry {
+                handle: id,
                 fire_at_ms,
                 interval_ms: delay_ms.max(16),
                 repeat,
+                message: None,
             },
         );
         Some(id)
@@ -2113,15 +4332,309 @@ fn native_cancel_timer<'js>(
 ) -> JsResult<Value<'js>> {
     let id = arg_num(ctx, args, 0)?;
     if id.is_finite() && id >= 1.0 {
-        with_inner(ctx, sh, |inner| inner.timers.remove(&(id as u64)))?;
+        with_inner(ctx, sh, |inner| inner.cancel_timer(id as u64))?;
     }
     Ok(Value::new_undefined(ctx.clone()))
 }
 
 /// 虚拟时钟当前毫秒数（`Date.now()` / `new Date()` 的唯一时间来源）。
 fn native_now<'js>(ctx: &Ctx<'js>, sh: &Shared, _: &[Value<'js>]) -> JsResult<Value<'js>> {
-    let now = with_inner(ctx, sh, |inner| inner.virtual_now_ms)?;
+    let now = with_inner(ctx, sh, |inner| inner.clock.now_ms())?;
     Ok(Value::new_number(ctx.clone(), now as f64))
+}
+
+/// `Math.random()`：时钟里的 mulberry32 序列（同一时钟的各框架共用一个序列）。
+fn native_random<'js>(ctx: &Ctx<'js>, sh: &Shared, _: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let value = with_inner(ctx, sh, |inner| inner.clock.next_random())?;
+    Ok(Value::new_number(ctx.clone(), value))
+}
+
+// ---------- 嵌套浏览上下文（HTML §7.2 / §9.3） ----------
+//
+// 同一页面的全部框架是同一个 QuickJS 运行时里的不同 realm。原生桥按 realm 编号回答「谁是我的父框架 /
+// 顶层 / 第 i 个子框架」，同源时交出对方的全局对象（WindowProxy），跨源时垫片只拿到编号、自己造一个
+// 跨源窗口代理（HTML §7.2.3.3 CrossOriginProperties：只暴露 window / self / location / close / closed /
+// focus / blur / frames / length / top / opener / parent / postMessage 与按下标取子框架）。
+
+/// 墙钟 / 取消检查（不借用宿主状态的跨框架查询用）。
+fn check_live<'js>(ctx: &Ctx<'js>, sh: &Shared) -> JsResult<()> {
+    if sh.guard.expired() {
+        return Err(Exception::throw_internal(ctx, "脚本执行超过墙钟上限"));
+    }
+    Ok(())
+}
+
+/// realm 编号参数：必须是登记表里已有的编号。
+fn arg_realm<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>], idx: usize) -> JsResult<usize> {
+    check_live(ctx, sh)?;
+    let n = arg_num(ctx, args, idx)?;
+    let count = sh.agent.realms.borrow().len();
+    if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n < count as f64 {
+        Ok(n as usize)
+    } else {
+        Err(Exception::throw_range(ctx, "无效框架编号"))
+    }
+}
+
+fn realm_value<'js>(ctx: &Ctx<'js>, realm: Option<usize>) -> Value<'js> {
+    Value::new_number(ctx.clone(), realm.map_or(-1.0, |r| r as f64))
+}
+
+/// `iframe.contentWindow`：元素承载的子框架编号；还没有（或已不再有）子框架时为 -1。
+fn native_frame_realm<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let h = arg_node(ctx, args, 0)?;
+    let (id, connected) = read_node(ctx, sh, h, |dom, id| (id, dom.is_connected(id)))?;
+    // 从文档移除的 iframe 的子可导航对象随之销毁（HTML「iframe 元素被移除」）。
+    let realm = if connected {
+        sh.agent.child_by_owner(sh.realm, id)
+    } else {
+        None
+    };
+    Ok(realm_value(ctx, realm))
+}
+
+fn native_self_realm<'js>(ctx: &Ctx<'js>, sh: &Shared, _: &[Value<'js>]) -> JsResult<Value<'js>> {
+    Ok(Value::new_number(ctx.clone(), sh.realm as f64))
+}
+
+/// `window.parent`：顶层框架的父框架是它自己。
+fn native_parent_realm<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let realm = arg_realm(ctx, sh, args, 0)?;
+    Ok(realm_value(
+        ctx,
+        Some(sh.agent.parent(realm).unwrap_or(realm)),
+    ))
+}
+
+fn native_top_realm<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let realm = arg_realm(ctx, sh, args, 0)?;
+    Ok(realm_value(ctx, Some(sh.agent.top(realm))))
+}
+
+/// `window.length` / `window[i]`：子框架按承载元素的树序排列。
+fn native_child_realms_json<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let realm = arg_realm(ctx, sh, args, 0)?;
+    json_value(ctx, &sh.agent.children_in_tree_order(realm), "[]")
+}
+
+/// 同源时交出对方的全局对象，跨源返回 `null`（垫片据此建跨源窗口代理）。
+fn native_realm_window<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let realm = arg_realm(ctx, sh, args, 0)?;
+    if !sh.agent.same_origin(sh.realm, realm) {
+        return Ok(Value::new_null(ctx.clone()));
+    }
+    let global = sh
+        .agent
+        .realms
+        .borrow()
+        .get(realm)
+        .and_then(|link| link.global.clone());
+    match global {
+        Some(global) => Ok(global.restore(ctx)?.into_value()),
+        None => Ok(Value::new_null(ctx.clone())),
+    }
+}
+
+/// realm 的源的序列化（`MessageEvent.origin`）。
+fn native_realm_origin<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let realm = arg_realm(ctx, sh, args, 0)?;
+    let origin = sh
+        .agent
+        .origin(realm)
+        .map_or("null", FrameOrigin::serialize);
+    js_string(ctx, origin)
+}
+
+/// `window.frameElement`：承载元素所在文档与调用方同源时，返回父 realm 里的元素对象，否则 `null`。
+fn native_frame_element<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let realm = arg_realm(ctx, sh, args, 0)?;
+    let found = {
+        let realms = sh.agent.realms.borrow();
+        realms.get(realm).and_then(|link| {
+            let parent = link.parent?;
+            let owner = link.owner?;
+            let wrap = realms.get(parent)?.wrap_node.clone()?;
+            Some((parent, owner, wrap))
+        })
+    };
+    let Some((parent, owner, wrap)) = found else {
+        return Ok(Value::new_null(ctx.clone()));
+    };
+    if !sh.agent.same_origin(sh.realm, parent) {
+        return Ok(Value::new_null(ctx.clone()));
+    }
+    let Some(parent_shared) = sh.agent.shared(parent) else {
+        return Ok(Value::new_null(ctx.clone()));
+    };
+    let handle = {
+        let inner = parent_shared
+            .state
+            .try_borrow()
+            .map_err(|_| Exception::throw_message(ctx, "宿主状态重入"))?;
+        if !inner.dom.is_connected(owner) {
+            return Ok(Value::new_null(ctx.clone()));
+        }
+        inner.dom.handle_of(owner)
+    };
+    wrap.restore(ctx)?.call::<_, Value>((handle as f64,))
+}
+
+/// `postMessage` 的 targetOrigin 解析结果。
+enum TargetOrigin {
+    Any,
+    Is(FrameOrigin),
+    /// 合法 URL，但它的源不是页面里任何框架的源（消息被丢弃）。
+    Foreign,
+}
+
+/// HTML `window.postMessage` 第 4–5 步：`*` 匹配任何源，`/` 取来源窗口的源，否则按绝对 URL 解析并取其源，
+/// 解析失败抛 `SyntaxError`。页面里只有本地文件同源组与不透明源：`file:` URL 的源是本地文件组
+/// （参考端 `--allow-file-access-from-files`），其它协议的源不可能等于任何框架的源；不透明源无法写成 URL。
+fn parse_target_origin(text: &str, source: FrameOrigin) -> Result<TargetOrigin, ()> {
+    match text {
+        "*" => return Ok(TargetOrigin::Any),
+        "/" => return Ok(TargetOrigin::Is(source)),
+        _ => {}
+    }
+    let url = text.trim_matches(|c: char| c <= ' ');
+    let Some(colon) = url.find(':') else {
+        return Err(());
+    };
+    let scheme = &url[..colon];
+    let mut chars = scheme.chars();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !valid {
+        return Err(());
+    }
+    if scheme.eq_ignore_ascii_case("file") {
+        Ok(TargetOrigin::Is(FrameOrigin::Tuple))
+    } else {
+        Ok(TargetOrigin::Foreign)
+    }
+}
+
+/// `window.postMessage(message, targetOrigin)`，参数为（目标 realm, 结构化克隆序列化串, targetOrigin）。
+/// 来源窗口：经跨源窗口代理调用时是代理所在的 realm；调用目标窗口自己的 `postMessage`（同源直接访问
+/// 或自己发给自己）时，是当前宿主任务所在的 realm。消息作为任务排进目标窗口的事件循环（与定时器同一条
+/// 虚拟时钟队列，到期时刻为发送时刻），见 `docs/interaction-steps.md`「脚本时间模型」。
+/// 返回 `undefined`，或 `"Name:message"` 由垫片抛 `DOMException`。
+fn native_post_message<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let target = arg_realm(ctx, sh, args, 0)?;
+    let data = arg_str(ctx, args, 1)?;
+    let target_origin = arg_str(ctx, args, 2)?;
+    let source = if target == sh.realm {
+        sh.agent.current.get()
+    } else {
+        sh.realm
+    };
+    let (Some(source_origin), Some(destination)) =
+        (sh.agent.origin(source), sh.agent.origin(target))
+    else {
+        return Ok(Value::new_undefined(ctx.clone()));
+    };
+    let deliver = match parse_target_origin(&target_origin, source_origin) {
+        Err(()) => {
+            return js_string(
+                ctx,
+                &format!(
+                "SyntaxError:Invalid target origin '{target_origin}' in a call to 'postMessage'."
+            ),
+            )
+        }
+        Ok(TargetOrigin::Any) => true,
+        Ok(TargetOrigin::Is(origin)) => origin == destination,
+        Ok(TargetOrigin::Foreign) => false,
+    };
+    if !deliver {
+        return Ok(Value::new_undefined(ctx.clone()));
+    }
+    // 目标文档已不再完全活跃（承载它的 iframe 已移出文档）：消息不投递，也不抛异常（HTML
+    // `window.postMessage` 的任务排给不再完全活跃的文档，永不执行）。
+    if !sh.agent.fully_active(target) {
+        return Ok(Value::new_undefined(ctx.clone()));
+    }
+    let Some(dst) = sh.agent.shared(target) else {
+        return Ok(Value::new_undefined(ctx.clone()));
+    };
+    let bytes = data.len() + source_origin.serialize().len();
+    let pool = &sh.agent.message_bytes;
+    if pool.get().saturating_add(bytes) > sh.agent.max_message_bytes {
+        // 与 Chrome 的 V8 序列化器分配失败时同一异常与措辞。
+        return js_string(
+            ctx,
+            "DataCloneError:Failed to execute 'postMessage' on 'Window': Data cannot be cloned, out of memory.",
+        );
+    }
+    let queued = {
+        let mut inner = dst
+            .state
+            .try_borrow_mut()
+            .map_err(|_| Exception::throw_message(ctx, "宿主状态重入"))?;
+        if inner.timers.len() >= inner.config.max_timers {
+            Err(inner.config.max_timers)
+        } else {
+            let seq = inner.clock.take_seq();
+            let at = inner.clock.now_ms();
+            inner.timers.insert(
+                seq,
+                TimerEntry {
+                    handle: 0,
+                    fire_at_ms: at,
+                    interval_ms: 0,
+                    repeat: false,
+                    message: Some(MessageTask {
+                        data,
+                        origin: source_origin.serialize().to_owned(),
+                        source,
+                        _quota: {
+                            pool.set(pool.get() + bytes);
+                            Rc::new(MessageQuota {
+                                bytes,
+                                pool: Rc::clone(pool),
+                            })
+                        },
+                    }),
+                },
+            );
+            Ok(())
+        }
+    };
+    match queued {
+        Ok(()) => Ok(Value::new_undefined(ctx.clone())),
+        Err(max) => js_string(
+            ctx,
+            &format!("QuotaExceededError:待触发定时器数超出上限 {max}"),
+        ),
+    }
 }
 
 /// 真正的 JS 数组（`Array.isArray` 为真且不是 Proxy）返回其 `length`，其他值返回 -1。
@@ -2156,29 +4669,295 @@ fn native_checkpoint<'js>(ctx: &Ctx<'js>, sh: &Shared, _: &[Value<'js>]) -> JsRe
 mod tests {
     use super::*;
 
-    /// 单次运算（大 BigInt 乘法）不经过轮询点时，QuickJS 每 1 万个轮询点才询问一次中断，
-    /// 工作线程在宿主丢弃后还会运行很久：同时存在的被丢弃线程达到上限后必须拒绝新建会话。
-    /// （放在单元测试里：本测试二进制没有其他会话，计数不受并行测试干扰。）
-    #[test]
-    fn abandoned_workers_are_capped() {
-        let config = || ScriptConfig {
+    const EMPTY_DOC: &str = "<html><body></body></html>";
+
+    fn quick() -> ScriptConfig {
+        ScriptConfig {
             call_time_limit: Duration::from_millis(100),
             ..ScriptConfig::default()
+        }
+    }
+
+    /// 产品宿主（词典弹窗、阅读器）按默认值构造会话：墙钟上限必须开着，恶意脚本才占不住宿主。
+    /// 只有对照快照（`fl-engine --scripts`）为了结果只由输入决定而显式关掉它。
+    #[test]
+    fn default_config_enforces_the_wall_clock() {
+        let config = ScriptConfig::default();
+        assert!(config.enforce_call_time_limit);
+        assert_eq!(config.call_time_limit, Duration::from_secs(2));
+        assert!(call_deadline(&config).is_some());
+        let session = ScriptSession::new(EMPTY_DOC, ScriptConfig::default()).unwrap();
+        assert_eq!(session.call_time_limit, Some(Duration::from_secs(2)));
+    }
+
+    /// 让工作线程按 `how` 卡住；宿主在 100 + 200 ms 后放弃并丢弃它（工作线程不应答，
+    /// 与机器快慢无关）。
+    fn stall(sess: &mut ScriptSession, how: Stall) -> String {
+        sess.call(Request::Stall(how))
+            .err()
+            .expect("卡住的工作线程应被宿主丢弃")
+    }
+
+    /// 卡住直到测试放行：返回放行用的发送端（发送或丢弃即放行）。
+    fn stall_until_released(sess: &mut ScriptSession) -> mpsc::Sender<()> {
+        let (release, wait) = mpsc::channel();
+        let err = stall(sess, Stall::UntilReleased(wait));
+        assert!(err.contains("墙钟上限"), "{err}");
+        release
+    }
+
+    fn wait_until(what: &str, within: Duration, cond: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !cond() {
+            assert!(start.elapsed() < within, "{within:?} 内未满足：{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 被丢弃线程的名额：达到上限后拒绝新建会话；名额已满时再有会话超时，宿主先等它退出，
+    /// 退出了就不占名额；线程全部退出后计数回落到 0。
+    ///
+    /// 卡住的工作线程只由事件结束（测试放行 / 宿主取消标志），不靠「运算足够慢」或睡眠时长
+    /// 维持「仍在运行」，所以计数断言在任何机器上都确定（issue #70）。
+    /// 本测试二进制里只有这一个测试会丢弃线程（集成测试在另一个进程），计数不受并行测试干扰；
+    /// 因此并发场景也放在同一个测试里顺序执行。
+    #[test]
+    fn abandoned_workers_are_capped_atomically() {
+        // 1. 同时卡住 MAX + 3 个会话：并发超时也不越过上限（多出来的等自己的线程退出）。
+        let peak = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let sampler = {
+            let (peak, stop) = (Arc::clone(&peak), Arc::clone(&stop));
+            thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    peak.fetch_max(abandoned_worker_count(), Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            })
         };
+        let racers: Vec<_> = (0..MAX_ABANDONED_WORKERS + 3)
+            .map(|_| {
+                thread::spawn(|| {
+                    // 先完成初始化，再对受测的阻塞请求使用短时限，避免把启动调度误判为请求超时。
+                    let mut sess = ScriptSession::new(EMPTY_DOC, ScriptConfig::default()).unwrap();
+                    sess.call_time_limit = Some(quick().call_time_limit);
+                    // 线程一直卡到宿主置取消标志：名额满时宿主等它退出，退出即不占名额。
+                    let err = stall(&mut sess, Stall::UntilCancelled);
+                    assert!(err.contains("墙钟上限"), "{err}");
+                    sess.worker_monitor()
+                })
+            })
+            .collect();
+        let monitors: Vec<_> = racers.into_iter().map(|t| t.join().unwrap()).collect();
+        wait_until(
+            "并发卡住的线程全部退出",
+            Duration::from_secs(3),
+            || monitors.iter().all(WorkerMonitor::is_finished),
+        );
+        wait_until("计数回落到 0", Duration::from_secs(1), || {
+            abandoned_worker_count() == 0
+        });
+        stop.store(true, Ordering::SeqCst);
+        sampler.join().unwrap();
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(peak <= MAX_ABANDONED_WORKERS, "并发超时后计数峰值 {peak}");
+
+        // 2. 占满名额后拒绝新建会话：卡住的线程在放行前一定仍在运行。
+        let mut live = ScriptSession::new(EMPTY_DOC, quick()).unwrap();
         let mut monitors = Vec::new();
+        let mut releases = Vec::new();
         for _ in 0..MAX_ABANDONED_WORKERS {
-            let mut sess = ScriptSession::new("<html><body></body></html>", config()).unwrap();
-            let err = sess
-                .eval_script("var x = 2n ** 500000n; for (;;) x * x")
-                .unwrap_err();
-            assert!(err.contains("墙钟上限"), "{err}");
+            let mut sess = ScriptSession::new(EMPTY_DOC, quick()).unwrap();
+            releases.push(stall_until_released(&mut sess));
             monitors.push(sess.worker_monitor());
         }
-        assert!(monitors.iter().all(|m| !m.is_finished()));
         assert_eq!(abandoned_worker_count(), MAX_ABANDONED_WORKERS);
-        let err = ScriptSession::new("<html><body></body></html>", config())
+        assert!(!scripts_available());
+        match ScriptSession::try_new(EMPTY_DOC, quick()) {
+            Err(SessionError::Saturated { abandoned }) => {
+                assert_eq!(abandoned, MAX_ABANDONED_WORKERS)
+            }
+            other => panic!("达到上限时应拒绝新建会话：{:?}", other.err()),
+        }
+        let err = ScriptSession::new(EMPTY_DOC, quick())
             .err()
             .expect("达到上限时应拒绝新建会话");
         assert!(err.contains("被丢弃"), "{err}");
+
+        // 3. 名额已满时已有会话超时：它的线程看到取消标志就退出，宿主等到了，不占名额。
+        stall(&mut live, Stall::UntilCancelled);
+        assert!(live.worker_monitor().is_finished());
+        assert_eq!(abandoned_worker_count(), MAX_ABANDONED_WORKERS);
+
+        // 4. 放行卡住的线程后名额归还，计数回落到 0，可以再新建会话。
+        drop(releases);
+        wait_until(
+            "卡住的线程全部退出",
+            Duration::from_secs(5),
+            || monitors.iter().all(WorkerMonitor::is_finished),
+        );
+        wait_until("计数回落到 0", Duration::from_secs(1), || {
+            abandoned_worker_count() == 0
+        });
+        assert!(scripts_available());
+        assert!(ScriptSession::new(EMPTY_DOC, quick()).is_ok());
+    }
+
+    /// Sonar S905（issue #70）：两个垫片文件本身都必须是唯一一个顶层函数声明，而不是表达式语句
+    /// （裸的函数表达式被 Sonar 判为「无副作用的语句」）；外层闭包与求值成函数表达式的括号只在
+    /// Rust 侧加（[`DOM_SHIM_JS`]）。顶层只允许注释与这一个声明，新增顶层代码会让本测试失败。
+    #[test]
+    fn dom_shim_file_is_a_single_function_declaration() {
+        let top_level = |src: &'static str| -> Vec<&'static str> {
+            src.lines()
+                .filter(|l| !l.is_empty() && !l.starts_with(' ') && !l.starts_with("//"))
+                .collect()
+        };
+        assert_eq!(
+            top_level(include_str!("dom_shim.js")),
+            ["function installDom(global, native, options) {", "}"]
+        );
+        assert_eq!(
+            top_level(include_str!("web_shim.js")),
+            ["function installWebApis(api) {", "}"]
+        );
+        assert!(DOM_SHIM_JS.starts_with("(function () {\n") && DOM_SHIM_JS.ends_with("\n);\n})()"));
+    }
+
+    /// 页面可观察的 GC 时机与内存上限触发点不随垫片源码文本变化（PATCHES.md P16）：在 DOM 垫片里注入
+    /// 大段注释与空白后，`p14_gc_timing_is_deterministic` 的探针、16 MiB 下链表的触顶长度（链表不像
+    /// 数组那样只在扩容时触顶，每 136 规范字节就移动一格）与经过垫片的调用栈逐字不变。修复前 QuickJS
+    /// 为每个垫片函数保留源码（`Function.prototype.toString`，嵌套函数逐层各存一份）与行号表，它们按
+    /// 规范大小计入 `malloc_size`，改垫片注释就会移动自动 GC 的触发点（5cde1bf 只加长了 dom_shim.js
+    /// 的版权注释，`p14_gc` 就从 6783 变成 6784）。
+    #[test]
+    fn gc_schedule_does_not_depend_on_shim_source_text() {
+        let probe = |padding: usize| -> (String, String, String) {
+            let mut sess = ScriptSession::new(
+                EMPTY_DOC,
+                ScriptConfig {
+                    shim_padding: padding,
+                    ..ScriptConfig::default()
+                },
+            )
+            .unwrap();
+            let gc = sess
+                .eval_script(
+                    "function cleared(make) { \
+                       var wr; (function () { var o = {}; o.self = o; wr = new WeakRef(o); })(); \
+                       var keep = [], i = 0; \
+                       while (wr.deref() !== undefined && i < 100000) { keep.push(make(i)); i++; } \
+                       keep = null; return i; } \
+                     [cleared(function (i) { return {}; }), \
+                      cleared(function (i) { return {s: 'k' + i}; }), \
+                      cleared(function (i) { return function () { return i; }; })].join(',')",
+                )
+                .unwrap();
+            let source = sess
+                .eval_script(
+                    "var st; try { document.body.appendChild(5); } catch (e) { st = e.stack; } \
+                     String(document.createElement) + '|' + String(Node) + '|' + st",
+                )
+                .unwrap();
+            let mut sess = ScriptSession::new(
+                EMPTY_DOC,
+                ScriptConfig {
+                    shim_padding: padding,
+                    memory_limit: 16 * 1024 * 1024,
+                    call_time_limit: Duration::from_secs(20),
+                    ..ScriptConfig::default()
+                },
+            )
+            .unwrap();
+            let limit = sess
+                .eval_script(
+                    "var h = null, i = 0; try { for (;; i++) h = {n: h}; } \
+                     catch (e) { h = null; String(i); }",
+                )
+                .unwrap();
+            (gc, limit, source)
+        };
+        let plain = probe(0);
+        assert_eq!(probe(1 << 16), plain);
+        assert_eq!(probe(3 << 18), plain);
+        // 垫片函数像 Chrome 的内建函数一样不暴露源码；调用栈里的垫片帧也按原生函数显示，不带垫片源码里的行列号。
+        assert!(
+            plain.2.starts_with(
+                "function createElement() {\n    [native code]\n}|function Node() {\n    [native code]\n}|"
+            ),
+            "{}",
+            plain.2
+        );
+        assert!(plain.2.contains("at appendChild (native)\n"), "{}", plain.2);
+        assert!(!plain.2.contains(SHIM_FILENAME), "{}", plain.2);
+    }
+
+    /// 垫片安装不计入页面的执行步预算（与墙钟同一原则：宿主自身的固定开销），但受独立的固定上限
+    /// SHIM_INSTALL_STEP_LIMIT 约束；页面脚本仍从页面预算扣。
+    #[test]
+    fn shim_install_is_outside_the_page_budget_but_bounded() {
+        let config = ScriptConfig {
+            enforce_call_time_limit: false,
+            instruction_budget: 5_000,
+            ..ScriptConfig::default()
+        };
+        // 页面预算远小于一次垫片安装的开销，会话照样建立；steps_used 只含文档解析。
+        let mut sess = ScriptSession::new(EMPTY_DOC, config).unwrap();
+        assert!(sess.steps_used().unwrap() < 5_000);
+        let Ok(Reply::Steps(shim)) = sess.call(Request::ShimSteps) else {
+            panic!("ShimSteps 应答类型不符");
+        };
+        assert!(shim > 5_000, "垫片安装消耗 {shim} 步");
+        // 固定上限给垫片增长留余量：实测开销不超过上限的 1/4。
+        assert!(
+            shim * 4 <= SHIM_INSTALL_STEP_LIMIT,
+            "垫片安装消耗 {shim} 步，上限 {SHIM_INSTALL_STEP_LIMIT}"
+        );
+        // 页面脚本照常受页面预算约束。
+        assert!(sess
+            .eval_script("for (;;) {}")
+            .unwrap_err()
+            .contains("预算"));
+        assert!(sess.is_dead());
+    }
+
+    /// 关闭墙钟的会话：宿主不限时等待，执行步预算（含 Rust 侧长操作）是唯一的执行约束，
+    /// 同一输入消耗的执行步在任何机器上都相同。
+    #[test]
+    fn untimed_sessions_are_bounded_by_deterministic_budget() {
+        let config = ScriptConfig {
+            enforce_call_time_limit: false,
+            instruction_budget: 5_000_000,
+            ..ScriptConfig::default()
+        };
+        let run = |code: &str| {
+            let mut sess = ScriptSession::new(EMPTY_DOC, config.clone()).unwrap();
+            let before = sess.steps_used().unwrap();
+            let result = sess.eval_script(code);
+            (result, before, sess)
+        };
+        // 死循环只能由预算终止，报预算耗尽而不是超时。
+        let (r, _, sess) = run("for (;;) {}");
+        assert!(r.unwrap_err().contains("预算"));
+        assert!(sess.is_dead());
+        // Rust 侧长操作同样计入预算：2000 次赋值的 JS 开销远小于预算，但每次解析 7000 字节
+        // （按字节计步）合计 1400 万步，超过 500 万的预算。
+        let (r, _, _) = run(
+            "var s = '<i></i>'.repeat(1000); var d = document.createElement('div');\
+             for (var i = 0; i < 2000; i++) d.innerHTML = s; 'done'",
+        );
+        assert!(r.unwrap_err().contains("预算"));
+        // 同一脚本两次运行消耗的执行步完全相同。
+        let used = || {
+            let (r, before, mut sess) = run(
+                "var d = document.createElement('div'); d.innerHTML = '<p>x</p>'.repeat(5000);\
+                 document.querySelectorAll('p').length",
+            );
+            assert_eq!(r.unwrap(), "0");
+            sess.steps_used().unwrap() - before
+        };
+        let first = used();
+        assert!(first > 0);
+        assert_eq!(first, used());
     }
 }

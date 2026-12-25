@@ -28,6 +28,7 @@ fn sample_dump(engine: &str, case_id: &str, variant: &str, x: f64) -> LayoutDump
                 width: 360.0,
                 height: 640.0,
             },
+            fragments: vec![],
             texts: vec![],
             children: vec![BoxNode {
                 path: "1".to_owned(),
@@ -38,6 +39,7 @@ fn sample_dump(engine: &str, case_id: &str, variant: &str, x: f64) -> LayoutDump
                     width: 344.0,
                     height: 20.0,
                 },
+                fragments: vec![],
                 texts: vec![TextRun {
                     node_index: 0,
                     clusters: vec![Cluster {
@@ -473,6 +475,8 @@ fn batch_runner_aggregates_pass_fail_missing_and_seeds_baseline() {
 
     assert_eq!(report.total_runs, 4);
     assert_eq!(report.passed_runs, 2);
+    assert_eq!(report.q1_geometry_runs, 2);
+    assert_eq!(report.q2_passed_runs, 2);
     assert_eq!(report.failed_runs, 2);
     assert_eq!(report.ratchet.cells["latin/line-break"].pass, 1);
     assert_eq!(report.ratchet.cells["latin/line-break"].total, 2);

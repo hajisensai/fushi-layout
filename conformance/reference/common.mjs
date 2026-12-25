@@ -1,5 +1,5 @@
 // 参考端公共模块：Chromium（extract.mjs）与 WebKit（extract_webkit.mjs）提取器共用的
-// 命令行参数、用例收集、case_id、fl-tree/1 提取脚本与输出写出。只用 Node 内置模块。
+// 命令行参数、用例收集、case_id、fl-tree/2 提取脚本与输出写出。只用 Node 内置模块。
 // 矩阵注入见 matrix_inject.mjs（唯一注入实现）。
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
@@ -12,7 +12,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 export const corpusRoot = resolve(here, '..', 'corpus');
 
 /** fl-tree 转储格式版本（与 crates/fl_tree 的 SCHEMA 一致）。 */
-export const SCHEMA = 'fl-tree/1';
+export const SCHEMA = 'fl-tree/2';
 
 /** 允许的本地协议；其余（http/https/ws 等）一律拦截并判红。 */
 export const ALLOWED_LOCAL_SCHEMES = /^(file:|data:|about:|blob:)/i;
@@ -188,7 +188,9 @@ export function caseIdFor(file, opt) {
   return rel.split(sep).join('/');
 }
 
-// 在页面里执行：遍历 DOM，导出 fl-tree/1 的 BoxNode（JSON 字符串）。规则须与 crates/fl_tree 的文档一致。
+// 在页面里执行：遍历 DOM，导出 fl-tree/2 的 BoxNode（JSON 字符串）。规则须与 crates/fl_tree 的文档一致。
+// fragments（fl-tree/2，Issue #43）：元素 getClientRects() 的逐段 border box，按片段顺序；
+// 只有两段及以上时输出，一段（未分段）与零段（display: none / contents）省略，rect 即唯一一段。
 // 锁定 'und' 根区域设置，确保 UAX #29 字素簇切分不受宿主机系统语言影响。
 // 矩阵注入的层顺序标记 <style>（见 matrix_inject.mjs）不属于用例：跳过且不计入元素下标。
 export const EXTRACT_JS = String.raw`(() => {
@@ -199,7 +201,16 @@ export const EXTRACT_JS = String.raw`(() => {
   const walk = (el, path, skipText) => {
     const tag = el.tagName.toLowerCase();
     const skip = skipText || SKIP_TEXT.has(tag);
-    const node = { path, tag, rect: rect(el.getBoundingClientRect()), texts: [], children: [] };
+    const parts = el.getClientRects();
+    // 键顺序与 crates/fl_tree 的 BoxNode 字段顺序一致；undefined 的 fragments 不会被序列化。
+    const node = {
+      path,
+      tag,
+      rect: rect(el.getBoundingClientRect()),
+      fragments: parts.length > 1 ? [...parts].map(rect) : undefined,
+      texts: [],
+      children: [],
+    };
     let elementIndex = 0;
     el.childNodes.forEach((c, nodeIndex) => {
       if (c.nodeType === Node.TEXT_NODE) {
@@ -229,6 +240,42 @@ export const EXTRACT_JS = String.raw`(() => {
 export const FONT_ERRORS_JS = `document.fonts.ready.then(() => [...document.fonts].filter((f) => f.status === 'error').map((f) => f.family))`;
 
 /**
+ * 行盒主字体守卫（页面里求值）：返回主字体不是锁定字体的元素描述。
+ *
+ * 行盒的支柱（strut）与行内盒的度量取自元素的**主字体**（font-family 里第一个可用的族），
+ * 与行里实际画了哪些字形无关。CSS.getPlatformFontsForNode 只报告字形用到的字体：没有文字的行
+ * （只有行内块、图片等原子盒）或主族是系统字体、字形却落到锁定后备族的行，行高都取决于平台的
+ * 系统字体（例如 Windows 的 Times New Roman 16px 正常行高 18px），引擎没有这些字体，参考答案就不
+ * 可移植。这里按静态规则判定：凡是含行内级内容（非空白文字或行内级子元素）的元素，其计算后的
+ * font-family 第一个族必须是已加载的 @font-face 锁定族（不认通用族与系统字体，宁可误红）。
+ */
+export const PRIMARY_FONT_ERRORS_JS = `(() => {
+  const locked = new Set([...document.fonts].filter((f) => f.status === 'loaded').map((f) => f.family.replace(/^["']|["']$/g, '')));
+  const skip = new Set(['HEAD', 'SCRIPT', 'STYLE', 'TITLE', 'TEMPLATE', 'NOSCRIPT', 'META', 'LINK']);
+  const firstFamily = (list) => {
+    const m = /^\\s*(?:"((?:[^"\\\\]|\\\\.)*)"|'((?:[^'\\\\]|\\\\.)*)'|([^,]+))/.exec(list);
+    return m ? (m[1] ?? m[2] ?? m[3]).trim() : '';
+  };
+  const inlineLevel = (el) => /^inline/.test(getComputedStyle(el).display);
+  const hasInlineContent = (el) => [...el.childNodes].some((n) =>
+    (n.nodeType === 3 && /\\S/.test(n.data)) || (n.nodeType === 1 && !skip.has(n.tagName) && inlineLevel(n)));
+  const bad = new Set();
+  const visit = (el) => {
+    if (skip.has(el.tagName)) return;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none') return;
+    if (cs.display !== 'contents' && hasInlineContent(el)) {
+      const family = firstFamily(cs.fontFamily);
+      if (!locked.has(family)) bad.add(el.tagName.toLowerCase() + '（' + family + '）');
+    }
+    for (const c of el.children) visit(c);
+    if (el.shadowRoot) for (const c of el.shadowRoot.children) visit(c);
+  };
+  visit(document.documentElement);
+  return [...bad].sort();
+})()`;
+
+/**
  * 被拦截的外网请求非空即抛错。
  * @param {readonly string[]} blockedUrls
  * @param {string} stage 检查时机，写进错误信息
@@ -241,7 +288,7 @@ export function assertNoBlockedRequests(blockedUrls, stage) {
 }
 
 /**
- * 组装 fl-tree/1 转储。
+ * 组装 fl-tree/2 转储。
  * @param {{ engine: string, caseId: string, variant: string, vw: number, vh: number, dpr: number }} meta
  * @param {unknown} root EXTRACT_JS 的结果（已 JSON.parse）
  * @returns {object}

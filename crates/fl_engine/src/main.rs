@@ -1,16 +1,23 @@
-//! `fl-engine` 命令行：渲染 HTML 用例并导出 L1 布局树（`fl-tree/1`）与可选显示列表 JSON，
+//! `fl-engine` 命令行：渲染 HTML 用例并导出 L1 布局树（`fl-tree/2`）与可选 fl-display 帧 / PNG，
 //! 或运行 `line-breaks` 子命令批量导出断行点供探针与 Chromium 比对。
 //!
 //! ```text
-//! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
+//! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--unsupported-out <统计.json>] [--scripts [--step N | --step-count]]
 //!           [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-//!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>]
+//!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--lang <bcp47>] [--kihon-hanmen] [--hanging-punctuation] [--harmonize-fonts] [--punctuation-style normal|kaiming|fullwidth] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics exact|directwrite|freetype] [--pointers none|fine_hover,coarse]
 //! fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
 //! ```
 //!
+//! `--lang <bcp47>` 为未写 `<html lang="...">` 的词典词条、卡片片段设置文档级默认语种回退（如 `ja`、`zh-Hans`），
+//! 激活对应语种的 OpenType `locl`、约物挤压、断行与连字符词典；文档节点显式声明的 `lang` 属性仍优先。
+//! `--kihon-hanmen`、`--hanging-punctuation`、`--harmonize-fonts` 与 `--punctuation-style normal|kaiming|fullwidth`
+//! 通过最低优先级零特指度宿主矩阵级联层注入东亚基本版面网格、句读悬挂、跨字体视觉字号协调与标点宽度制度；
+//! 页面作者显式编写的 CSS 始终按标准层叠优先覆盖。
 //! `--matrix-injection` 必须与生成参考答案的提取器一致：main 的 `extract.mjs`（#22 合入后）用 `layer`（默认），
 //! #22 之前 main 版 `extract.mjs` 的写法是 `style-element`。`--hyphen-data` 指向 Chromium 的 `hyphen-data`
-//! 目录（`hyph-<locale>.hyb`），不给则不做 `hyphens: auto` 自动断字。
+//! 目录（`hyph-<locale>.hyb`），同名覆盖内置词典；不给则只用内置词典（见 data/hyphenation）。`--glyph-metrics` 选择字形前进宽度
+//! 度量后端（见 `glyph_metrics`）：默认固定为 `exact`（双精度精确线性度量）；归档对照后端 `freetype`（Linux / Android Chrome）
+//! 与 `directwrite`（Windows Chrome）仅供历史容器对照诊断。默认先读环境变量 `FL_GLYPH_METRICS`，未设置时固定为 `exact`。
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,58 +25,38 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use fl_engine::glyph_metrics::GlyphMetricsBackend;
 use fl_engine::pipeline;
 use fl_engine::style::{LineBreak, MatrixInjection, WhiteSpace, WordBreak};
-use fl_engine::text::line_break_opportunities_with_white_space;
+use fl_engine::text::{
+    apply_overflow_cluster_floor, line_break_opportunities_with_white_space,
+    resegment_dictionary_at_line_start,
+};
 use fl_engine::RenderOptions;
-mod layers;
+
 #[path = "text/line_start.rs"]
 mod line_start;
-mod painter;
 mod scripted;
-#[cfg(all(windows, feature = "windows-skia"))]
-mod skia_painter;
-
-type Painter = fn(
-    &fl_engine::frame::Frame,
-    &fl_engine::fonts::FontRegistry,
-) -> Result<tiny_skia::Pixmap, String>;
-
-type FrameBuilder = fn(
-    fl_engine::dom::ParsedDocument,
-    &Path,
-    &RenderOptions,
-    &pipeline::Axes<'_>,
-) -> Result<
-    (
-        fl_engine::layout::LayoutOutput,
-        fl_engine::fonts::FontRegistry,
-        fl_engine::frame::Frame,
-    ),
-    String,
->;
-
-fn select_painter(name: &str) -> Result<(FrameBuilder, Painter), String> {
-    match name {
-        "tiny-skia" => Ok((pipeline::render_parsed_frame, painter::draw)),
-        #[cfg(all(windows, feature = "windows-skia"))]
-        "windows-skia" => Ok((pipeline::render_parsed_frame_windows, skia_painter::draw)),
-        #[cfg(not(all(windows, feature = "windows-skia")))]
-        "windows-skia" => Err("windows-skia 需要 Windows 和 --features windows-skia 构建".into()),
-        _ => Err(format!(
-            "未知绘制端 {name}，仅支持 tiny-skia 或 windows-skia"
-        )),
-    }
-}
+use fl_engine::select_painter;
 
 const USAGE: &str = "用法：
-  fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--display-list-out <dl.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
+  fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--unsupported-out <统计.json>] [--scripts [--step N | --step-count]]
             [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>]
+            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--lang <bcp47>] [--kihon-hanmen] [--hanging-punctuation] [--harmonize-fonts] [--punctuation-style normal|kaiming|fullwidth] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics exact|directwrite|freetype] [--pointers none|fine_hover,coarse] [--resource-root <目录>]
   fl-engine --batch-jsonl  (标准输入逐行传入渲染 argv 数组，须带 --out 或 --step-count)
+  已废弃：--display-list-out <dl.json> 输出旧版简化显示列表，请改用 --frame-out。
   fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
   默认导出整段候选断点；--zero-width 依次取最早可断位置，并像实际排版一样重判行首连字符。
-  此选项只模拟行首上下文，不度量字形；完整行结构由 layout_probe.mjs 验证。";
+  此选项只模拟行首上下文，不度量字形；完整行结构由 layout_probe.mjs 验证。
+  --resource-root 限定本地资源（子框架、样式表、@import、字体）必须位于的目录；命令行是开发者
+  工具，缺省取用例文件所在卷的根（只做 UNC / 设备路径 / 普通文件 / 字节上限检查）。产品宿主经库 API
+  调用，缺省资源根是文档基准目录（见 RenderOptions::resource_root）。";
+
+/// `path`（规范化后）所在卷的根目录（Windows 为 `\\?\D:\`，Unix 为 `/`）。
+fn volume_root(path: &Path) -> Option<std::path::PathBuf> {
+    let canonical = fs::canonicalize(path).ok()?;
+    canonical.ancestors().last().map(Path::to_path_buf)
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -130,6 +117,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     let mut scripts = false;
     let mut step: Option<usize> = None;
     let mut count_steps = false;
+    let mut unsupported_path: Option<&str> = None;
     let mut frame_path: Option<&str> = None;
     let mut painter_name = None;
     let mut png_path: Option<&str> = None;
@@ -144,6 +132,15 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     let mut line_height = "normal".to_owned();
     let mut matrix_injection = MatrixInjection::Layer;
     let mut hyphen_data_dir: Option<std::path::PathBuf> = None;
+    let mut resource_root: Option<std::path::PathBuf> = None;
+    let mut default_lang: Option<&str> = None;
+    let mut kihon_hanmen = false;
+    let mut hanging_punctuation = false;
+    let mut harmonize_fonts = false;
+    let mut punctuation_style: Option<&'static str> = None;
+    // 环境变量非法时报错退出，而不是在首次排版初始化线程后端时 panic。
+    let mut glyph_metrics = fl_engine::glyph_metrics::try_initial_backend()?;
+    let mut pointers = None;
 
     let mut i: usize = 0;
     while i < argv.len() {
@@ -161,10 +158,14 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
             "--scripts" => scripts = true,
             "--step" => step = Some(next(&mut i)?.parse().map_err(|_| "脚本步号非法")?),
             "--step-count" => count_steps = true,
+            "--unsupported-out" => unsupported_path = Some(next(&mut i)?),
             "--frame-out" => frame_path = Some(next(&mut i)?),
             "--painter" => painter_name = Some(next(&mut i)?),
             "--png-out" => png_path = Some(next(&mut i)?),
-            "--display-list-out" => dl_out_path = Some(next(&mut i)?),
+            "--display-list-out" => {
+                warn_display_list_deprecated();
+                dl_out_path = Some(next(&mut i)?);
+            }
             "--host-row-groups" => row_groups = Some(next(&mut i)?),
             "--restore-nested-anchors" => {
                 restore_anchors = Some(
@@ -174,9 +175,44 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
                         .get(),
                 );
             }
+            "--pointers" => {
+                if pointers.is_some() {
+                    return Err("--pointers 不可重复".into());
+                }
+                let raw = next(&mut i)?;
+                let mut devices = Vec::new();
+                if raw != "none" {
+                    for name in raw.split(',') {
+                        let device = serde_json::from_value::<fl_engine::style::Pointer>(serde_json::Value::String(name.to_owned()))
+                            .map_err(|_| "--pointers 只接受 none 或以逗号分隔的 fine、fine_hover、coarse、coarse_hover")?;
+                        if devices.contains(&device) {
+                            return Err("--pointers 不可重复同一能力".into());
+                        }
+                        devices.push(device);
+                    }
+                }
+                pointers = Some(fl_engine::style::Pointers::new(&devices));
+            }
             "--writing-mode" => axes.writing_mode = next(&mut i)?,
             "--theme" => axes.theme = next(&mut i)?,
             "--ui-scale" => axes.scale = next(&mut i)?.parse().map_err(|_| "缩放非法")?,
+            "--lang" => default_lang = Some(next(&mut i)?),
+            "--kihon-hanmen" => kihon_hanmen = true,
+            "--hanging-punctuation" => hanging_punctuation = true,
+            "--harmonize-fonts" => harmonize_fonts = true,
+            "--punctuation-style" => {
+                let raw = next(&mut i)?;
+                punctuation_style = Some(match raw {
+                    "normal" => "normal",
+                    "kaiming" => "kaiming",
+                    "fullwidth" => "fullwidth",
+                    _ => {
+                        return Err(format!(
+                            "--punctuation-style 只接受 normal / kaiming / fullwidth：{raw}"
+                        ));
+                    }
+                });
+            }
             "--viewport" => {
                 let raw = next(&mut i)?;
                 let (w, h) = raw
@@ -203,6 +239,13 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
                 })?;
             }
             "--hyphen-data" => hyphen_data_dir = Some(next(&mut i)?.into()),
+            "--resource-root" => resource_root = Some(next(&mut i)?.into()),
+            "--glyph-metrics" => {
+                let raw = next(&mut i)?;
+                glyph_metrics = GlyphMetricsBackend::parse(raw).ok_or_else(|| {
+                    format!("--glyph-metrics 只接受 exact / directwrite / freetype：{raw}")
+                })?;
+            }
             other if other.starts_with("--") => return Err(format!("未知参数：{other}\n{USAGE}")),
             other => {
                 if html_path.is_some() {
@@ -214,10 +257,15 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         i += 1;
     }
 
+    if count_steps && unsupported_path.is_some() {
+        return Err("--step-count 不进行渲染，无法收集样式诊断".into());
+    }
     if painter_name.is_some() && (png_path.is_none() || count_steps) {
         return Err("--painter 只用于 --png-out".into());
     }
     let (build_frame, draw) = select_painter(painter_name.unwrap_or("tiny-skia"))?;
+    // 批量模式逐行重设，未给参数的行回到初始后端（环境变量或固定默认值）。
+    fl_engine::glyph_metrics::set_backend(glyph_metrics);
     let path = Path::new(html_path.ok_or_else(|| USAGE.to_owned())?);
     let resolved_case_id = case_id.unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
     let opts = RenderOptions {
@@ -229,6 +277,8 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         line_height,
         matrix_injection,
         hyphen_data_dir,
+        // 命令行缺省取用例文件所在卷的根：语料按 `../../../fonts/fonts.css` 引用仓库里的锁定字体。
+        resource_root: resource_root.or_else(|| volume_root(path)),
     };
 
     if ((step.is_some() || count_steps) && !scripts)
@@ -245,47 +295,89 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     }
     let html = fs::read_to_string(path)
         .map_err(|e| format!("读不到 HTML 文件 {}：{e}", path.display()))?;
+    let pointers = pointers.unwrap_or_default();
     if count_steps {
-        return scripted::step_count(&html, path).map(Some);
+        return pointers
+            .with_file_input(|| scripted::step_count(&html, path, &opts, &axes))
+            .map(Some);
     }
-    let html = if let Some(n) = step {
-        scripted::snapshot_step(&html, path, n)?
-    } else if scripts {
-        scripted::snapshot(&html, path)?
-    } else {
-        html
-    };
-    let base = path.parent().unwrap_or(Path::new("."));
-    let mut dom = if let Some(count) = restore_anchors {
-        parse_host_snapshot(&html, count)?
-    } else {
-        fl_engine::dom::DomTree::parse_document(&html)
-    };
-    if let Some(paths) = row_groups {
-        host_rows::restore(&mut dom.dom, paths)?;
-    }
-    let mut output = if png_path.is_some() || frame_path.is_some() {
-        let (output, fonts, frame) = build_frame(dom, base, &opts, &axes)?;
-        if let Some(path) = frame_path {
-            if let Some(dir) = Path::new(path)
-                .parent()
-                .filter(|d| !d.as_os_str().is_empty())
-            {
-                fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            }
-            fs::write(path, serde_json::to_vec(&frame).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
+    let host_matrix_css = build_host_matrix_css(
+        kihon_hanmen,
+        hanging_punctuation,
+        harmonize_fonts,
+        punctuation_style,
+    );
+    let render = || -> Result<fl_engine::layout::LayoutOutput, String> {
+        // 带脚本时子框架文档来自脚本协调器（脚本执行后的快照）；否则由流水线按 iframe 属性读取。
+        let (html, frames) = if let Some(n) = step {
+            let snap = scripted::snapshot_step(&html, path, n, &opts, &axes)?;
+            (snap.html, Some(snap.frames))
+        } else if scripts {
+            let snap = scripted::snapshot(&html, path, &opts, &axes)?;
+            (snap.html, Some(snap.frames))
+        } else {
+            (html, None)
+        };
+        let frames = frames.as_deref();
+        let base = path.parent().unwrap_or(Path::new("."));
+        let mut dom = if let Some(count) = restore_anchors {
+            parse_host_snapshot(&html, count)?
+        } else {
+            fl_engine::dom::DomTree::parse_document(&html)
+        };
+        dom.dom.set_default_lang(default_lang);
+        dom.dom.set_host_matrix_css(host_matrix_css.as_deref());
+        if let Some(paths) = row_groups {
+            host_rows::restore(&mut dom.dom, paths)?;
         }
-        if let Some(p) = png_path {
-            let image = draw(&frame, &fonts)?;
-            if let Some(parent) = Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()) {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        Ok(if png_path.is_some() || frame_path.is_some() {
+            // 主文档按文件路径渲染：子框架自引用判定把主文档计入祖先链。
+            let (output, fonts, frame) = build_frame(dom, path, &opts, &axes, frames)?;
+            if let Some(path) = frame_path {
+                if let Some(dir) = Path::new(path)
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                {
+                    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                }
+                fs::write(path, serde_json::to_vec(&frame).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
             }
-            image.save_png(p).map_err(|e| format!("写不了 {p}：{e}"))?;
+            if let Some(p) = png_path {
+                let image = draw(&frame, &fonts)?;
+                if let Some(parent) = Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                image.save_png(p).map_err(|e| format!("写不了 {p}：{e}"))?;
+            }
+            output
+        } else {
+            match frames {
+                Some(frames) => {
+                    pipeline::render_parsed_dom_with_frames(dom, base, &opts, &axes, frames)?.0
+                }
+                None => pipeline::render_parsed_file(dom, path, &opts, &axes)?.0,
+            }
+        })
+    };
+    let render = || pointers.with_file_input(render);
+    let mut output = if let Some(file) = unsupported_path {
+        let (result, mut report) = fl_engine::style::unsupported::collect(render);
+        report.render_succeeded = Some(result.is_ok());
+        if let Some(dir) = Path::new(file)
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+        {
+            fs::create_dir_all(dir).map_err(|e| format!("创建统计目录失败：{e}"))?;
         }
-        output
+        fs::write(
+            file,
+            serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("写不了 {file}：{e}"))?;
+        result?
     } else {
-        pipeline::render_parsed_dom(dom, base, &opts, &axes)?.0
+        render()?
     };
     if let Some(n) = step.filter(|&n| n > 0) {
         output
@@ -323,6 +415,46 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     Ok(None)
 }
 
+/// 根据命令行排版增强开关拼出零特指度 `:where(...)` 宿主矩阵 CSS 规则。
+fn build_host_matrix_css(
+    kihon_hanmen: bool,
+    hanging_punctuation: bool,
+    harmonize_fonts: bool,
+    punctuation_style: Option<&str>,
+) -> Option<String> {
+    let mut rules = Vec::new();
+    if kihon_hanmen {
+        rules.push(
+            "  :where(body) { line-grid: create kihon-hanmen; line-snap: baseline; }".to_owned(),
+        );
+    }
+    if hanging_punctuation {
+        rules.push(
+            "  :where(p, li, blockquote, dd) { hanging-punctuation: first allow-end; }".to_owned(),
+        );
+    }
+    if harmonize_fonts {
+        rules.push("  :where(:root) { -fl-font-harmonize: auto; }".to_owned());
+    }
+    if let Some(mode) = punctuation_style {
+        rules.push(format!(
+            "  :where(:root) {{ -fl-punctuation-style: {mode}; }}"
+        ));
+    }
+    (!rules.is_empty()).then(|| rules.join("\n"))
+}
+
+/// `--display-list-out` 已废弃（docs/display.md「旧版显示列表的废弃」）：每个进程只提示一次，
+/// 输出内容保持不变，直到按废弃流程移除。
+fn warn_display_list_deprecated() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "警告：--display-list-out 已废弃，只输出简化命令，不描述图层与资源；请改用 --frame-out（fl-display 帧）。"
+        );
+    }
+}
+
 /// 零宽探针假设每个不可断片段都会溢出。保留最早的合法边界，再从新行起点
 /// 重判 LB20a。连字符已经和后面的字母一起排入本行时，不能再粘住整个单词。
 fn apply_zero_width_line_starts(text: &str, breaks: &mut std::collections::BTreeSet<usize>) {
@@ -337,6 +469,25 @@ fn apply_zero_width_line_starts(text: &str, breaks: &mut std::collections::BTree
         start = end;
         true
     });
+}
+
+/// 零宽探针的每个断点都是新行行首。Blink 在行首重设 ICU 断行器，行首所在的词典段
+/// 从这里重新切分，所以逐个行首修正其后的断点。
+fn apply_zero_width_dictionary_line_starts(
+    text: &str,
+    lb: LineBreak,
+    wb: WordBreak,
+    lang: Option<&str>,
+    breaks: &mut std::collections::BTreeSet<usize>,
+) {
+    let mut start = 0;
+    while let Some(&next) = breaks.range(start + 1..).next() {
+        if next >= text.len() {
+            break;
+        }
+        resegment_dictionary_at_line_start(text, next, lb, wb, lang, breaks);
+        start = next;
+    }
 }
 
 /// 解析 `line-breaks` 子命令并按 TSV（`lang\tline-break\tword-break\ttext` 或可选
@@ -439,6 +590,12 @@ fn run_line_breaks(argv: &[&str]) -> Result<(), String> {
         if zero_width && wb == WordBreak::BreakAll && lb != LineBreak::Anywhere {
             apply_zero_width_line_starts(text, &mut breaks);
         }
+        if zero_width && !matches!(ws, WhiteSpace::Nowrap | WhiteSpace::Pre) {
+            apply_zero_width_dictionary_line_starts(text, lb, wb, lang, &mut breaks);
+            // 每一行都溢出：Blink 只在行首所在字形簇的最后一个字符之后找断点。探针不整形，
+            // 字形簇按不依赖字体的近似（见 fallback_glyph_cluster_ends）。
+            apply_overflow_cluster_floor(text, &mut breaks);
+        }
         let indices: Vec<String> = breaks
             .into_iter()
             .filter(|&b| b > 0 && b < text.len())
@@ -491,6 +648,63 @@ mod batch_tests {
     }
 
     #[test]
+    fn pointer_profiles_are_scoped_to_one_batch_row() {
+        use std::fs;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let input = root.join("tests/corpus/media-pointer-hover.html");
+        let dir = std::env::temp_dir().join(format!("fl-pointers-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut batch = String::new();
+        for (i, profile) in [
+            Some("fine_hover"),
+            Some("coarse,fine_hover"),
+            None,
+            Some("none"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut args = vec![
+                input.to_str().unwrap().to_owned(),
+                "--out".to_owned(),
+                dir.join(format!("{i}.json")).to_str().unwrap().to_owned(),
+            ];
+            if let Some(p) = profile {
+                args.extend(["--pointers".to_owned(), p.to_owned()]);
+            }
+            batch.push_str(&serde_json::to_string(&args).unwrap());
+            batch.push('\n');
+        }
+        batch_render(batch.as_bytes(), Vec::new()).unwrap();
+        for (i, expected) in [
+            [10, 1, 30, 1, 1, 60],
+            [1, 20, 1, 1, 50, 60],
+            [1, 20, 1, 40, 1, 1],
+            [1, 20, 1, 40, 1, 1],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = dir.join(format!("{i}.json"));
+            let tree: serde_json::Value =
+                serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            let boxes = tree["root"]["children"][1]["children"].as_array().unwrap();
+            let widths: Vec<_> = boxes
+                .iter()
+                .map(|b| b["rect"]["width"].as_f64().unwrap())
+                .collect();
+            assert_eq!(widths, expected.map(f64::from));
+            fs::remove_file(file).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+        for bad in ["none,fine", "fine,fine", "mouse", ""] {
+            assert!(super::render_args(&["--pointers", bad], false)
+                .unwrap_err()
+                .contains("--pointers"));
+        }
+    }
+
+    #[test]
     fn no_dump_on_stdout_and_errors_keep_order() {
         let mut out = Vec::new();
         assert!(batch_render(&b"[\"file.html\"]\n[]\n"[..], &mut out).is_err());
@@ -500,6 +714,31 @@ mod batch_tests {
             let value: serde_json::Value = serde_json::from_str(row).unwrap();
             assert_eq!(value["index"], i);
             assert_eq!(value["status"], 2);
+        }
+    }
+
+    #[test]
+    fn host_typography_cli_flags_build_rules_and_reject_invalid_punctuation_style() {
+        assert_eq!(
+            super::build_host_matrix_css(false, false, false, None),
+            None
+        );
+        assert_eq!(
+            super::build_host_matrix_css(true, true, true, Some("kaiming")).as_deref(),
+            Some(concat!(
+                "  :where(body) { line-grid: create kihon-hanmen; line-snap: baseline; }\n",
+                "  :where(p, li, blockquote, dd) { hanging-punctuation: first allow-end; }\n",
+                "  :where(:root) { -fl-font-harmonize: auto; }\n",
+                "  :where(:root) { -fl-punctuation-style: kaiming; }"
+            ))
+        );
+        for bad in ["", "invalid", "KAIMING", "kaiming; body{color:red}"] {
+            assert!(
+                super::render_args(&["--punctuation-style", bad], false)
+                    .unwrap_err()
+                    .contains("--punctuation-style"),
+                "应拒绝非法 --punctuation-style：{bad:?}"
+            );
         }
     }
 }

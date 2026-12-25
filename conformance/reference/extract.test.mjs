@@ -11,9 +11,11 @@ import { lockedFontHints } from './preload_fonts.mjs';
 
 import {
   PipeTransport,
+  waitEmulatedMetrics,
   assertNoBlockedRequests,
   caseIdFor,
   createPageTarget,
+  repaintWholeView,
   evaluateString,
   launch,
   navigateAndWaitLoad,
@@ -233,6 +235,57 @@ test('createPageTarget：每个用例单独开窗口（newWindow），避免并�
   assert.deepEqual(calls, [{ method: 'Target.createTarget', params: { url: 'about:blank', newWindow: true } }]);
 });
 
+test('waitEmulatedMetrics：设备模拟未落地时判失败，落地时放行（#41）', async () => {
+  const cdpWith = (/** @type {number[]} */ value) => ({ send: async () => ({ result: { value } }) });
+  const want = { vw: 390, vh: 844, dpr: 3 };
+  await waitEmulatedMetrics(cdpWith([3, 390, 844]), 's', want);
+  await assert.rejects(waitEmulatedMetrics(cdpWith([1, 390, 844]), 's', want), /设备模拟未在导航前生效/);
+  await assert.rejects(waitEmulatedMetrics(cdpWith([3, 800, 600]), 's', want), /设备模拟未在导航前生效/);
+});
+
+test('waitEmulatedMetrics：在页面里逐帧等设备像素比与视口都送达再比较，等待有上限（#41）', async () => {
+  /** @type {any[]} */
+  const calls = [];
+  const cdp = {
+    send: async (/** @type {string} */ method, /** @type {any} */ params, /** @type {string} */ sid) => {
+      calls.push({ method, params, sid });
+      return { result: { value: [2, 360, 640] } };
+    },
+  };
+  await waitEmulatedMetrics(cdp, 's1', { vw: 360, vh: 640, dpr: 2 });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'Runtime.evaluate');
+  assert.equal(calls[0].sid, 's1');
+  assert.equal(calls[0].params.awaitPromise, true);
+  assert.match(calls[0].params.expression, /devicePixelRatio === 2 && innerWidth === 360 && innerHeight === 640/);
+  assert.match(calls[0].params.expression, /requestAnimationFrame\(check\)/);
+  assert.match(calls[0].params.expression, /performance\.now\(\) \+ \d+/);
+});
+
+test('repaintWholeView：先让视图背景整体失效再恢复默认，然后在隔离世界里等帧', async () => {
+  /** @type {any[]} */
+  const calls = [];
+  const cdp = {
+    send: async (/** @type {string} */ method, /** @type {any} */ params, /** @type {string} */ sid) => {
+      calls.push({ method, params, sid });
+      return { result: { value: true } };
+    },
+  };
+  await repaintWholeView(cdp, 's1', 9);
+  assert.deepEqual(calls.map((c) => [c.method, c.sid]), [
+    ['Emulation.setDefaultBackgroundColorOverride', 's1'],
+    ['Emulation.setDefaultBackgroundColorOverride', 's1'],
+    ['Runtime.evaluate', 's1'],
+  ]);
+  // 第一次改成与默认不同的颜色才会失效；第二次不带 color，撤销覆盖、回到默认背景。
+  assert.deepEqual(calls[0].params, { color: { r: 0, g: 0, b: 0, a: 0 } });
+  assert.deepEqual(calls[1].params, {});
+  assert.equal(calls[2].params.contextId, 9);
+  assert.equal(calls[2].params.awaitPromise, true);
+  const failing = { send: async (/** @type {string} */ m) => (m === 'Runtime.evaluate' ? { exceptionDetails: { text: 'x' } } : {}) };
+  await assert.rejects(repaintWholeView(failing, 's1', 9), /等待整页重绘失败/);
+});
+
 test('字体预热覆盖栈中后备族、合并重复引用，仅从锁定清单构造本地 URL', () => {
   const hints = lockedFontHints(`
     <style>
@@ -248,8 +301,17 @@ test('字体预热覆盖栈中后备族、合并重复引用，仅从锁定清�
   assert.deepEqual(lockedFontHints('font-family: "FL Plangothic P1"'), []);
 });
 
-test('脚本与嵌入文档不提前请求字体', () => {
-  for (const tag of ['SCRIPT', 'iframe', 'object']) {
+test('带脚本的页面同样预热锁定字体，嵌入文档不提前请求字体（#138）', () => {
+  const latin = [new URL('../fonts/files/NotoSerif.ttf', import.meta.url).href];
+  assert.deepEqual(
+    lockedFontHints('<style>p{font:var(--fl-font-latin)}</style><script>void 0</script>'),
+    latin,
+  );
+  assert.deepEqual(
+    lockedFontHints('<style>p{font:var(--fl-font-latin)}</style><SCRIPT type="application/fl-steps">[]</SCRIPT>'),
+    latin,
+  );
+  for (const tag of ['iframe', 'object']) {
     assert.deepEqual(lockedFontHints('<style>p{font:var(--fl-font-latin)}</style><' + tag + '>'), []);
   }
 });

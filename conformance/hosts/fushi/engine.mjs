@@ -6,6 +6,7 @@
 // 结果写 <work>/results.local.json（本机文件，含 case 编号；对外报告由 report.mjs 脱敏汇总）。
 
 import { painterFeatures } from '../../../crates/fl_engine/scripts/painter.mjs';
+import { resolveGlyphMetrics } from '../../../crates/fl_engine/scripts/glyph_metrics.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
@@ -14,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 import { Cdp, launch, resolveCaseId } from '../../reference/extract.mjs';
 import { contentDiff, contentRoots, findCause } from './classify.mjs';
-import { resolveExecutable } from './proc.mjs';
+import { resolveExecutable } from '../../reference/proc.mjs';
 import { validateGroups } from './offline.mjs';
 import { HOSTS, MATRIX, isOfflineSnapshot, loadJobs, variantOf } from './snapshot.mjs';
 
@@ -27,6 +28,7 @@ const repo = resolve(here, '..', '..', '..');
  *   id: string, host: string, format: string,
  *   snapshot: boolean, reference: boolean, referenceError?: string, referenceFallbackFonts?: string[],
  *   fidelity: 'exact' | 'table-rowgroup' | 'mismatch' | null, fidelityKinds: Record<string, number>,
+ *   nestedAnchorSplit?: boolean,
  *   engineExit: number | null, engineError?: string,
  *   pixels?: { painter: string, pass: boolean, failedPixels: number | null },
  *   pass: boolean | null, mismatchCount: number, mismatches: SlimMismatch[],
@@ -109,9 +111,54 @@ function findReference(refDir, snap, variant) {
 /** 「只差无 tbody 表格行组」允许的最大几何差（px）：折叠边框下行组边界差半个到一个边框宽。 */
 export const ROWGROUP_MAX_DELTA = 1;
 
+/** @typedef {{tag: string, children?: AnchorNode[]}} AnchorNode */
+
+/** 以元素前序编号对齐两棵树。SVG / MathML 内的 a 不作 HTML 链接判断。
+ * @param {AnchorNode} root
+ */
+function anchorRows(root) {
+  /** @type {Array<{tag: string, parent: number, previous: number, outer: number}>} */
+  const rows = [];
+  function visit(/** @type {AnchorNode} */ node, parent = -1, previous = -1, outer = -1, foreign = false) {
+    const index = rows.length;
+    const { tag } = node;
+    const skip = foreign || tag === 'svg' || tag === 'math';
+    const anchor = !skip && tag === 'a';
+    rows.push({ tag, parent, previous, outer: anchor ? outer : -1 });
+    let prev = -1;
+    for (const child of node.children ?? []) {
+      prev = visit(child, index, prev, anchor ? index : outer, skip);
+    }
+    return index;
+  }
+  visit(root);
+  return rows;
+}
+
+/**
+ * 仅识别元素顺序和标签不变、且所有父节点变化都是内层链接移到外层链接之后的情形。
+ * 只作诊断，不推断几何差异的原因，也不放宽快照保真判定。
+ * @param {AnchorNode} live
+ * @param {AnchorNode} snapshot
+ */
+export function hasNestedAnchorSplit(live, snapshot) {
+  const before = anchorRows(live);
+  const after = anchorRows(snapshot);
+  if (before.length !== after.length) return false;
+  let found = false;
+  for (const [i, { tag, parent, outer }] of before.entries()) {
+    const next = after[i];
+    if (tag !== next.tag) return false;
+    if (parent === next.parent) continue;
+    if (outer < 0 || next.previous !== outer || next.parent !== before[outer].parent) return false;
+    found = true;
+  }
+  return found;
+}
+
 /**
  * 保真差异是否全部是「脚本造出的无 tbody 行组 → 快照显式 tbody」带来的边框级几何差：
- * 只允许 box_rect / cluster_rect；只落在补出的 tbody 那一层，即原来在补出的 tbody 里、摘掉 tbody
+ * 只允许 box_rect / fragment_rect / cluster_rect；只落在补出的 tbody 那一层，即原来在补出的 tbody 里、摘掉 tbody
  * 后上提到表格下的行及其后代（hoisted，见 unwrapPaths），表格自身、同表里原有的 thead / tbody / 行
  * 与表格外都不算；且每个坐标与尺寸的差都不超过 maxDelta。结构差异或幅度更大的一律算失真。
  * @param {Array<{ kind: string, path?: string, reference?: any, actual?: any }>} mismatches 比对树（已摘 tbody）上的差异
@@ -126,7 +173,7 @@ export function isRowGroupOnly(mismatches, hoisted, maxDelta = ROWGROUP_MAX_DELT
     r && a && ['x', 'y', 'width', 'height'].every((k) => Math.abs(Number(r[k]) - Number(a[k])) <= maxDelta);
   return mismatches.every((m) => {
     if (typeof m.path !== 'string' || !inRowGroup(m.path)) return false;
-    if (m.kind === 'box_rect') return rectOk(m.reference, m.actual);
+    if (m.kind === 'box_rect' || m.kind === 'fragment_rect') return rectOk(m.reference, m.actual);
     if (m.kind === 'cluster_rect') {
       const r = /** @type {any[]} */ (m.reference ?? []);
       const a = /** @type {any[]} */ (m.actual ?? []);
@@ -138,7 +185,7 @@ export function isRowGroupOnly(mismatches, hoisted, maxDelta = ROWGROUP_MAX_DELT
 
 /**
  * engine 步骤：用本仓库的 fl_engine / fl_conformance。
- * @param {{ work: string, only: string[], chrome: string, concurrency: number, pixels?: boolean, painter?: string, offline?: boolean }} opt
+ * @param {{ work: string, only: string[], chrome: string, concurrency: number, pixels?: boolean, painter?: string, offline?: boolean, glyphMetrics?: string | null }} opt
  * @returns {Promise<number>} 工具级失败数（参考端进程崩溃、diff 出错）；引擎渲染失败属于基线结果，不计入
  */
 export async function runEngine(opt) {
@@ -153,6 +200,8 @@ export async function runEngine(opt) {
   const engine = join(target, 'release', `fl-engine${exe}`);
   const differ = join(target, 'release', `fl-conformance${exe}`);
   const hyphenData = join(dirname(opt.chrome), 'hyphen-data');
+  // 参考端由本机 Chrome 在本步骤内提取，引擎按本机平台的字体后端对齐（见 glyph_metrics.mjs）。
+  const glyphMetrics = resolveGlyphMetrics({ explicit: opt.glyphMetrics, env: process.env.FL_GLYPH_METRICS, referencePlatform: process.platform });
   const { jobs } = loadJobs(opt);
   /** @type {CaseResult[]} */
   const results = [];
@@ -193,7 +242,10 @@ export async function runEngine(opt) {
     for (let i = 0; i < files.length;) {
       const groups = replay.get(files[i]);
       const batch = [files[i++]];
-      while (!groups && batch.length < 100 && i < files.length && !replay.has(files[i])) batch.push(files[i++]);
+      // 带行组的快照单独提取；其余快照每批最多 100 个。
+      if (!groups) {
+        while (batch.length < 100 && i < files.length && !replay.has(files[i])) batch.push(files[i++]);
+      }
       const r = spawnSync(
         process.execPath,
         [
@@ -267,6 +319,12 @@ export async function runEngine(opt) {
         // Blink 在折叠边框下给两者的行 / 单元格几何差半个到一个边框。只有差异全是这种边框级
         // 几何差（见 isRowGroupOnly）时才单列为「已知不可还原」，其余算失真。
         if (isRowGroupOnly(ms, hoisted)) res.fidelity = 'table-rowgroup';
+        else if (stable.nestedAnchors > 0) {
+          res.nestedAnchorSplit = hasNestedAnchorSplit(
+            JSON.parse(readFileSync(live, 'utf8')).root,
+            JSON.parse(readFileSync(refForFidelity, 'utf8')).root,
+          );
+        }
       }
       const caseId = JSON.parse(readFileSync(ref, 'utf8')).meta.case_id;
       const act = join(opt.work, 'engine', hostKey, `${j.id}.json`);
@@ -274,7 +332,7 @@ export async function runEngine(opt) {
       const args = [
         snap, '--case-id', caseId, '--viewport', viewport, '--dpr', String(MATRIX.dpr),
         '--font-size', String(MATRIX.fontSize), '--line-height', MATRIX.lineHeight,
-        '--matrix-injection', 'layer', '--out', act,
+        '--matrix-injection', 'layer', '--glyph-metrics', glyphMetrics, '--out', act,
       ];
       if (rowGroups) args.push('--host-row-groups', rowGroups);
       if (stable.restoredAnchors) args.push('--restore-nested-anchors', String(stable.restoredAnchors));

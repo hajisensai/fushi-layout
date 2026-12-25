@@ -10,7 +10,7 @@
 //
 // 用法：
 //   node conformance/reference/batch.mjs [--matrix conformance/matrix.toml] [--core-only]
-//        [--chrome <可执行文件>] [--out conformance/out/reference]
+//        [--chrome <可执行文件>] [--concurrency 1] [--out conformance/out/reference]
 //        [--actual <被测输出目录>] [--baseline conformance/ratchet.json]
 //        [--ratchet-out <结果.json>] [--report-out <报告.json>] [--check-baseline]
 //        [--fl-bin <fl-conformance 路径>] [<语料目录或文件> ...]
@@ -21,6 +21,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { resolveExecutable } from './proc.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const conformanceDir = resolve(here, '..');
@@ -33,6 +35,7 @@ const corpusRoot = join(conformanceDir, 'corpus');
  * @property {string} matrix matrix.toml 绝对路径
  * @property {boolean} coreOnly 只跑 [[core]] 组合
  * @property {string} chrome Chromium 可执行文件（空串表示交给 extract.mjs 自动探测）
+ * @property {number} concurrency 每个矩阵组合的并发页面数
  * @property {string} out 参考端输出目录
  * @property {string} actual 被测端输出目录（空串表示只提取、不比对）
  * @property {string} baseline ratchet 基线路径
@@ -60,6 +63,8 @@ export function parseArgs(argv) {
     matrix: join(conformanceDir, 'matrix.toml'),
     coreOnly: false,
     chrome: process.env.CHROME ?? '',
+    // 与引擎对照脚本的默认值一致。#41（并发时纵中横偶发漂移）已按机制修复，可显式传 --concurrency 开并发。
+    concurrency: 1,
     out: join(conformanceDir, 'out', 'reference'),
     actual: '',
     baseline: join(conformanceDir, 'ratchet.json'),
@@ -78,7 +83,13 @@ export function parseArgs(argv) {
     if (a === '--matrix') opt.matrix = resolve(next());
     else if (a === '--core-only') opt.coreOnly = true;
     else if (a === '--chrome') opt.chrome = next();
-    else if (a === '--out') opt.out = resolve(next());
+    else if (a === '--concurrency') {
+      const value = next();
+      if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) {
+        usage('--concurrency 必须是正整数');
+      }
+      opt.concurrency = Number(value);
+    } else if (a === '--out') opt.out = resolve(next());
     else if (a === '--actual') opt.actual = resolve(next());
     else if (a === '--baseline') opt.baseline = resolve(next());
     else if (a === '--ratchet-out') opt.ratchetOut = resolve(next());
@@ -152,6 +163,8 @@ export function buildBatchArgs(opt, ratchetOut, hasBaseline) {
 export function buildExtractArgs(v, opt) {
   const args = [
     extractScript,
+    '--concurrency',
+    String(opt.concurrency),
     '--out',
     opt.out,
     '--viewport',
@@ -182,7 +195,7 @@ export function buildExtractArgs(v, opt) {
  * @returns {import('node:child_process').SpawnSyncReturns<string>}
  */
 function runFlConformance(flBin, args, captureStdout = false) {
-  const cmd = flBin || 'cargo';
+  const cmd = flBin || resolveExecutable('cargo');
   const fullArgs = flBin ? args : ['run', '-q', '-p', 'fl_conformance', '--', ...args];
   return spawnSync(cmd, fullArgs, {
     cwd: repoRoot,

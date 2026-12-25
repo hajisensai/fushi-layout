@@ -31,11 +31,13 @@ fn dump(engine: &str, cluster_x: f64) -> LayoutDump {
             path: String::new(),
             tag: "html".to_owned(),
             rect: rect(0.0, 0.0, 360.0, 640.0),
+            fragments: vec![],
             texts: vec![],
             children: vec![BoxNode {
                 path: "1".to_owned(),
                 tag: "body".to_owned(),
                 rect: rect(8.0, 8.0, 344.0, 20.0),
+                fragments: vec![],
                 texts: vec![TextRun {
                     node_index: 0,
                     clusters: vec![
@@ -58,6 +60,30 @@ fn dump(engine: &str, cluster_x: f64) -> LayoutDump {
 }
 
 #[test]
+fn quality_is_independent_of_custom_tolerance_and_preserves_structure() {
+    let r = dump("ref", 17.0);
+    let check = |a: &LayoutDump| diff::quality(&r, a, 3.0, &diff::compare(&r, a, 3.0));
+    assert_eq!(
+        check(&dump("engine", 17.5)),
+        diff::Quality {
+            q1_geometry: true,
+            q2: false
+        }
+    );
+    assert!(check(&dump("engine", 18.0)).q1_geometry);
+    assert!(!check(&dump("engine", 18.01)).q1_geometry);
+    let mut a = r.clone();
+    a.root.children[0].texts[0].clusters[1].rects[0].y += 20.0;
+    assert!(!check(&a).q1_geometry);
+    let mut a = r.clone();
+    a.root.children[0].texts[0].clusters[1].offset += 1;
+    assert!(!check(&a).q1_geometry);
+    let mut a = r.clone();
+    a.root.children[0].texts[0].clusters[1].rects.clear();
+    assert!(!check(&a).q1_geometry);
+}
+
+#[test]
 fn identical_dumps_pass_even_across_engines() {
     let r = dump("chromium/x", 17.0);
     let a = dump("fushi-layout/x", 17.0);
@@ -71,6 +97,43 @@ fn within_one_64th_passes_beyond_fails() {
     let out = diff::compare(&r, &dump("t", 17.0 + 1.0 / 32.0), diff::DEFAULT_TOLERANCE);
     assert_eq!(out.len(), 1);
     assert!(matches!(&out[0], diff::Mismatch::ClusterRect { text, offset: 1, .. } if text == "b"));
+}
+
+#[test]
+fn fragment_count_and_per_fragment_rects_are_separate_kinds() {
+    // 参考端：body 跨两栏（两段），并集即 rect。
+    let split = |second_x: f64| {
+        let mut d = dump("chromium/x", 17.0);
+        d.root.children[0].fragments = vec![
+            rect(8.0, 8.0, 160.0, 10.0),
+            rect(second_x, 8.0, 160.0, 10.0),
+        ];
+        d
+    };
+    let r = split(192.0);
+    assert!(diff::compare(&r, &split(192.0), diff::DEFAULT_TOLERANCE).is_empty());
+    // 被测端没分段：只报段数，不逐段比。
+    let out = diff::compare(&r, &dump("t", 17.0), diff::DEFAULT_TOLERANCE);
+    assert_eq!(
+        out,
+        [diff::Mismatch::FragmentCount {
+            path: "1".to_owned(),
+            reference: 2,
+            actual: 1,
+        }]
+    );
+    // 段数一致、第二段偏了：只报那一段。
+    let out = diff::compare(&r, &split(193.0), diff::DEFAULT_TOLERANCE);
+    assert_eq!(out.len(), 1);
+    assert!(matches!(
+        &out[0],
+        diff::Mismatch::FragmentRect { path, index: 1, .. } if path == "1"
+    ));
+    assert_eq!(diff::max_rect_delta(&out), Some(1.0));
+    // 只写一段与省略等价。
+    let mut one = dump("t", 17.0);
+    one.root.children[0].fragments = vec![one.root.children[0].rect];
+    assert!(diff::compare(&dump("chromium/x", 17.0), &one, diff::DEFAULT_TOLERANCE).is_empty());
 }
 
 #[test]
@@ -466,6 +529,20 @@ fn cli_validates_tolerance_and_ratchet_bump_exit_code() {
     let dump_path = tmp.join("dump.json");
     fs::write(&dump_path, dump("chromium/x", 17.0).to_json()).unwrap();
 
+    let shifted = tmp.join("shifted.json");
+    fs::write(&shifted, dump("engine", 17.5).to_json()).unwrap();
+    let output = Command::new(bin)
+        .arg("diff")
+        .arg(&dump_path)
+        .arg(&shifted)
+        .arg("--quality")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::json!({"q1_geometry":true,"q2":false})
+    );
     for bad in ["-0.1", "NaN", "inf"] {
         let status = Command::new(bin)
             .args([

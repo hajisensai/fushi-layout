@@ -4,8 +4,7 @@
 //! 为触及分界或远离原点的圆角重放局部绘制，复用固定大小的 N32 暂存区。
 use skia_safe::{surfaces, AlphaType, Canvas, ImageInfo, Rect};
 
-#[path = "skia_tiles.rs"]
-mod tiles;
+use crate::frame::tiles;
 use tiles::SIDE;
 
 pub(super) fn paint(canvas: &Canvas, rect: Rect, draw: impl Fn(&Canvas)) -> Result<(), String> {
@@ -137,12 +136,18 @@ mod tests {
                     radii: [[r; 2]; 4],
                     widths: None,
                     color: [239, 239, 239, 255],
+                    bleed: None,
+                    transformed: false,
+                    source: None,
                 },
                 Command::Box {
                     rect: outer,
                     radii: [[2.5; 2]; 4],
                     widths: Some(w),
                     color: [118, 118, 118, 255],
+                    bleed: None,
+                    transformed: false,
+                    source: None,
                 },
             ]
         };

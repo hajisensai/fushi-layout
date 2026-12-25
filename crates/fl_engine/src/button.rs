@@ -2,22 +2,6 @@
 use super::{CascadedColor, ComputedStyle, DomTree, NodeId};
 use crate::{fragments::Rect, frame::Scene};
 
-pub(super) fn scheme(value: &str, parent: bool) -> Option<bool> {
-    let mut light = false;
-    let mut dark = false;
-    for token in value.split_ascii_whitespace() {
-        match token.to_ascii_lowercase().as_str() {
-            "light" | "normal" | "initial" => light = true,
-            "dark" => dark = true,
-            "inherit" | "unset" => return Some(parent),
-            "only" => {}
-            _ => return None,
-        }
-    }
-    // 参考环境以浅色为首选，只有仅支持深色的控件才采用深色主题。
-    (light || dark).then_some(dark && !light)
-}
-
 pub(super) fn disabled(dom: &DomTree, id: NodeId) -> bool {
     if dom.attr(id, "disabled").is_some() {
         return true;
@@ -143,6 +127,13 @@ impl Button {
         // 立体边框没有指定颜色时用常规浅灰基色；UA 颜色和显式值仍取各自的色值。
         std::array::from_fn(|i| shade(style.border_paint[i].resolve(gray(238)), i == 1 || i == 2))
     }
+    /// 交给帧的四条边。立体按钮边框已按 UA 基色改色，按实线交给帧；其余沿用元素样式。
+    pub(crate) fn edges(self, style: &ComputedStyle) -> [crate::frame::BorderEdge; 4] {
+        if !self.outset {
+            return style.border_edges();
+        }
+        self.edge_colors(style).map(crate::frame::BorderEdge::solid)
+    }
     pub(crate) fn native(self) -> bool {
         self.native
     }
@@ -195,16 +186,16 @@ impl Button {
     }
 }
 
-// 普通 CSS 盒仍可保留 UA 的 outset。按相对亮度决定每侧对比度，保持颜色比例及透明度。
+// 普通 CSS 盒的 inset / outset 也用它（style.rs border_colors）。按相对亮度决定每侧对比度，保持颜色比例及透明度。
 // https://github.com/chromium/chromium/blob/main/third_party/blink/renderer/core/paint/box_border_painter.cc#L1051-L1069
 // https://github.com/chromium/chromium/blob/main/third_party/blink/renderer/platform/graphics/color.cc#L1187-L1228
-fn shade(color: [u8; 4], shadow: bool) -> [u8; 4] {
+pub(super) fn shade(color: [u8; 4], shadow: bool) -> [u8; 4] {
     let linear = |v: u8| {
         let c = f32::from(v) / 255.;
         if c <= 0.04045 {
             c / 12.92
         } else {
-            ((c + 0.055) / 1.055).powf(2.4)
+            libm::powf((c + 0.055) / 1.055, 2.4)
         }
     };
     let y = 0.2126 * linear(color[0]) + 0.7152 * linear(color[1]) + 0.0722 * linear(color[2]);

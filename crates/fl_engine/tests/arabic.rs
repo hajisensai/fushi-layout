@@ -10,21 +10,31 @@ fn render(face: &str, text: &str, width: u32) -> fl_engine::layout::LayoutOutput
     body{{font-size:16px;line-height:1;font-family:test;margin:0;width:{width}px}}
     </style><body>{text}</body>"#
     );
-    render_html(
-        &html,
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-        &RenderOptions {
-            case_id: "arabic".into(),
-            viewport_width: 360.,
-            viewport_height: 640.,
-            device_pixel_ratio: 2.,
-            font_size_px: 16.,
-            line_height: "normal".into(),
-            matrix_injection: MatrixInjection::Layer,
-            hyphen_data_dir: None,
+    // 期望值按 DirectWrite 的整数前进宽度推导；FreeType 模型见 tests/glyph_metrics.rs。
+    fl_engine::glyph_metrics::with_backend(
+        fl_engine::glyph_metrics::GlyphMetricsBackend::DirectWrite,
+        || {
+            render_html(
+                &html,
+                Path::new(env!("CARGO_MANIFEST_DIR")),
+                &RenderOptions {
+                    case_id: "arabic".into(),
+                    viewport_width: 360.,
+                    viewport_height: 640.,
+                    device_pixel_ratio: 2.,
+                    font_size_px: 16.,
+                    line_height: "normal".into(),
+                    matrix_injection: MatrixInjection::Layer,
+                    hyphen_data_dir: None,
+                    resource_root: Some(std::path::PathBuf::from(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../.."
+                    ))),
+                },
+            )
+            .unwrap()
         },
     )
-    .unwrap()
 }
 
 fn clusters(face: &str, text: &str, width: u32) -> Vec<Cluster> {
@@ -111,4 +121,35 @@ fn connected_letters_in_different_colors_paint_in_visual_order() {
         colors,
         [[17, 17, 17, 255], [0, 0, 255, 255], [255, 0, 0, 255]]
     );
+}
+
+/// CSS Text 4 §8.2.1：连写字母之间不加字距，词间空格照加；同一行里的拉丁文段不受影响。
+#[test]
+#[ignore = "需要锁定的 Noto Naskh Arabic 字体"]
+fn letter_spacing_widens_only_spaces_between_cursive_letters() {
+    let face = "../../conformance/fonts/files/NotoNaskhArabic.ttf";
+    let text = "قلم أزرق\u{a0}١٢ ab";
+    let widths = |spacing: &str| -> Vec<(String, f64)> {
+        let styled = format!("<style>body{{letter-spacing:{spacing}}}</style>{text}");
+        clusters(face, &styled, 340)
+            .into_iter()
+            .map(|c| (c.text, c.rects[0].width))
+            .collect()
+    };
+    let plain = widths("0");
+    for spacing in [4.0, -1.0] {
+        let spaced = widths(&format!("{spacing}px"));
+        assert_eq!(plain.len(), spaced.len());
+        for ((ch, before), (_, after)) in plain.iter().zip(&spaced) {
+            let expected = if matches!(ch.as_str(), " " | "\u{a0}" | "a" | "b") {
+                spacing
+            } else {
+                0.0
+            };
+            assert!(
+                (after - before - expected).abs() <= 1. / 32.,
+                "{ch:?}：{before} → {after}，字距 {spacing}"
+            );
+        }
+    }
 }

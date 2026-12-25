@@ -14,12 +14,14 @@ import {
   buildSummary,
   classifyDiff,
   classifyEngineError,
+  errorKind,
+  isEngineError,
   primaryOf,
   redact,
   referenceProblems,
 } from './host.mjs';
 import { expandProfiles } from './profiles.mjs';
-import { htmlDocumentMode, imageSize, markBlockImages, toStandardsMode } from './static_page.mjs';
+import { htmlDocumentMode, toStandardsMode } from './static_page.mjs';
 
 /** 参考端 L1：html > body > (p「文字」, img)。 */
 const REF = {
@@ -57,10 +59,18 @@ test('primaryOf：按优先级取；竖排细分为 vertical/<次级机制>', ()
   assert.equal(primaryOf([]), null);
 });
 
-test('classifyEngineError：只看退出码与输入特征，不匹配报错文字', () => {
+test('classifyEngineError：只看退出码与诊断变体是否跑通，不匹配报错文字', () => {
   assert.equal(classifyEngineError(101, true), 'engine-error:panic');
   assert.equal(classifyEngineError(2, true), 'engine-error:font-face');
   assert.equal(classifyEngineError(2, false), 'engine-error:other');
+});
+
+test('isEngineError：只认引擎报错，不把跑通后的差异算进去', () => {
+  assert.equal(isEngineError({ primary: 'engine-error:other' }), true);
+  assert.equal(isEngineError({ primary: 'engine-error:font-face' }), true);
+  assert.equal(isEngineError({ primary: 'line-break' }), false);
+  assert.equal(isEngineError({ pass: true }), false);
+  assert.equal(isEngineError(undefined), false);
 });
 
 test('referenceProblems：字体回退、字体加载失败、外网请求都判为参考端无法判定', () => {
@@ -158,6 +168,9 @@ test('assertSafeOut：仓库外与 conformance/out/ 之下放行；仓库里其�
   assert.throws(() => assertSafeOut(join(repo, 'crates', 'x'), repo), /gitignore/);
   assert.throws(() => assertSafeOut(repo, repo), /gitignore/);
   assert.throws(() => assertSafeOut(join(repo, 'conformance', 'out'), repo), /gitignore/);
+  // 仓库里名字以 .. 开头的目录不是仓库外
+  assert.throws(() => assertSafeOut(join(repo, '..tmp', 'x'), repo), /gitignore/);
+  assert.doesNotThrow(() => assertSafeOut(join(repo, '..', 'sibling'), repo));
 });
 
 test('htmlDocumentMode：按 HTML 规范的 doctype 判定表', () => {
@@ -195,57 +208,22 @@ test('toStandardsMode：去 XML 声明、原 doctype 统一换成 <!DOCTYPE html
   assert.equal(htmlDocumentMode(toStandardsMode('<html></html>')), 'no-quirks');
 });
 
-/**
- * 最小 PNG 头（只到 IHDR 宽高）。
- * @param {number} w
- * @param {number} h
- * @returns {Buffer}
- */
-function pngHead(w, h) {
-  const b = Buffer.alloc(24);
-  b.writeUInt32BE(0x89504e47, 0);
-  b.writeUInt32BE(0x0d0a1a0a, 4);
-  b.writeUInt32BE(w, 16);
-  b.writeUInt32BE(h, 20);
-  return b;
-}
-
-test('imageSize：PNG / GIF / JPEG 文件头', () => {
-  assert.deepEqual(imageSize(pngHead(2048, 941)), { width: 2048, height: 941 });
-  const gif = Buffer.from('GIF89a\x10\x00\x20\x00', 'latin1');
-  assert.deepEqual(imageSize(gif), { width: 16, height: 32 });
-  const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0, 0, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x01, 0x2c, 0x01, 0x90, 0, 0, 0]);
-  assert.deepEqual(imageSize(jpg), { width: 400, height: 300 });
-  assert.equal(imageSize(Buffer.from('nope')), null);
+test('errorKind：只给错误类别，不带路径或文件名', () => {
+  const enoent = Object.assign(new Error("ENOENT: no such file, open 'C:\\Users\\me\\My Books\\Some Title Vol 1\\OEBPS\\c1.xhtml'"), { code: 'ENOENT' });
+  assert.equal(errorKind(enoent), 'ENOENT');
+  assert.equal(errorKind(new Error('Runtime.evaluate timed out after 30000ms')), 'timeout');
+  assert.equal(errorKind(new TypeError('/home/u/My Books/Title X.epub 无法读取')), 'TypeError');
+  assert.equal(errorKind('\\\\server\\share\\Book Name.epub 失败'), 'error');
 });
 
-test('markBlockImages：大图加 block-img（不包 wrapper），小图与 gaiji 不动，svg 改 preserveAspectRatio', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'fl-reader-img-'));
-  try {
-    writeFileSync(join(dir, 'big.png'), pngHead(600, 400));
-    writeFileSync(join(dir, 'small.png'), pngHead(32, 32));
-    const html = [
-      '<p><img src="big.png" alt=""/></p>',
-      '<img class="x" src="big.png">',
-      '<img class="gaiji" src="big.png">',
-      '<img src="small.png">',
-      '<svg viewBox="0 0 1000 1400" preserveAspectRatio="none"><image width="100" height="100" href="big.png"/></svg>',
-    ].join('');
-    const r = markBlockImages(html, dir);
-    assert.equal(r.images, 3);
-    assert.equal(
-      r.html,
-      [
-        '<p><img class="block-img" src="big.png" alt=""/></p>',
-        '<img class="x block-img" src="big.png">',
-        '<img class="gaiji" src="big.png">',
-        '<img src="small.png">',
-        '<svg class="block-img" viewBox="0 0 1000 1400" preserveAspectRatio="xMidYMid meet"><image width="100" height="100" href="big.png"/></svg>',
-      ].join(''),
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test('doctype 边缘写法：内部子集判 quirks 且能整体剥掉；PUBLIC 后缺空白标识符照样生效', () => {
+  const subset = '<?xml version="1.0"?>\n<!DOCTYPE html [<!ENTITY nbsp "&#160;">]>\n<html><body>x</body></html>';
+  assert.equal(htmlDocumentMode(subset), 'quirks');
+  assert.equal(toStandardsMode(subset), '<!DOCTYPE html>\n<html><body>x</body></html>');
+  assert.equal(
+    htmlDocumentMode('<!DOCTYPE html PUBLIC"-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html></html>'),
+    'limited-quirks',
+  );
 });
 
 test('汇总不携带错误原文、语言字段中的自由文本、实际滚动坐标和精确计数', () => {
@@ -253,7 +231,7 @@ test('汇总不携带错误原文、语言字段中的自由文本、实际滚�
     profiles: [{ id: 'desktop-paged', group: 'paged-reference' }],
     books: [{
       id: 'b01', language: 'private-title', originalWritingMode: 'private',
-      chapters: [{ index: 7, served: { 'desktop-paged': { blockImages: 4756 } } }],
+      chapters: [{ index: 7, served: { 'desktop-paged': {} } }],
     }],
   };
   const info = {
@@ -305,9 +283,6 @@ test('只将外部样式表的诊断副本写入当前解包目录', () => {
     writeFileSync(page, '<link rel="stylesheet" href="../unrelated.css">');
     assert.equal(buildDiag(page, 'phone-horizontal'), null);
     assert.equal(existsSync(join(dir, 'unrelated.fl-diag.phone-horizontal.css')), false);
-    writeFileSync(join(dir, 'outside.png'), pngHead(512, 800));
-    assert.equal(markBlockImages('<img src="../outside.png">', sub).images, 0);
-    assert.equal(markBlockImages('<img src="../outside.png">', sub, dir).images, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

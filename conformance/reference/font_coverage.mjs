@@ -1,7 +1,7 @@
-// 字体回退守卫（静态模型），供拿不到「实际用了哪些平台字体」的参考端使用（WebKit / Playwright）。
+// 字体回退守卫（静态模型），供拿不到「实际用了哪些平台字体」的参考端使用（WebKit：WKWebView 宿主）。
 //
 // Chromium 参考端用 CSS.getPlatformFontsForNode 直接问排版引擎每个节点实际用了哪些字体，是精确的。
-// WebKit 经 Playwright 没有等价接口，这里按 CSS 字体匹配规则做一个保守的静态判定：
+// WKWebView 没有等价接口，这里按 CSS 字体匹配规则做一个保守的静态判定：
 // 1. 锁定字体 = fonts.json 登记且通过哈希校验的各样式表中的 @font-face（族名 → 文件 → cmap 覆盖 + unicode-range）；
 // 2. 页面里每段会被渲染的文字（文本节点、::before / ::after 的 content、::marker、着重号、省略号、
 //    自动断字连字符、表单控件的值与占位符）连同它的计算后 font-family 列表一起取出；
@@ -236,8 +236,19 @@ export function splitFontFamilies(v) {
 }
 
 // 不需要字形的码位：控制字符、默认可忽略字符（ZWJ / ZWNJ / 变体选择符 / 双向控制符等）、软连字符。
-const IGNORABLE =
-  /[\0-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFF8\u{1BCA0}-\u{1BCA3}\u{E0000}-\u{E0FFF}]/u;
+// 按单个标量判断，组合附标与变体选择符在相邻码位之外也独立生效。
+const ignorableRanges = [
+  [0, 0x1f], [0x7f, 0x9f], [0xad, 0xad], [0x34f, 0x34f], [0x61c, 0x61c],
+  [0x115f, 0x1160], [0x17b4, 0x17b5], [0x180b, 0x180f], [0x200b, 0x200f],
+  [0x202a, 0x202e], [0x2060, 0x206f], [0x3164, 0x3164], [0xfe00, 0xfe0f],
+  [0xfeff, 0xfeff], [0xffa0, 0xffa0], [0xfff0, 0xfff8], [0x1bca0, 0x1bca3],
+  [0xe0000, 0xe0fff],
+];
+
+/** @param {number} cp @returns {boolean} */
+function isIgnorable(cp) {
+  return ignorableRanges.some(([lo, hi]) => cp >= lo && cp <= hi);
+}
 
 /**
  * @param {Array<{ cmap: Set<number>, emojiVariants?: Set<number>, ranges: Array<[number, number]> | null }>} faces
@@ -264,8 +275,8 @@ export function findFontProblems(report, cov) {
     const families = splitFontFamilies(u.families);
     for (const { segment } of seg.segment(u.text)) {
       const cps = [...segment]
-        .filter((ch) => !IGNORABLE.test(ch))
-        .map((ch) => (ch === ' ' ? 0x20 : /** @type {number} */ (ch.codePointAt(0))));
+        .map((ch) => (ch === ' ' ? 0x20 : /** @type {number} */ (ch.codePointAt(0))))
+        .filter((cp) => !isIgnorable(cp));
       if (cps.length === 0) continue;
       // 默认文本呈现的符号后接 VS16 时，需要字体显式提供相应变体。原本以 emoji 呈现的字符不强制。
       const variants = [...segment.matchAll(/(\p{Emoji})\uFE0F/gu)]
@@ -302,7 +313,7 @@ export function findFontProblems(report, cov) {
       problems.add(`锁定字体「${fam}」没有以 @font-face 加载（status: ${faces.map((f) => f.status).join('/') || '未声明'}），会被当作本地字体名查找`);
     }
   }
-  return [...problems].sort();
+  return [...problems].sort((a, b) => a.localeCompare(b, 'en'));
 }
 
 // 在页面里执行（document.fonts.ready 之后）：收集每段会被渲染的文字及其计算后 font-family。
@@ -323,6 +334,39 @@ export const PAGE_FONT_REPORT_JS = String.raw`(() => {
     'lower-alpha': 'abcdefghijklmnopqrstuvwxyz.', 'lower-latin': 'abcdefghijklmnopqrstuvwxyz.',
     'upper-alpha': 'ABCDEFGHIJKLMNOPQRSTUVWXYZ.', 'upper-latin': 'ABCDEFGHIJKLMNOPQRSTUVWXYZ.',
     'lower-roman': 'ivxlcdm.', 'upper-roman': 'IVXLCDM.',
+    'lower-greek': 'αβγδεζηθικλμνξοπρστυφχψω.',
+    // CJK 计数器样式：符号 + 后缀 + 负号 + 回退样式（cjk-decimal）的字符，见 fl_engine counter_style.rs。
+    'cjk-decimal': '〇一二三四五六七八九、',
+    hiragana: 'あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん、',
+    katakana: 'アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン、',
+    'hiragana-iroha': 'いろはにほへとちりぬるをわかよたれそつねならむうゐのおくやまけふこえてあさきゆめみしゑひもせす、',
+    'katakana-iroha': 'イロハニホヘトチリヌルヲワカヨタレソツネナラムウヰノオクヤマケフコエテアサキユメミシヱヒモセス、',
+    'cjk-earthly-branch': '子丑寅卯辰巳午未申酉戌亥、〇一二三四五六七八九',
+    'cjk-heavenly-stem': '甲乙丙丁戊己庚辛壬癸、〇一二三四五六七八九',
+    'simp-chinese-informal': '零一二三四五六七八九十百千负、〇',
+    'simp-chinese-formal': '零壹贰叁肆伍陆柒捌玖拾佰仟负、〇一二三四五六七八九',
+    'trad-chinese-informal': '零一二三四五六七八九十百千負、〇',
+    'cjk-ideographic': '零一二三四五六七八九十百千負、〇',
+    'trad-chinese-formal': '零壹貳參肆伍陸柒捌玖拾佰仟負、〇一二三四五六七八九',
+    'japanese-informal': '〇一二三四五六七八九十百千マイナス、',
+    'japanese-formal': '零壱弐参四伍六七八九拾百阡マイナス、〇一二三四五六七八九',
+    'korean-hangul-formal': '영일이삼사오육칠팔구십백천마이너스, 〇一二三四五六七八九',
+    'korean-hanja-informal': '零一二三四五六七八九十百千마이너스, 〇',
+    'korean-hanja-formal': '零壹貳參四五六七八九拾百仟마이너스, 〇',
+  };
+  // quotes: auto 的 CLDR 引号（与 fl_engine quotes.rs 同表的子集），逐段截断语言标签查表。
+  const QUOTES = {
+    ja: '「」『』', zh: '“”‘’', zh_hant: '「」『』', ko: '“”‘’', en: '“”‘’',
+    fr: '«»«»', de: '„“‚‘', de_ch: '«»‹›', ru: '«»„“', es: '«»“”', it: '«»“”',
+  };
+  const autoQuotes = (lang) => {
+    let key = (lang || '').replace(/-/g, '_').toLowerCase();
+    while (key) {
+      if (QUOTES[key]) return QUOTES[key];
+      const at = key.lastIndexOf('_');
+      key = at < 0 ? '' : key.slice(0, at);
+    }
+    return '“”‘’';
   };
   const unescapeCss = (s) => s.replace(/\\([0-9a-fA-F]{1,6})\s?|\\(.)/g, (_, hex, ch) => hex ? String.fromCodePoint(parseInt(hex, 16)) : ch);
   const langOf = (el) => (el.closest('[lang]')?.getAttribute('lang')) || undefined;
@@ -352,20 +396,32 @@ export const PAGE_FONT_REPORT_JS = String.raw`(() => {
       }
     }
     if (cs.textOverflow === 'ellipsis') s += '…';
-    if ((cs.hyphens || cs.webkitHyphens) === 'auto') s += '-‐';
+    if ((cs.hyphens || cs.webkitHyphens) === 'auto') {
+      // hyphenate-character 给了字符串时断字处插入的是它（Blink ComputedStyle::HyphenString）。
+      const hc = (cs.hyphenateCharacter || cs.webkitHyphenateCharacter || 'auto').trim();
+      const q = /^["'](.*)["']$/.exec(hc);
+      s += q ? unescapeCss(q[1]) : '-‐';
+    }
     return s;
   };
   const contentText = (cs, el, label) => {
     const c = cs.content;
     if (!c || c === 'none' || c === 'normal') return null;
     let s = '';
-    const re = /"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|attr\(\s*([^)\s]+)\s*\)|(open-quote|close-quote)|(counters?\()|(url\(|image-set\(|-webkit-image-set\(|(?:linear|radial|conic)-gradient\()/g;
+    const re = /(counters?)\(\s*[^,)\s]+\s*(?:,\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*)?(?:,\s*([\w-]+)\s*)?\)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|attr\(\s*([^)\s]+)\s*\)|(open-quote|close-quote)|(counters?\()|(url\(|image-set\(|-webkit-image-set\(|(?:linear|radial|conic)-gradient\()/g;
     let m;
     while ((m = re.exec(c))) {
-      if (m[1] !== undefined || m[2] !== undefined) s += unescapeCss(m[1] ?? m[2]);
-      else if (m[3]) s += el.getAttribute(m[3]) ?? '';
-      else if (m[4]) s += cs.quotes && cs.quotes !== 'auto' && cs.quotes !== 'none' ? (cs.quotes.match(/"((?:[^"\\]|\\.)*)"/g) || []).map((x) => unescapeCss(x.slice(1, -1))).join('') : '“”‘’';
-      else if (m[5]) s += '0123456789.';
+      if (m[1]) {
+        // counter(name, style) / counters(name, "sep", style)：按计数器样式取可能出现的字符。
+        const style = m[3] || 'decimal';
+        const t = style === 'none' ? '' : MARKERS[style];
+        if (t === undefined) unknown.push(where(el) + label + ' counter style: ' + style);
+        else s += t;
+        if (m[2]) s += unescapeCss(m[2].slice(1, -1));
+      } else if (m[4] !== undefined || m[5] !== undefined) s += unescapeCss(m[4] ?? m[5]);
+      else if (m[6]) s += el.getAttribute(m[6]) ?? '';
+      else if (m[7]) s += cs.quotes && cs.quotes !== 'auto' && cs.quotes !== 'none' ? (cs.quotes.match(/"((?:[^"\\]|\\.)*)"/g) || []).map((x) => unescapeCss(x.slice(1, -1))).join('') : (cs.quotes === 'none' ? '' : autoQuotes(langOf(el)));
+      else if (m[8]) s += '0123456789.';
     }
     if (s === '' && !/url\(|gradient|image-set/.test(c)) unknown.push(where(el) + label + ' content: ' + c);
     return s;
