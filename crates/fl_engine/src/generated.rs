@@ -604,9 +604,7 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles, dpr: f64) -> Option<Expande
     let mut splits = Vec::new();
     for (&id, style) in styles {
         if let Some(letter) = style.first_letter_style() {
-            if let Some(split) = super::first_letter::split(&mut tree, &mut computed, id, letter) {
-                splits.push(split);
-            }
+            super::first_letter::split(&mut tree, &mut computed, id, letter, &mut splits);
         }
     }
     Some(Expanded {

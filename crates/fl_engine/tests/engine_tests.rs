@@ -1359,8 +1359,9 @@ fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
             WordBreak::Normal,
             Some("zh-CN")
         ),
-        "中‘English’文|字"
+        "中|‘English’|文|字"
     );
+    // 单引号同双引号：CLREQ 只禁止开始引号在行尾、结束引号在行首，外侧可断。
     // QU_Other（ASCII 直引号）两侧均禁断；QU_Pi/QU_Pf（法语尖引号）在东亚宽字符间可断。
     assert_eq!(
         join_breaks(

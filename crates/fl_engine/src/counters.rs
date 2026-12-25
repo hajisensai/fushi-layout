@@ -178,7 +178,7 @@ pub(super) fn resolve(
             children.insert("list-item".to_owned(), style.marker_ordinal);
         }
         stack.push(children);
-        let lang = w.dom.effective_lang(id);
+        let lang = super::quotes::content_lang(w.dom, id);
         for current in [Pseudo::Marker, Pseudo::Before, Pseudo::After] {
             if current == Pseudo::After {
                 for &child in &w.dom.node(id).children {

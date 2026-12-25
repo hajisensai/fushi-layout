@@ -1034,7 +1034,11 @@ impl LayoutContext<'_> {
                             | (_, Cl29WarichuClose | Cl20Reference)
                     )
                     || bounds.binary_search(&boundary).is_err()
-                    || crate::text::protected_script_boundary(&text, boundary, false)
+                    || crate::text::protected_script_boundary(
+                        &text,
+                        boundary,
+                        crate::style::LineBreak::Auto,
+                    )
                 {
                     blocked[left][0] = true;
                     blocked[right][1] = true;

@@ -96,8 +96,10 @@ fn generated_marks_respect_depth_language_switches_and_authored_strings() {
         run("none", "", NESTED),
         run("auto", "q::before,q::after{content:none}", NESTED)
     );
+    // CSS Content 3 §2.4.1：引号取父元素的语言，外语引文仍用正文的内层引号。
     let mixed = "<q>一<q lang='en'>二</q>三</q>";
-    assert_eq!(
+    assert_eq!(run("auto", "", mixed), run(SINGLE_FIRST, "", mixed));
+    assert_ne!(
         run("auto", "", mixed),
         run(SINGLE_FIRST, "q[lang]{quotes:'“' '”' '‘' '’'}", mixed)
     );
@@ -106,6 +108,53 @@ fn generated_marks_respect_depth_language_switches_and_authored_strings() {
         run("auto", hidden, "<q>一</q>"),
         run("'『' '』'", "", "<q>一</q>")
     );
+}
+
+/// CSS Content 3 §2.4.1：`q` 的 auto 取周围文字的语言，其他宿主的伪元素取宿主的语言。
+#[test]
+fn quotation_language_follows_the_surrounding_text() {
+    if conformance_fonts_dir().is_none() {
+        return;
+    }
+    let run = |lang, quotes, css, html| quoted(lang, "horizontal-tb", quotes, css, html);
+    for (lang, body, expected) in [
+        ("en", "a <q lang=fr>b</q> <q lang=ja>日</q>", CURVED),
+        ("zh-Hans", "一<q lang=en>yes</q><q lang=ja>日</q>", CURVED),
+        ("zh-TW", "一<q lang=en>yes</q>", SINGLE_FIRST),
+        ("fr", "a <q lang=en>b</q>", "'«' '»' '«' '»'"),
+        // 语言写在更外层的普通元素上时，它就是周围文字的语言。
+        (
+            "en",
+            "<span lang=ja>日<q lang=en>b</q></span>",
+            SINGLE_FIRST,
+        ),
+    ] {
+        assert_eq!(
+            run(lang, "auto", "", body),
+            run(lang, expected, "", body),
+            "{lang} {body}"
+        );
+    }
+    let css = "b::before{content:open-quote} b::after{content:close-quote}";
+    let body = "a <b lang=fr>b</b>";
+    assert_eq!(
+        run("en", "auto", css, body),
+        run("en", "'«' '»'", css, body)
+    );
+}
+
+/// Hanb 是汉字加注音符号，按台湾惯例用直角引号。
+#[test]
+fn bopomofo_script_subtags_use_corner_brackets() {
+    if conformance_fonts_dir().is_none() {
+        return;
+    }
+    for lang in ["zh-Hanb-TW", "zh-Hanb", "zh-Bopo-TW", "zh-hanb-HK"] {
+        for mode in ["horizontal-tb", "vertical-rl"] {
+            compare(lang, mode, SINGLE_FIRST);
+        }
+    }
+    compare("zh-Hanb-CN", "horizontal-tb", CURVED);
 }
 
 #[test]

@@ -9,7 +9,8 @@
 //!   把进度带到下一个文本节点，首字母片段从最先出现标点的那个文本节点开始。
 //! - 拆分：按同一行内格式化上下文的连续文字确定首字边界。首个排印单元
 //!   在行内元素之间不可切断。对于分属不同元素的独立标点，按 §2.2.3 选择
-//!   起始元素，与 Chrome 158 一致。开头可折叠的空白仍随首字母拆出。
+//!   起始元素，与 Chrome 158 一致。开头可折叠的空白仍随首字母拆出，行内首字前的
+//!   U+3000 留在正文（见 [`leading_indent`]）。
 //!
 //! 排版树里的拆分方式：剩余文字保留原文本节点编号，
 //! 首字母放进新建的 `::first-letter` 元素。排版结束后把两段的字素簇矩形并回源文本节点，
@@ -779,9 +780,78 @@ impl Split {
     }
 }
 
+/// 开头含 U+3000 时，首字之前这段空白的长度。§2.2.1 的首字文本由标点、字母和标点间的
+/// 空格组成，空格一项明确排除 U+3000，它不可折叠，字号与背景取自正文。浮动与
+/// initial-letter 会把首字移到行首，规范没有规定缩进的去向，仍随首字拆出。
+fn leading_indent(text: &str, preserve_breaks: bool, letter: &ComputedStyle) -> usize {
+    use crate::glyph_metrics::{backend, GlyphMetricsBackend};
+    if backend() != GlyphMetricsBackend::Exact
+        || letter.float != FloatSide::None
+        || letter.initial_letter.is_some()
+    {
+        return 0;
+    }
+    let len = text
+        .find(|c| !is_space_for_first_letter(c, preserve_breaks))
+        .unwrap_or(0);
+    if text[..len].contains('\u{3000}') {
+        len
+    } else {
+        0
+    }
+}
+
+/// 把 `id` 开头的 `len` 字节移到它前面的新文本节点，几何按首字的方式并回来源节点。
+fn split_indent(tree: &mut DomTree, id: NodeId, len: usize, letter: &ComputedStyle) -> Split {
+    let parent = tree.node(id).parent;
+    let indent = tree.nodes.len();
+    let mut text = String::new();
+    let source = Source::take(tree, id, len, &mut text);
+    tree.nodes.push(DomNode {
+        id: indent,
+        parent,
+        children: Vec::new(),
+        kind: NodeKind::Text(text),
+    });
+    if let Some(parent) = parent {
+        let children = &mut tree.nodes[parent].children;
+        let at = children.iter().position(|&c| c == id).unwrap_or(0);
+        children.insert(at, indent);
+    }
+    Split {
+        letter: indent,
+        sources: vec![source],
+        vertical: letter.writing_mode.is_vertical(),
+        rtl: letter.direction == super::Direction::Rtl,
+    }
+}
+
 /// 跨节点的首字只生成一个文本片段。分段生成会分别吸附到布局网格，
 /// 使泰语前置元音和后面的辅音即使选中了相同字形，也额外偏移一段距离。
 pub(crate) fn split(
+    tree: &mut DomTree,
+    styles: &mut BTreeMap<NodeId, ComputedStyle>,
+    block: NodeId,
+    letter_style: &ComputedStyle,
+    splits: &mut Vec<Split>,
+) {
+    let layout = Layout { tree, styles };
+    let Some((start, owner)) = locate(&layout, block) else {
+        return;
+    };
+    let indent = match (layout.item(start), styles.get(&owner)) {
+        (Item::Text(text), Some(style)) => {
+            leading_indent(text, preserves_breaks(style.white_space), letter_style)
+        }
+        _ => 0,
+    };
+    let indent = (indent > 0).then(|| split_indent(tree, start, indent, letter_style));
+    // 首字先并回缩进之后的正文，缩进再并回整个来源节点。
+    splits.extend(split_letter(tree, styles, block, letter_style));
+    splits.extend(indent);
+}
+
+fn split_letter(
     tree: &mut DomTree,
     styles: &mut BTreeMap<NodeId, ComputedStyle>,
     block: NodeId,

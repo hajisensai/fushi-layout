@@ -77,13 +77,43 @@ fn paired_korean_quotation_marks_cross_inline_boundaries() {
     if conformance_fonts_dir().is_none() {
         return;
     }
-    for mode in ["vertical-rl", "vertical-lr", "horizontal-tb"] {
+    for mode in ["vertical-rl", "vertical-lr"] {
         let a = "“한<span>‘말’</span>글”";
         let b = "『한<span>「말」</span>글』";
         let (x, _) = render(mode, "KO", "", a);
         let (y, _) = render(mode, "KO", "", b);
         assert_eq!(x, y, "{mode}");
     }
+}
+
+/// KLREQ §6.1.1 默认使用 U+3008–U+300F，按方向替换的例外只有句读。
+/// 横排的 『』「」 也标书名与篇名，不能换成引语用的弯引号。
+#[test]
+fn horizontal_title_brackets_stay_distinct_from_quotation_marks() {
+    if conformance_fonts_dir().is_none() {
+        return;
+    }
+    let ids = |text: &str| -> Vec<u16> {
+        render("horizontal-tb", "ko", "", text)
+            .0
+            .iter()
+            .map(|g| g.glyph_id)
+            .collect()
+    };
+    // 生成内容不经方向替换，用来取得原字符的字形。
+    let literal = |open: char, close: char| {
+        let sheet = format!("q::before{{content:'{open}'}}q::after{{content:'{close}'}}");
+        let (glyphs, _) = render_with_sheet("horizontal-tb", "ko", "", &sheet, "<q>토지</q>");
+        glyphs.iter().map(|g| g.glyph_id).collect::<Vec<_>>()
+    };
+    for (open, close, quoted) in [('『', '』', "“토지”"), ('「', '」', "‘토지’")] {
+        let title = ids(&format!("{open}토지{close}"));
+        assert_eq!(title, literal(open, close));
+        assert_ne!(title, ids(quoted));
+    }
+    // 竖排仍按方向选用낫표。
+    let vertical = |text| render("vertical-rl", "ko", "", text).0;
+    assert_eq!(vertical("“토지”"), vertical("『토지』"));
 }
 
 #[test]
