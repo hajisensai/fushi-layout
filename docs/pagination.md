@@ -152,7 +152,7 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 - **绘制**（`paint_block_fragments`）：`slice` 把各段在块轴上接回一个未断开的整盒，背景色、渐变与圆角按整盒求值后裁剪到本段；首段之外去掉起始侧边框与对应圆角，末段之外去掉结束侧边框与对应圆角。`clone` 每段各按完整的盒绘制背景、渐变、圆角、边框与阴影。竖排时块轴两端是左右两侧。
 - **`slice` 的盒阴影**（`shadow.rs::enqueue_sides`）：照 Blink `PaintNormalBoxShadow` / `PaintInsetBoxShadow` 的 `sides_to_include`，断开处的边不属于本段：该边两端的圆角去掉；投影形状越过断开的边延伸（`AdjustRectForSideClipping`：外阴影在起始侧延伸 max(偏移, 0) + 模糊半径，结束侧延伸模糊半径 − min(偏移, 0)），断口处看不到阴影的边缘与衰减；外阴影再裁到「属于本段的边向外留足阴影范围、断开的边贴着盒边」的矩形（`ClipToSides`），内阴影裁到本段的内边距盒。`clone` 每段各是完整的盒，阴影不裁。
 - **只有高度、没有内容的块**照 Blink 的 consumed block size 按块向尺寸拆开：块的子盒排完后，若块没有内容或块向尺寸不是 `auto`，剩余的块向尺寸像一串可断开的空间逐个碎片容器消耗（断点吸引力按 `break-inside` 计）。`break-inside: avoid` 的空块放不下时整体移到下一个碎片容器。
-- **竖排的行内盒**按列（竖排的行）逐段记录片段：跨栏的行内元素每一列各是一段，碎片化时各段跟随自己那一列移动，并集取移动后各段之和（`layout.rs::layout_inline_vertical`、`column_layout.rs::move_inline_fragments`）。绘制时各段在行内轴（y）上接回一条连续的装饰盒再按本段裁剪，`slice` 首段保留行内起始侧的边框与圆角，末段保留结束侧（`paint_vertical_inline_surface`）。
+- **竖排的行内盒**按列（竖排的行）逐段记录片段：跨栏的行内元素每一列各是一段，碎片化时各段跟随自己那一列移动，并集取移动后各段之和（`layout/vertical_flow.rs::layout_inline_vertical`、`column_layout.rs::move_inline_fragments`）。绘制时各段在行内轴（y）上接回一条连续的装饰盒再按本段裁剪，`slice` 首段保留行内起始侧的边框与圆角，末段保留结束侧（`paint_vertical_inline_surface`）。
 - **行内盒的 `clone`** 按 [CSS Fragmentation 3 §5.4](https://www.w3.org/TR/css-break-3/#break-decoration) 处理。行内方向由 [CSS Writing Modes 4](https://www.w3.org/TR/css-writing-modes-4/#logical-directions) 的书写模式和方向共同决定。
   - `inline_clone.rs` 记录普通断点两侧共同的行内祖先。注音柱内的断点取柱本身的行内祖先。原始首尾边只出现一次，续行的起始边和本行的结束边分别占位。首行缩进、浮动可用空间、制表位和候选行宽都按这一组盒边计算。
   - 横排按左右两侧、竖排与侧向排版按上下两侧计入外边距、边框和内边距。外边距影响断行，片段矩形取边框盒。双向重排把边移到对应的视觉端点，`sideways-lr` 按镜像前的行进方向定位。
@@ -289,7 +289,7 @@ Flutter 应用从 `package:fushi_layout/rendition.dart` 导入接口。对每个
 | 碎片化种类参数（分栏 / 分页共用规则） | 已实现 | `FragmentationKind` |
 | 分页中的多栏、末排平衡与内层续排 | 已实现 | `column_pages.rs`、`column_trials.rs` |
 | 流内块跨栏和同源片段 | 已实现 | `column_span.rs`、`page_anon.rs` |
-| 竖排分栏 | 已实现 | `column_layout.rs::Flow`、`layout/vertical_flow.rs::layout_vertical_block` |
+| 竖排分栏 | 已实现 | `column_layout.rs::Flow`、`overflow_layout.rs::layout_vertical_block`、`layout/orthogonal_flow.rs::layout_vertical_block_flow` |
 | 列平衡（`column-fill: balance`、无约束块向尺寸） | 已实现 | `column_layout.rs::balance_columns` |
 | `box-decoration-break`（slice / clone）、跨段边框与背景 | 已实现（块盒） | `columns.rs`、`column_layout.rs::fragment_block`、`layout/paint.rs::paint_block_fragments` |
 | 原生分页入口、`@page` size / margin、左右页 | 已实现，正式公共接口（R4） | `paged.rs`、`pipeline.rs::render_paged`、`column_layout.rs::fragment_pages`、`page_style.rs` |

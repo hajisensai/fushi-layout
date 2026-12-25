@@ -168,7 +168,7 @@ pub fn render_html_with_lang(
 
 /// 原生分页渲染：返回与 [`render_html`] 相同格式的显示列表与布局树，外加各页的页盒与页面区域。
 ///
-/// **新增 API，需 Maintainer 评审**（docs/pagination.md「页盒（分页上下文）」）。以加法方式新增，
+/// **正式公共接口**（GOVERNANCE.md 裁定 R4，用法见 docs/pagination.md「原生分页入口」）。以加法方式扩展，
 /// 不改动 [`RenderOptions`]：其视口尺寸在这里是 `@page { size: auto }` 时的页盒尺寸，
 /// `@page` 的 `size` 与 `margin` 决定页盒与页面区域，排版视口是页面区域。
 pub fn render_html_paged(

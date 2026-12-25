@@ -1,4 +1,4 @@
-//! 原生分页入口（新增 API，需 Maintainer 评审）：`@page` 的 size / margin、页面区域的碎片化、
+//! 原生分页入口（正式公共接口，GOVERNANCE.md 裁定 R4）：`@page` 的 size / margin、页面区域的碎片化、
 //! 左右页、行内尺寸不同的页逐页重排。第 i 页的内容与页面区域等大的分栏容器第 i 栏只差
 //! 同一个平移。
 use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};

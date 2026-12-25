@@ -158,7 +158,7 @@ Fushi 参考行为可用其检出中的 `tool/reader_pitch_headless/continuous_s
 
 从 bindings/flutter/example 运行 `flutter test --no-pub -r expanded tool/reading_nodes_test.dart tool/page_demo_test.dart`。对照 Flutter 模拟无障碍遍历顺序、Tab 逐段焦点、标题、图片替代文本、链接操作和已滚过链接的拒绝。另在 native_page_test 中按页拼回整章朗读文本，逐字与同一输入的完整阅读节点比较。flow_epub_test 检查每个可见章的朗读矩形都在切片内。此类自动测试不评价语音合成质量。
 
-## 原生分页验收草案
+## 原生分页验收要求
 
 本节梳理 [#44](https://github.com/hajisensai/fushi-layout/issues/44) 的行为约束。下表的输出是测试要求，尚未更改公共转储契约。断点规则、引擎实现与对照方式的完整规范见 [docs/pagination.md](../../../docs/pagination.md)。
 
@@ -170,4 +170,4 @@ Fushi 参考行为可用其检出中的 `tool/reader_pitch_headless/continuous_s
 | 自动断页 | 依 [§4.4](https://www.w3.org/TR/css-break-3/#unforced-breaks) 区分块间、行间与内容边缘断点。优先同时满足避免断开和孤行约束，空间不足先放宽孤行限制，再放宽避免断开。超高的不可分对象也要保证向前推进。允许多个合法断点时验证约束，避免把浏览器某个选择定为唯一正确值。 |
 | 跨页片段 | 区分 `box-decoration-break: slice` 与 `clone`，核对每段背景、边框、内边距和文字范围。空段、图片、嵌套块与竖排同测，逐页验证无丢字、重字和死循环。 |
 
-当前 fl-tree/2 已包含跨片段的矩形列表（[#43](https://github.com/hajisensai/fushi-layout/issues/43)）。页盒和页内学习单位信息通过实验宿主接口输出，没有修改公共转储格式。Chromium 打印和 Fushi 多栏只提供调查线索。原生分页仍需独立的逐段几何、像素和规范用例。
+当前 fl-tree/2 已包含跨片段的矩形列表（[#43](https://github.com/hajisensai/fushi-layout/issues/43)）。页盒和页内学习单位信息通过[宿主会话接口](../../../docs/host-api.md)输出，没有修改公共转储格式。Chromium 打印和 Fushi 多栏只提供调查线索。原生分页仍需独立的逐段几何、像素和规范用例。
