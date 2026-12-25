@@ -39,6 +39,36 @@ pub(crate) const MATRIX_LAYER_MARKER: &str = "data-fl-matrix-layer-order";
 /// 记住最近这么多份文档的布局（布局是 HTML 的纯函数；交互步骤每步都从头重放脚本，
 /// 前面步骤的中间状态会反复出现）。
 const MEMO_ENTRIES: usize = 32;
+#[path = "script_scroll.rs"]
+pub(crate) mod script_scroll;
+use fl_script::{PaintHitTest, ViewLayout};
+use script_scroll::Feedback;
+
+/// 只保存当前文档的命中图和源元素路径，不保存脚本 DOM 或节点句柄。
+#[derive(Debug)]
+struct ScriptHits {
+    map: crate::transform3d::HitMap,
+    paths: HashMap<NodeId, String>,
+}
+
+impl PaintHitTest for ScriptHits {
+    fn paths_at(&self, point: [f64; 2], first_only: bool) -> Vec<&str> {
+        let mut targets = Vec::new();
+        for (region, _) in self.map.regions_at(point) {
+            let Some(path) = self.paths.get(&region.node) else {
+                continue;
+            };
+            // 同一源元素的多个相邻片段只交付一次。
+            if targets.last().copied() != Some(path.as_str()) {
+                targets.push(path.as_str());
+            }
+            if first_only {
+                break;
+            }
+        }
+        targets
+    }
+}
 
 /// 以给定矩阵参数排版的布局提供者（矩阵轴与渲染相同，见 [`EngineLayout::with_axes`]）。
 #[derive(Debug, Clone)]
@@ -55,9 +85,10 @@ pub struct EngineLayout {
     glyph_metrics: GlyphMetricsBackend,
     package: Option<crate::local_resource::ResourceRoot>,
     pointers: crate::style::Pointers,
+    srcdoc: bool,
     default_lang: Option<String>,
     host_matrix_css: Option<String>,
-    memo: Arc<Mutex<Vec<(String, LayoutSnapshot)>>>,
+    memo: Arc<Mutex<Vec<(String, ViewLayout)>>>,
 }
 
 impl EngineLayout {
@@ -77,6 +108,7 @@ impl EngineLayout {
             glyph_metrics: glyph_metrics::backend(),
             package: None,
             pointers: crate::style::Pointers::file_input(),
+            srcdoc: false,
             default_lang: None,
             host_matrix_css: None,
             memo: Arc::new(Mutex::new(Vec::new())),
@@ -117,8 +149,60 @@ impl EngineLayout {
         self
     }
 
-    fn compute(&self, html: &str) -> Result<LayoutSnapshot, String> {
+    /// 子文档保留当前脚本调用的临时读权限与设备环境。主文档的默认语种和宿主样式不穿透框架。
+    pub fn package_child(&self, dir: PathBuf, srcdoc: bool) -> Option<Self> {
+        self.package.as_ref()?;
+        let mut child = self.clone();
+        child.base_dir = dir;
+        child.srcdoc = srcdoc;
+        child.default_lang = None;
+        child.host_matrix_css = None;
+        child.memo = Default::default();
+        Some(child)
+    }
+
+    fn compute(
+        &self,
+        html: &str,
+        frames: Option<&mut HashMap<String, [f64; 2]>>,
+    ) -> Result<ViewLayout, String> {
+        let mut rules = BTreeMap::new();
+        let mut paths = HashMap::new();
+        let hit_map = std::cell::Cell::default();
+        let snapshot = self.snapshot_with(
+            html,
+            Feedback {
+                frames,
+                rules: &mut rules,
+                paths: &mut paths,
+                hit_map: &hit_map,
+            },
+        )?;
+        Ok(ViewLayout {
+            scroll: Some(script_scroll::resolve(&snapshot, rules)),
+            hits: Some(Arc::new(ScriptHits {
+                map: hit_map.into_inner(),
+                paths,
+            })),
+            snapshot,
+        })
+    }
+
+    fn snapshot_with(&self, html: &str, feedback: Feedback<'_>) -> Result<LayoutSnapshot, String> {
+        if self.package.is_some() && html.len() > 4 * 1024 * 1024 {
+            return Err("同步排版文档超限".into());
+        }
+        let viewport = [self.opts.viewport_width, self.opts.viewport_height];
+        if viewport.contains(&0.) {
+            return Ok(LayoutSnapshot {
+                viewport,
+                ..Default::default()
+            });
+        }
         let mut document = DomTree::parse_document(html);
+        if self.srcdoc {
+            document.mode = html5ever::interface::QuirksMode::NoQuirks;
+        }
         document.dom.set_default_lang(self.default_lang.as_deref());
         document
             .dom
@@ -132,6 +216,7 @@ impl EngineLayout {
             layout_for_script(
                 document,
                 &self.base_dir,
+                feedback,
                 &self.opts,
                 &axes,
                 self.package.as_ref(),
@@ -160,21 +245,22 @@ impl EngineLayout {
     }
 }
 
-impl LayoutProvider for EngineLayout {
-    fn layout(&self, html: &str) -> Result<LayoutSnapshot, String> {
+impl EngineLayout {
+    fn measured(
+        &self,
+        html: &str,
+        frames: Option<&mut HashMap<String, [f64; 2]>>,
+    ) -> Result<ViewLayout, String> {
         if self.package.is_some() {
             // 宿主会话只保留脚本桥的最近一次快照，避免积累 32 份动态页面。
-            if html.len() > 4 * 1024 * 1024 {
-                return Err("同步排版文档超限".into());
-            }
-            return self.compute(html);
+            return self.compute(html, frames);
         }
         if let Ok(memo) = self.memo.lock() {
             if let Some((_, hit)) = memo.iter().find(|(k, _)| k == html) {
                 return Ok(hit.clone());
             }
         }
-        let snapshot = self.compute(html)?;
+        let snapshot = self.compute(html, None)?;
         if let Ok(mut memo) = self.memo.lock() {
             if memo.len() >= MEMO_ENTRIES {
                 memo.remove(0);
@@ -183,13 +269,102 @@ impl LayoutProvider for EngineLayout {
         }
         Ok(snapshot)
     }
+}
+
+impl LayoutProvider for EngineLayout {
+    fn layout(&self, html: &str) -> Result<LayoutSnapshot, String> {
+        self.measured(html, None).map(|v| v.snapshot)
+    }
+    fn layout_with_frames(
+        &self,
+        html: &str,
+        frames: &mut HashMap<String, [f64; 2]>,
+    ) -> Result<LayoutSnapshot, String> {
+        self.measured(html, Some(frames)).map(|v| v.snapshot)
+    }
+
+    fn layout_with_scroll(
+        &self,
+        html: &str,
+        frames: &mut HashMap<String, [f64; 2]>,
+    ) -> Result<(LayoutSnapshot, Option<fl_script::scroll_view::Context>), String> {
+        self.measured(html, Some(frames))
+            .map(|v| (v.snapshot, v.scroll))
+    }
+
+    fn layout_for_view(
+        &self,
+        html: &str,
+        frames: &mut HashMap<String, [f64; 2]>,
+    ) -> Result<ViewLayout, String> {
+        self.measured(html, Some(frames))
+    }
+
+    fn resized(&self, [width, height]: [f64; 2]) -> Option<Arc<dyn LayoutProvider>> {
+        self.package.as_ref()?;
+        let mut next = self.clone();
+        next.opts.viewport_width = width;
+        next.opts.viewport_height = height;
+        next.memo = Default::default();
+        Some(Arc::new(next))
+    }
+
+    fn media_text(&self, query: &str) -> String {
+        crate::style::media::MediaQueryList::serialize(
+            query,
+            &crate::pipeline::script_media_env(&self.opts).with_pointers(self.pointers),
+        )
+    }
+
+    fn transition_value(
+        &self,
+        property: &str,
+        from: &str,
+        to: &str,
+        progress: f64,
+        color: Option<&str>,
+    ) -> Option<String> {
+        crate::style::animation::transition_value(property, from, to, progress, color)
+    }
+
+    fn specified_style_value(&self, name: &str, value: &str) -> Option<String> {
+        if crate::style::presentation::canonical(name).is_some() {
+            return crate::style::presentation::specified(name, value);
+        }
+        Some(fl_script::shorthand::specified_value(name, value))
+    }
 
     /// `matchMedia`：与样式级联同一份媒体查询实现（`style::media`）与同一个环境
     /// （[`crate::pipeline::script_media_env`]）。
+    fn supports_condition(&self, query: &str) -> bool {
+        crate::style::supports::enabled(query)
+    }
+
     fn match_media(&self, query: &str) -> bool {
         crate::style::media::MediaQueryList::parse(query)
             .matches(&crate::pipeline::script_media_env(&self.opts).with_pointers(self.pointers))
     }
+}
+
+/// 先分配所有结果，再借用各自的槽位。未生成布局盒的子窗口保持零视口。
+pub(crate) fn frame_sizes<'a>(
+    dom: &DomTree,
+    frames: &'a mut HashMap<String, [f64; 2]>,
+) -> crate::layout::FrameSizes<'a> {
+    frames.clear();
+    if !(0..dom.nodes.len()).any(|id| dom.tag_name(id) == Some("iframe")) {
+        return Default::default();
+    }
+    let paths = element_paths(dom);
+    for (path, &id) in &paths {
+        if dom.tag_name(id) == Some("iframe") {
+            frames.insert(path.clone(), [0.; 2]);
+        }
+    }
+    frames
+        .iter_mut()
+        .map(|(path, size)| (paths[path], std::cell::Cell::from_mut(size)))
+        .collect()
 }
 
 /// 元素路径 → 节点（从 `<html>` 起，每层取「在父元素的元素子节点里的下标」）。
@@ -518,31 +693,35 @@ fn overflow_keyword(o: Overflow) -> &'static str {
 }
 
 /// 字体族名序列化：通用族与合法标识符原样，其余（含空格等）加双引号（Blink 的 font-family 序列化）。
-fn font_family(families: &[String]) -> String {
-    const GENERIC: &[&str] = &[
-        "serif",
-        "sans-serif",
-        "monospace",
-        "cursive",
-        "fantasy",
-        "system-ui",
-        "math",
-        "emoji",
-        "fangsong",
-        "ui-serif",
-        "ui-sans-serif",
-        "ui-monospace",
-        "ui-rounded",
-        "-webkit-body",
-    ];
-    families
+fn font_family(s: &ComputedStyle) -> String {
+    // 未指定具体字族时让宿主选择默认衬线族，不泄露内部回退栈、合成实例或本机字体名。
+    if s.font_family.is_empty() {
+        return "serif".to_owned();
+    }
+    s.font_family
         .iter()
-        .map(|f| {
+        .enumerate()
+        .map(|(i, f)| {
+            let quoted = s
+                .family_strings
+                .as_ref()
+                .is_some_and(|q| q.get(i) == Some(&true));
+            let generic = crate::fonts::is_generic_family(f);
             let ident = !f.is_empty()
-                && !f.starts_with(|c: char| c.is_ascii_digit())
+                && !f.starts_with(|c: char| {
+                    c.is_ascii_digit()
+                        || c == '-' && f[1..].starts_with(|x: char| x.is_ascii_digit())
+                })
+                && f != "-"
                 && f.chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii());
-            if GENERIC.contains(&f.as_str()) || ident {
+            let keyword = matches!(
+                f.to_ascii_lowercase().as_str(),
+                "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+            );
+            if generic && !quoted {
+                f.to_ascii_lowercase()
+            } else if !generic && !keyword && ident {
                 f.clone()
             } else {
                 format!("\"{}\"", f.replace('\\', "\\\\").replace('"', "\\\""))
@@ -677,9 +856,17 @@ fn resolved_style(
     );
     put("color", css_color(s.color));
     put("background-color", css_color(s.background_color));
-    put("font-size", px(s.font_size));
-    put("font-weight", s.font_weight.to_string());
+    let adjust = s
+        .text_size_adjust
+        .percent()
+        .map_or_else(|| "auto".to_owned(), |p| format!("{}%", css_number(p)));
+    put("appearance", s.appearance.to_owned());
+    put("text-size-adjust", adjust);
+    let computed_size = s.size_before_adjust.unwrap_or(s.font_size);
+    put("font-size", px(computed_size));
+    put("font-weight", css_number(f64::from(s.font_match.weight)));
     put("font-style", s.font_style_keyword().serialize(css_number));
+    crate::font_features::css::resolved(s, css_number, &mut put);
     put("clear", format!("{:?}", s.clear).to_ascii_lowercase());
     put("order", s.order.to_string());
     put("min-width", min_size(s.min_width));
@@ -742,14 +929,12 @@ fn resolved_style(
         }
         .to_owned(),
     );
-    if !s.font_family.is_empty() {
-        put("font-family", font_family(&s.font_family));
-    }
+    put("font-family", font_family(s));
     put(
         "line-height",
         match s.line_height {
             LineHeight::Normal => "normal".to_owned(),
-            LineHeight::Number(n) => px(n * s.font_size),
+            LineHeight::Number(n) => px(n * computed_size),
             LineHeight::LengthPx(p) => px(p),
         },
     );
@@ -800,6 +985,7 @@ fn resolved_style(
     let oy = overflow_keyword(s.overflow_y);
     put("overflow-x", ox.to_owned());
     put("overflow-y", oy.to_owned());
+    crate::style::scroll_style::write_cssom(s, &mut put);
     const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
     const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-right", "bottom-left"];
     let border_colors = s.border_flat_colors();

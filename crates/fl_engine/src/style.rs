@@ -24,6 +24,8 @@ pub(crate) mod clip_path;
 mod columns;
 #[path = "page_style.rs"]
 mod page_style;
+#[path = "presentation.rs"]
+pub(crate) mod presentation;
 pub(crate) use columns::{BoxDecorationBreak, BreakBetween, ColumnStride, FragmentationKind};
 #[path = "box_align.rs"]
 pub(crate) mod box_align;
@@ -48,10 +50,13 @@ mod font_size;
 pub(crate) mod grid_style;
 #[path = "host_images.rs"]
 mod host_images;
+pub(crate) use host_images::Loader as CssImageLoader;
 #[path = "image_style.rs"]
 pub(crate) mod image_style;
 #[path = "list_ordinal.rs"]
 mod list_ordinal;
+#[path = "list_style.rs"]
+mod list_style;
 #[path = "media.rs"]
 pub(crate) mod media;
 #[path = "overflow_style.rs"]
@@ -64,6 +69,8 @@ mod quirks;
 mod quirks_sheet;
 #[path = "quotes.rs"]
 pub(crate) mod quotes;
+#[path = "scroll_style.rs"]
+pub(crate) mod scroll_style;
 #[path = "visibility.rs"]
 mod visibility;
 pub use visibility::{UserSelect, Visibility};
@@ -133,7 +140,7 @@ pub mod paint_color;
 mod pseudo_style;
 pub(crate) use pseudo_style::InitialLetter;
 #[path = "supports.rs"]
-mod supports;
+pub(crate) mod supports;
 #[path = "unsupported.rs"]
 pub mod unsupported;
 // 样式表结构与条件规则：嵌套、@media / @supports / @container / @layer / @import / @scope /
@@ -332,8 +339,7 @@ pub enum WhiteSpace {
     BreakSpaces,
 }
 
-/// CSS Text 4 `text-wrap-style`（继承属性）。`stable` 与 `auto` 一样按贪心断行
-/// （Blink `ShouldWrapLineGreedy`）。
+/// CSS Text 4 `text-wrap-style`（继承属性）。出版模式默认全段求解，`stable` 保留贪心断行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextWrapStyle {
     Auto,
@@ -870,7 +876,7 @@ pub struct ComputedStyle {
     pub(crate) marker_ordinal: i32,
     marker_override: bool,
     /// `list-style-image` 的图片地址（继承属性）。
-    pub(crate) list_style_image: Option<std::sync::Arc<str>>,
+    pub(crate) list_style_image: Option<std::sync::Arc<image_style::ImageValue>>,
     /// 计数器标记文字 (prefix + 表示, suffix)，级联后按列表项序号生成；不继承。
     pub(crate) marker_counter: Option<(String, String)>,
     /// `quotes`（继承属性）。
@@ -889,6 +895,8 @@ pub struct ComputedStyle {
     /// 四边含百分比的外边距（上、右、下、左）；布局时按包含块行内尺寸解析，不继承。
     pub(crate) margin_pct: [Option<LengthPercentage>; 4],
     generated: Vec<(Pseudo, generated::Text, ComputedStyle)>,
+    /// 只在宿主终排完成后填入，绝不参与继承、级联或源文本索引。
+    speech: Option<Box<generated::speech::Labels>>,
     /// `::first-letter` 的 `initial-letter`（非继承，见 pseudo_style.rs）。
     pub(crate) initial_letter: Option<InitialLetter>,
     counters: counters::Counters,
@@ -903,9 +911,13 @@ pub struct ComputedStyle {
     /// CSS Writing Modes 4 `unicode-bidi`（不继承）。
     pub unicode_bidi: crate::writing_modes::UnicodeBidi,
     pub font_family: Vec<String>,
+    /// CSS Fonts 4 §2.1。字符串形式的名称不能被 CSSOM 重新解释成通用族。
+    pub(crate) family_strings: Option<std::sync::Arc<[bool]>>,
     /// `font-family` 恰为单个 `monospace` 通用族（决定关键字字号的中号，见 [`font_size`]）。
     pub(crate) font_monospace: bool,
     pub font_size: f64,
+    /// 采用 font-size-adjust 时留存校正前的字号，供 CSSOM 返回计算值。
+    pub(crate) size_before_adjust: Option<f64>,
     /// 计算字号的来历：是否来自绝对尺寸关键字、是否与祖先字号无关。
     pub(crate) font_size_origin: font_size::SizeOrigin,
     pub font_weight: u16,
@@ -914,10 +926,14 @@ pub struct ComputedStyle {
     pub(crate) synthesize_style: bool,
     /// OpenType 特性相关的继承属性（font-variant-*、font-feature-settings 等）。
     pub(crate) font_variant: crate::font_features::FontVariantStyle,
+    pub(crate) font_emoji: crate::font_features::css::EmojiPreference,
     /// 字体匹配的请求与合成开关（CSS Fonts 4 §5.2），见 [`crate::fonts::font_match`]。
     pub(crate) font_match: crate::fonts::font_match::FontMatchStyle,
     // 保留独立的计算值，子元素继承后再算出实际用于整形的字号、字重和断行策略。
     pub(crate) font_size_adjust: Option<FontSizeAdjust>,
+    pub(crate) appearance: &'static str,
+    pub(crate) text_size_adjust: presentation::SizeAdjustment,
+    direct_text: bool,
     /// 跨脚本回退字体自动视觉字号协调（`-fl-font-harmonize: none | auto`，继承）。
     pub font_harmonize: bool,
     weight_axis: Option<u16>,
@@ -930,6 +946,8 @@ pub struct ComputedStyle {
     pub overflow_wrap: OverflowWrap,
     pub line_break: LineBreak,
     pub ruby_position: RubyPosition,
+    /// 未指定时由注音内容与有效语种决定是否采用字间注音。
+    pub(crate) ruby_inter_character: Option<bool>,
     pub ruby_align: RubyAlign,
     pub ruby_overhang: RubyOverhang,
     pub text_combine_upright: TextCombineUpright,
@@ -938,6 +956,8 @@ pub struct ComputedStyle {
     pub text_justify: TextJustify,
     /// CSS Text 4 §9.2 `hanging-punctuation`（继承）。
     pub hanging_punctuation: HangingPunctuation,
+    /// 区分继承的作者关闭声明与尚未指定的初值，避免正文缺省值覆盖显式 none。
+    pub(crate) hanging_punctuation_specified: bool,
     /// CSS Line Grid 1 `line-grid`（非继承）。
     pub line_grid: LineGrid,
     /// CSS Line Grid 1 `line-snap`（继承）。
@@ -1091,6 +1111,7 @@ impl ComputedStyle {
             padding_pct: [const { None }; 4],
             margin_pct: [const { None }; 4],
             generated: Vec::new(),
+            speech: None,
             initial_letter: None,
             counters: Default::default(),
             counter_content: None,
@@ -1100,15 +1121,21 @@ impl ComputedStyle {
             text_orientation: crate::writing_modes::TextOrientation::Mixed,
             unicode_bidi: crate::writing_modes::UnicodeBidi::Normal,
             font_family: Vec::new(),
+            family_strings: None,
             font_size: base_font_size,
             font_weight: 400,
             font_skew: 0.,
             synthesize_style: true,
             font_variant: crate::font_features::FontVariantStyle::NORMAL,
+            font_emoji: crate::font_features::css::EmojiPreference::Normal,
             font_match: Default::default(),
             font_size_adjust: None,
+            appearance: "none",
+            text_size_adjust: Default::default(),
+            direct_text: false,
             font_harmonize: false,
             font_monospace: false,
+            size_before_adjust: None,
             font_size_origin: font_size::SizeOrigin::INITIAL,
             weight_axis: None,
             legacy_break_word: false,
@@ -1120,6 +1147,7 @@ impl ComputedStyle {
             overflow_wrap: OverflowWrap::Normal,
             line_break: LineBreak::Auto,
             ruby_position: RubyPosition::Over,
+            ruby_inter_character: None,
             ruby_align: RubyAlign::SpaceAround,
             ruby_overhang: RubyOverhang::Auto,
             text_combine_upright: TextCombineUpright::None,
@@ -1127,6 +1155,7 @@ impl ComputedStyle {
             text_autospace: TextAutospace::Normal,
             text_justify: TextJustify::Auto,
             hanging_punctuation: HangingPunctuation::NONE,
+            hanging_punctuation_specified: false,
             line_grid: LineGrid::MatchParent,
             line_snap: LineSnap::None,
             punctuation_style: PunctuationStyle::Normal,
@@ -1275,6 +1304,7 @@ impl ComputedStyle {
             padding_pct: [const { None }; 4],
             margin_pct: [const { None }; 4],
             generated: Vec::new(),
+            speech: None,
             initial_letter: None,
             counters: Default::default(),
             counter_content: None,
@@ -1284,15 +1314,21 @@ impl ComputedStyle {
             text_orientation: parent.text_orientation,
             unicode_bidi: crate::writing_modes::UnicodeBidi::Normal,
             font_family: parent.font_family.clone(),
+            family_strings: parent.family_strings.clone(),
             font_monospace: parent.font_monospace,
             font_size: parent.font_size,
+            size_before_adjust: None,
             font_size_origin: parent.font_size_origin,
             font_weight: parent.font_weight,
             font_skew: parent.font_skew,
             synthesize_style: parent.synthesize_style,
             font_variant: parent.font_variant.clone(),
+            font_emoji: parent.font_emoji,
             font_match: parent.font_match.clone(),
             font_size_adjust: parent.font_size_adjust,
+            appearance: "none",
+            text_size_adjust: parent.text_size_adjust,
+            direct_text: parent.direct_text,
             font_harmonize: parent.font_harmonize,
             weight_axis: parent.weight_axis,
             legacy_break_word: parent.legacy_break_word,
@@ -1304,6 +1340,7 @@ impl ComputedStyle {
             overflow_wrap: parent.overflow_wrap,
             line_break: parent.line_break,
             ruby_position: parent.ruby_position,
+            ruby_inter_character: parent.ruby_inter_character,
             ruby_align: parent.ruby_align,
             ruby_overhang: parent.ruby_overhang,
             text_combine_upright: parent.text_combine_upright,
@@ -1311,6 +1348,7 @@ impl ComputedStyle {
             text_autospace: parent.text_autospace,
             text_justify: parent.text_justify,
             hanging_punctuation: parent.hanging_punctuation,
+            hanging_punctuation_specified: parent.hanging_punctuation_specified,
             line_grid: LineGrid::MatchParent,
             line_snap: parent.line_snap,
             punctuation_style: parent.punctuation_style,
@@ -1501,6 +1539,7 @@ struct StyleRule {
 /// 一次级联计算里整棵树共用的输入（文档与求值 `vw` / `vh` 用的视口尺寸）。
 #[derive(Clone, Copy)]
 struct CascadeTree<'a> {
+    direct_text: bool,
     dom: &'a DomTree,
     viewport_w: f64,
     viewport_h: f64,
@@ -1714,7 +1753,7 @@ fn ua_rules_template() -> &'static (Vec<StyleRule>, RuleIndex) {
     UA.get_or_init(|| {
         let mut engine = StyleEngine {
             resource_root: crate::local_resource::ResourceRoot::new(Path::new("")),
-            image_urls: Vec::new(),
+            image_dirs: BTreeMap::new(),
             imports_left: 0,
             sheet_cache: HashMap::new(),
             verified_dirs: std::collections::HashSet::new(),
@@ -1778,7 +1817,8 @@ pub struct StyleEngine {
     pub(crate) pointers: Pointers,
     /// 本地资源根：`<link>`、`@import` 与 `@font-face` 本地文件都经它解析（[`crate::local_resource`]）。
     pub(crate) resource_root: crate::local_resource::ResourceRoot,
-    image_urls: Vec<(PathBuf, String)>,
+    /// 规则的来源目录与作者值分开。仅登记可以指定图片的样式规则。
+    image_dirs: BTreeMap<usize, std::sync::Arc<PathBuf>>,
     /// 本文档还能处理的 `@import` 规则数（全部样式表、全部嵌套层合计，见 [`stylesheet::MAX_IMPORTS`]）。
     pub(crate) imports_left: usize,
     /// 按规范路径缓存的外部样式表文本：同一文件被多处导入只读一次（Blink 按 URL 共享
@@ -1786,6 +1826,51 @@ pub struct StyleEngine {
     pub(crate) sheet_cache: HashMap<PathBuf, Option<std::rc::Rc<str>>>,
     /// 同一次样式加载期间已确认位于 `resource_root` 下且非重解析点的中间目录缓存。
     pub(crate) verified_dirs: std::collections::HashSet<PathBuf>,
+}
+
+/// CSS Display 3 §2.8、附录 B。无盒化只适用于可以把内容交给父盒排版的元素。
+/// 外层 SVG 由 HTML 排版上下文作为替换元素处理，内部图形仍由 SVG 布局。
+fn contents_display(dom: &DomTree, id: NodeId, is_root: bool) -> Display {
+    let tag = dom.tag_name(id);
+    if matches!(
+        tag,
+        Some(
+            "br" | "wbr"
+                | "meter"
+                | "progress"
+                | "canvas"
+                | "embed"
+                | "object"
+                | "audio"
+                | "iframe"
+                | "img"
+                | "video"
+                | "frame"
+                | "frameset"
+                | "input"
+                | "textarea"
+                | "select"
+        )
+    ) || tag == Some("svg") && (is_root || !in_svg_tree(dom, id))
+    {
+        Display::None
+    } else if is_root {
+        Display::Block
+    } else {
+        Display::Contents
+    }
+}
+
+fn in_svg_tree(dom: &DomTree, id: NodeId) -> bool {
+    let mut current = dom.node(id).parent;
+    while let Some(parent) = current {
+        match dom.tag_name(parent) {
+            Some("svg") => return true,
+            Some("foreignobject" | "foreignObject" | "desc" | "title") => return false,
+            _ => current = dom.node(parent).parent,
+        }
+    }
+    false
 }
 
 /// 按文档顺序解析 `<link>` 与 `<style>`，加载 `@font-face` 锁定字体并返回样式引擎。
@@ -1817,7 +1902,7 @@ pub fn load_document_styles_in(
     let (ua_rules, ua_index) = ua_rules_template();
     let mut engine = StyleEngine {
         resource_root: root.clone(),
-        image_urls: Vec::new(),
+        image_dirs: BTreeMap::new(),
         imports_left: stylesheet::MAX_IMPORTS,
         sheet_cache: HashMap::new(),
         verified_dirs: std::collections::HashSet::new(),
@@ -1903,15 +1988,16 @@ impl StyleEngine {
     fn push_style_rule(
         &mut self,
         list: Vec<Complex>,
-        mut decls: Vec<Declaration>,
+        decls: Vec<Declaration>,
         ctx: &stylesheet::SheetCtx<'_>,
     ) {
         if decls.is_empty() {
             return;
         }
-        if ctx.origin == Origin::Author && self.resource_root.host_images() {
-            self.record_image_urls(&mut decls, ctx.css_dir);
-        }
+        let image_dir = (ctx.origin == Origin::Author
+            && self.resource_root.host_images()
+            && decls.iter().any(|d| host_images::uses_images(&d.key)))
+        .then(|| std::sync::Arc::new(ctx.css_dir.to_path_buf()));
         for sel in list {
             let pseudo = match &sel.pseudo_element {
                 None => None,
@@ -1923,6 +2009,9 @@ impl StyleEngine {
             };
             let order = self.next_order;
             self.next_order += 1;
+            if let Some(dir) = &image_dir {
+                self.image_dirs.insert(order, dir.clone());
+            }
             let rule_idx = self.rules.len();
             self.rule_index.add(pseudo, rule_idx, &sel);
             self.rules.push(StyleRule {
@@ -2040,6 +2129,9 @@ impl StyleEngine {
             root_style.dark_scheme = page_scheme.used_dark();
             let anim = animation::TreeState::from_dom(dom);
             let tree = CascadeTree {
+                // 对只提供非悬停粗指针的视口采用触屏排版。鼠标混合输入和无输入的
+                // 参考视口保留桌面尺寸。视口宽度和 DPR 都不能单独说明输入条件。
+                direct_text: env.pointer == "coarse" && !env.any_hover && !env.any_pointer_fine,
                 dom,
                 viewport_w,
                 viewport_h,
@@ -2278,10 +2370,12 @@ impl StyleEngine {
     fn apply_used_values(&self, style: &mut ComputedStyle, units: Option<FontUnits>) {
         // 实际字号与计算值分离，不能把校正后的尺寸再应用给后代或 em。
         if style.font_size_adjust.is_some() {
+            style.size_before_adjust = Some(style.font_size);
             style.font_size = units
                 .unwrap_or_else(|| FontUnits::new(style, &self.fonts))
                 .used_size;
         }
+        style.apply_text_adjustment();
         if let Some(weight) = style.weight_axis {
             style.font_weight = weight;
         }
@@ -2324,6 +2418,20 @@ impl StyleEngine {
         } else {
             ComputedStyle::inherit_from(parent_style)
         };
+
+        // 正文层按有效语言启用句读悬挂，元素自身的级联声明在后面覆盖。
+        if pseudo.is_none()
+            && !style.hanging_punctuation_specified
+            && matches!(dom.tag_name(id), Some("p" | "li" | "blockquote" | "dd"))
+            && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+        {
+            style.hanging_punctuation.allow_end = dom.effective_lang(id).is_some_and(|lang| {
+                let primary = lang.split(['-', '_']).next().unwrap_or_default();
+                ["zh", "ja", "ko"]
+                    .iter()
+                    .any(|tag| primary.eq_ignore_ascii_case(tag))
+            });
+        }
 
         // HTML 旧式 font 呈现提示优先级低于作者样式。字号按 UA 中号计算，
         // 与根元素或祖先的 CSS 字号无关。伪元素只通过继承获得宿主的最终值。
@@ -2466,6 +2574,7 @@ impl StyleEngine {
             }
         }
         unsupported::matched(&decl_stream);
+        presentation::prepare(&mut decl_stream);
         decl_stream.sort_by_key(|&(key, _, _)| key);
         // Blink `ValidPropertyFilter`：::first-line / ::first-letter / ::marker / ::selection
         // 规则只保留各自可用的属性子集（pseudo_style.rs）。
@@ -2486,6 +2595,14 @@ impl StyleEngine {
             &self.registry,
             &mut style.custom_props,
         );
+        let mut font_values = Vec::new();
+        font_shorthand::substitute(
+            &mut decl_stream,
+            &style.custom_props,
+            &self.registry,
+            pseudo,
+            &mut font_values,
+        );
         // 普通属性的 `var()` 在计算期替换；`revert` / `revert-layer` 与计算期无效（按 unset）
         // 在这里回滚（cascade_fixup.rs）。后续各遍拿到的都是替换后的值。
         let mut substituted: Vec<String> = Vec::new();
@@ -2496,26 +2613,6 @@ impl StyleEngine {
             &mut substituted,
             |k: &DeclKey| (k.0, k.1),
         );
-
-        // CSS Fonts 4 §2.8：含 `var()` 的 `font` 简写是 pending-substitution 值，解析期没有展开
-        // （font_shorthand.rs）；自定义属性已就绪，这里代入后再展开成长属性，沿用简写的层叠位置。
-        let font_expanded: Vec<(DeclKey, &'static str, String)> = decl_stream
-            .iter()
-            .filter(|&&(_, k, _)| k == "font")
-            .filter_map(|&(key, _, raw)| {
-                font_shorthand::expand(&resolve_vars(raw, &style.custom_props)).map(|l| (key, l))
-            })
-            .flat_map(|(key, l)| l.into_iter().map(move |(k, v)| (key, k, v)))
-            .collect();
-        if decl_stream.iter().any(|&(_, k, _)| k == "font") {
-            decl_stream.retain(|&(_, k, _)| k != "font");
-            decl_stream.extend(
-                font_expanded
-                    .iter()
-                    .map(|(key, k, v)| (*key, *k, v.as_str())),
-            );
-            decl_stream.sort_by_key(|&(key, _, _)| key);
-        }
 
         // CSS Animations / Transitions / Web Animations：取样结果作为动画来源与过渡来源的声明插回级联。
         let animated = self.animated_declarations(
@@ -2580,6 +2677,14 @@ impl StyleEngine {
         } else {
             None
         };
+        let file_button = pseudo == Some(Pseudo::FileSelectorButton);
+        let button = file_button || (pseudo.is_none() && dom.tag_name(id) == Some("button"));
+        style.direct_text = tree.direct_text;
+        style.cascade_presentation(
+            parent_style,
+            presentation::native_control(control, button),
+            &decl_stream,
+        );
         if let Some(kind) = control {
             let disabled = button::disabled(dom, id);
             for (i, (important, key, value)) in
@@ -2633,7 +2738,6 @@ impl StyleEngine {
         // （html.css 的 input[type=button] 一组与 `::-webkit-file-upload-button`），再和按钮一样
         // 按作者声明决定原生主题是否让位。作者规则经 `::file-selector-button` /
         // `::-webkit-file-upload-button` 命中（rule.pseudo 与本次级联的 pseudo 相同）。
-        let file_button = pseudo == Some(Pseudo::FileSelectorButton);
         if file_button {
             let disabled = button::disabled(dom, id);
             for (i, (key, value)) in forms::file_button_declarations(style.dark_scheme, disabled)
@@ -2648,11 +2752,7 @@ impl StyleEngine {
             }
             decl_stream.sort_by_key(|&(key, _, _)| key);
         }
-        if file_button
-            || pseudo.is_none()
-                && (dom.tag_name(id) == Some("button")
-                    || matches!(control, Some(forms::Kind::InputButton | forms::Kind::Color)))
-        {
+        if button || matches!(control, Some(forms::Kind::InputButton | forms::Kind::Color)) {
             // color 输入是 kSquareButton 外观：与按钮共用 NativeThemeBase::PaintButton 与 ButtonFace 配色。
             button::Button::init(
                 &mut style,
@@ -2803,7 +2903,7 @@ impl StyleEngine {
 
         // 第三遍：先用字体度量换算 ch/ex，再求值边距、宽度和数学表达式。
         let mut units = None;
-        for &((band, ..), k, raw_v) in &decl_stream {
+        for &((band, _, _, _, order, _), k, raw_v) in &decl_stream {
             if !matches!(
                 k,
                 "font-size"
@@ -2828,6 +2928,9 @@ impl StyleEngine {
                     .containers
                     .resolve_units(&resolved, !style.writing_mode.is_vertical());
                 apply_declaration(&mut style, parent_style, k, &resolved, len_ctx);
+                if host_images::uses_images(k) && self.resource_root.host_images() {
+                    self.bind_image_source(&mut style, order);
+                }
                 if band == BAND_UA && k == "border" {
                     if let Some(button) = style.button {
                         button.border(&mut style);
@@ -2836,6 +2939,9 @@ impl StyleEngine {
             }
         }
 
+        if style.display == Display::Contents && pseudo.is_none() {
+            style.display = contents_display(dom, id, is_root);
+        }
         style.finish_box_values(parent_style);
         // LayoutTheme::AdjustStyle：控件的显示类型、内边距 / 边框重置与行高锁定。
         forms::adjust(&mut style);
@@ -2896,12 +3002,14 @@ impl StyleEngine {
             // 影子按钮没有生成内容，文字由 forms 影子展开写入。
             return Some((generated::Text::default(), style));
         }
-        let value = decl_stream
+        let content = decl_stream
             .iter()
             .rev()
-            .find(|(_, k, _)| *k == "content")
-            .map(|(_, _, v)| *v);
-        let raw = resolve_vars(value.unwrap_or("normal"), &style.custom_props);
+            .find(|(_, k, raw)| *k == "content" && generated::supported(raw));
+        let raw = resolve_vars(
+            content.map_or("normal", |(_, _, v)| *v),
+            &style.custom_props,
+        );
         if pseudo == Some(Pseudo::FirstLetter) {
             if let Some(value) = decl_stream
                 .iter()
@@ -2914,7 +3022,7 @@ impl StyleEngine {
                 style.initial_letter = value;
             }
         }
-        let text = if !matches!(
+        let mut text = if !matches!(
             pseudo,
             Some(Pseudo::Before | Pseudo::After | Pseudo::Marker)
         ) {
@@ -2928,15 +3036,20 @@ impl StyleEngine {
                     generated::Text::default()
                 }
                 _ => {
-                    let content = generated::text(&raw, dom, id, &mut generated::Pending)?;
+                    let content = generated::compute(&raw, dom, id, len_ctx)?;
                     style.marker_override = true;
                     content
                 }
             }
         } else {
-            generated::text(&raw, dom, id, &mut generated::Pending)?
+            generated::compute(&raw, dom, id, len_ctx)?
         };
-        if generated::needs_resolution(&raw) {
+        if let Some(((_, _, _, _, order, _), _, _)) = content {
+            for image in text.images_mut() {
+                image.source = self.image_source(*order);
+            }
+        }
+        if text.deferred {
             style.counter_content = Some(raw.into_owned());
         }
         Some((text, style))
@@ -3362,6 +3475,7 @@ fn apply_declaration(
     image_style::apply(style, parent, key, val, ctx)
         || table_style::apply(style, parent, key, val, ctx)
         || visibility::apply(style, parent, key, val)
+        || list_style::apply(style, parent, key, val, ctx)
         || apply_display_declaration(style, parent, key, val)
         || crate::font_features::apply(&mut style.font_variant, &parent.font_variant, key, val)
         || apply_writing_and_font_declaration(style, parent, key, val, ctx)
@@ -3371,6 +3485,7 @@ fn apply_declaration(
         || position_style::apply(style, parent, key, val, ctx)
         || stacking_style::apply(style, parent, key, val)
         || overflow_style::apply(style, parent, key, val, ctx)
+        || scroll_style::apply(style, parent, key, val, ctx)
         || apply_sizing_declaration(style, key, val, ctx)
         || apply_margin_padding_declaration(style, parent, key, val, ctx)
         || apply_border_declaration(style, parent, key, val, ctx)
@@ -3392,7 +3507,7 @@ fn apply_declaration(
         || apply_transform_declaration(style, key, val, ctx)
 }
 
-/// `display`、`box-sizing` 与列表标记（CSS Display 3、CSS Box Sizing 3、CSS Lists 3）。返回 `key` 是否属于本类。
+/// `display`、`box-sizing`（CSS Display 3、CSS Box Sizing 3）。返回 `key` 是否属于本类。
 fn apply_display_declaration(
     style: &mut ComputedStyle,
     parent: &ComputedStyle,
@@ -3471,63 +3586,6 @@ fn apply_display_declaration(
                 "inherit" => parent.column_span_all,
                 _ => return true,
             };
-        }
-        "list-style" | "list-style-type" => {
-            if val.eq_ignore_ascii_case("inherit") || val.eq_ignore_ascii_case("unset") {
-                style.list_style_type = parent.list_style_type.clone();
-                style.marker_string.clone_from(&parent.marker_string);
-                if key == "list-style" {
-                    style.list_style_position = parent.list_style_position;
-                    style.list_style_image.clone_from(&parent.list_style_image);
-                }
-            } else {
-                if key == "list-style" {
-                    // 简写把未出现的子属性重置为初始值（disc / outside / none）。
-                    style.list_style_type = ListStyleType::Disc;
-                    style.marker_string = None;
-                    style.list_style_position = ListStylePosition::Outside;
-                    style.list_style_image = None;
-                }
-                for token in split_top_level_ws(val) {
-                    if key == "list-style" {
-                        if let Some(p) = parse_list_style_position(token) {
-                            style.list_style_position = p;
-                            continue;
-                        }
-                        if !token.eq_ignore_ascii_case("none") {
-                            if let Some(url) = parse_list_style_image(token) {
-                                style.list_style_image = url;
-                                continue;
-                            }
-                        }
-                    }
-                    if let Some(t) = parse_list_style_type(token) {
-                        style.list_style_type = t;
-                        style.marker_string = None;
-                    } else if token.starts_with(['\'', '"']) {
-                        if let Some(text) = generated::literal(token) {
-                            style.marker_string = Some(text);
-                            style.list_style_type = ListStyleType::None;
-                        }
-                    }
-                }
-            }
-        }
-        "list-style-image" => {
-            if val.eq_ignore_ascii_case("inherit") || val.eq_ignore_ascii_case("unset") {
-                style.list_style_image.clone_from(&parent.list_style_image);
-            } else if val.eq_ignore_ascii_case("initial") {
-                style.list_style_image = None;
-            } else if let Some(url) = parse_list_style_image(val) {
-                style.list_style_image = url;
-            }
-        }
-        "list-style-position" => {
-            if let Some(p) = parse_list_style_position(val) {
-                style.list_style_position = p;
-            } else if val.eq_ignore_ascii_case("inherit") {
-                style.list_style_position = parent.list_style_position;
-            }
         }
         _ => return false,
     }
@@ -3618,21 +3676,35 @@ fn apply_writing_and_font_declaration(
             }
         }
         "font-family" => {
-            if val.eq_ignore_ascii_case("inherit") {
+            if val.eq_ignore_ascii_case("initial") {
+                style.font_family.clear();
+                style.family_strings = None;
+                style.font_monospace = false;
+                return true;
+            }
+            if val.eq_ignore_ascii_case("inherit") || val.eq_ignore_ascii_case("unset") {
                 style.font_family = parent.font_family.clone();
+                style.family_strings = parent.family_strings.clone();
                 style.font_monospace = parent.font_monospace;
                 return true;
             }
-            let tokens = split_top_level(val, b',');
-            let stack: Vec<String> = tokens
-                .iter()
-                .map(|s| unquote(s).to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !stack.is_empty() {
-                style.font_family = stack;
-                style.font_monospace = font_size::is_monospace(&tokens);
+            if let Some(families) = fl_script::shorthand::font_families(val) {
+                style.font_monospace =
+                    matches!(&families[..], [(name, false)] if font_size::is_monospace(&[name]));
+                style.family_strings = families
+                    .iter()
+                    .any(|(_, quoted)| *quoted)
+                    .then(|| families.iter().map(|(_, q)| *q).collect());
+                style.font_family = families.into_iter().map(|(family, _)| family).collect();
             }
+        }
+        "font-variant-emoji" => {
+            use crate::font_features::css::EmojiPreference;
+            style.font_emoji = match val.to_ascii_lowercase().as_str() {
+                "inherit" | "unset" => parent.font_emoji,
+                "initial" => EmojiPreference::Normal,
+                v => EmojiPreference::parse(v).unwrap_or(style.font_emoji),
+            };
         }
         "font-style" => {
             if let Some(skew) = parse_font_skew(val, parent.font_skew) {
@@ -3686,6 +3758,8 @@ fn apply_writing_and_font_declaration(
         "font-variation-settings" => {
             if matches!(val.to_ascii_lowercase().as_str(), "inherit" | "unset") {
                 style.weight_axis = parent.weight_axis;
+            } else if val.eq_ignore_ascii_case("initial") {
+                style.weight_axis = None;
             } else if let Some(axis) = font_units::weight_axis(val) {
                 style.weight_axis = axis;
             }
@@ -3711,10 +3785,12 @@ fn apply_writing_and_font_declaration(
             };
         }
         "line-height" => {
-            if val.eq_ignore_ascii_case("inherit") {
+            if val.eq_ignore_ascii_case("inherit") || val.eq_ignore_ascii_case("unset") {
                 style.line_height = parent.line_height;
+            } else if val.eq_ignore_ascii_case("initial") {
+                style.line_height = LineHeight::Normal;
             } else if let Some(lh) = parse_line_height(val, ctx) {
-                style.line_height = lh;
+                style.set_line_height(lh);
             }
         }
         _ => return false,
@@ -3892,12 +3968,15 @@ fn apply_text_declaration(
             let trimmed = val.trim();
             if trimmed.eq_ignore_ascii_case("initial") {
                 style.ruby_position = RubyPosition::Over;
+                style.ruby_inter_character = Some(false);
             } else if trimmed.eq_ignore_ascii_case("inherit")
                 || trimmed.eq_ignore_ascii_case("unset")
             {
                 style.ruby_position = parent.ruby_position;
+                style.ruby_inter_character = parent.ruby_inter_character;
             } else if let Some(pos) = parse_ruby_position(trimmed) {
                 style.ruby_position = pos;
+                style.ruby_inter_character = Some(trimmed.eq_ignore_ascii_case("inter-character"));
             }
         }
         "line-break" | "-epub-line-break" | "-webkit-line-break" => {
@@ -3981,14 +4060,14 @@ fn apply_text_declaration(
         }
         "hanging-punctuation" => {
             let lower = val.to_ascii_lowercase();
-            match lower.as_str() {
-                "initial" => style.hanging_punctuation = HangingPunctuation::NONE,
-                "inherit" | "unset" => style.hanging_punctuation = parent.hanging_punctuation,
-                _ => {
-                    if let Some(hp) = HangingPunctuation::parse(val) {
-                        style.hanging_punctuation = hp;
-                    }
-                }
+            let value = match lower.as_str() {
+                "initial" => Some(HangingPunctuation::NONE),
+                "inherit" | "unset" => Some(parent.hanging_punctuation),
+                _ => HangingPunctuation::parse(val),
+            };
+            if let Some(value) = value {
+                style.hanging_punctuation = value;
+                style.hanging_punctuation_specified = true;
             }
         }
         "line-grid" => {
@@ -4495,20 +4574,10 @@ fn apply_color_declaration(
                 style.text_fill = color;
             }
         }
-        "background" | "background-color" => {
+        "background-color" => {
             let color = match val.to_ascii_lowercase().as_str() {
                 "inherit" => Some(parent.background_paint),
                 "initial" | "unset" => Some(CascadedColor::Absolute([0; 4])),
-                "none" if key == "background" => Some(CascadedColor::Absolute([0; 4])),
-                _ if key == "background" => {
-                    // 颜色只能出现在末层，不能把 url 或渐变参数里的颜色当成底色。
-                    let layers = split_top_level(val, b',');
-                    layers.last().and_then(|layer| {
-                        split_top_level_ws(layer)
-                            .into_iter()
-                            .find_map(CascadedColor::parse)
-                    })
-                }
                 _ => CascadedColor::parse(val),
             };
             if let Some(c) = color {
@@ -5504,46 +5573,6 @@ fn apply_transform_origin(style: &mut ComputedStyle, val: &str, ctx: LengthConte
     style.transform_origin = [ox, oy];
 }
 
-fn parse_list_style_type(val: &str) -> Option<ListStyleType> {
-    let val = val.trim();
-    match val.to_ascii_lowercase().as_str() {
-        "none" => Some(ListStyleType::None),
-        "disc" => Some(ListStyleType::Disc),
-        "circle" => Some(ListStyleType::Circle),
-        "square" => Some(ListStyleType::Square),
-        "disclosure-closed" => Some(ListStyleType::DisclosureClosed),
-        "disclosure-open" => Some(ListStyleType::DisclosureOpen),
-        "initial" => Some(ListStyleType::Disc),
-        // `symbols()` 匿名样式与任意 `<counter-style-name>`；未定义的名字在生成时按 decimal。
-        lower if lower.starts_with("symbols(") => {
-            crate::counter_style::anonymous(val).map(|_| ListStyleType::Counter(val.to_owned()))
-        }
-        _ if crate::counter_style::is_custom_ident(val) => Some(ListStyleType::Counter(
-            crate::counter_style::normalize_name(val).into_owned(),
-        )),
-        _ => None,
-    }
-}
-
-/// `list-style-image`：`none` 或 `url()`。返回 `Some(None)` 表示 none。
-fn parse_list_style_image(val: &str) -> Option<Option<std::sync::Arc<str>>> {
-    let val = val.trim();
-    if val.eq_ignore_ascii_case("none") {
-        return Some(None);
-    }
-    let inner = strip_prefix_ci(val, "url(")?.strip_suffix(')')?.trim();
-    let url = unquote(inner);
-    (!url.is_empty()).then(|| Some(std::sync::Arc::from(url)))
-}
-
-fn parse_list_style_position(val: &str) -> Option<ListStylePosition> {
-    match val.trim().to_ascii_lowercase().as_str() {
-        "outside" => Some(ListStylePosition::Outside),
-        "inside" => Some(ListStylePosition::Inside),
-        _ => None,
-    }
-}
-
 /// 解析 `text-wrap-style` 关键字（Blink `css_properties.json5`：auto / balance / pretty / stable）。
 fn parse_text_wrap_style(val: &str) -> Option<TextWrapStyle> {
     match val {
@@ -5845,6 +5874,11 @@ pub(crate) fn resolve_local_path(base_dir: &Path, href: &str) -> PathBuf {
     base_dir.join(decoded)
 }
 
+#[path = "css_url.rs"]
+mod css_url;
+#[path = "font_tokens.rs"]
+pub(crate) mod font_tokens;
+
 #[path = "css_comments.rs"]
 mod css_comments;
 use css_comments::strip_css_comments;
@@ -5860,11 +5894,11 @@ fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
         if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
             if b == q {
                 quote = None;
             }
@@ -5908,11 +5942,11 @@ fn split_top_level_ws(s: &str) -> Vec<&str> {
         let mut quote: Option<u8> = None;
         while i < bytes.len() {
             let b = bytes[i];
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
             if let Some(q) = quote {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
                 if b == q {
                     quote = None;
                 }
@@ -5982,9 +6016,8 @@ fn extract_src_urls(v: &str) -> Vec<String> {
             }
         }
         if let Some(raw_u) = extract_top_level_func_arg(trimmed, b"url(") {
-            let unq = unquote(raw_u);
-            if !unq.is_empty() {
-                urls.push(unq.to_owned());
+            if let Some(url) = css_url::argument(raw_u).filter(|url| !url.is_empty()) {
+                urls.push(url);
             }
         }
     }
@@ -6014,11 +6047,11 @@ fn extract_top_level_func_arg<'a>(s: &'a str, func_prefix: &[u8]) -> Option<&'a 
     let mut paren: usize = 0;
     while i < bytes.len() {
         let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
         if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
             if b == q {
                 quote = None;
             }

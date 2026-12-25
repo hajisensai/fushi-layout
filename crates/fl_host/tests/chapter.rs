@@ -169,6 +169,34 @@ fn progress(host: &mut Endpoint, page: &Reply, norm: u16) -> Result<Reply, Error
 }
 
 #[test]
+fn legacy_right_to_left_bookmark_uses_the_integer_scroll_origin_only_at_the_edge() {
+    for fraction in [0.25, 0.5, 0.5625, 0.984375] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let mut req = chapter(
+            &format!(
+                "<style>html,body{{writing-mode:vertical-rl}}</style><p style='width:{}px'>one</p><p style='width:40px'>two</p>",
+                500. + fraction,
+            ),
+            2,
+        );
+        req["view"] = settings("vertical-rl", 16);
+        let page = call(&mut host, req).unwrap();
+        let minimum = -300. - fraction;
+        assert_eq!(page.metadata["limits"][0][0], minimum);
+        let target = progress(&mut host, &page, 2500).unwrap();
+        assert_eq!(target.metadata["point"]["unit"], 1);
+        assert_eq!(target.metadata["scroll"], json!([-300., 0.]));
+        // 连续滚动本身不作兼容取整，仍可到达物理末边。
+        let end = call(
+            &mut host,
+            json!({"op":"scroll","version":version(&target),"x":-900.,"y":0.}),
+        )
+        .unwrap();
+        assert_eq!(end.metadata["scroll"], json!([minimum, 0.]));
+    }
+}
+
+#[test]
 fn progress_uses_parent_start_and_skips_hidden_text_only_for_estimates() {
     let mut host = Endpoint::package(Arc::new(Pack));
     let body = "<p>one</p><p hidden>two three</p><p style='padding-top:16px'>four five</p><p hidden>six seven</p><aside style='height:500px'></aside>";
@@ -470,6 +498,67 @@ fn pick(
         host,
         json!({"op":"page_pick","version":version(p),"page":n,"origin":origin,"focus":focus}),
     )
+}
+
+#[test]
+fn split_syllable_reports_both_dom_boundaries_in_continuous_and_paged_hits() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let html = r#"<!doctype html><html data-fl-flow="neutral"><link rel="stylesheet" href="fonts.css"><style>body{font-family:var(--fl-font-devanagari);margin:0}p{margin:0;line-height:2}</style><p>क्<span>ष</span></p>"#;
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let mut host = Endpoint::new(&root).unwrap();
+        let page=call(&mut host,json!({"op":"load_chapter","chapter":"test","units":2,"html":html,"view":settings(mode,32)})).unwrap();
+        let first = locate(&mut host, &page, 0);
+        let sheet = native(&mut host, &page, by_page(0)).unwrap();
+        for paged in [false, true] {
+            let rect = if paged {
+                &sheet.metadata["first"]["rect"]
+            } else {
+                &first["rect"]
+            };
+            for edge in [0.25, 0.75] {
+                let (u, w) = if mode == "horizontal-tb" {
+                    (edge, 0.5)
+                } else {
+                    (0.5, edge)
+                };
+                let x = rect["x"].as_f64().unwrap() + rect["width"].as_f64().unwrap() * u;
+                let y = rect["y"].as_f64().unwrap() + rect["height"].as_f64().unwrap() * w;
+                let result = if paged {
+                    pick(&mut host, &page, 0, &json!({"page":0,"x":x,"y":y}), None)
+                } else {
+                    call(
+                        &mut host,
+                        json!({"op":"hit","version":version(&page),"x":x,"y":y}),
+                    )
+                }
+                .unwrap();
+                let hit = &result.metadata;
+                assert_eq!(
+                    hit["position"],
+                    json!({"path":"1/0","node_index":0,"offset":0}),
+                    "{mode} {paged} {hit}"
+                );
+                assert_eq!(
+                    hit["cluster_end"],
+                    json!({"path":"1/0/0","node_index":0,"offset":1})
+                );
+                assert_eq!(
+                    hit["caret"],
+                    hit[if edge < 0.5 {
+                        "position"
+                    } else {
+                        "cluster_end"
+                    }]
+                );
+                assert_eq!(hit["anchor"]["unit"], 0);
+                if paged {
+                    assert_eq!(hit["selection"]["text"], "क्ष");
+                } else {
+                    assert_eq!(hit["matches"], 1);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -775,6 +864,30 @@ fn nodes(host: &mut Endpoint, doc: &Reply, a: f64, b: f64) -> Result<Value, Erro
     )?;
     assert!(r.png.is_empty());
     Ok(r.metadata["semantics"].clone())
+}
+
+#[test]
+fn generated_labels_are_clipped_to_their_page_and_never_count_as_bookmark_units() {
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let mut req = chapter(
+            r#"<style>
+            @page{size:64px 64px}p{orphans:1;widows:1}
+            p::before {content:"+" / "前"}
+            p::after {content:"-" / "後"}
+            </style><p>ab<br>cd<br>ef<br>gh</p>"#,
+            4,
+        );
+        req["view"] = settings(mode, 16);
+        let doc = call(&mut host, req).unwrap();
+        for (index, text) in ["前ab\ncd\n", "ef\ngh後"].iter().enumerate() {
+            let page = native(&mut host, &doc, by_page(index)).unwrap();
+            assert_eq!(page.metadata["count"], 2, "{mode} {index}");
+            let entries = page.metadata["semantics"].as_array().unwrap();
+            assert_eq!(entries.len(), 1, "{mode} {index}");
+            assert_eq!(entries[0]["label"], *text, "{mode} {index}");
+        }
+    }
 }
 
 #[test]

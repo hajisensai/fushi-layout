@@ -18,14 +18,68 @@ pub struct Entry {
     pub bounds: Rect,
 }
 
+/// 按每次成功导航后的实际同源策略授权。节点属性在下次导航前可能已改变，不能从新属性反推。
+#[derive(Clone, Default)]
+pub(crate) struct FrameAccess(pub std::collections::BTreeMap<usize, FrameAccess>);
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Context<'a> {
     pub annotation: bool,
     hidden: bool,
+    frames: Option<(&'a fl_engine::transform3d::HitMap, &'a FrameAccess)>,
     group: Option<(&'a str, Role)>,
 }
 
 impl<'a> Context<'a> {
+    pub(crate) fn for_frames(
+        map: &'a fl_engine::transform3d::HitMap,
+        access: &'a FrameAccess,
+    ) -> Self {
+        Self {
+            frames: Some((map, access)),
+            ..Default::default()
+        }
+    }
+
+    fn append_frame(self, out: &mut crate::text::Model, id: NodeId, path: &str) {
+        let Some((map, access)) = self.frames else {
+            return;
+        };
+        let Some(view) = map
+            .regions()
+            .iter()
+            .filter(|r| r.node == id)
+            .find_map(|r| r.embedded_view())
+        else {
+            return;
+        };
+        let Some(allowed) = access.0.get(&view.document.ordinal) else {
+            return;
+        };
+        let child = crate::text::Model::with_context(
+            &view.document.dom,
+            &view.document.layout.layout_dump.root,
+            &view.document.styles,
+            Context::for_frames(&view.document.layout.hit_map, allowed),
+        );
+        for (entry, parts) in child.semantics.iter().zip(child.pieces.groups.iter()) {
+            let key = format!("{path}/::document/{}", entry.path);
+            let group = Context {
+                group: Some((&key, entry.role)),
+                ..Context::default()
+            };
+            for part in parts.chunk_by(|a, b| a.bytes == b.bytes) {
+                let rects: Vec<_> = part
+                    .iter()
+                    .filter_map(|p| view.visible_bounds(p.rect.into()).map(Rect::from))
+                    .collect();
+                if !rects.is_empty() {
+                    group.append(out, &entry.label[part[0].bytes.clone()], &rects);
+                }
+            }
+        }
+    }
+
     pub fn enter(
         self,
         dom: &DomTree,
@@ -35,7 +89,7 @@ impl<'a> Context<'a> {
         visible: bool,
         out: &mut crate::text::Model,
     ) -> Self {
-        let annotation = self.annotation || node.tag == "rt";
+        let annotation = self.annotation;
         let hidden = self.hidden
             || annotation
             || node.tag == "rp"
@@ -46,8 +100,17 @@ impl<'a> Context<'a> {
             annotation,
             hidden,
             group: self.group,
+            frames: self.frames,
         };
         if hidden {
+            return next;
+        }
+        if node.tag == "iframe" {
+            if visible {
+                self.append_frame(out, id, &node.path);
+            }
+            // iframe 的后备文本不属于已渲染的子文档。
+            next.hidden = true;
             return next;
         }
         let role = match node.tag.as_str() {
@@ -71,6 +134,21 @@ impl<'a> Context<'a> {
             next.hidden = true;
         }
         next
+    }
+
+    /// 只补充朗读片段，正文、选区、搜索与书签继续使用原 DOM 的偏移。
+    pub fn append_generated<'b>(
+        self,
+        model: &mut crate::text::Model,
+        pieces: impl Iterator<Item = (&'b str, &'b [fl_engine::fragments::Rect])>,
+    ) {
+        if self.hidden {
+            return;
+        }
+        for (text, boxes) in pieces {
+            let rects: Vec<Rect> = boxes.iter().copied().map(Into::into).collect();
+            self.append(model, text, &rects);
+        }
     }
 
     pub fn append(self, model: &mut crate::text::Model, text: &str, rects: &[Rect]) {
