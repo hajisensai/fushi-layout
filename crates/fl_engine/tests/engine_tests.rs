@@ -1007,7 +1007,186 @@ fn join_at(text: &str, breaks: std::collections::BTreeSet<usize>) -> String {
     parts.join("|")
 }
 
-/// UAX #14（Unicode 15.1+ LB19/LB19a）与 CSS Text 3 §5.3 / ICU4C CJ 规则单测：
+/// 归档端恢复原来使用的 ICU 配置，精确端仍按显式等级和书写系统处理。
+#[test]
+fn line_break_profiles_isolate_archived_icu_rules() {
+    use fl_engine::glyph_metrics::{
+        with_backend,
+        GlyphMetricsBackend::{DirectWrite, Exact, FreeType},
+    };
+    use LineBreak::{Loose, Normal, Strict};
+    for backend in [FreeType, DirectWrite, Exact] {
+        with_backend(backend, || {
+            for (lang, mode, word, pair, published, archived) in [
+                ("ja", Normal, WordBreak::Normal, "あぁ", false, true),
+                ("ko", Strict, WordBreak::BreakAll, "カー", false, true),
+                ("ko", Normal, WordBreak::Normal, "女〜", false, true),
+                ("ko", Loose, WordBreak::Normal, "字・", false, true),
+                ("zh-Latn", Loose, WordBreak::Normal, "字！", false, true),
+                ("zh", Loose, WordBreak::Normal, "1°", true, false),
+                ("zh", Loose, WordBreak::BreakAll, "1°", true, false),
+                ("ja", Loose, WordBreak::Normal, "±5", true, false),
+                ("ja", Loose, WordBreak::Normal, "a％", true, false),
+                ("en", Loose, WordBreak::Normal, "日‐", true, false),
+                ("en", Loose, WordBreak::BreakAll, "日‐", true, true),
+                ("zh", Loose, WordBreak::Normal, "￥1", true, true),
+                ("ja", Loose, WordBreak::Normal, "0％", true, true),
+            ] {
+                assert_eq!(
+                    join_breaks(pair, mode, word, Some(lang)).contains('|'),
+                    if backend == Exact {
+                        published
+                    } else {
+                        archived
+                    },
+                    "{backend:?} {lang} {mode:?} {word:?} {pair}"
+                );
+            }
+        });
+    }
+}
+
+/// 用仓库内的 Ahem 固定每个前进宽度为一字。一字栏中，不可断的字对一起溢出。
+#[test]
+fn line_break_profiles_reach_inline_layout() {
+    use fl_engine::glyph_metrics::{
+        with_backend,
+        GlyphMetricsBackend::{DirectWrite, Exact, FreeType},
+    };
+    let html = r#"<!doctype html><html lang="ja"><style>
+        @font-face { font-family: test; src: url("tests/corpus/assets/ahem.woff"); }
+        p { font-family: test; font-size: 16px; line-height: 24px; margin: 0; width: 16px; line-break: normal; }
+        </style><body><p>あぁ</p><p style="line-break: loose">あぁ</p><p style="line-break: loose">1°</p></body></html>"#;
+    for backend in [Exact, FreeType, DirectWrite, Exact] {
+        let dump = with_backend(backend, || render(html));
+        let expected = if backend == Exact {
+            [24.0, 48.0, 48.0]
+        } else {
+            [48.0, 48.0, 24.0]
+        };
+        for (idx, height) in expected.into_iter().enumerate() {
+            assert_eq!(
+                node(&dump, &format!("1/{idx}")).rect.height,
+                height,
+                "{backend:?} 第 {idx} 段"
+            );
+        }
+    }
+}
+
+/// CSS Text 3 §5.2 不允许把 normal 映射到无条件放开 CJ 的 ICU normal。
+#[test]
+fn explicit_line_break_restricts_kana_across_languages() {
+    use LineBreak::{Auto, Loose, Normal, Strict};
+    for lang in [None, Some("ja"), Some("ko"), Some("zh-Hans"), Some("en")] {
+        for word in [WordBreak::Normal, WordBreak::BreakAll] {
+            for mode in [Normal, Strict] {
+                assert_eq!(
+                    join_breaks("木々あぁカー", mode, word, lang),
+                    "木々|あぁ|カー",
+                    "{lang:?} {mode:?} {word:?}"
+                );
+            }
+            assert_eq!(
+                join_breaks("木々あぁカー", Loose, word, lang),
+                "木|々|あ|ぁ|カ|ー",
+                "{lang:?} {word:?}"
+            );
+        }
+        assert_eq!(join_breaks("あぁ", Auto, WordBreak::Normal, lang), "あ|ぁ");
+        for dash in ['‐', '–'] {
+            let pair = format!("中{dash}");
+            assert_eq!(
+                join_breaks(&pair, Loose, WordBreak::Normal, lang),
+                format!("中|{dash}")
+            );
+            assert_eq!(join_breaks(&pair, Normal, WordBreak::Normal, lang), pair);
+            assert_eq!(
+                join_breaks(&format!("a{dash}"), Loose, WordBreak::Normal, lang),
+                format!("a{dash}")
+            );
+        }
+    }
+}
+
+/// CSS Text 3 附录 F。显式书写系统优先，扩展与私用子标签不是文字子标签。
+#[test]
+fn explicit_line_break_uses_the_declared_writing_system() {
+    use LineBreak::{Loose, Normal, Strict};
+    for (lang, cj) in [
+        ("ja", true),
+        ("ZH_hAnt_TW", true),
+        ("yue", true),
+        ("zh-yue-Hant", true),
+        ("en-Hans", true),
+        ("ko-Hani", true),
+        ("und-Hanb", true),
+        ("und-Bopo", true),
+        ("und-Jpan", true),
+        ("ko-Hrkt", true),
+        ("ko-Hira", true),
+        ("ko-Kana", true),
+        ("ko", false),
+        ("zh-Kore", false),
+        ("ja-Hang", false),
+        ("ja-Jamo", false),
+        ("ja-Latn", false),
+        ("en-x-Hans", false),
+        ("en-u-ca-jpan", false),
+        ("x-Hant", false),
+    ] {
+        let breaks = |s: &str, mode| join_breaks(s, mode, WordBreak::Normal, Some(lang));
+        for ch in ['〜', '゠'] {
+            let pair = format!("語{ch}");
+            assert_eq!(breaks(&pair, Strict), pair, "{lang}");
+            for mode in [Normal, Loose] {
+                assert_eq!(
+                    breaks(&pair, mode).contains('|'),
+                    cj,
+                    "{lang} {mode:?} {ch}"
+                );
+            }
+        }
+        for pair in ["字・", "字！", "字？", "字％", "￥字"] {
+            assert_eq!(breaks(pair, Normal), pair, "{lang} {pair}");
+            assert_eq!(breaks(pair, Loose).contains('|'), cj, "{lang} {pair}");
+        }
+    }
+}
+
+/// CSS Text 3 §5.2 的方向限定。放开前缀后和后缀前，不改变另一侧或 LB11、LB14。
+#[test]
+fn explicit_line_break_affixes_apply_to_latin1_and_wide_forms() {
+    for lang in ["ja", "zh-Hans", "ko-Hani", "und-Jpan"] {
+        let loose = |s: &str| join_breaks(s, LineBreak::Loose, WordBreak::Normal, Some(lang));
+        for (src, expected) in [
+            ("±3", "±|3"),
+            ("100°", "100|°"),
+            ("字±字", "字|±|字"),
+            ("￥100", "￥|100"),
+            ("100％", "100|％"),
+            ("A％B", "A|％B"),
+            ("（％", "（％"),
+            ("±）", "±）"),
+            ("￥\u{2060}百", "￥\u{2060}百"),
+            ("（・", "（・"),
+            ("1%", "1%"),
+            ("$3", "$3"),
+        ] {
+            assert_eq!(loose(src), expected, "{lang} {src}");
+        }
+    }
+    for lang in ["ko", "en", "zh-Latn"] {
+        for pair in ["±3", "100°", "￥9", "1％"] {
+            assert_eq!(
+                join_breaks(pair, LineBreak::Loose, WordBreak::Normal, Some(lang)),
+                pair
+            );
+        }
+    }
+}
+
+/// UAX #14（Unicode 15.1+ LB19/LB19a）与 CSS Text 3 §5.2 / ICU4C CJ 规则单测：
 /// 覆盖简中/港繁/日/韩/英文下 auto/normal/strict/loose/anywhere 及 word-break 组合。
 #[test]
 fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
@@ -1274,10 +1453,10 @@ fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
             WordBreak::Normal,
             Some("ko")
         ),
-        "ぁ|あ|ぃ|い|っ"
+        "ぁ|あぃ|いっ"
     );
 
-    // 4. CSS Text 3 §5.3 loose：IN 仅在 IN 之间可断（略…|…，不断 略|…），迭代符、居中标点、
+    // 4. CSS Text 3 §5.2 loose：IN 仅在 IN 之间可断（略…|…，不断 略|…），迭代符、居中标点、
     //    ID 后连字符与东亚宽 PO/PR 按规范放开，且不得短路破坏 LB14（OP ×）。
     assert_eq!(
         join_breaks("略……", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
@@ -1339,11 +1518,11 @@ fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
     );
     assert_eq!(
         join_breaks("a％b", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
-        "a％b"
+        "a|％b"
     );
     assert_eq!(
         join_breaks("100°中", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
-        "100°|中"
+        "100|°|中"
     );
     assert_eq!(
         join_breaks("中°文", LineBreak::Loose, WordBreak::Normal, Some("zh-CN")),
@@ -1369,7 +1548,7 @@ fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
         ),
         "女|〜|少"
     );
-    // CSS Text 3 §5.3 anywhere：保留可折叠空格在行尾悬挂（不在空格前断，在空格后断），
+    // CSS Text 3 §5.2 anywhere：保留可折叠空格在行尾悬挂（不在空格前断，在空格后断），
     // 非断行空格（U+00A0）两侧可断，组合标记与 ZWJ 表情字素簇不拆开。
     assert_eq!(
         join_breaks(
@@ -1416,7 +1595,7 @@ fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
         ),
         "E|n|g|l|i|s|h“中|文”|E|n|g|l|i|s|h"
     );
-    // CSS Text 3 §5.2 break-all：AL/HL/NU/SA 按 ID 处理，放开 a|(、)|c、,|b、0|$、°|C，
+    // CSS Text 3 §5.1 break-all：AL/HL/NU/SA 按 ID 处理，放开 a|(、)|c、,|b、0|$、°|C，
     // 但保留 LB=CM 组合标记与 ZWJ 不断，且在 loose 下允许 ID ÷ {‐, –}。
     assert_eq!(
         join_breaks(
@@ -1434,7 +1613,7 @@ fn cjk_line_break_uax14_lb19a_and_css_text3_rules() {
             WordBreak::BreakAll,
             Some("zh-CN")
         ),
-        "1,|0|0|0.|5|0|$ |1|0|0°|C"
+        "1,|0|0|0.|5|0|$ |1|0|0|°|C"
     );
     assert_eq!(
         join_breaks(
