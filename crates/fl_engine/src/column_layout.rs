@@ -40,13 +40,15 @@ const EPSILON: f64 = 1e-6;
 
 #[path = "column_pages.rs"]
 mod column_pages;
-use column_pages::Rows;
+use column_pages::{Rows, Trials};
 
 #[derive(Default, Clone)]
 pub(super) struct Tracks {
     pub enabled: bool,
     /// 连续媒体里需要响应 all 的内层多栏。由外层按排分片，避免分别排版丢失外层断点。
     pub(super) through: BTreeSet<NodeId>,
+    /// 最外层栏容器之内、被 `all` 断点切开的各层盒（含 `through`）。整盒高度不是不可分尺寸。
+    pub(super) split: BTreeSet<NodeId>,
     /// 只在正式碎片化后记录。坐标相对于每个容器片段，外部平移和变换由绘制阶段施加。
     pub rules: BTreeMap<NodeId, Vec<super::column_rules::Mark>>,
     /// 记录实际使用连字符的行，碎片化时才知道下一行是否换栏、翻页或跨对页。
@@ -517,7 +519,6 @@ pub(super) struct PageChain<'m> {
     /// 每张新增空白页后面的首个碎片容器序号。空白页没有排版容量，不参与行、栏、
     /// 浮动与跨页盒的几何运算；只有映射到实际页框时才计入。
     blanks: RefCell<Vec<usize>>,
-    column_trials: Option<RefCell<column_pages::Trials>>,
 }
 
 impl PageChain<'_> {
@@ -728,6 +729,8 @@ struct Columns<'p> {
     pages: Option<&'p PageChain<'p>>,
     /// 当前栏组位于另一碎片化流内。栏号先映射到外层碎片，再在该碎片内按行内轴推进。
     rows: Option<&'p Rows<'p>>,
+    /// 同一碎片化根之内各次试排共用的内层分栏结果。
+    trials: Option<&'p RefCell<Trials>>,
     /// 排版期已按栏坐标排好行盒（`Tracks::aligned`）：长条上的位置就是栏内位置。
     aligned: bool,
 }
@@ -851,6 +854,28 @@ struct Probe {
     extents: Vec<f64>,
     /// 各自然断点处「再多多少空间就能多放下一个片段」的最小值（Blink MinimumSpaceShortage）。
     shortage: Option<f64>,
+    /// 各栏里不可分内容的最大高度。不限高的栏里还包括 `all` 断点切开的避免断开盒的各段。
+    solid: Vec<f64>,
+    /// 不限高的栏里不必留在本栏的高度：作者尺寸的留白，以及加高外栏也换不来的内容空间。
+    slack: Vec<f64>,
+}
+
+impl Probe {
+    fn note_solid(&mut self, column: usize, height: f64) {
+        let slot = Self::slot(&mut self.solid, column);
+        *slot = libm::fmax(*slot, height);
+    }
+
+    fn note_slack(&mut self, column: usize, height: f64) {
+        *Self::slot(&mut self.slack, column) += height;
+    }
+
+    fn slot(list: &mut Vec<f64>, column: usize) -> &mut f64 {
+        if list.len() <= column {
+            list.resize(column + 1, 0.);
+        }
+        &mut list[column]
+    }
 }
 
 /// 一次碎片化排版的状态。试排（`dry`）只做判断与统计，不移动任何几何。
@@ -1121,6 +1146,8 @@ impl LayoutContext<'_> {
             let top = flow.start(r) + edge(flow.start_side());
             let mut cols =
                 Self::column_context(style, style.writing_mode, inline_size, top, height);
+            let trials = RefCell::default();
+            cols.trials = Some(&trials);
             cols.aligned = self.tracks.aligned.contains(&id);
             // 首个子盒的 break-before 传播到多栏容器本身，在碎片化根上不再生效（§4.1）。
             let root = match self.column_blocks(id) {
@@ -1169,6 +1196,7 @@ impl LayoutContext<'_> {
             wm,
             pages: None,
             rows: None,
+            trials: None,
             aligned: false,
         }
     }
@@ -1195,7 +1223,11 @@ impl LayoutContext<'_> {
             None => return single,
         };
         let count = style.columns.used_count(available, style.font_size).max(1);
-        let mut cols = Self::column_context(style, wm, available, top, f64::INFINITY);
+        let trials = RefCell::default();
+        let mut cols = Columns {
+            trials: Some(&trials),
+            ..Self::column_context(style, wm, available, top, f64::INFINITY)
+        };
         // 1. 栏高不受限的试排只在强制断点处换栏，得到各内容段（Blink 的初始平衡排版）。
         let initial = self.settle(root, cols);
         let mut runs = initial.probe.extents.clone();
@@ -1203,7 +1235,8 @@ impl LayoutContext<'_> {
         if runs.len() <= last {
             runs.resize(last + 1, 0.);
         }
-        runs[last] = libm::fmax(runs[last], content_end + initial.end.dy - top);
+        let strip = self.strip_end(id, wm, top, content_end);
+        runs[last] = libm::fmax(runs[last], strip + initial.end.dy - top);
         // column-fill: auto 而块向尺寸不确定：不平衡，栏高取最高的内容段并受 max-height 约束，
         // 也不再按缺口加高（Blink `ResolveColumnAutoBlockSizeInternal` 只在 `balance_columns`
         // 时 `DistributeImplicitBreaks`，`LayoutLine` 只在平衡时 `StretchColumnBlockSize`）。
@@ -1212,11 +1245,20 @@ impl LayoutContext<'_> {
             return libm::fmax(libm::fmin(ceil_layout_unit(tallest), cap), 0.);
         }
         // 2. 隐式断点分给最高的内容段；栏高至少容下最高的不可分片段。
-        let guess = libm::fmax(
-            distribute_implicit_breaks(&runs, count),
+        let mut guess = libm::fmax(
+            initial.probe.solid.iter().copied().fold(0., libm::fmax),
             self.tallest_unbreakable(root, wm)
                 .max(self.line_edge_minimum(id, wm, top)),
         );
+        if initial.probe.slack.iter().any(|&s| s > EPSILON) {
+            // 可以挪到别栏的高度不要求某一栏容下，只要求各栏合计容得下。
+            let total: f64 = runs.iter().sum();
+            guess = libm::fmax(guess, total / runs.len().max(count) as f64);
+            for (run, slack) in runs.iter_mut().zip(&initial.probe.slack) {
+                *run -= slack;
+            }
+        }
+        let guess = libm::fmax(guess, distribute_implicit_breaks(&runs, count));
         let mut height = libm::fmax(libm::fmin(ceil_layout_unit(guess), cap), 0.);
         // 3. 放不进给定栏数时按最小空间缺口加高，直到放下或不能再加高
         //    （Blink `StretchColumnBlockSize`）。
@@ -1291,10 +1333,9 @@ impl LayoutContext<'_> {
             seed,
             frames: RefCell::new(frames),
             blanks: RefCell::default(),
-            column_trials: (resume.is_none()
-                && !self.styles.values().any(|s| s.columns.page.is_some()))
-            .then(RefCell::default),
         };
+        let trials = (resume.is_none() && !self.styles.values().any(|s| s.columns.page.is_some()))
+            .then(RefCell::default);
         let cols = Columns {
             top: flow.start(area),
             height: flow.size(area),
@@ -1305,6 +1346,7 @@ impl LayoutContext<'_> {
             wm,
             pages: Some(&chain),
             rows: None,
+            trials: trials.as_ref(),
             aligned: false,
         };
         // 根元素按主书写模式参与碎片化，与 body 竖排时同样整体分页。
@@ -1785,21 +1827,25 @@ impl LayoutContext<'_> {
         }
     }
 
+    /// 列平衡时按整盒高度计的盒。`all` 断点必然切开的盒由断点两侧的内容决定下限，
+    /// 单独平衡时的整排高度不是不可分尺寸。
+    fn unsplit(&self, id: NodeId, wm: WritingMode) -> bool {
+        !self.tracks.split.contains(&id)
+            && (self.is_monolithic(id, wm)
+                || self.is_float(id)
+                || self
+                    .style(id)
+                    .columns
+                    .inside
+                    .avoids(FragmentationKind::Column))
+    }
+
     fn unbreakable_in(&self, id: NodeId, wm: WritingMode) -> f64 {
         let size = self
             .box_rects
             .get(&id)
             .map_or(0., |&r| Flow::of(wm).size(r));
-        // 随外栏分片的内层多栏由其内容决定下限，单独平衡时的整排高度不是不可分尺寸。
-        let through = self.tracks.through.contains(&id);
-        if (self.is_monolithic(id, wm) && !through)
-            || self.is_float(id)
-            || self
-                .style(id)
-                .columns
-                .inside
-                .avoids(FragmentationKind::Column)
-        {
+        if self.unsplit(id, wm) {
             return size;
         }
         let floats = self
@@ -1817,6 +1863,77 @@ impl LayoutContext<'_> {
             Some(_) => self.tallest_line(id).unwrap_or(0.),
         };
         libm::fmax(own, floats)
+    }
+
+    /// 没有内容的定高块里没有 §4.1 的任何一类断点，只有栏高不够时才拆开。
+    /// 内层为外栏求所需高度时不能以拆开它为前提。
+    fn tallest_empty(&self, id: NodeId, wm: WritingMode) -> f64 {
+        match self.column_blocks(id) {
+            Some(blocks) if !blocks.is_empty() => blocks
+                .iter()
+                .map(|&c| self.tallest_empty(c, wm))
+                .fold(0., libm::fmax),
+            Some(_) if self.tracks.lines.contains_key(&id) => 0.,
+            _ => self
+                .box_rects
+                .get(&id)
+                .map_or(0., |&r| Flow::of(wm).size(r)),
+        }
+    }
+
+    /// 从盒的块起点到首个不可分内容的末端。起始侧的边框与内边距不能单独占一栏。
+    fn lead_extent(&self, id: NodeId, wm: WritingMode) -> f64 {
+        let flow = Flow::of(wm);
+        let Some(&r) = self.box_rects.get(&id) else {
+            return 0.;
+        };
+        if self.unsplit(id, wm) {
+            return flow.size(r);
+        }
+        if let Some(first) = self.column_blocks(id).and_then(|v| v.first().copied()) {
+            let offset = self
+                .box_rects
+                .get(&first)
+                .map_or(0., |&child| flow.start(child) - flow.start(r));
+            return offset + self.lead_extent(first, wm);
+        }
+        match self.tracks.lines.get(&id) {
+            Some(lines) => {
+                let line = lines.windows(2).next().map_or(0., |w| w[1].0 - w[0].0);
+                self.box_start_inset(flow, id) + line
+            }
+            None => flow.size(r),
+        }
+    }
+
+    /// 单栏排版时流内内容的末端。`content_end` 含浮动的整盒高度，而被强制断点切开的
+    /// 浮动已由试排按片段计入各栏。
+    fn strip_end(&self, id: NodeId, wm: WritingMode, top: f64, content_end: f64) -> f64 {
+        let inside = |mut node: NodeId| {
+            while let Some(parent) = self.dom.node(node).parent {
+                if parent == id {
+                    return true;
+                }
+                node = parent;
+            }
+            false
+        };
+        if !self
+            .tracks
+            .split
+            .iter()
+            .any(|&f| self.is_float(f) && inside(f))
+        {
+            return content_end;
+        }
+        let flow = Flow::of(wm);
+        self.column_blocks(id)
+            .and_then(|blocks| blocks.last().copied())
+            .and_then(|last| {
+                let r = self.box_rects.get(&last)?;
+                Some(flow.start(*r) + flow.size(*r) + self.resolved_margin(last)[flow.end_side()])
+            })
+            .map_or(top, |end| libm::fmin(end, content_end))
     }
 
     /// 跨栏处即使没有正文，祖先的首片仍须容纳起始外边距、边框和内边距。
@@ -1843,11 +1960,10 @@ impl LayoutContext<'_> {
 
     fn edge_extent(&self, id: NodeId, wm: WritingMode, first: bool) -> f64 {
         let flow = Flow::of(wm);
-        let s = self.style(id);
         let Some(&r) = self.box_rects.get(&id) else {
             return 0.;
         };
-        if self.is_monolithic(id, wm) || s.columns.inside.avoids(FragmentationKind::Column) {
+        if self.unsplit(id, wm) {
             return flow.size(r);
         }
         let endpoint = |r: Rect| {
@@ -1860,6 +1976,10 @@ impl LayoutContext<'_> {
         if let Some(blocks) = self.column_blocks(id) {
             let child = if first { blocks.first() } else { blocks.last() };
             if let Some(&child) = child {
+                if !first && self.tracks.through.contains(&id) {
+                    // 内层此时是单栏长条，盒高却已按单独平衡取值，末子盒的位置不能用来求间距。
+                    return self.box_end_inset(flow, id) + self.edge_extent(child, wm, first);
+                }
                 if let Some(&cr) = self.box_rects.get(&child) {
                     return endpoint(cr) - endpoint(r) + self.edge_extent(child, wm, first);
                 }
@@ -2106,6 +2226,16 @@ impl LayoutContext<'_> {
             if !atom {
                 self.offer_inside(id, pos.dy, cols, pos.column, pass);
             }
+            let nested = cols.rows.is_some();
+            let open = pass.dry && cols.open(pos.column);
+            if open || pass.dry && nested {
+                let mut solid = self.unbreakable_in(id, cols.wm);
+                if open && nested {
+                    solid = libm::fmax(solid, self.tallest_empty(id, cols.wm))
+                        .max(self.lead_extent(id, cols.wm));
+                }
+                pass.probe.note_solid(pos.column, solid);
+            }
             pass.note_extent(pos.column, y + size);
             if !pass.dry {
                 self.move_column_box(id, *pos, cols);
@@ -2189,6 +2319,7 @@ impl LayoutContext<'_> {
                 if pass.natural_break(appeal, pos.column, None) {
                     return;
                 }
+                pass.note_extent(pos.column, end);
                 Self::step(pos, cut - pos.dy, inner, pass);
                 // 断在盒自身的块向尺寸里（Blink 的 consumed block size），没有可带走的记号。
                 pass.mark_start(pos.column, None);
@@ -2196,6 +2327,25 @@ impl LayoutContext<'_> {
                 bottom = start + size + pos.dy;
             }
             box_end_pos = *pos;
+        }
+        if pass.dry && cols.rows.is_some() && cols.open(first.column) {
+            pass.probe
+                .note_solid(first.column, self.lead_extent(id, cols.wm));
+        }
+        if pass.dry && avoid && cols.open(first.column) {
+            for index in first.column..=box_end_pos.column {
+                let top = if index == first.column {
+                    start + first.dy
+                } else {
+                    cols.top
+                };
+                let end = if index == box_end_pos.column {
+                    bottom
+                } else {
+                    pass.origin + pass.probe.extents.get(index).copied().unwrap_or(0.)
+                };
+                pass.probe.note_solid(index, end - top);
+            }
         }
         pass.note_extent(box_end_pos.column, bottom);
         self.place_floats(id, cols, pass);
@@ -2298,6 +2448,11 @@ impl LayoutContext<'_> {
         for (column, &extent) in sub.probe.extents.iter().enumerate() {
             if extent > 0. {
                 pass.note_extent(column, extent + pass.origin);
+            }
+        }
+        if self.tracks.split.contains(&id) {
+            for (column, &height) in sub.probe.solid.iter().enumerate() {
+                pass.probe.note_solid(column, height);
             }
         }
         if let Some(s) = sub.probe.shortage {

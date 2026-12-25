@@ -663,15 +663,35 @@ fn adopted_layer_media_mode_and_container_inputs_are_not_interchangeable() {
 
 #[test]
 fn continuous_column_links_do_not_leak_into_pagination() {
+    // 分页时浮动内的多栏整体不可分，外层栏高等于内层单独平衡的 4 行 80px。
+    // 连续媒体上 all 穿到外层，两段各 2×2，栏高 40px。两者的块流不能互用。
     let html = book(
         "<div style='float:left;width:200px'><div style='columns:2'><div style='columns:2'>\
-         <p>a</p><p style='break-before:all'>b</p></div></div></div>",
+         <p>a</p><p>a</p><p style='break-before:all'>b</p><p>b</p><p>b</p><p>b</p></div></div></div>\
+         <p style='clear:both'>c</p>",
     );
-    let opts = options();
+    let opts = RenderOptions {
+        viewport_height: 400.,
+        ..options()
+    };
     let flow = ChapterFlow::default();
-    open(&flow, &html, &opts);
-    let warm = pages(&flow, &html, &opts, &PageOptions::default(), 1);
+    let float_height = |root: &fl_tree::BoxNode| {
+        let body = &root.children[1];
+        assert_eq!(body.children[1].rect.y, body.children[0].rect.height);
+        body.children[0].rect.height
+    };
+    assert_eq!(
+        float_height(&frame(&flow, &html, &opts).layout.layout_dump.root),
+        40.
+    );
+    assert!(flow.flow.lock().unwrap().is_some());
+    let warm = pages(&flow, &html, &opts, &PageOptions::default(), 0);
     let cold = pages(&flow, &html, &opts, &PageOptions::default(), 0);
+    assert_eq!(float_height(&cold.layout.layout_dump.root), 80.);
+    assert_eq!(float_height(&warm.layout.layout_dump.root), 80.);
     assert_eq!(warm.layout.layout_dump, cold.layout.layout_dump);
     assert_eq!(warm.paint.pages(), cold.paint.pages());
+    // 标记相同的连续重排仍可沿用。
+    open(&flow, &html, &opts);
+    scroll(&flow, &html, &opts, 0., 1);
 }

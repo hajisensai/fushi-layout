@@ -634,3 +634,294 @@ fn all_break_inside_nested_auto_height_columns_keeps_a_finite_height() {
         }
     }
 }
+
+/// 外层两栏自动高度并平衡，内层两栏。块高都是 20px，`|` 处为 `break-before:all`。
+/// 外层栏起点 0 与 170，内层栏起点再加 0 与 80。
+fn nested_all(outer: &str, article: &str, blocks: &str) -> BoxNode {
+    let mut children = String::new();
+    for (i, group) in blocks.split('|').enumerate() {
+        for (n, _) in group.chars().enumerate() {
+            let at = if i > 0 && n == 0 {
+                "break-before:all"
+            } else {
+                ""
+            };
+            children += &format!("<div style='height:20px;{at}'></div>");
+        }
+    }
+    layout(
+        &format!("columns:2;column-gap:20px;height:auto;column-fill:balance;{outer}"),
+        &article.replace("[]", &children),
+    )
+}
+
+fn article(style: &str) -> String {
+    format!("<article style='columns:2;column-gap:10px;{style}'>[]</article>")
+}
+
+fn pieces(node: &BoxNode) -> Vec<(f64, f64, f64, f64)> {
+    node.fragments
+        .iter()
+        .map(|r| (r.x, r.y, r.width, r.height))
+        .collect()
+}
+
+fn spots(node: &BoxNode) -> Vec<(f64, f64)> {
+    node.children.iter().map(|c| (c.rect.x, c.rect.y)).collect()
+}
+
+#[test]
+fn block_size_limits_count_only_the_height_each_nested_row_uses() {
+    let two = |a, b| vec![(0., 0., 150., a), (170., 0., 150., b)];
+    for (outer, inner, expected) in [
+        ("", "", two(40., 40.)),
+        // 用不满的上限不起作用，外层确定高度也不改变平衡结果。
+        ("", "max-height:1000px", two(40., 40.)),
+        ("height:200px", "max-height:1000px", two(40., 40.)),
+        // 确定高度由两片分担，等分时外栏最矮。
+        ("", "height:50px", two(25., 25.)),
+        ("", "height:100px", two(50., 50.)),
+        ("height:200px", "height:100px", two(50., 50.)),
+        // 首片越高末片越矮，h = 60 - h 时末片最高。
+        ("", "max-height:60px", two(30., 30.)),
+        // 首片用 h，末片还须容下 40px 的内容：上限 90 仍够。
+        ("", "max-height:90px", two(40., 40.)),
+    ] {
+        let section = nested_all(outer, &article(inner), "x|xxxx");
+        let label = format!("{outer} / {inner}");
+        assert_eq!(pieces(&section.children[0]), expected, "{label}");
+        if !outer.is_empty() {
+            assert_eq!(section.rect.height, 200., "{label}");
+        } else {
+            assert_eq!(section.rect.height, expected[0].3, "{label}");
+        }
+    }
+    let section = nested_all("", &article("height:100px"), "x|xxxx");
+    assert_eq!(
+        spots(&section.children[0]),
+        [(0., 0.), (170., 0.), (170., 20.), (250., 0.), (250., 20.)]
+    );
+    // 上限在外面一层、断点在里面一层。
+    let section = nested_all(
+        "",
+        "<article style='columns:2;column-gap:10px;max-height:1000px'>\
+         <article style='columns:2;column-gap:10px'>[]</article></article>",
+        "x|xxxx",
+    );
+    assert_eq!(section.rect.height, 20.);
+    assert_eq!(pieces(&section.children[0]), two(20., 20.));
+}
+
+#[test]
+fn balanced_nested_rows_are_not_a_minimum_for_the_outer_columns() {
+    // 断点两侧 20px 与 80px，内层各自平衡后为 20px 与 40px，与外面包着什么无关。
+    for (name, inner) in [
+        ("直接", article("")),
+        ("内层避免断开", article("break-inside:avoid")),
+        (
+            "避免断开的外包",
+            format!("<div style='break-inside:avoid'>{}</div>", article("")),
+        ),
+        (
+            "浮动",
+            format!("<div style='float:left;width:150px'>{}</div>", article("")),
+        ),
+    ] {
+        let section = nested_all("", &inner, "x|xxxx");
+        assert_eq!(section.rect.height, 40., "{name}");
+    }
+    // 跨栏标题之后的匿名栏组另有首末边的下限，也不能取整排高度。
+    for (blocks, height) in [("x|xxxx", 40.), ("xxxx|x", 40.), ("x|xx", 20.)] {
+        let section = nested_all(
+            "",
+            &format!(
+                "<h1 style='margin:0;height:10px;column-span:all'></h1>{}",
+                article("")
+            ),
+            blocks,
+        );
+        assert_eq!(section.rect.height, 10. + height, "{blocks}");
+        assert_eq!(
+            pieces(&section.children[1]),
+            [
+                (0., 10., 150., height),
+                (
+                    170.,
+                    10.,
+                    150.,
+                    if blocks == "xxxx|x" { 10. } else { height }
+                )
+            ],
+            "{blocks}"
+        );
+    }
+    // 末片仍须容下末行与其后的内边距。
+    let section = nested_all(
+        "",
+        &format!(
+            "<h1 style='margin:0;height:10px;column-span:all'></h1>{}",
+            article("padding-bottom:30px")
+        ),
+        "x|xxxx",
+    );
+    assert_eq!(section.rect.height, 10. + 40. + 30.);
+}
+
+#[test]
+fn avoided_segments_keep_their_height_when_a_forced_break_splits_the_box() {
+    // 第三栏空着也不能把 30px 的避免断开盒拆成两片。
+    let block = "<div style='height:30px;break-inside:avoid'></div>";
+    let section = layout(
+        "columns:3;column-gap:10px;height:auto;column-fill:balance",
+        &format!(
+            "<article style='columns:2;column-gap:10px'>{block}\
+             <div style='height:20px;break-before:all'></div></article>"
+        ),
+    );
+    assert_eq!(section.rect.height, 30.);
+    assert_eq!(section.children[0].children[0].rect.height, 30.);
+}
+
+#[test]
+fn every_row_before_an_all_break_is_balanced() {
+    // CSS Multi-column 1 §7.1：栏高取放得下内容的最小值，断点两侧各排成 2×2。
+    let section = nested_all("", &article(""), "xxxx|xxxx");
+    assert_eq!(section.rect.height, 40.);
+    assert_eq!(
+        spots(&section.children[0]),
+        [
+            (0., 0.),
+            (0., 20.),
+            (80., 0.),
+            (80., 20.),
+            (170., 0.),
+            (170., 20.),
+            (250., 0.),
+            (250., 20.),
+        ]
+    );
+    let section = nested_all("", &article(""), "xx|x");
+    assert_eq!(section.rect.height, 20.);
+    assert_eq!(
+        spots(&section.children[0]),
+        [(0., 0.), (80., 0.), (170., 0.)]
+    );
+    // 再套一层时每个外栏里有四个内栏，四块各占一栏。
+    let section = nested_all(
+        "",
+        &format!(
+            "<article style='columns:2;column-gap:10px'>{}</article>",
+            article("")
+        ),
+        "xxxx|xxxx",
+    );
+    assert_eq!(section.rect.height, 20.);
+}
+
+#[test]
+fn minimum_block_size_spans_the_fragments_of_a_nested_multicol() {
+    let after = |style| format!("{}<p style='margin:0;height:10px'></p>", article(style));
+    // 100px 的盒与后面 10px 合计 110，两栏各 55：首片占满外栏，末片补足 45。
+    let section = nested_all("", &after("min-height:100px"), "x|x");
+    assert_eq!(section.rect.height, 55.);
+    assert_eq!(
+        pieces(&section.children[0]),
+        [(0., 0., 150., 55.), (170., 0., 150., 45.)]
+    );
+    assert_eq!(
+        (section.children[1].rect.x, section.children[1].rect.y),
+        (170., 45.)
+    );
+    // 定高的顺序外栏里首片用 60，余下 40。最小高度大于上限时以最小高度为准。
+    for style in ["min-height:100px", "min-height:100px;max-height:50px"] {
+        let section = nested_all("height:60px;column-fill:auto", &after(style), "x|x");
+        assert_eq!(
+            pieces(&section.children[0]),
+            [(0., 0., 150., 60.), (170., 0., 150., 40.)],
+            "{style}"
+        );
+        assert_eq!(
+            (section.children[1].rect.x, section.children[1].rect.y),
+            (170., 40.),
+            "{style}"
+        );
+    }
+    // 余量超过一栏时续到更后面的外栏。
+    let section = nested_all(
+        "height:60px;column-fill:auto",
+        &after("min-height:150px"),
+        "x|x",
+    );
+    assert_eq!(
+        pieces(&section.children[0]),
+        [
+            (0., 0., 150., 60.),
+            (170., 0., 150., 60.),
+            (340., 0., 150., 30.)
+        ]
+    );
+    // 已经够高时不再加高。
+    let section = nested_all("", &article("min-height:30px"), "x|x");
+    assert_eq!(section.rect.height, 20.);
+}
+
+#[test]
+fn vertical_nested_multicol_uses_minimum_and_maximum_width() {
+    // vertical-lr：块轴向右，外层各栏沿 y 轴排开，栏距 20，每栏行内尺寸 90。
+    for (inner, expected) in [
+        ("max-width:1000px", [20., 10.]),
+        ("min-width:100px", [50., 50.]),
+    ] {
+        let section = layout(
+            "writing-mode:vertical-lr;width:auto;height:200px;columns:2;column-gap:20px;column-fill:balance",
+            &format!(
+                "<article style='columns:2;column-gap:10px;{inner}'>\
+                 <div style='width:20px'></div><div style='width:20px;break-before:all'></div></article>"
+            ),
+        );
+        assert_eq!(
+            pieces(&section.children[0]),
+            [(0., 0., expected[0], 90.), (0., 110., expected[1], 90.)],
+            "{inner}"
+        );
+    }
+}
+
+#[test]
+fn forced_segments_beyond_the_column_count_do_not_stretch_the_columns() {
+    // 三段强制断开只有两栏可用，加高也不能少占一栏。栏高是各段平衡后的最大值 60，
+    // 第三段溢出到 x = 340。
+    let block =
+        |h: u32, css: &str| format!("<div style='height:{h}px;break-inside:avoid;{css}'></div>");
+    let all = "break-before:all";
+    let body = [
+        block(20, ""),
+        block(20, ""),
+        block(30, all),
+        block(30, ""),
+        block(30, ""),
+        block(45, all),
+        block(45, ""),
+    ]
+    .concat();
+    for depth in 1..=2 {
+        let section = layout(
+            "columns:2;column-gap:20px;height:auto;column-fill:balance",
+            &format!(
+                "{}{body}{}",
+                "<article style='columns:2;column-gap:10px'>".repeat(depth),
+                "</article>".repeat(depth)
+            ),
+        );
+        assert_eq!(section.rect.height, if depth == 1 { 60. } else { 45. });
+        let article = &section.children[0];
+        let x: Vec<f64> = article.fragments.iter().map(|r| r.x).collect();
+        assert_eq!(x, [0., 170., 340.], "{depth} 层");
+        let mut leaf = article;
+        for _ in 1..depth {
+            leaf = &leaf.children[0];
+        }
+        // 避免断开的盒都保持完整，末排也不例外。
+        assert!(leaf.children.iter().all(|c| c.fragments.is_empty()));
+    }
+}
