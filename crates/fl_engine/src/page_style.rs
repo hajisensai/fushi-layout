@@ -1,15 +1,9 @@
-//! 页面上下文的层叠（css-page-3 §2–§5），对齐 Blink `PageRuleCollector` 与
-//! `StyleResolver::StyleForPage` / `StyleForPageMargins`。
+//! 页面上下文的层叠（CSS Paged Media 3 §4）。
 //!
-//! - 页面选择器照 Blink `CSSParserImpl::ParsePageSelector`：可选的一个页名，后接可选的**一个**
-//!   `:first` / `:left` / `:right`，此外不能再有别的记号（`ConsumeEndOfPreludeForAtRuleWithBlock`
-//!   要求紧接着就是 `{`）。所以逗号分隔的选择器列表、叠加多个伪类、`:blank`
-//!   （`UpdatePseudoPage` 只认前三个伪类）都让整条 `@page` 规则无效。
-//! - 特指度与 Blink `CSSSelector::SpecificityForPage` 相同：页名 4、`:first` 2、`:left` / `:right` 1。
-//! - 排序：来源与 `!important` 分带，带内按层、特指度、出现顺序（Blink 在每个规则集内按层与特指度
-//!   稳定排序，再按来源层叠）。
+//! - 选择器列表中的任一选择器匹配即可，取匹配项的最高特指度。
+//! - 来源与 `!important` 分带，带内按层、特指度与出现顺序层叠。
 //! - 页面上下文继承根元素的计算样式；页边距盒继承页面上下文，UA 样式表给出各盒的
-//!   `text-align` 与 `vertical-align`（Blink html.css 的 `@page`）。
+//!   `text-align` 与 `vertical-align`。
 use super::{
     apply_declaration, parse_declarations, parse_font_size, resolve_vars, ComputedStyle,
     Declaration, Display, LengthContext, StyleEngine,
@@ -18,97 +12,15 @@ use crate::page_margins::{content_alignment, MarginSlot};
 use crate::paged::{MarginBoxSpec, PageEntry, PageKey, PageModel, PageOptions, PageSetup};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// 页面伪类（Blink `kPseudoFirstPage` / `kPseudoLeftPage` / `kPseudoRightPage`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PagePseudo {
-    First,
-    Left,
-    Right,
-}
+use fl_selectors::page::Specificity;
+pub(super) use fl_selectors::page::{parse_page_selectors, PageSelector};
 
-/// 一个页面选择器：`[ <ident> ]? [ ':' ( first | left | right ) ]?`（Blink 支持的子集）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct PageSelector {
-    name: Option<String>,
-    pseudo: Option<PagePseudo>,
-}
-
-impl PageSelector {
-    /// Blink `SpecificityForPage`：页名 4，`:first` 2，`:left` / `:right` 1。
-    fn specificity(&self) -> u32 {
-        let name = if self.name.is_some() { 4 } else { 0 };
-        name + match self.pseudo {
-            Some(PagePseudo::First) => 2,
-            Some(PagePseudo::Left | PagePseudo::Right) => 1,
-            None => 0,
-        }
-    }
-
-    /// Blink `CheckPageSelectorComponents`：页名区分大小写地比较，伪类按页序号与左右页判断。
-    fn matches(&self, key: &PageKey) -> bool {
-        if self.name.is_some() && self.name != key.name {
-            return false;
-        }
-        match self.pseudo {
-            Some(PagePseudo::First) => key.first,
-            Some(PagePseudo::Left) => key.left,
-            Some(PagePseudo::Right) => !key.left,
-            None => true,
-        }
-    }
-}
-
-/// 解析 `@page` 与 `{` 之间的前导（Blink `ParsePageSelector`）。空串是匹配所有页的空选择器；
-/// 非法时返回 `None`，整条规则丢弃。Blink 的 `@page` 规则只有一个选择器，这里返回单元素列表。
-pub(super) fn parse_page_selectors(prelude: &str) -> Option<Vec<PageSelector>> {
-    parse_page_selector(prelude.trim()).map(|s| vec![s])
-}
-
-/// CSS 标识符记号的开头：字母、下划线、非 ASCII，或 `-` 后接这些字符或第二个 `-`。
-fn ident_len(text: &str) -> usize {
-    let name_char = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || !c.is_ascii();
-    let start_char = |c: char| c.is_alphabetic() || c == '_' || !c.is_ascii();
-    let mut chars = text.chars();
-    let valid = match chars.next() {
-        Some('-') => chars.next().is_some_and(|c| c == '-' || start_char(c)),
-        Some(c) => start_char(c),
-        None => false,
-    };
-    if !valid {
-        return 0;
-    }
-    text.char_indices()
-        .find(|&(_, c)| !name_char(c))
-        .map_or(text.len(), |(i, _)| i)
-}
-
-fn parse_page_selector(text: &str) -> Option<PageSelector> {
-    let mut rest = text;
-    // 可选的类型选择器（页名）。与 Blink 相同，`auto` 也按页名接受；`page: auto` 的页没有页名，
-    // 所以它永远不匹配。
-    let name_len = ident_len(rest);
-    let name = (name_len > 0).then(|| rest[..name_len].to_owned());
-    rest = &rest[name_len..];
-    // 可选的一个页面伪类：冒号后必须紧跟标识符（`: first` 非法），只认 first / left / right。
-    let mut pseudo = None;
-    if let Some(after) = rest.strip_prefix(':') {
-        let len = ident_len(after);
-        if len == 0 {
-            return None;
-        }
-        pseudo = Some(match after[..len].to_ascii_lowercase().as_str() {
-            "first" => PagePseudo::First,
-            "left" => PagePseudo::Left,
-            "right" => PagePseudo::Right,
-            _ => return None,
-        });
-        rest = &after[len..];
-    }
-    // 其后只允许空白（调用方已去掉首尾空白）；逗号、第二个伪类、页名与伪类之间的空白都非法。
-    if !rest.trim().is_empty() {
-        return None;
-    }
-    Some(PageSelector { name, pseudo })
+fn matches(selector: &PageSelector, key: &PageKey) -> bool {
+    (selector.name.is_none() || selector.name == key.name)
+        && (!selector.first || key.first)
+        && (!selector.blank || key.blank)
+        && (!selector.left || key.left)
+        && (!selector.right || !key.left)
 }
 
 /// 把 `@page` 的声明块拆成顶层声明与嵌套的页边距规则（`@top-center { ... }` 等）。
@@ -184,8 +96,11 @@ pub(super) fn margin_rules(nested: Vec<(String, String)>) -> Vec<(MarginSlot, Ve
         .collect()
 }
 
+/// 页规则的每一项保留原始声明，资源相对路径由声明所在的样式表决定。
+type PageDecl<'a> = (PageDeclKey, &'a Declaration);
+
 /// 层叠排序键：(来源与重要性分带, 层序, 特指度, 出现顺序, 声明序号)。
-type PageDeclKey = (u8, u32, u32, usize, usize);
+type PageDeclKey = (u8, u32, Specificity, usize, usize);
 
 impl StyleEngine {
     /// 页面上下文 `key` 的声明（`slot` 为 `None`）或某个页边距盒的声明，按层叠优先级从低到高排列，
@@ -196,8 +111,8 @@ impl StyleEngine {
         slot: Option<MarginSlot>,
         viewport_w: f64,
         viewport_h: f64,
-    ) -> Vec<(String, String)> {
-        let mut stream: Vec<(PageDeclKey, &Declaration)> = Vec::new();
+    ) -> Vec<PageDecl<'_>> {
+        let mut stream: Vec<PageDecl<'_>> = Vec::new();
         let media_ok = self.media_results(&self.media_env(viewport_w, viewport_h));
         let ranks = self.layers.ranks();
         for rule in &self.page_rules {
@@ -207,8 +122,8 @@ impl StyleEngine {
             let Some(specificity) = rule
                 .selectors
                 .iter()
-                .filter(|s| s.matches(key))
-                .map(PageSelector::specificity)
+                .filter(|s| matches(s, key))
+                .map(|s| s.specificity)
                 .max()
             else {
                 continue;
@@ -230,19 +145,23 @@ impl StyleEngine {
         }
         stream.sort_by_key(|(key, _)| *key);
         stream
-            .into_iter()
-            .map(|(_, d)| (d.key.clone(), d.value.clone()))
-            .collect()
     }
 
-    /// 页面上下文的声明（无页边距盒）。
-    pub(crate) fn page_declarations(
-        &self,
-        key: &PageKey,
-        viewport_w: f64,
-        viewport_h: f64,
-    ) -> Vec<(String, String)> {
-        self.page_cascade(key, None, viewport_w, viewport_h)
+    /// 页上下文继承根的自定义属性，页边距盒再继承页上下文。保留来源带与层序以处理回滚。
+    fn page_base(&self, parent: &ComputedStyle, decls: &[PageDecl<'_>]) -> ComputedStyle {
+        let mut style = ComputedStyle::anonymous_block(parent);
+        let custom: Vec<_> = decls
+            .iter()
+            .filter(|(_, d)| d.key.starts_with("--"))
+            .map(|((band, layer, ..), d)| (*band, *layer, d.key.as_str(), d.value.as_str()))
+            .collect();
+        super::custom_props::cascade(
+            &custom,
+            &parent.custom_props,
+            &self.registry,
+            &mut style.custom_props,
+        );
+        style
     }
 
     /// 为文档里可能出现的全部页面上下文层叠出页盒与页边距盒（Blink 每页调用 `StyleForPage` 与
@@ -262,32 +181,63 @@ impl StyleEngine {
         let mut entries = BTreeMap::new();
         let all_names = std::iter::once(None).chain(names.iter().cloned().map(Some));
         for name in all_names {
-            for bits in 0u8..4 {
+            // 插入的空白页没有首个内容，不带页名，首页之前的空页不输出。
+            let blank = name.is_none()
+                && self
+                    .page_rules
+                    .iter()
+                    .any(|r| r.selectors.iter().any(|s| s.blank));
+            for bits in 0u8..if blank { 6 } else { 4 } {
                 let key = PageKey {
                     name: name.clone(),
-                    first: bits & 1 != 0,
-                    left: bits & 2 != 0,
+                    first: bits & 2 != 0,
+                    left: bits & 1 != 0,
+                    blank: bits & 4 != 0,
                 };
-                let decls = self.page_declarations(&key, viewport_w, viewport_h);
-                let setup = PageSetup::resolve(&decls, default_size, font_size, options);
-                let page_style = page_context_style(root, &decls, setup.size);
+                let decls = self.page_cascade(&key, None, viewport_w, viewport_h);
+                let mut page_style = self.page_base(root, &decls);
+                let properties: Vec<_> = decls
+                    .iter()
+                    .map(|(_, d)| {
+                        (
+                            d.key.clone(),
+                            resolve_vars(&d.value, &page_style.custom_props).into_owned(),
+                        )
+                    })
+                    .collect();
+                let setup = PageSetup::resolve(&properties, default_size, font_size, options);
+                apply_all(
+                    self,
+                    &mut page_style,
+                    root,
+                    &decls,
+                    setup.size,
+                    &[
+                        "size",
+                        "margin",
+                        "margin-top",
+                        "margin-right",
+                        "margin-bottom",
+                        "margin-left",
+                    ],
+                );
                 let margins = MarginSlot::ALL
                     .into_iter()
                     .filter_map(|slot| {
                         let decls = self.page_cascade(&key, Some(slot), viewport_w, viewport_h);
-                        margin_box(slot, &page_style, &decls, setup.size)
+                        margin_box(self, slot, &page_style, &decls, setup.size)
                     })
                     .collect();
                 entries.insert(key, PageEntry { setup, margins });
             }
         }
-        let fallback = PageSetup::resolve(
-            &self.page_declarations(&PageKey::default(), viewport_w, viewport_h),
-            default_size,
-            font_size,
-            options,
-        );
-        PageModel { entries, fallback }
+        // 无名、非首页、右页总会随 entries 的第一组生成。
+        let fallback = entries[&PageKey::default()].setup;
+        PageModel {
+            entries,
+            fallback,
+            image_bytes_left: None,
+        }
     }
 }
 
@@ -303,9 +253,10 @@ impl ComputedStyle {
 /// 按书写顺序应用一组声明：先求字号与字体（`em` 依赖它们），再应用其余属性。
 /// `skip` 中的属性由调用方另行处理。
 fn apply_all(
+    engine: &StyleEngine,
     style: &mut ComputedStyle,
     parent: &ComputedStyle,
-    decls: &[(String, String)],
+    decls: &[PageDecl<'_>],
     page_size: [f64; 2],
     skip: &[&str],
 ) {
@@ -316,7 +267,8 @@ fn apply_all(
         viewport_h: page_size[1],
         percent_base: None,
     };
-    for (key, raw) in decls {
+    for (_, d) in decls {
+        let (key, raw) = (&d.key, &d.value);
         let value = resolve_vars(raw, &style.custom_props);
         match key.as_str() {
             "font-size" => {
@@ -339,7 +291,8 @@ fn apply_all(
         viewport_h: page_size[1],
         percent_base: None,
     };
-    for (key, raw) in decls {
+    for ((_, _, _, order, _), d) in decls {
+        let (key, raw) = (&d.key, &d.value);
         if matches!(
             key.as_str(),
             "font-size" | "font-family" | "font-weight" | "color"
@@ -350,73 +303,64 @@ fn apply_all(
         }
         let value = resolve_vars(raw, &style.custom_props);
         apply_declaration(style, parent, key, &value, ctx);
+        if super::host_images::uses_images(key) && engine.resource_root.host_images() {
+            engine.bind_image_source(style, *order);
+        }
     }
-}
-
-/// 页面上下文的样式：继承根元素（Blink `StyleForPage` 以根元素样式为父样式），页盒是块盒。
-/// 只用于向页边距盒继承；`size`、`margin` 等页盒属性由 `PageSetup` 求值。
-fn page_context_style(
-    root: &ComputedStyle,
-    decls: &[(String, String)],
-    page_size: [f64; 2],
-) -> ComputedStyle {
-    let mut style = ComputedStyle::inherit_from(root);
-    style.display = Display::Block;
-    apply_all(
-        &mut style,
-        root,
-        decls,
-        page_size,
-        &[
-            "size",
-            "margin",
-            "margin-top",
-            "margin-right",
-            "margin-bottom",
-            "margin-left",
-        ],
-    );
-    style
 }
 
 /// 一个页边距盒的样式与内容。`content` 计算为 `none` / `normal` 时不生成盒（Blink
 /// `CreateBlockNodeIfNeeded`）。`vertical-align` 不作为行内对齐，而是盒内内容的块轴对齐。
 fn margin_box(
+    engine: &StyleEngine,
     slot: MarginSlot,
     page_style: &ComputedStyle,
-    decls: &[(String, String)],
+    decls: &[PageDecl<'_>],
     page_size: [f64; 2],
 ) -> Option<MarginBoxSpec> {
-    let content = decls
+    let ((_, _, _, order, _), d) = decls
         .iter()
         .rev()
-        .find(|(k, _)| k == "content")
-        .map(|(_, v)| resolve_vars(v, &page_style.custom_props))?;
-    let trimmed = content.trim();
+        .find(|(_, d)| d.key == "content" && super::generated::supported(&d.value))?;
+    let mut style = engine.page_base(page_style, decls);
+    let value = resolve_vars(&d.value, &style.custom_props);
+    let trimmed = value.trim();
     if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("normal") {
         return None;
     }
     let (ua_text_align, ua_vertical_align) = slot.ua_alignment();
-    let mut all = vec![("text-align".to_owned(), ua_text_align.to_owned())];
-    all.extend(decls.iter().cloned());
+    if let Some(align) = super::parse_text_align(ua_text_align) {
+        style.text_align = align;
+    }
     let vertical_align = decls
         .iter()
         .rev()
-        .find(|(k, _)| k == "vertical-align")
-        .map_or(ua_vertical_align.to_owned(), |(_, v)| v.clone());
-    let mut style = ComputedStyle::inherit_from(page_style);
-    style.display = Display::Block;
+        .find(|(_, d)| d.key == "vertical-align")
+        .map_or_else(
+            || ua_vertical_align.to_owned(),
+            |(_, d)| resolve_vars(&d.value, &style.custom_props).into_owned(),
+        );
     apply_all(
+        engine,
         &mut style,
         page_style,
-        &all,
+        decls,
         page_size,
         &["content", "vertical-align", "display", "position", "float"],
     );
+    // 内容里的 `em` 相对本盒的最终字号，须在应用 font-size 之后解析。
+    let ctx = LengthContext {
+        em: style.font_size,
+        root_fs: page_style.font_size,
+        viewport_w: page_size[0],
+        viewport_h: page_size[1],
+        percent_base: None,
+    };
+    let content = super::generated::PageContent::new(trimmed, engine.image_source(*order), ctx)?;
     Some(MarginBoxSpec {
         slot,
         style,
-        content: content.trim().to_owned(),
+        content,
         align: content_alignment(&vertical_align),
     })
 }
@@ -430,30 +374,46 @@ mod tests {
             name: name.map(str::to_owned),
             first,
             left,
+            blank: false,
         }
     }
 
     #[test]
-    fn selectors_parse_match_and_rank_like_blink() {
+    fn selectors_match_and_rank_by_component() {
         let named = parse_page_selectors("chapter:first").unwrap();
         assert_eq!(named.len(), 1);
-        assert_eq!(named[0].specificity(), 6);
-        assert!(named[0].matches(&key(Some("chapter"), true, false)));
-        assert!(!named[0].matches(&key(Some("chapter"), false, false)));
-        assert!(!named[0].matches(&key(None, true, false)));
+        assert_eq!(named[0].specificity, (1, 1, 0));
+        assert!(matches(&named[0], &key(Some("chapter"), true, false)));
+        assert!(!matches(&named[0], &key(Some("chapter"), false, false)));
+        assert!(!matches(&named[0], &key(None, true, false)));
         let left = parse_page_selectors(" :LEFT ").unwrap();
-        assert_eq!(left[0].specificity(), 1);
-        assert!(left[0].matches(&key(Some("chapter"), false, true)));
-        assert!(!left[0].matches(&key(None, false, false)));
-        assert_eq!(parse_page_selectors("").unwrap()[0].specificity(), 0);
-        assert_eq!(parse_page_selectors("-x").unwrap()[0].specificity(), 4);
-        // Blink 不支持的写法都让整条规则无效（ParsePageSelector / UpdatePseudoPage）。
+        assert_eq!(left[0].specificity, (0, 0, 1));
+        assert!(matches(&left[0], &key(Some("chapter"), false, true)));
+        assert!(!matches(&left[0], &key(None, false, false)));
+        assert_eq!(parse_page_selectors("").unwrap()[0].specificity, (0, 0, 0));
+        assert_eq!(
+            parse_page_selectors("-x").unwrap()[0].specificity,
+            (1, 0, 0)
+        );
+        let group =
+            parse_page_selectors(r"chapter:first:left, :blank:LEFT:left, a\,b:\72 ight").unwrap();
+        assert_eq!(group.len(), 3);
+        assert!(matches(&group[0], &key(Some("chapter"), true, true)));
+        assert!(!matches(&group[0], &key(Some("chapter"), true, false)));
+        let blank = PageKey {
+            blank: true,
+            ..key(None, false, true)
+        };
+        assert!(matches(&group[1], &blank));
+        assert!(!matches(&group[1], &key(None, false, true)));
+        assert_eq!(group[1].specificity, (0, 1, 2));
+        assert!(matches(&group[2], &key(Some("a,b"), false, false)));
         for invalid in [
-            ":blank",
-            "chapter:first:left",
-            ":first:left",
-            "chapter, :left",
-            ":left, :right",
+            ":left,",
+            ":first,,:right",
+            "chapter:first :left",
+            ":left, unknown:no",
+            ",:right",
             "chapter :first",
             ": first",
             ":nth(2)",
@@ -464,7 +424,7 @@ mod tests {
         }
         // `auto` 按页名接受，但没有页名为 auto 的页。
         let auto = parse_page_selectors("auto").unwrap();
-        assert!(!auto[0].matches(&key(None, true, false)));
+        assert!(!matches(&auto[0], &key(None, true, false)));
     }
 
     #[test]

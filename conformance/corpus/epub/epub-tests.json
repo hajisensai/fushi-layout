@@ -14,7 +14,9 @@
       "upstream": "tests/css-epub-hyphens",
       "group": "layout",
       "topic": "-epub-hyphens 前缀属性的断字",
-      "checks": [],
+      "checks": [
+        "layout"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "ff909aeb38aa7f5d3cfeaa83e4b4098a6ea05f1538a0c2a35c83f4795be46384",
         "EPUB/nav.xhtml": "e0c8c4a6ae51d61f0a6db3ab297cff897c21b350d8cb8984361ae21efcab5a71",
@@ -28,7 +30,9 @@
       "upstream": "tests/css-epub-line-break",
       "group": "layout",
       "topic": "-epub-line-break 前缀属性的 CJK 断行严格度",
-      "checks": [],
+      "checks": [
+        "layout"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "63bdfc6ed8a3c523b8359e1d15e51d1fa8e737a2c4a82c47c776200a569eb0e7",
         "EPUB/nav.xhtml": "ff8d9b10a41a566fcb950de407bb547b31ff0df0cb150d0d4f382b918cdc1901",
@@ -42,7 +46,9 @@
       "upstream": "tests/css-epub-text-align-last",
       "group": "layout",
       "topic": "-epub-text-align-last 前缀属性的末行对齐",
-      "checks": [],
+      "checks": [
+        "layout"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "67d64a7f7b994010840ce93daa78d11c23278fe55de401c1dafb45a9f7887374",
         "EPUB/nav.xhtml": "7251f76721c626601843f020c567aa674928ca849df16bca8e0009df8da7f2af",
@@ -56,7 +62,9 @@
       "upstream": "tests/css-epub-text-combine-horizontal",
       "group": "layout",
       "topic": "-epub-text-combine-horizontal 前缀属性的纵中横",
-      "checks": [],
+      "checks": [
+        "layout"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "cf8649ccfdd429dd2e3526d4105160dd24c3ee53b376ca92fe2c0e92a3c36b3a",
         "EPUB/nav.xhtml": "728602cf49282e173226033c209bd25bba14e750e573c37f1468a5f0890fdb03",
@@ -70,7 +78,9 @@
       "upstream": "tests/css-epub-text-orientation",
       "group": "layout",
       "topic": "-epub-text-orientation 前缀属性的竖排字形方向",
-      "checks": [],
+      "checks": [
+        "layout"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "47573ca6ad23be8f43d484c5691fbe0140ba5f776b25a631ed04be5f6f29f158",
         "EPUB/content_002.xhtml": "66ea8c4baf1354784cced12d0758d64af43787b1fe90593ce3490aace54f3625",
@@ -85,7 +95,9 @@
       "upstream": "tests/css-epub-text-transform",
       "group": "layout",
       "topic": "text-transform 的 -epub-fullwidth 前缀取值",
-      "checks": [],
+      "checks": [
+        "layout"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "892e05ac17f5631b7ae8831f5eb9282fed613ace18f32d64f2412625eb345893",
         "EPUB/nav.xhtml": "ed267b1850a199739b862ad5bad84d4cf04189a4707fb1b5b8859aaf081ea045",
@@ -99,7 +111,9 @@
       "upstream": "tests/css-epub-text-underline-position",
       "group": "layout",
       "topic": "-epub-text-underline-position 前缀属性的下划线位置",
-      "checks": [],
+      "checks": [
+        "layout"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "a898258ad493e4e3e9f5b785d36b45df2df5930b404bff9cde3fad597d7ed5c2",
         "EPUB/content_002.xhtml": "bc1cd165820798a6407a309e198271d5a70764f9c0819ff1fbda12226fc2d2ae",
@@ -117,7 +131,9 @@
       "upstream": "tests/css-epub-word-break",
       "group": "layout",
       "topic": "-epub-word-break 前缀属性的断词",
-      "checks": [],
+      "checks": [
+        "layout"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "705d87324e21bf039a52b4561a670347b95dddbcacc082ef8268767e240df7a3",
         "EPUB/nav.xhtml": "fc1a501b84b5e7f862b674500514f729645dd294fd6f2402a2b3b29fed8cf554",
@@ -131,7 +147,9 @@
       "upstream": "tests/css-epub-writing-mode",
       "group": "layout",
       "topic": "-epub-writing-mode 前缀属性的书写模式",
-      "checks": [],
+      "checks": [
+        "layout"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "c3125fa858343bb767a02ee5938a38cdc91b374e1941995f4b695157f1b7e280",
         "EPUB/content_002.xhtml": "0cb21c0292ee46fcb52a87df12a2f367c2bdd88bb846cd6f42bf57f7f0879391",
@@ -147,7 +165,9 @@
       "upstream": "tests/lay-reflow-align-x-center",
       "group": "pagination",
       "topic": "重排内容的 rendition:align-x-center 逐页居中",
-      "checks": [],
+      "checks": [
+        "pagination"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "d040fe2f8d16a423899e4dfcd6aeaf003b2564103c1bc7192f7da4df53f39778",
         "EPUB/content_002.xhtml": "fb31f143a9df67a17a85a3a1d17c1700dfad163ed1157a0113438ec49265c384",
@@ -163,7 +183,9 @@
       "upstream": "tests/lay-pkg-flow-paginated",
       "group": "pagination",
       "topic": "rendition:flow paginated：溢出内容动态分页",
-      "checks": [],
+      "checks": [
+        "pagination"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "1abdeb8bfd08c6d663bbabb397a908e14f20ccfc3fe97674b0d2aae5d9a57c25",
         "EPUB/content_002.xhtml": "802815e3c1ef5fd98e993d6ce9b934c542173a463c875a58a31072e119032b8b",
@@ -180,7 +202,9 @@
       "upstream": "tests/lay-pkg-flow-scrolled-continuous",
       "group": "pagination",
       "topic": "rendition:flow scrolled-continuous：整书连续滚动、不分页",
-      "checks": [],
+      "checks": [
+        "pagination"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "b0474db5b8b61e434c497efc012ee3fc013489eb3657cc4503e368545fffa816",
         "EPUB/content_002.xhtml": "18913ed03c3d9735e7c2faea1506b626b6705083accdaa22b5ffd86f77b1f963",
@@ -197,7 +221,9 @@
       "upstream": "tests/lay-pkg-flow-scrolled-doc",
       "group": "pagination",
       "topic": "rendition:flow scrolled-doc：每章纵向滚动、章间横向切换",
-      "checks": [],
+      "checks": [
+        "pagination"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "d4e77981bc2c2b706b76830c113bec2073c818d74176df4ccdcf09e4bc140793",
         "EPUB/content_002.xhtml": "f4abed72091c068adf22b8a144305c9daa4d7e06f363d74e32303953eccdd5ad",
@@ -214,7 +240,9 @@
       "upstream": "tests/lay-rendition-flow-pre-pag",
       "group": "pagination",
       "topic": "固定版式条目忽略 rendition:flow",
-      "checks": [],
+      "checks": [
+        "pagination"
+      ],
       "files": {
         "EPUB/content_001.xhtml": "f5a93244fbbb19fee577f4dcf425c5b26b2a445a2b77439a7895aa46cd728720",
         "EPUB/content_002.xhtml": "61265e3951b7519e19e0604c07d43bdc3d338631c4605578ebf3212e13f0e258",
@@ -233,7 +261,8 @@
       "group": "pagination",
       "topic": "rendition:layout 缺省为 reflowable",
       "checks": [
-        "spine"
+        "spine",
+        "pagination"
       ],
       "files": {
         "EPUB/content_001.xhtml": "c0195c8c9ba7a3318156c70262411c4bfb48752e0847a049c49755240eb4eef2",

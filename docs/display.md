@@ -161,6 +161,12 @@ L1（getBoundingClientRect）记录变换后四边形的包围盒；跨过投影
 - 对照导出 `export.rs`：路径、文本下标、转储元数据都只在这里算，是 fl_engine 里唯一依赖 `fl_tree` 的模块；
 - 绘制导出 `frame.rs`（本格式）与旧版 `display_list.rs`：都不引用 `fl_tree` 的类型。旧版显示列表的矩形改用 `fragments::Rect` 后 JSON 字段不变，`--display-list-out` 输出逐字节相同。
 
+容器查询与脚本读取也直接使用原生结果。连续排版和分页先交付 `NativeLayout`，只在最终需要转储时由 `export.rs` 转换。脚本按源 DOM 编号取样式、布局盒和变换后的片段，沿树自下而上合并溢出，跳过矩阵注入标记。每个子树只处理一次。
+
+[CSS Conditional Rules 5 的尺寸查询](https://www.w3.org/TR/css-conditional-5/#width)取容器的内容盒。[视觉变换](https://www.w3.org/TR/css-transforms-1/#transform-rendering)改变客户区包围盒，不改变查询尺寸。流内盒在分栏和分页前扣除边框、按包含块解析的内边距与滚动槽，脱流盒在定位后补测。级联依次稳定祖先依赖，按实际 DOM 高度校验收敛，遇到不收敛的布局报告错误。可见性观察只在解锁新节点时重排，解锁集合单调增长。
+
+[容器相对长度](https://www.w3.org/TR/css-contain-3/#container-lengths)在元素自身书写方向确定后求值。每个物理轴独立查找最近能提供该尺寸的祖先，缺少合格容器时才取小视口的对应尺寸。这样 `font-size:5cqi` 与 `writing-mode` 的声明顺序不影响结果。字号中的 `ch` 和 `ex` 用父级字体，其余长度用当前字体。[条件规则](https://www.w3.org/TR/css-conditional-3/#support-definition)和不支持项诊断与级联共用 [CSS 尺寸记号](https://www.w3.org/TR/css-syntax-3/#consume-a-numeric-token)的识别逻辑，只检验语法时不依赖当前容器或字体。字符串、图片地址、注释和标识符中的同形文字保持原样。
+
 Issue #58 的三个开放问题按最小且完整的方案定下，理由如下：
 
 | 问题 | 结论 | 理由 |

@@ -86,6 +86,45 @@ struct RawFontMetrics {
     typo_d: f64,
 }
 
+/// CSS Fonts 4 §6.3。横向与直立方向各有一组比例字宽和对应的字偶调整特性。
+/// 可变字重共用同一特性目录，只缓存目录中的标签，具体字形和语言由整形器选择。
+#[derive(Debug)]
+struct KerningTables {
+    data: std::sync::Weak<Vec<u8>>,
+    index: u32,
+    axes: [ProportionalKerning; 2],
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ProportionalKerning {
+    pub(crate) widths: bool,
+    pub(crate) pairs: bool,
+}
+
+impl KerningTables {
+    fn read(font: &LoadedFont) -> Self {
+        let face = ttf_parser::Face::parse(&font.data, font.face_index).ok();
+        let gpos = face.as_ref().and_then(|f| f.tables().gpos);
+        let has = |tag| {
+            gpos.as_ref().is_some_and(|table| {
+                table
+                    .features
+                    .find(ttf_parser::Tag::from_bytes(tag))
+                    .is_some()
+            })
+        };
+        let axis = |widths, pairs| ProportionalKerning {
+            widths: has(widths),
+            pairs: has(pairs),
+        };
+        Self {
+            data: Arc::downgrade(&font.data),
+            index: font.face_index,
+            axes: [axis(b"palt", b"apkn"), axis(b"vpal", b"vapk")],
+        }
+    }
+}
+
 /// 一张字体的整形缓存与其占用字节数的估计（按 64 位哈希分桶，命中时零堆分配校验精确相等）。
 #[derive(Debug, Default)]
 struct ShapeCache {
@@ -129,6 +168,7 @@ struct FaceCaches {
     x_height_ratio: OnceLock<Option<f64>>,
     ideographic_em_ratio: OnceLock<Option<f64>>,
     has_color_table: OnceLock<bool>,
+    proportional_kerning: OnceLock<KerningTables>,
     /// BMP 码位（U+0000..=U+FFFF）cmap 覆盖位图（8 KB），无锁 O(1) 查询 `has_glyph`。
     cmap_bmp: OnceLock<Box<[u64; 1024]>>,
     /// 非 BMP 字符的 cmap 缓存。
@@ -158,6 +198,57 @@ type FileKey = (PathBuf, u64, Option<SystemTime>);
 
 /// 一个字体文件解码后的数据与其派生缓存。
 type SharedFile = (Arc<Vec<u8>>, Arc<FaceCaches>);
+
+/// 包资源必须每次重新向提供方取字节。只在同一资源根内、解码结果逐字节相等且上个
+/// 使用方仍持有字体时共享派生数据。弱引用不能延长旧文档字体或整形缓存的生命周期。
+#[derive(Default)]
+pub(crate) struct PackageFonts {
+    entries: Mutex<HashMap<PathBuf, PackageFace>>,
+}
+
+struct PackageFace {
+    data: std::sync::Weak<Vec<u8>>,
+    caches: std::sync::Weak<FaceCaches>,
+}
+
+impl PackageFonts {
+    fn acquire(&self, path: &Path, bytes: Arc<Vec<u8>>) -> Result<SharedFile, String> {
+        // 字体校验、解压和宿主读取均在锁外完成。文件路径只用来找到待比较的对象。
+        let data = crate::woff::decompress(&bytes)?
+            .map(Arc::new)
+            .unwrap_or(bytes);
+        validate_font(&data)?;
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(previous) = entries.get(path) {
+            if let (Some(saved), Some(caches)) =
+                (previous.data.upgrade(), previous.caches.upgrade())
+            {
+                if Arc::ptr_eq(&saved, &data) || saved == data {
+                    return Ok((saved, caches));
+                }
+            }
+        }
+        let caches = Arc::default();
+        if path.as_os_str().len() <= 4096 {
+            if entries.len() >= 64 {
+                entries.retain(|_, v| v.data.strong_count() > 0 && v.caches.strong_count() > 0);
+            }
+            if entries.len() < 64 || entries.contains_key(path) {
+                entries.insert(
+                    path.to_owned(),
+                    PackageFace {
+                        data: Arc::downgrade(&data),
+                        caches: Arc::downgrade(&caches),
+                    },
+                );
+            }
+        }
+        Ok((data, caches))
+    }
+}
 
 fn shared_font_file(path: &Path) -> Result<SharedFile, String> {
     let meta = fs::metadata(path).map_err(|e| format!("读不到字体文件 {}：{e}", path.display()))?;
@@ -245,8 +336,13 @@ fn lexical_absolute(path: &Path) -> PathBuf {
 /// 解开 WOFF / WOFF2 容器并确认是合法的 TrueType / OpenType。
 fn decode_checked(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     let bytes = crate::woff::decode_font_container(bytes)?;
-    Face::from_slice(&bytes, 0).ok_or_else(|| "字体数据不是合法 TrueType/OpenType".to_owned())?;
+    validate_font(&bytes)?;
     Ok(bytes)
+}
+
+fn validate_font(bytes: &[u8]) -> Result<(), String> {
+    Face::from_slice(bytes, 0).ok_or_else(|| "字体数据不是合法 TrueType/OpenType".to_owned())?;
+    Ok(())
 }
 
 /// 连笔附着探测（见 [`LoadedFont::advance_probe_face`]）的整形输入。探测结果只由这些输入
@@ -362,6 +458,22 @@ pub struct FontMetrics {
     pub typo_descent: f64,
 }
 
+impl FontMetrics {
+    /// 没有可用字面时的初始度量。CSS Values 4 §6.1.1 的媒体单位使用同一套回退。
+    pub(crate) fn fallback(font_size: f64) -> Self {
+        let asc = (font_size * 0.8).round();
+        let desc = (font_size * 0.2).round();
+        Self {
+            ascent: asc,
+            descent: desc,
+            line_gap: 0.0,
+            line_height_normal: (font_size * 1.2).round(),
+            typo_ascent: asc,
+            typo_descent: desc,
+        }
+    }
+}
+
 /// 字素簇用变体选择符显式要求的呈现方式（UTS #51 §4：VS15 文本呈现、VS16 emoji 呈现）。
 ///
 /// 对齐 Blink 带变体选择符的回退优先级（`kEmojiTextWithVS` / `kEmojiEmojiWithVS`）：
@@ -438,6 +550,15 @@ struct RegisteredFace {
 }
 
 impl RegisteredFace {
+    fn same_layout(&self, other: &Self) -> bool {
+        self.ranges == other.ranges
+            && self.caps == other.caps
+            && self.font.family == other.font.family
+            && self.font.face_index == other.font.face_index
+            && self.font.instance == other.font.instance
+            && (Arc::ptr_eq(&self.font.data, &other.font.data) || self.font.data == other.font.data)
+    }
+
     fn supports(&self, ch: char) -> bool {
         if self.font.has_glyph(ch) {
             return true;
@@ -469,6 +590,23 @@ impl RegisteredFace {
 }
 
 impl FontRegistry {
+    /// 重新授权并完成样式绑定后，按实际匹配顺序比较字面、范围及实例。
+    /// 共享的是不可变字节。只用族名或 URI 无法识别包内被替换的字体。
+    pub(crate) fn same_layout_faces(&self, other: &Self) -> bool {
+        self.bindings == other.bindings && self.same_resolved_faces(other)
+    }
+
+    /// 级联结束后，字体族已绑定到样式。排版读取注册字面和实例，
+    /// 不读取其他段落是否用某个字号调用过 bind_family 的查询历史。
+    pub(crate) fn same_resolved_faces(&self, other: &Self) -> bool {
+        self.fallback == other.fallback
+            && self.feature_values == other.feature_values
+            && self.faces.len() == other.faces.len()
+            && self.faces.iter().zip(&other.faces).all(|((k, a), (l, b))| {
+                k == l && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_layout(b))
+            })
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -608,6 +746,20 @@ impl FontRegistry {
     ) -> Result<(), String> {
         let bytes = decode_checked(bytes)?;
         self.push_face(family, Arc::new(bytes), Arc::default(), ranges, caps);
+        Ok(())
+    }
+
+    pub(crate) fn load_package_face(
+        &mut self,
+        package: &PackageFonts,
+        path: &Path,
+        family: &str,
+        bytes: Arc<Vec<u8>>,
+        ranges: &[(u32, u32)],
+        caps: FontCapabilities,
+    ) -> Result<(), String> {
+        let (data, caches) = package.acquire(path, bytes)?;
+        self.push_face(family, data, caches, ranges, caps);
         Ok(())
     }
 
@@ -815,6 +967,20 @@ impl LoadedFont {
         }
     }
 
+    /// 仅显式请求字偶距时查询。公开的字体字节或集合索引被替换后重新读取。
+    pub(crate) fn proportional_kerning(&self, vertical: bool) -> ProportionalKerning {
+        let cached = self
+            .caches
+            .proportional_kerning
+            .get_or_init(|| KerningTables::read(self));
+        let axis = usize::from(vertical);
+        if cached.index == self.face_index && cached.data.ptr_eq(&Arc::downgrade(&self.data)) {
+            cached.axes[axis]
+        } else {
+            KerningTables::read(self).axes[axis]
+        }
+    }
+
     /// 构建指定字重（可变字体 `wght` 轴）的 `rustybuzz::Face`。
     /// 匹配得到的实例自带完整的轴坐标，此时忽略 `weight`。
     pub fn rustybuzz_face(&self, weight: u16) -> Option<Face<'_>> {
@@ -964,16 +1130,7 @@ impl LoadedFont {
                 typo_d,
             })
         }) else {
-            let asc = (font_size * 0.8).round();
-            let desc = (font_size * 0.2).round();
-            return FontMetrics {
-                ascent: asc,
-                descent: desc,
-                line_gap: 0.0,
-                line_height_normal: (font_size * 1.2).round(),
-                typo_ascent: asc,
-                typo_descent: desc,
-            };
+            return FontMetrics::fallback(font_size);
         };
 
         let size = cached_font_size(font_size);
@@ -1520,6 +1677,27 @@ pub(crate) fn unquote_family(family: &str) -> &str {
     family.trim().trim_matches('"').trim_matches('\'').trim()
 }
 
+/// CSS 通用字族按关键字比较。带引号的同名具体字族由调用方区分。
+pub(crate) fn is_generic_family(family: &str) -> bool {
+    const GENERIC: &[&str] = &[
+        "serif",
+        "sans-serif",
+        "monospace",
+        "cursive",
+        "fantasy",
+        "system-ui",
+        "math",
+        "emoji",
+        "fangsong",
+        "ui-serif",
+        "ui-sans-serif",
+        "ui-monospace",
+        "ui-rounded",
+        "-webkit-body",
+    ];
+    GENERIC.iter().any(|name| family.eq_ignore_ascii_case(name))
+}
+
 /// 字族名的规范形：去引号、去空白、ASCII 小写。注册表、`@font-feature-values` 等
 /// 按族查找的地方都用它。
 pub(crate) fn normalize_family(family: &str) -> String {
@@ -1641,6 +1819,82 @@ mod tests {
         assert!(!Arc::ptr_eq(&a.caches, &b.caches));
         assert!(LoadedFont::device_face(bytes, 2).is_err());
         assert!(LoadedFont::device_face(Arc::new(b"ttcf".to_vec()), 0).is_err());
+    }
+
+    #[test]
+    fn compressed_package_faces_validate_the_decoded_sfnt_before_reuse() {
+        let package = PackageFonts::default();
+        let name = Path::new("typeface");
+        for source in [
+            include_bytes!("../tests/corpus/assets/ahem.woff").as_slice(),
+            include_bytes!("../tests/corpus/assets/ahem.woff2").as_slice(),
+        ] {
+            let compressed = Arc::new(source.to_vec());
+            let expected = decode_checked(source.to_vec()).unwrap();
+            let (decoded, caches) = package.acquire(name, compressed.clone()).unwrap();
+            assert_eq!(*decoded, expected);
+            assert!(!Arc::ptr_eq(&compressed, &decoded));
+            assert!(package
+                .acquire(name, Arc::new(source[..16].to_vec()))
+                .is_err());
+            let (same, shared) = package.acquire(name, Arc::new(expected)).unwrap();
+            assert!(Arc::ptr_eq(&same, &decoded));
+            assert!(Arc::ptr_eq(&shared, &caches));
+        }
+    }
+
+    #[test]
+    fn live_package_faces_require_equal_bytes_and_do_not_keep_the_font_alive() {
+        let package = PackageFonts::default();
+        let name = Path::new("a.ttf");
+        let font =
+            decode_checked(include_bytes!("../tests/corpus/assets/ahem.woff2").to_vec()).unwrap();
+        let (data, caches) = package.acquire(name, Arc::new(font.clone())).unwrap();
+        let (same, other) = package.acquire(name, Arc::new(font.clone())).unwrap();
+        assert!(Arc::ptr_eq(&same, &data) && Arc::ptr_eq(&other, &caches));
+        assert!(package
+            .acquire(name, Arc::new(vec![0; font.len()]))
+            .is_err());
+        let isolated = PackageFonts::default()
+            .acquire(name, Arc::new(font.clone()))
+            .unwrap();
+        assert!(!Arc::ptr_eq(&data, &isolated.0));
+        let mut modified = font;
+        // 使用等长且同样可读的字体，不能把文件名和长度当成内容身份。
+        modified[8] ^= 1;
+        let (changed, fresh) = package.acquire(name, Arc::new(modified)).unwrap();
+        assert!(!Arc::ptr_eq(&changed, &data) && !Arc::ptr_eq(&fresh, &caches));
+        let weak = (Arc::downgrade(&changed), Arc::downgrade(&fresh));
+        drop((changed, fresh));
+        assert!(weak.0.upgrade().is_none() && weak.1.upgrade().is_none());
+    }
+
+    #[test]
+    fn proportional_kerning_follows_replaced_data_and_face_index() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts/files");
+        if !dir.exists() {
+            return;
+        }
+        let mut registry = FontRegistry::new();
+        registry
+            .load_file("jp", &dir.join("NotoSansJP.ttf"))
+            .unwrap();
+        registry
+            .load_bytes(
+                "square",
+                include_bytes!("../tests/corpus/assets/ahem.woff2").to_vec(),
+            )
+            .unwrap();
+        let jp = registry.get("jp").unwrap();
+        let mut copy = jp.clone();
+        assert!(jp.proportional_kerning(false).widths);
+        assert!(copy.proportional_kerning(true).widths);
+        copy.face_index = 1;
+        assert!(!copy.proportional_kerning(true).widths);
+        copy.face_index = jp.face_index;
+        copy.data = registry.get("square").unwrap().data.clone();
+        assert!(!copy.proportional_kerning(false).widths);
+        assert!(jp.proportional_kerning(false).widths);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use super::{generated, ComputedStyle, Display, DomTree, NodeId, Pseudo};
 use crate::counter_style::CounterStyleMap;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Counters {
     reset: Vec<(String, i32)>,
     increment: Vec<(String, i32)>,
@@ -99,6 +99,7 @@ struct Env<'a> {
     depth: &'a mut QuoteDepth,
     map: &'a CounterStyleMap,
     quotes: &'a Quotes,
+    vertical: bool,
     lang: Option<&'a str>,
 }
 
@@ -141,7 +142,7 @@ impl generated::Resolver for Env<'_> {
     }
 
     fn quote(&mut self, kind: QuoteKind) -> String {
-        self.depth.emit(kind, self.quotes, self.lang)
+        self.depth.emit(kind, self.quotes, self.lang, self.vertical)
     }
 }
 
@@ -177,7 +178,7 @@ pub(super) fn resolve(
             children.insert("list-item".to_owned(), style.marker_ordinal);
         }
         stack.push(children);
-        let lang = w.dom.effective_lang(id);
+        let lang = super::quotes::content_lang(w.dom, id);
         for current in [Pseudo::Marker, Pseudo::Before, Pseudo::After] {
             if current == Pseudo::After {
                 for &child in &w.dom.node(id).children {
@@ -195,9 +196,10 @@ pub(super) fn resolve(
                         depth: &mut w.depth,
                         map: w.map,
                         quotes: &child_style.quotes,
+                        vertical: super::quotes::vertical(child_style),
                         lang: lang.as_deref(),
                     };
-                    *output = generated::text(&raw, w.dom, id, &mut env).unwrap_or_default();
+                    output.resolve(generated::text(&raw, w.dom, id, &mut env).unwrap_or_default());
                 }
             }
         }

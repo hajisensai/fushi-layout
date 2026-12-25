@@ -647,25 +647,8 @@ fn parse_font_style(value: &str) -> Option<(f32, bool)> {
 /// `font-variation-settings`：`normal` 或逗号分隔的 `<string> <number>`。
 /// 标签必须是四个可打印 ASCII 字符（区分大小写）。
 pub fn parse_variation_settings(value: &str) -> Option<Vec<([u8; 4], f32)>> {
-    let value = value.trim();
-    if value.eq_ignore_ascii_case("normal") {
-        return Some(Vec::new());
-    }
-    let mut out = Vec::new();
-    for part in value.split(',') {
-        let part = part.trim();
-        let quote = part.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-        let rest = &part[1..];
-        let end = rest.find(quote)?;
-        let tag = &rest.as_bytes()[..end];
-        let number = rest[end + 1..].trim();
-        if tag.len() != 4 || !tag.iter().all(|c| (0x20..=0x7e).contains(c)) || number.is_empty() {
-            return None;
-        }
-        let v = number.parse::<f32>().ok().filter(|v| v.is_finite())?;
-        out.push(([tag[0], tag[1], tag[2], tag[3]], v));
-    }
-    Some(out)
+    use crate::style::font_tokens;
+    font_tokens::settings(value, font_tokens::axis_value)
 }
 
 /// 处理只影响字体匹配的声明。返回 `true` 表示属性完全由本模块负责；
@@ -749,7 +732,7 @@ pub fn apply_declaration(
             } else if initial {
                 style.variations.clear();
             } else if let Some(list) = parse_variation_settings(value) {
-                style.variations = list;
+                style.variations = crate::style::font_tokens::computed_settings(list);
             }
             false
         }
@@ -985,7 +968,7 @@ impl FontQueryKey {
 ///
 /// 容器查询的 settle 循环每轮都重新绑定样式：缓存若随每次调用新建，同样的实例每轮再登记
 /// 一次，注册表逐轮膨胀，实例族键（含登记序号）也随轮次变化。
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(super) struct FontBindings {
     /// `(规范化族名, 匹配输入)` → 实例族键；`None` 表示与旧行为等价、沿用原族名。
     /// 命中时连分组与实例求值都省掉。

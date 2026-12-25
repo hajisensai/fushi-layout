@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/widgets.dart';
 import 'fushi_layout.dart';
@@ -5,26 +6,43 @@ import 'session.dart';
 
 /// 页号按阅读顺序递增。宿主决定是否对开和中缝宽度，不在这里推断设备偏好。
 final class FlSpread {
-  const FlSpread._(this.first, this.second, this.paired, this.reverse);
+  const FlSpread._(
+      this.first, this.second, this.paired, this.reverse, this._blank);
   final FlNativePage first;
   final FlNativePage? second;
   final bool paired, reverse;
+  final bool _blank;
 
+  /// 传入预取方向时，在页组完全可用后开始准备相邻一页。不预取其他章节。
   static Future<FlSpread> open(FlSession session, FlVersion version, int index,
-      {required bool paired, bool? reverse}) async {
+      {required bool paired,
+      bool? reverse,
+      bool? prefetchForward,
+      bool leadingBlank = false}) async {
     if (index < 0) throw ArgumentError.value(index);
-    final start = paired ? index - index % 2 : index;
+    // 书脊要求的空白占一个视觉槽，不分配页号、图像或学习单位。
+    final offset = leadingBlank ? 1 : 0;
+    final start = paired ? math.max(0, index - (index + offset) % 2) : index;
+    final blank = paired && leadingBlank && start == 0;
     final first = await session.pageAt(version, start);
     FlNativePage? second;
     try {
       if (index >= first.pages)
         throw RangeError.range(index, 0, first.pages - 1);
-      if (paired && start + 1 < first.pages) {
+      if (paired && !blank && start + 1 < first.pages) {
         second = await session.pageAt(version, start + 1);
         if (second.pages != first.pages || second.reverse != first.reverse)
           throw StateError('对开页排版不一致');
       }
-      return FlSpread._(first, second, paired, reverse ?? first.reverse);
+      final spread =
+          FlSpread._(first, second, paired, reverse ?? first.reverse, blank);
+      if (prefetchForward != null) {
+        final adjacent = prefetchForward ? spread.next : spread.previous;
+        if (adjacent != null) {
+          unawaited(session.preparePage(first, adjacent, companion: second));
+        }
+      }
+      return spread;
     } catch (_) {
       first.image.dispose();
       second?.image.dispose();
@@ -32,14 +50,15 @@ final class FlSpread {
     }
   }
 
-  int? get previous => first.index == 0 ? null : first.index - (paired ? 2 : 1);
+  int? get previous =>
+      first.index == 0 ? null : math.max(0, first.index - (paired ? 2 : 1));
   int? get next {
-    final n = first.index + (paired ? 2 : 1);
+    final n = first.index + (paired && !_blank ? 2 : 1);
     return n < first.pages ? n : null;
   }
 
-  FlNativePage? get left => paired && reverse ? second : first;
-  FlNativePage? get right => paired && reverse ? first : second;
+  FlNativePage? get left => paired && (reverse != _blank) ? second : first;
+  FlNativePage? get right => paired && (reverse != _blank) ? first : second;
   double get width => math.max(first.size.width, second?.size.width ?? 0);
   double get height => math.max(first.size.height, second?.size.height ?? 0);
   FlNativePage page(int index) {
@@ -189,8 +208,9 @@ class _FlSpreadViewState extends State<FlSpreadView> {
                               child: CustomPaint(
                             foregroundPainter: _SelectionPainter([
                               for (final pick in widget.picks)
-                                if (pick.matches(v.page))
-                                  ...?pick.selection?.rects
+                                if (pick.matches(v.page) &&
+                                    pick.selection != null)
+                                  pick.selection!
                             ], widget.highlight),
                             child: Stack(fit: StackFit.expand, children: [
                               RawImage(
@@ -213,20 +233,19 @@ class _FlSpreadViewState extends State<FlSpreadView> {
 }
 
 class _SelectionPainter extends CustomPainter {
-  _SelectionPainter(this.rects, this.color);
-  final List<Rect> rects;
+  _SelectionPainter(this.selections, this.color);
+  final List<FlTextSelection> selections;
   final Color color;
   @override
   void paint(Canvas canvas, Size size) {
-    if (rects.isEmpty) return;
-    final path = Path();
-    for (final rect in rects) {
-      path.addRect(rect);
-    }
+    if (selections.isEmpty) return;
+    final path = selections
+        .map((s) => s.path)
+        .reduce((a, b) => Path.combine(PathOperation.union, a, b));
     canvas.drawPath(path, Paint()..color = color);
   }
 
   @override
   bool shouldRepaint(_SelectionPainter old) =>
-      rects != old.rects || color != old.color;
+      selections != old.selections || color != old.color;
 }

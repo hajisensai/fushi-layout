@@ -7,10 +7,11 @@
 //! https://chromium.googlesource.com/chromium/src/+/refs/branch-heads/8127/third_party/blink/renderer/core/paint/background_image_geometry.cc
 use super::super::css_position::{self, Edge, Keyword, Position, Syntax};
 use super::super::{
-    image_style::{parse_image, ImageValue},
+    image_style::{parse_with_context, ImageValue},
     parse_length_percentage, split_top_level, split_top_level_ws, CascadedColor, LengthContext,
     LengthPercentage,
 };
+use super::legacy;
 use super::syntax::Gradient;
 use crate::{
     fragments::Rect,
@@ -115,6 +116,11 @@ impl Backgrounds {
 }
 
 fn image(token: &str, ctx: LengthContext) -> Option<Option<LayerImage>> {
+    image_at(token, ctx, 0)
+}
+
+/// `depth` 为外层图片函数的层数。
+fn image_at(token: &str, ctx: LengthContext, depth: usize) -> Option<Option<LayerImage>> {
     let lower = token.trim().to_ascii_lowercase();
     if lower == "none" {
         return Some(None);
@@ -122,17 +128,16 @@ fn image(token: &str, ctx: LengthContext) -> Option<Option<LayerImage>> {
     if let Some(g) = Gradient::parse(token, ctx) {
         return Some(Some(LayerImage::Gradient(Box::new(g))));
     }
-    if let Some(v) = parse_image(token) {
-        return Some(Some(LayerImage::Url(v)));
+    if let Some(v) = parse_with_context(token, Some(ctx)) {
+        return Some(v.has_candidates().then_some(LayerImage::Url(v)));
     }
-    // 其他图片函数（以及没有可用候选的 image-set）暂不绘制，但仍是合法的层。
-    for prefix in [
-        "url(",
-        "image-set(",
-        "-webkit-image-set(",
-        "cross-fade(",
-        "image(",
-    ] {
+    // 其他图片函数暂不绘制，但仍是合法的层。无效的 url、image-set 和旧渐变则整条丢弃。
+    if legacy::valid(token, ctx, depth, |t, depth| {
+        image_at(t, ctx, depth).is_some()
+    }) {
+        return Some(None);
+    }
+    for prefix in ["cross-fade(", "image("] {
         if lower.starts_with(prefix) && lower.ends_with(')') {
             return Some(None);
         }

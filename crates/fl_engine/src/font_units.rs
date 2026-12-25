@@ -1,33 +1,20 @@
 //! CSS Fonts / Values：字体最终选定后解析依赖字形度量的单位。
 //! 仅查询实际加载的字体，不回退到平台字体；未提供度量时采用 CSS 规定的后备比例。
 
-use super::{split_top_level, split_top_level_ws, ComputedStyle, FontRegistry, FontSizeAdjust};
+use super::{ComputedStyle, FontRegistry, FontSizeAdjust};
 
 /// 轴标签为区分大小写的四个可打印 ASCII 字符，重复轴最后出现的值优先。
 /// 外层 None 表示声明无效，内层 None 代表没有 wght 覆盖。
 pub(super) fn weight_axis(value: &str) -> Option<Option<u16>> {
-    if value.eq_ignore_ascii_case("normal") || value.eq_ignore_ascii_case("initial") {
+    if value.eq_ignore_ascii_case("initial") {
         return Some(None);
     }
-    let mut weight = None;
-    for part in split_top_level(value, b',') {
-        let tokens = split_top_level_ws(part);
-        let [tag, number] = tokens.as_slice() else {
-            return None;
-        };
-        let tag = tag
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .or_else(|| tag.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))?;
-        if tag.len() != 4 || !tag.bytes().all(|c| (32..=126).contains(&c)) {
-            return None;
-        }
-        let n = number.parse::<f64>().ok().filter(|v| v.is_finite())?;
-        if tag == "wght" {
-            weight = Some(n.round().clamp(1., 1000.) as u16);
-        }
-    }
-    Some(weight)
+    let axes = crate::fonts::font_match::parse_variation_settings(value)?;
+    Some(
+        axes.into_iter()
+            .rfind(|(tag, _)| tag == b"wght")
+            .map(|(_, n)| n.round().clamp(1., 1000.) as u16),
+    )
 }
 
 pub(super) struct FontUnits {
@@ -37,6 +24,16 @@ pub(super) struct FontUnits {
 }
 
 impl FontUnits {
+    /// 只供声明的语法检查。实际级联经过 new，以最终选中的字体换算。
+    pub(super) fn probe(value: &str) -> String {
+        Self {
+            ex: 1.,
+            ch: 1.,
+            used_size: 1.,
+        }
+        .resolve(value)
+    }
+
     pub(super) fn new(style: &ComputedStyle, fonts: &FontRegistry) -> Self {
         let weight = style.weight_axis.unwrap_or(style.font_weight);
         let face = |c| {
@@ -116,77 +113,31 @@ impl FontUnits {
         }
     }
 
+    /// 条件判断只校验语法，无需取得实际字体。与级联共用单位名判定。
+    pub(super) fn probe_units(value: &str) -> std::borrow::Cow<'_, str> {
+        if super::has_metric_unit(value) {
+            Self::replace(value, 1., 1.)
+        } else {
+            std::borrow::Cow::Borrowed(value)
+        }
+    }
+
     /// 仅换算数值单位，不改写标识符、引号内字符串或 URL。
     /// 在长度语法分析之前换算，故四边简写、数学函数、变换等共用同一实现。
     pub(super) fn resolve(&self, value: &str) -> String {
-        let mut out = String::with_capacity(value.len());
-        let b = value.as_bytes();
-        let mut i = 0;
-        let mut start = 0;
-        while i < b.len() {
-            if matches!(b[i], b'"' | b'\'') {
-                let q = b[i];
-                i += 1;
-                while i < b.len() {
-                    let c = b[i];
-                    i += 1;
-                    if c == q {
-                        break;
-                    }
-                    if c == b'\\' && i < b.len() {
-                        i += 1
-                    }
-                }
-                continue;
-            }
-            if b.get(i..i + 4)
-                .is_some_and(|s| s.eq_ignore_ascii_case(b"url("))
-            {
-                i += 4;
-                let Some(end) = super::find_matching_paren(&value[i..]) else {
-                    break;
-                };
-                i += end + 1;
-                continue;
-            }
-            if !(b[i].is_ascii_digit() || b[i] == b'.') {
-                i += 1;
-                continue;
-            }
-            let begin = i;
-            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
-                i += 1;
-            }
-            if begin > 0
-                && (b[begin - 1].is_ascii_alphanumeric()
-                    || b[begin - 1] == b'_'
-                    || b[begin - 1] >= 128)
-            {
-                continue;
-            }
-            let Some(unit) = b.get(i..i + 2) else { break };
-            let factor = if unit.eq_ignore_ascii_case(b"ch") {
-                self.ch
-            } else if unit.eq_ignore_ascii_case(b"ex") {
-                self.ex
+        Self::replace(value, self.ch, self.ex).into_owned()
+    }
+
+    fn replace(value: &str, ch: f64, ex: f64) -> std::borrow::Cow<'_, str> {
+        super::dimensions::replace(value, |unit, n| {
+            if unit.eq_ignore_ascii_case("ch") {
+                Some(n * ch)
+            } else if unit.eq_ignore_ascii_case("ex") {
+                Some(n * ex)
             } else {
-                continue;
-            };
-            if b.get(i + 2)
-                .is_some_and(|v| v.is_ascii_alphanumeric() || matches!(v, b'_' | b'-') || *v >= 128)
-            {
-                continue;
+                None
             }
-            let Ok(n) = value[begin..i].parse::<f64>() else {
-                continue;
-            };
-            out.push_str(&value[start..begin]);
-            out.push_str(&format!("{}px", n * factor));
-            i += 2;
-            start = i;
-        }
-        out.push_str(&value[start..]);
-        out
+        })
     }
 }
 
@@ -216,6 +167,10 @@ mod tests {
             Some(Some(906))
         );
         assert_eq!(weight_axis("'WGHT' 54"), Some(None));
+        assert_eq!(weight_axis(r#"'a,bc' 8, 'w\67 ht' 625"#), Some(Some(625)));
+        assert_eq!(weight_axis("'wght' 600, 'wdth' 4."), None);
+        assert_eq!(weight_axis(r#"'wght' 200, 'w\67 ht' 625"#), Some(Some(625)));
+        assert_eq!(weight_axis("'wght' 1e, 'wght' 500"), None);
         assert_eq!(weight_axis("'wght' 32, garbage"), None);
     }
 }

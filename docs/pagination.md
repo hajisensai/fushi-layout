@@ -16,13 +16,13 @@
 ## 模型
 
 - **碎片化上下文**有两种：分栏（column）与分页（page）。引擎内部用同一套断点算法，只靠种类参数区分哪些 `break-*` 取值生效（`crates/fl_engine/src/columns.rs` 的 `FragmentationKind`）。
-- **碎片容器**（fragmentainer）在分栏里是一个栏盒，在分页里是一个页面区域（页盒减去页边距）。阅读器的一页对应一个碎片容器。
+- **碎片容器**（fragmentainer）在分栏里是一个栏盒，在分页里是承载正文的页面区域（页盒减去页边距）。指定页侧补入的空白页有页框，不分配正文碎片容器。
 - **推进方向**：分栏的碎片容器沿行内方向依次排列：横排向右（`direction: rtl` 时向左），竖排向下（`rtl` 时向上）。分页的页面沿页面推进方向排开：横排按 `direction`，竖排沿块流方向（`vertical-rl` 向左、`vertical-lr` 向右）。EPUB 的 `page-progression-direction` 只决定翻页顺序的呈现，不改变碎片化本身。
 - **块轴抽象**：引擎用逻辑块坐标描述碎片化（`column_layout.rs` 的 `Flow`）：横排沿 y 向下，`vertical-rl` 沿 x 向左（逻辑坐标取物理右边沿的相反数），`vertical-lr` 沿 x 向右。断点算法只看逻辑坐标，横排与竖排共用一套代码。
-- **主书写模式**（CSS Writing Modes 3 §8）：根元素为 `horizontal-tb` 而 body 为竖排时，body 的书写模式与 `direction` 传播到视口，作为页面的主书写模式：根元素按它参与分页（整体断开，不再当作正交的不可分盒只拆子盒），页面沿它的块流方向推进（`column_layout.rs::principal_writing_mode`）。
+- **主书写模式**由根盒的使用值确定。HTML 中第一个 `body` 的书写模式和方向传播到根盒与初始包含块，仍按原来的计算值继承。根盒排版、首页视口和后续分页采用一致的方向。见 [CSS Writing Modes 4 §8](https://www.w3.org/TR/css-writing-modes-4/#principal-writing-mode)。
 - **浮动**：浮动不参与块级兄弟的断点，含浮动的块容器照常断开。浮动是平行流（Blink 的 parallel flow）：`column_layout.rs::place_floats` 按块起点查到所在的碎片容器，`fragment_float` 从那里起在独立的一次碎片化里像普通块一样断开（行间断点、只有高度的块按块向尺寸拆开），越过末端的部分续到下一个碎片容器的块起点；不可分的浮动（替换元素等）整体放置，放不下时排版期就断在它之前（`floats.rs::place_float_in_flow`）。浮动的 `display` 按 CSS Display 3 块化后再判断可不可分。
 - **续接部分的排除区**：Blink 在每个碎片容器里带着上一栏延续下来的排除区排版。本引擎先排在一条连续的长条上再事后分片；排除区与行盒求交依赖绝对块向位置，所以含浮动的顺序填充、定高横排分栏在排版期就把行盒排在栏坐标里（`floats.rs::align_lines_to_columns`：越过栏底的行按与碎片化一侧相同的孤行寡行规则选段内断点，移到下一栏栏顶），浮动内部的行同样如此。这样长条位置就是栏内位置，浮动续到下一栏的部分在那一栏的行盒旁边占据排除区；整个落在当前栏之后的内容（被续接的浮动挤下去的行）留在长条位置所在的那一栏（`column_layout.rs::jump`）。段内选不出断点的情形（首行放不下、本栏不从栏顶开始且没有完美断点）交给事后碎片化，这时排除区按长条位置近似。
-- **分段**：跨碎片容器的盒在每个碎片容器里各有一段。L1 目前只导出各段的并集，逐段矩形依赖 [#43](https://github.com/hajisensai/fushi-layout/issues/43)，见下文「跨页元素」。
+- **分段**。跨页盒的 `BoxNode.fragments` 按正文次序保存各段矩形，`rect` 给出并集。空白页没有对应正文段。
 
 ## 断点
 
@@ -36,7 +36,7 @@ CSS Fragmentation 3 §4 的三类断点，引擎都在块流里实现：
 
 ### 取值与旧别名
 
-`break-before` / `break-after` 取 `auto | avoid | avoid-page | avoid-column | column | page | left | right | recto | verso`，另接受 Level 4 的 `always`（按 `page` 处理）。`break-inside` 取 `auto | avoid | avoid-page | avoid-column`。三个属性都不继承。
+`break-before` / `break-after` 取 `auto | avoid | avoid-page | avoid-column | column | page | left | right | recto | verso`，另接受 [Level 4 §3.1](https://www.w3.org/TR/css-break-4/#break-between) 的 `always` 和 `all`。`break-inside` 取 `auto | avoid | avoid-page | avoid-column`。三个属性都不继承。
 
 旧别名的映射与 Blink（`MapFromPageBreakBetween` / `MapFromColumnBreakBetween`）一致：
 
@@ -48,13 +48,15 @@ CSS Fragmentation 3 §4 的三类断点，引擎都在块流里实现：
 
 ### 强制断点
 
-1. **哪些取值强制断开**取决于上下文：分栏里只有 `column`；分页里是 `page`、`left`、`right`、`recto`、`verso`。分栏容器内的页级取值不强制断开，这与 Blink 的 `IsForcedBreakValue` 一致（Blink 不把非打印的多栏视为分页）。分页上下文里的 `column` 也不强制断开，除非分页内部还有分栏。
-2. **传播**（§4.1）：首个流内块子盒的 `break-before` 传播到父盒的 `break-before`，末个流内块子盒的 `break-after` 传播到父盒的 `break-after`。不可分盒（替换元素、表格、网格、行内块、嵌套分栏、正交书写模式）既不向外传播，也不在内部断开。传播到碎片化根的值不再生效，所以内容开头不会出现空页。
-3. **合并**：同一断点上的多个取值按优先级合并：`auto` < `avoid-column` < `avoid-page` < `avoid` < `column` < `page` < `left` / `right` / `recto` / `verso`。优先级相同时取流中较后者，因此 `left` 与 `right` 冲突时听后一个（§4.1）。这与 Blink 的 `JoinFragmentainerBreakValues` 一致。强制取值总是压过避免取值。
+1. `always` 强制在最近的碎片化上下文断开，嵌套分栏中换内栏，分页中直接换页。`all` 贯穿所有包含它的碎片化上下文，连续媒体里也能从内栏换到下一外栏。`column` 只换栏，`page`、`left`、`right`、`recto`、`verso` 只在有分页上下文时换页。分页中的换页同时结束当前栏和当前排。
+2. **传播**（§4.1）。首、末流内块分别向父盒传播 `break-before`、`break-after`。替换元素、正交不可分盒等阻断内部断点的传播。栏级取值止于最近的栏容器，页级取值可以穿过分栏。传播到根的前置分页参与选择首页。
+3. 断点合并前先过滤不适用的页级或栏级值。强制断开优先于避免断开。多种强制指令并存时满足各层断开要求，指定的页侧冲突时使用流中较后者（§4.1）。例子见 `tests/multicol.rs` 与 `tests/paged.rs`。
 4. **外边距**（§5.2）：强制断点之前的外边距截断，之后的外边距保留。非强制断点两侧的外边距都截断。
 5. **整盒放得下也要断开**：子树里有强制断点的盒不能整体平移，必须逐个子盒排版。
-6. **左右页**（只用于分页）：`left` / `right` / `recto` / `verso` 与 `page` 一样强制分页，**不插入空白页**：Blink（branch-heads/8127）的 `IsForcedBreakValue` 把它们都当作普通的分页断点，`PaginatedRootLayoutAlgorithm` 没有空白页，本引擎跟 Blink 走（Maintainer 裁定，`Page` 不再有 `blank` 字段）。哪一页是左页照 Blink `PageRuleCollector::IsLeftPage`：只看根元素计算样式的 `direction`，ltr 时首页是右页，rtl 时首页是左页，第 *i* 页是左页当且仅当 (*i* + 首页为左页) 为奇数。书写模式不参与：`vertical-rl` 的文档在根元素 ltr 时首页仍是右页（`paged.rs::first_page_left`、`is_left_page`）。`recto` 是首页那一侧，`verso` 是另一侧。
-   - 与 css-page-3 §3.3 的差别：规范要求必要时插入空白页使内容落在指定的一侧，Blink 不这样做，本引擎同 Blink。
+6. **左右页**按 [CSS Paged Media 3 §3.3](https://www.w3.org/TR/css-page-3/#progression) 和 [CSS Fragmentation 3 §3.1](https://www.w3.org/TR/css-break-3/#break-between) 确定。
+   - 向右推进时正面（`recto`）在右，向左推进时在左。反面（`verso`）取另一侧。默认首页为正面。传播到根的 `page` 或旧别名 `always` 让首页翻到另一侧，指定页侧的值直接选侧。抑制所有前置空页，第一张输出的页匹配 `:first`。首页覆盖不改变推进方向。
+   - 正文内同一断点先合并页名变化和断点取值，再分页一次。下一页位于指定侧就直接排正文，否则插入一张空白页。空白页匹配 `:blank` 及对应的左右页伪类，没有正文页名。作者写的空块正常占用正文页，不匹配 `:blank`。
+   - `PageChain` 分别记录正文碎片和真实页框。空白页按自己的尺寸、页间距、页边距盒参与胶片带定位及 `counter(page)`、`counter(pages)`，不会产生行、分栏线或祖先盒的装饰片段。分栏试排回退同步撤销空白页映射，按不同宽度续排时保留前缀已经选定的页侧和空白页。
 
 ### 非强制断点与避免断开
 
@@ -69,7 +71,7 @@ CSS Fragmentation 3 §4 的三类断点，引擎都在块流里实现：
    - 同一碎片容器里找不到更好的断点时，按当前断点原地断开（放宽规则）。碎片容器顶部的断点不可用，否则不会推进。
 4. **B 类断点**：段落按实际行盒断开，见下节。
 5. **放宽顺序**：可选断点都不满足约束时，先放宽孤行与寡行，再放宽避免断开。这与 Blink 的断点吸引力排序一致：完美 > 违反孤行寡行 > 违反避免 > 最后手段。
-6. **至少推进一行**：碎片容器顶部的首行或首个不可分盒总是放得下，不会死循环。重排次数有上限（每次新增一个不同的提前断点，正常远达不到），只用于保证终止。
+6. **至少推进一行**：碎片容器顶部的首行或首个不可分盒总是放得下，不会死循环。每次回退必须选取一个尚未兑现的兄弟边界或行首。可选断点的集合有限，现有断点不能重复提出，长章后续页仍使用同样的吸引力规则。
 
 ### 孤行与寡行
 
@@ -104,11 +106,46 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 3. **加高**：按这个栏高试排，内容需要的栏数超过列数时，把各自然断点处的空间缺口（再多多少空间就能放下越过栏底的第一个不可分片段）取最小值，加到栏高上再试（MinimumSpaceShortage / `StretchColumnBlockSize`），直到放下、没有缺口或碰到上限。加高次数有上限，只用于保证终止。
 4. **上限**：显式 `height` 时栏高不超过它，容器高度不变；`height: auto` 时不超过 `max-height`，容器的内容高度取平衡后的栏高。放不下的内容进入溢出栏。
 
+连续媒体上 `break-*: all` 穿过嵌套分栏时，内层随外栏分片，第 1 步的试排对内层同样不限高，并使用同一套计量：
+
+- 内层每一排都先平衡，再把实际用到的高度上报为内容段。`column-fill: auto` 的内层保持顺序填充。
+- 内层的 `height`、`max-height` 按各排实际用到的高度扣减，不受限的空间不计入。上限用尽后，加高外栏只会让前面各片多占额度，内容段的需求以该排能分到的最大空间为限。
+- `height` 与 `min-height` 剩下的留白可以落在任一栏，只要求各栏合计容得下，不作为单栏的下限。
+- 被 `all` 切开的盒不按整盒高度计不可分尺寸。避免断开的盒取断点两侧较高的一段。
+- 只有自然断开的内层排才把空间缺口报给外栏。强制段数超过栏数时直接溢出，不再加高。
+
 平衡发生在排版阶段（`layout_block_box` / `layout_vertical_block` 得到流内内容之后），只试排、不移动几何；求得的栏高记进 `Tracks::balanced`，碎片化阶段按它切栏，与顺序填充走同一套代码。
 
 ## 竖排分栏
 
-竖排多栏容器的列盒行内尺寸是物理高度：内容先按栏宽（`column-width` / `column-count` 对容器内容高度求值）排成一栏，再沿块轴（物理 x）断开，各栏沿行内方向（物理 y）排开，`direction: rtl` 时首栏贴内容区底边、向上排。顺序填充要求块向尺寸（物理 `width`）确定；否则按上节平衡，`vertical-rl` 的内容在换成平衡栏高后整体平移，保持贴住右侧的块起始边。行盒按竖排的列（逻辑块偏移）记录，与横排的行盒共用 B 类断点。与碎片化上下文书写模式正交的盒不可分。
+竖排多栏容器的列盒行内尺寸是物理高度：内容先按栏宽（`column-width` / `column-count` 对容器内容高度求值）排成一栏，再沿块轴（物理 x）断开，各栏沿行内方向（物理 y）排开。竖排和 `sideways-rl` 在 `direction: rtl` 时首栏贴底边、向上排，`sideways-lr` 的行内轴相反。顺序填充要求块向尺寸（物理 `width`）确定；否则按上节平衡，`vertical-rl` 的内容在换成平衡栏高后整体平移，保持贴住右侧的块起始边。行盒按竖排的列（逻辑块偏移）记录，与横排的行盒共用 B 类断点。与碎片化上下文书写模式正交的盒不可分。
+
+### 分栏线
+
+按 [CSS Multi-column Layout 1 §4](https://www.w3.org/TR/css-multicol-1/#column-rule)，`column-rule` 的线宽、线型和颜色独立层叠。计算宽度遵循 [CSS Values 4 §6](https://www.w3.org/TR/css-values-4/#snap-a-length-as-a-border-width)。`none` 与 `hidden` 对应零宽，显式继承取得父级的计算值。立体线型按 [CSS 2.2 §17.6.3](https://www.w3.org/TR/CSS22/tables.html#table-border-styles) 处理。
+
+- 正式分片时记录有内容的栏，包括浮动和跨栏碎片。每排仅在相邻两栏都有内容时画线，在实际栏隙中央连接内容区两端。尺寸变化的页面重新排栏。跨栏元素处中断，强制分页跳过的空栏不产生线。
+- 两端扣除当前片段实际保留的边框与内边距，栏宽和起点同时扣除占位的滚动条及稳定槽。线绘制在容器边框上方、内容下方，随栏滚动和变换。即使线比栏隙更宽，也不改变栏宽、断点、滚动尺寸和命中。
+- `column_rules.rs` 集成测试按像素、页内绘制命令、布局矩形和脚本读回值分别核验。
+
+## 多栏跨页
+
+依据 [CSS Fragmentation 3 §2.2](https://www.w3.org/TR/css-break-3/#nested-flows) 及 [CSS Multi-column Layout 1 §7.1、§8.2](https://www.w3.org/TR/css-multicol-1/)。分页可达的同轴流内多栏块，在行盒确定后与外层页一起分片。正交、行内原子、浮动和独立滚动容器仍在各自的格式化上下文内分栏。
+
+- 首排使用该页剩余的块向空间，每个外层碎片从行内起点重新排栏。强制换页跳过的空栏只记一次跳转，栏数再大也只保存实际使用的片段。
+- 页面区域耗尽时在下一页开一排。作者限制的块向尺寸耗尽后，多出的栏在行内轴上溢出。显式高度未用完的留白仍占用页面空间。边框和内边距按切片或克隆规则分配。
+- `column-fill: auto` 顺序填充，`balance` 仅平衡末排，`balance-all` 逐排平衡。先固定分页位置，再同时检查候选栏高、各页的首块或首行记号。内栏的最小空间缺口逐层提供给外栏。页尾的避免断开、连字符限制及对页限制依据真实页序号判断。
+- 试排复用只在一次分页或一次栏高平衡内有效。按多栏元素、提前断点、实际查询的各排空间和页边界核对，连续媒体还按已施加的强制断点序列核对。命名页、强制影响上层栏序的换页和续排前导区独立求解，正式放置始终重建几何。试排记录的容量只影响是否需要重新计算。
+- `paged_multicol.rs` 覆盖横竖排、首尾传播、不同页宽、跨页逐簇定位和长章回退。`multicol_pages.rs` 经宿主协议验证每个学习单位都有页内位置。
+
+## 跨栏元素
+
+按 [CSS Multi-column Layout 1 §6](https://www.w3.org/TR/css-multicol-1/#column-span)，`column-span: all` 的流内块级盒即使在单栏模式下也建立独立格式化上下文。在最近的多栏容器中，它使用整个内容区的行内尺寸。中间的独立格式化上下文或固定定位包含块阻止跨栏，`display: contents` 本身不生成屏障。
+
+- `column_span.rs` 把跨栏盒前后的内容分成独立的多栏行。跨栏前平衡栏高，末排沿用作者的填充模式。确定块向尺寸要先减去先前各排和跨栏盒的占用，横排与竖排沿各自块轴计算。
+- 穿过跨栏盒的祖先保留首末片段及各自的装饰。空首片的外边距、边框、内边距照常占位。只有不产生栏盒的空白和脱流对象夹在两个跨栏盒之间时，两者仍可折叠外边距。不可拆块以实际高度参与栏高试排，空间不足时仍遵守碎片化规则。
+- 同一栏中行内内容与块混排时，`page_anon.rs` 按盒序包裹行内段，保留透明祖先两侧的同一行。分页接续沿用块或行的起点，换到不同宽度的页面时重算栏宽。源 DOM 的文字、片段、脚本几何与命中不暴露匿名栏组。检查 `getClientRects()` 可区分真实跨栏盒和在两栏中分片的普通块。
+- `column_spanners.rs` 和 `script_scroll_style.rs` 覆盖跨栏前后平衡与顺序填充、同轴嵌套、正反向竖排、保留空白、大小页交替、强制分页、动态样式与命中。
 
 ## 跨页元素
 
@@ -123,20 +160,13 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 - **绘制**（`paint_block_fragments`）：`slice` 把各段在块轴上接回一个未断开的整盒，背景色、渐变与圆角按整盒求值后裁剪到本段；首段之外去掉起始侧边框与对应圆角，末段之外去掉结束侧边框与对应圆角。`clone` 每段各按完整的盒绘制背景、渐变、圆角、边框与阴影。竖排时块轴两端是左右两侧。
 - **`slice` 的盒阴影**（`shadow.rs::enqueue_sides`）：照 Blink `PaintNormalBoxShadow` / `PaintInsetBoxShadow` 的 `sides_to_include`，断开处的边不属于本段：该边两端的圆角去掉；投影形状越过断开的边延伸（`AdjustRectForSideClipping`：外阴影在起始侧延伸 max(偏移, 0) + 模糊半径，结束侧延伸模糊半径 − min(偏移, 0)），断口处看不到阴影的边缘与衰减；外阴影再裁到「属于本段的边向外留足阴影范围、断开的边贴着盒边」的矩形（`ClipToSides`），内阴影裁到本段的内边距盒。`clone` 每段各是完整的盒，阴影不裁。
 - **只有高度、没有内容的块**照 Blink 的 consumed block size 按块向尺寸拆开：块的子盒排完后，若块没有内容或块向尺寸不是 `auto`，剩余的块向尺寸像一串可断开的空间逐个碎片容器消耗（断点吸引力按 `break-inside` 计）。`break-inside: avoid` 的空块放不下时整体移到下一个碎片容器。
-- **竖排的行内盒**按列（竖排的行）逐段记录片段：跨栏的行内元素每一列各是一段，碎片化时各段跟随自己那一列移动，并集取移动后各段之和（`layout.rs::layout_inline_vertical`、`column_layout.rs::move_inline_fragments`）。绘制时各段在行内轴（y）上接回一条连续的装饰盒再按本段裁剪，首段保留行内起始侧（上侧，`direction: rtl` 时下侧）的边框与圆角，末段保留结束侧（`paint_vertical_inline_surface`）。
-- **行内盒的 `clone`**（`inline_clone.rs`）照 Blink：
-  - 断行：续行开头仍开着的 clone 行内盒，其行内起始侧的外边距、边框与内边距计入行首位置（`LineBreaker::RecalcClonedBoxDecorations` 把 `ComputeOpenTagResult` 的尺寸加到 position_），占用本行的可用宽度。行内结束侧不参与断行：按结束侧收窄可用宽度的 `BoxDecorationBreakCloneLineBreaking` 在 Chrome 158 里是 `status: "test"`，稳定版不启用。
-  - 排版：续行上的盒片段有起始边，在行尾断开的片段有结束边（`InlineLayoutStateStack::OnBeginPlaceItems` / `OnEndPlaceItems`），两侧盒边都占行内空间，行宽另加结束侧（影响 `text-align`）。引擎把这些盒边补到续行首项、断开行末项的 `InlineItem::edges` 上，片段矩形与 bidi 重排按普通盒边处理。
-  - 绘制：每个片段各按完整的盒绘制背景、渐变、四角圆角、四边边框与阴影（Blink 对 clone 不按 image strip 接回），`slice` 仍把各行接回一条装饰带再裁剪。
-  - 竖排的行内盒边在引擎里不占行进，竖排的 clone 只按片段绘制完整的盒。
+- **竖排的行内盒**按列（竖排的行）逐段记录片段：跨栏的行内元素每一列各是一段，碎片化时各段跟随自己那一列移动，并集取移动后各段之和（`layout.rs::layout_inline_vertical`、`column_layout.rs::move_inline_fragments`）。绘制时各段在行内轴（y）上接回一条连续的装饰盒再按本段裁剪，`slice` 首段保留行内起始侧的边框与圆角，末段保留结束侧（`paint_vertical_inline_surface`）。
+- **行内盒的 `clone`** 按 [CSS Fragmentation 3 §5.4](https://www.w3.org/TR/css-break-3/#break-decoration) 处理。行内方向由 [CSS Writing Modes 4](https://www.w3.org/TR/css-writing-modes-4/#logical-directions) 的书写模式和方向共同决定。
+  - `inline_clone.rs` 记录普通断点两侧共同的行内祖先。注音柱内的断点取柱本身的行内祖先。原始首尾边只出现一次，续行的起始边和本行的结束边分别占位。首行缩进、浮动可用空间、制表位和候选行宽都按这一组盒边计算。
+  - 横排按左右两侧、竖排与侧向排版按上下两侧计入外边距、边框和内边距。外边距影响断行，片段矩形取边框盒。双向重排把边移到对应的视觉端点，`sideways-lr` 按镜像前的行进方向定位。
+  - 自动折行、强制换行、行尾空白折叠和注音分片共用这一规则。绘制时 `clone` 逐段生成完整的背景、渐变、圆角、边框与阴影。`slice` 只在自然起止处保留相应盒边，连续装饰按片段裁剪。
 
-**依赖 #43**：逐段矩形属于公共契约（`fl-tree/2` 的 `BoxNode.fragments`），由 swarm/displist 一线负责，接口尚未发布。本线只消费该接口，不自行扩展 `fl_tree`。引擎内部已经保存逐段矩形（`column_layout.rs` 的 `Tracks::fragments`）。接口发布后由导出层填写，比对器逐段比较。逐段比较至少需要以下信息，具体字段以 #43 定稿为准：
-
-- 段所在的碎片容器序号；
-- 段的 border box；
-- 段是否为首段 / 末段（决定 `slice` 下哪条边有边框）。
-
-在此之前，L1 只比较各段的并集，以及每个字素簇的矩形。字素簇不会跨段，所以丢字、重字和行的错位仍然能查出来。
+**逐段比较**（#43）使用已发布的 `fl-tree/2`。多段盒通过 `BoxNode.fragments` 按序导出边框矩形，`rect` 保留并集。省略 `fragments` 时按单段解释。L1 的 `compare_fragments` 比较段数和各段矩形，字素簇几何另行比较。
 
 ## 页盒（分页上下文）
 
@@ -155,9 +185,9 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 | `fl_engine::paged::PagedOutput { output, pages }` | `output` 与 `render_html` 的输出格式相同（显示列表 + `fl-tree/2`），`pages` 是各页信息 |
 | `fl_engine::paged::Page { index, side, name, page_box, page_area }` | 页序号、左右页、页名（命名页）、页盒与页面区域矩形 |
 
-坐标约定：所有页排成一条胶片带。第 0 页的页盒左上角在原点；第 *i* 页的页盒沿页面推进方向紧接前一页（偏移前面各页的页盒宽 + 页间距之和；各页同宽时即 *i* ×（页盒宽 + 页间距）），横排 LTR 与 `vertical-lr` 向右，横排 RTL 与 `vertical-rl` 向左（x 为负）。页面区域在页盒内按页边距偏移。于是第 *i* 页的内容与「页面区域等大、栏距 = 页盒宽 − 页面区域宽 + 页间距」的分栏容器第 *i* 栏只差一个固定平移，下文的对照方式直接适用。
+坐标约定：所有页排成一条胶片带。第 0 页的页盒左上角在原点；第 *i* 页的页盒沿页面推进方向紧接前一页（偏移前面各页的页盒宽 + 页间距之和；各页同宽时即 *i* ×（页盒宽 + 页间距）），横排 LTR 与 `vertical-lr` 向右，横排 RTL 与 `vertical-rl` 向左（x 为负）。页面区域在页盒内按页边距偏移。于是第 *i* 页的内容与「页面区域等大、栏距 = 页盒宽 − 页面区域宽 + 页间距」的分栏容器相应正文栏只差一个固定平移。对照分栏结果时先扣除第 *i* 页之前所有补入的空白页。
 
-实现：根元素是 `FragmentationKind::Page` 的碎片化根（`column_layout.rs::fragment_pages`），与分栏共用断点、提前断点与孤行寡行规则。`page` / `left` / `right` / `recto` / `verso` 强制断开，`column` 不强制；左右页取值不插空白页（见上文「左右页」）。各页行内尺寸不同时逐页重排，见下文「逐页重排」。
+根元素创建 `FragmentationKind::Page` 碎片化上下文，与分栏共用断点、提前断点与孤行寡行规则。`page`、`left`、`right`、`recto`、`verso` 强制分页，`column` 只强制换栏。页侧和空白页见上文「左右页」，行内尺寸变化见下文「逐页重排」。
 
 ### `@page`
 
@@ -168,19 +198,14 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 
 #### 页面选择器与命名页（`page_style.rs`）
 
-照 Blink `PageRuleCollector` 求每一页的页面上下文：
+按 [CSS Paged Media 3 §4](https://www.w3.org/TR/css-page-3/#page-selector) 求每一页的页面上下文。
 
-1. 页的键是（页名，是否首页，左 / 右页）（`paged.rs::PageKey`）。首页是序号 0 的页；左右页同上文「左右页」。
-2. 选择器的语法照 Blink `CSSParserImpl::ParsePageSelector`：可选的一个页名（CSS 标识符，区分大小写），后接可选的**一个** `:first` / `:left` / `:right`（伪类名不区分大小写，冒号与伪类名之间不能有空白），此后只能是 `{`（`ConsumeEndOfPreludeForAtRuleWithBlock`）。所以下列写法都让整条 `@page` 规则无效：
-   - `:blank`（`CSSSelector::UpdatePseudoPage` 只认 first / left / right，其余为 `kPseudoUnknown`）；
-   - 逗号分隔的选择器列表（如 `@page :left, :right`）；
-   - 叠加多个伪类（如 `@page chapter:first:left`），页名与伪类之间有空白（如 `@page chapter :first`）；
-   - 未知伪类、带参数的伪类。
-   `auto` 按页名接受，但 `page: auto` 的页没有页名，所以它永远不匹配。
-3. 特异性按 Blink `SpecificityForPage`：页名 4（`kTagSpecificity`），`:first` 2，`:left` / `:right` 1；一条规则最多是页名加一个伪类（如 `chapter:first` 为 6）。
-4. 命中的规则按（层，特异性，出现顺序）排序后按来源与 `!important` 层叠（与元素样式相同的层叠顺序）。
+1. `paged.rs::PageKey` 记录页名、是否首页、左右页和是否由页侧断点补入的空白页。
+2. 省略选择器列表匹配所有页。逗号分隔的列表中每项由可选页名和零个或多个页面伪类组成，单项不得为空。页名区分大小写，伪类 `:first`、`:blank`、`:left`、`:right` 按 ASCII 忽略大小写。成分之间不允许空白。标识符里的转义逗号与冒号属于名称。任一项非法则整条规则无效。
+3. 特指度按三元组从左至右比较，分别统计页名、`:first` 与 `:blank`、`:left` 与 `:right`。重复出现的伪类逐个计数。列表只取匹配该页的项中的最高值。
+4. 命中的规则按（层，特指度，出现顺序）排序后按来源与 `!important` 层叠（与元素样式相同的层叠顺序）。
 5. 页面上下文从根元素的计算样式继承（Blink `StyleForPage`），页盒的 `size` / `margin` 由此求出；不同的页可以有不同的页盒与页面区域。
-6. **命名页**（css-page-3 §4.2）：`page` 属性（`auto | <custom-ident>`，继承同 Blink 的实现：按值传给子盒）。块级兄弟之间页名改变时强制分页（`column_layout.rs::page_name_changes`）；页的名字取该页上第一个内容的页名（`Columns::claim`）。
+6. **命名页**依据 [CSS Paged Media 3 §8.1](https://www.w3.org/TR/css-page-3/#using-named-pages)。`page: auto` 沿用祖先使用的页名。块级兄弟之间页名改变时强制分页，正文页由首个内容的起始页名确定。
 
 #### 逐页重排（`page_reflow.rs`）
 
@@ -188,7 +213,7 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 
 1. **首段**按首页的页面区域排版并碎片化，同时记下每页起点的断点记号（`column_layout.rs::ResumeAt`）：块级盒之前（`Before`），或段落里某个行首在逻辑行缓冲区里的字节位置（`Line`）。逻辑缓冲区与行内尺寸无关，所以记号可以带进按另一宽度重排的排版。
 2. 当前段里第一张行内尺寸（横排为宽，竖排为高）与本段排版尺寸不同的页 *k*：以第 *k* 页的页面区域为视口，从第 *k* 页的记号**续排**（见下文「续排窗口」）。`Line` 记号所在的段落在该位置强制断行（`Tracks::forced_line_starts`，Blink 从文本偏移续排；固有尺寸的测量不受影响）。碎片化时第 *k* 页起点之前的内容全部进入**前导区**（`column_layout.rs::Resume`：碎片容器 0，块向尺寸无限，放在胶片带之外 2^23 px 处），前导区里不发生自然断点、强制断点也不生效，只在记号处断开；其后照常碎片化，页框接在已有的 *k* 页之后。第 *k* 页之前各页的断点在上一段里已经确定（Blink 同样先排完前一页再续排），不受重排影响。
-3. 重复第 2 步，直到各页都按自己的行内尺寸排过。记号不能表示的起点（断在只有高度的块的块向尺寸里，或段落首行之前）以及重排后找不到起点的情况，沿用上一段的排版，从后面的页继续找。段数有上限（每段至少前进一页），只用于保证终止。
+3. 重复第 2 步，直到各页都按自己的行内尺寸排过。记号不能表示的起点（断在只有高度的块的块向尺寸里，或段落首行之前）以及重排后找不到起点的情况，沿用上一段的排版，从后面的页继续找。每轮从上次找到的页之后继续寻找，至少前进一页，直到没有后续候选页。
 
 **续排窗口**（`page_reflow.rs::Window`，对应 Blink 的 `BlockBreakToken` / `InlineBreakToken`）：Blink 续排时记号之前的兄弟不再排版（记号带着已消耗的块向尺寸 `consumed_block_size`），记号之后只排到碎片容器放满。本引擎在碎片化根所在的块流（`Analysis::chain`：根元素及其中可以在内部断开的普通块）里同样只排一个窗口：
 
@@ -218,8 +243,8 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 分页几何与 Chromium 分栏分页**用同一套方法对照**：
 
 1. **参考端**：章节放进与页面等大的分栏容器（`column-fill: auto`、`height` = 页面区域高度、`column-width` = 页面区域宽度、`column-gap` = 页间距）。Chromium 在每一栏里的布局就是每一页的参考几何。阅读器宿主的「分页参考组」（`conformance/hosts/reader/profiles.mjs`）就是这样生成的。
-2. **被测端**：引擎对同一分栏容器做分栏碎片化，与参考端逐元素、逐字素簇比较 L1。第 *i* 页的内容位于第 *i* 栏，横向偏移为 *i* ×（栏宽 + 栏距）。原生分页入口落地后，在页 *i* 的坐标上加同样的偏移，得到的 L1 必须与分栏结果一致。所以分栏对照通过，就意味着分页几何正确。
-3. **只在分页上下文生效的行为**（`page` / `left` / `right` / `recto` / `verso` 的强制断开、`avoid-page`、`@page`）在 Chromium 分栏里没有对应，不能拿分栏截图当答案，也不能修改参考答案去迁就。这类行为用 L3 自测：测试页走原生分页，参考页用 `break-before: column` 等价地写出同一断开位置，两者像素全等。规范与 Chromium 打印行为不一致的点登记进 `divergences.toml`。
+2. 在两种上下文的可用尺寸、断点指令与几何条件一致时，用各页的页面区域原点和相应栏的原点做平移，再逐元素、逐片段和逐字素簇比较 L1。空白页不消耗栏序号，页宽变化、页侧和页边距盒须独立测试。
+3. **只在分页上下文生效的行为**（`page` / `left` / `right` / `recto` / `verso` 的强制断开、`avoid-page`、`@page`）在 Chromium 分栏里没有对应，不能拿分栏截图当答案，也不能修改参考答案去迁就。用明确的页号和片段几何断言这些规则。`fl_host/tests/chapter.rs` 还用两次普通强制断页独立构造参考页，与指定页侧生成的三页 PNG 逐字节比对。规范与 Chromium 打印行为不一致的点登记进 `divergences.toml`。
 4. **允许多个合法断点时**（规范只约束优先级，不规定唯一位置），以 Chromium 的选择为参考答案（GOVERNANCE 第 2 条）。但引擎自测只断言约束本身（不违反避免断开、孤行寡行、向前推进），避免把实现细节当成规范。
 
 阅读系统层面的断言（书脊顺序、`linear`、翻页方向、`rendition:flow` / `layout`）不放进 L1，另用结果格式 `fl-epub-rs/1`：
@@ -234,7 +259,28 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 }
 ```
 
-每个检查项都是布尔值，缺项视为未测，不算通过。`conformance/hosts/reader/w3c.py --check-host` 输出这种格式。`rendition:flow` 与固定版式的检查项名在接入对应宿主时再登记进本文。
+每个检查项都是布尔值，缺项视为未测，不算通过。`conformance/hosts/reader/w3c.py --check-host` 输出这种格式。
+
+[阅读视口测试](../conformance/corpus/epub/README.md)以相同格式输出以下检查名。缺少一本或任何一项都会使测试失败。
+
+| 样本 | 布尔检查项 | 断言 |
+|---|---|---|
+| `lay-pkg-flow-paginated` | `paginated`、`return` | 内容溢出时有多张原生页，回翻落在前章末页，学习单位无漏放或逆序 |
+| `lay-pkg-flow-scrolled-doc` | `scrolledDoc`、`boundary` | 每章可独立滚动，滑到末端保持原章，显式翻动跨章 |
+| `lay-pkg-flow-scrolled-continuous` | `continuous`、`reverseScroll` | 三处跨章接缝都出现同屏切片，顺读及回读均遍历四章 |
+| `lay-rendition-flow-pre-pag` | `prePaginated`、`ignoreFlow`、`fixedViewport` | 两个中间条目不参与全局连续流，各有 900 × 600 内容视口 |
+| `lay-reflow-align-x-center` | `center`、`pageSize` | 逐页水平居中，页面尺寸不随居中改变 |
+| `lay-pp-layout-default` | `reflowable`、`resize` | 无声明时可重排，较小的视口产生更多页 |
+
+### 逐章呈现
+
+Flutter 应用从 `package:fushi_layout/rendition.dart` 导入接口。对每个书脊位置调用 `FlRendition.resolve`。传入展开为标准 `rendition:` 前缀的全局元数据和当前 `itemref` 的 `properties`、XHTML 的 `viewport` 内容及根元素生效的 `writingMode`。相同资源的不同引用可以具有不同属性。没有指定行进方向时用宿主设置。读取、净化与资源回调使用现有的 `FlSpineSource` 契约。
+
+`FlRenditionReader` 以每页的 `settings` 和实际视口 `screen` 建立阅读顺序。宿主调用 `open`、`scrollBy`、`turn` 后用返回的屏重建 `FlRenditionView`，读取结束时调用 `close`。滚动采用根元素的块轴。分章模式滚动到边缘后需要换章手势，连续模式在相邻章节使用同一块轴和方向时拼接。固定页按显式视口渲染，越界裁剪，首个宽高声明优先。`device-width` / `device-height` 取 `screen` 的对应轴（`usesReaderViewport`、`viewportIn`），其余无有效尺寸的写法报告格式错误。同一属性有多个覆盖值时取第一个。对开时按书脊前进方向放置左右页，空白槽不计页数。固定页之间没有中缝。方向调整只作用于组件，不更改操作系统设置。
+
+[EPUB Reading Systems 3.3 §8](https://www.w3.org/TR/epub-rs-33/) 是上述呈现行为的依据。该文档的 CSS 分页规则仍由原生分页器处理。
+
+原生分页通过 `PagedOutput.output.layout_dump` 导出，调用 `fragment_rects()` 统一读取。跨页盒的外接矩形可能覆盖空白页，命中与逐段比较应使用各段矩形。回归测试将中间段平移 1 px 并保留并集，要求 `fl_conformance` 单独报告片段位置变化。
 
 ## 实现清单
 
@@ -247,18 +293,20 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 | 强制断点、传播、合并优先级、强制断点后保留外边距 | 已有 | `column_layout.rs::fragment_siblings` |
 | 断点吸引力与提前断点（兄弟间 avoid、孤行寡行、已分段兄弟的末行回退） | 本次 | `column_layout.rs::Pass`、`settle` |
 | 碎片化种类参数（分栏 / 分页共用规则） | 已有 | `FragmentationKind` |
+| 分页中的多栏、末排平衡与内层续排 | 已有 | `column_pages.rs`、`column_trials.rs` |
+| 流内块跨栏和同源片段 | 已有 | `column_span.rs`、`page_anon.rs` |
 | 竖排分栏 | 本次 | `column_layout.rs::Flow`、`layout.rs::layout_vertical_block` |
 | 列平衡（`column-fill: balance`、无约束块向尺寸） | 本次 | `column_layout.rs::balance_columns` |
 | `box-decoration-break`（slice / clone）、跨段边框与背景 | 本次（块盒） | `columns.rs`、`column_layout.rs::fragment_block`、`layout.rs::paint_block_fragments` |
 | 原生分页入口、`@page` size / margin、左右页 | 本次（新增 API，待 Maintainer 评审） | `paged.rs`、`pipeline.rs::render_paged`、`column_layout.rs::fragment_pages`、`style.rs::page_declarations` |
-| `@page` 页面选择器（Blink 语法：页名加至多一个 `:first` / `:left` / `:right`）、命名页、逐页不同的页面区域 | 本次 | `page_style.rs`、`paged.rs::PageModel`、`column_layout.rs::PageChain` |
-| 左右页按根元素的 `direction`（Blink `IsLeftPage`） | 本次 | `paged.rs::first_page_left`、`is_left_page` |
+| 页面选择器列表、组合伪类、命名页与不同页面区域 | 已实现 | `fl_selectors/src/page.rs`、`page_style.rs`、`paged.rs::PageModel` |
+| 主书写模式、首页覆盖、左右页、空白页 | 已实现，旧 Blink 裁定待维护者复核 | `column_layout.rs::first_page_key`、`PageChain` |
 | 行内尺寸不同的页逐页重排（断点记号、前导区、续排窗口、拼接） | 本次 | `page_reflow.rs`、`column_layout.rs::Resume`、`frame.rs::Scene::append_clipped` |
-| 行内盒的 `box-decoration-break: clone` | 本次 | `inline_clone.rs`、`layout.rs::compute_line_breaks`、`paint_inline_surface` |
+| 行内盒的 `box-decoration-break: clone` | 本次 | `inline_clone.rs`、`layout/breaking.rs`、`layout/optimal.rs`、`paint_inline_surface` |
 | 页边距盒（16 个位置） | 本次 | `page_margins.rs`、`page_margin_layout.rs` |
 | 根元素与 body 书写模式不同：主书写模式传播并整体分页 | 本次 | `column_layout.rs::principal_writing_mode`、`fragment_pages` |
 | 只有高度的空块按块向尺寸拆开 | 本次 | `column_layout.rs::fragment_block` |
 | 竖排行内盒逐列片段 | 本次 | `layout.rs::layout_inline_vertical`、`paint_vertical_inline_surface` |
 | `slice` 盒阴影按断开的边裁切 | 本次 | `shadow.rs::enqueue_sides` |
 | 含浮动的块照常断开；浮动的碎片化接口 | 本次（接口，浮动本身由 swarm/floats2 负责） | `column_layout.rs::place_floats`、`fragment_float` |
-| 逐段 L1 导出 | 未做 | 等 #43 |
+| 逐段 L1 导出与几何差异定位 | 已实现 | `fl_tree::BoxNode::fragment_rects`、`fl_conformance::diff::compare` |
