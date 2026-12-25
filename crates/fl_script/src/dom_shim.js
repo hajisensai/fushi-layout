@@ -7,6 +7,9 @@
 function installDom(global, native, options) {
   'use strict';
 
+  // 脚本看到的 window：主框架是全局对象，子框架在垫片装完后换成窗口代理（bindWindow）。
+  let selfWindow = global;
+
   // ---------- 初始化时捕获的内建 ----------
   // 词典脚本可以改写全局绑定（`JSON = …`）与内建对象 / 原型上的方法（`JSON.parse`、
   // `Array.prototype.map`、`Map.prototype.get`、`Array.prototype[Symbol.iterator]`、
@@ -421,7 +424,7 @@ function installDom(global, native, options) {
     if (!entries || entries.length === 0) return;
 
     // window 的监听器登记在内部的 windowEvents 上，脚本看到的 currentTarget / this 是 window。
-    const current = target === windowEvents ? global : target;
+    const current = target === windowEvents ? selfWindow : target;
     event.currentTarget = current;
     // 先复制：监听器里增删监听器不影响本轮派发。
     const snapshot = newList();
@@ -515,11 +518,11 @@ function installDom(global, native, options) {
           'InvalidStateError');
       }
       event._dispatching = true;
-      event.target = this === windowEvents ? global : this;
+      event.target = this === windowEvents ? selfWindow : this;
       const path = buildEventPath(this);
       event._path = newList();
       for (let i = 0; i < path.length; i++) {
-        listPush(event._path, path[i] === windowEvents ? global : path[i]);
+        listPush(event._path, path[i] === windowEvents ? selfWindow : path[i]);
       }
       // click 的激活行为（复选框切换、<summary>、<label>）：派发前 legacy-pre-activation。
       const activation = webHooks !== null ? webHooks.preActivation(this, event) : null;
@@ -857,8 +860,8 @@ function installDom(global, native, options) {
       if (rec !== null) clearHandler(rec);
     }
     // HTML §4.8.5：iframe 的 contentWindow / contentDocument。子框架由宿主在当前任务结束后加载，
-    // 加载前为 null（非 iframe 元素为 undefined）；跨源时 contentWindow 是跨源窗口代理、
-    // contentDocument 为 null。
+    // 首次加载前为 null（非 iframe 元素为 undefined）；再次导航提交前仍是旧文档，代理对象前后不变。
+    // 跨源时 contentWindow 只暴露跨源属性、contentDocument 为 null。
     get contentWindow() {
       const id = thisId(this);
       if (!isIframe(id)) return undefined;
@@ -976,7 +979,7 @@ function installDom(global, native, options) {
     constructor(id) {
       super(id, 9, '#document');
       defineData(this, 'compatMode', native.getCompatMode(id));
-      defineData(this, 'defaultView', global);
+      defineData(this, 'defaultView', selfWindow);
       defineData(this, 'location', global.location);
       defineData(this, 'implementation', {
         createHTMLDocument() {
@@ -1077,14 +1080,15 @@ function installDom(global, native, options) {
 
   // ---------- 嵌套浏览上下文：窗口之间的访问（HTML §7.2） ----------
   //
-  // 同一页面的框架是同一 QuickJS 运行时里的不同 realm。同源时直接拿到对方的全局对象；跨源时只拿到
-  // realm 编号，在本 realm 里造一个跨源窗口代理（HTML §7.2.3.3 CrossOriginProperties），读写其它属性
-  // 抛 SecurityError。
+  // 同一页面的框架是同一 QuickJS 运行时里的不同 realm。子框架一律经窗口代理（HTML §7.2.3 WindowProxy）
+  // 访问：代理按可导航对象与访问方的源各建一个，导航提交时由 Rust 更换它指向的文档。当前文档同源时转发到
+  // 它的全局对象，跨源时只暴露 CrossOriginProperties（§7.2.3.3），读写其它属性抛 SecurityError。
 
   const selfRealm = native.selfRealm();
   // 按下标取子框架（`window[i]`）的访问器个数。
   const MAX_INDEXED_FRAMES = 64;
-  const crossOriginWindows = new NativeMap();
+  // 本 realm 见过的窗口代理。
+  const windowProxies = new NativeWeakMap();
 
   function securityError(what) {
     let detail = '.';
@@ -1115,14 +1119,27 @@ function installDom(global, native, options) {
   // realm 编号 → 本 realm 看到的 WindowProxy（-1 为 null）。
   function windowFor(realm) {
     if (realm < 0) return null;
-    if (realm === selfRealm) return global;
-    const same = native.realmWindow(realm);
-    return same !== null ? same : crossOriginWindow(realm);
+    if (realm === selfRealm) return selfWindow;
+    const proxy = native.windowOf(realm);
+    if (proxy !== null) weakMapSet(windowProxies, proxy, true);
+    return proxy;
   }
 
-  function crossOriginWindow(realm) {
-    const cached = mapGet(crossOriginWindows, realm);
-    if (cached !== undefined) return cached;
+  // 子框架文档的 window 是自己的窗口代理，与父文档看到的 contentWindow 是同一个对象。
+  // 顶层与非严格函数里的 `this` 由引擎固定为全局对象本身，与代理共用全部属性。
+  function bindWindow(proxy) {
+    selfWindow = proxy;
+    weakMapSet(windowProxies, proxy, true);
+    defineData(global, 'window', proxy);
+    defineData(global, 'self', proxy);
+    objectDefineProperty(global, 'globalThis', {
+      __proto__: null, value: proxy, writable: true, enumerable: false, configurable: true,
+    });
+    defineData(documentNode, 'defaultView', proxy);
+  }
+
+  function makeWindow(realm, win) {
+    // win 为 null 表示当前文档跨源。只由 Rust 在导航提交时更换。
     let proxy = null;
     const noop = function () {};
     const post = function postMessage(message, targetOrigin, transfer) {
@@ -1167,35 +1184,47 @@ function installDom(global, native, options) {
       }
       return { __proto__: null, found: false };
     };
+    // 目标是空对象，不可配置的属性只能报告为可配置，也不能经代理定义（Proxy 不变式）。
     proxy = new NativeProxy({ __proto__: null }, {
       __proto__: null,
       get(_target, key) {
+        if (win !== null) return reflectGet(win, key, win);
         const r = lookup(key);
         if (!r.found) throw securityError(key);
         return r.value;
       },
-      set(_target, key) {
+      set(_target, key, value) {
+        if (win !== null) return reflectSet(win, key, value, win);
         // 跨源只能写 location（导航），引擎不导航子框架：静默忽略。
         if (key === 'location') return true;
         throw securityError(key);
       },
       has(_target, key) {
+        if (win !== null) return reflectHas(win, key);
         const r = lookup(key);
         if (!r.found) throw securityError(key);
         return true;
       },
       getOwnPropertyDescriptor(_target, key) {
+        if (win !== null) {
+          const desc = objectGetOwnPropertyDescriptor(win, key);
+          if (desc !== undefined) desc.configurable = true;
+          return desc;
+        }
         const r = lookup(key);
         if (!r.found || r.fallback) throw securityError(key);
         return { __proto__: null, value: r.value, writable: false, enumerable: false, configurable: true };
       },
-      defineProperty(_target, key) {
+      defineProperty(_target, key, desc) {
+        if (win !== null) return desc.configurable !== false && reflectDefineProperty(win, key, desc);
         throw securityError(key);
       },
       deleteProperty(_target, key) {
+        if (win !== null) return reflectDeleteProperty(win, key);
         throw securityError(key);
       },
       ownKeys() {
+        if (win !== null) return reflectOwnKeys(win);
         const keys = [];
         const kids = childRealms(realm);
         for (let i = 0; i < kids.length; i++) keys[keys.length] = intrinsicString(i);
@@ -1204,17 +1233,23 @@ function installDom(global, native, options) {
         return keys;
       },
       getPrototypeOf() {
-        return null;
+        return win !== null ? objectGetPrototypeOf(win) : null;
       },
       setPrototypeOf(_target, proto) {
-        return proto === null;
+        return proto === (win !== null ? objectGetPrototypeOf(win) : null);
       },
       preventExtensions() {
         return false;
       },
     });
-    mapSet(crossOriginWindows, realm, proxy);
-    return proxy;
+    return {
+      __proto__: null,
+      proxy,
+      update(nextRealm, nextWindow) {
+        realm = nextRealm;
+        win = nextWindow;
+      },
+    };
   }
 
   // window.parent / top / frames / length / frameElement / opener / closed / name 与 window[i]。
@@ -1235,7 +1270,7 @@ function installDom(global, native, options) {
     };
     accessor('parent', () => windowFor(native.parentRealm(selfRealm)), true);
     accessor('top', () => windowFor(native.topRealm(selfRealm)), false);
-    accessor('frames', () => global, true);
+    accessor('frames', () => selfWindow, true);
     accessor('length', () => childRealms(selfRealm).length, true);
     accessor('frameElement', () => native.frameElement(selfRealm), false);
     accessor('opener', () => null, true);
@@ -1352,11 +1387,7 @@ function installDom(global, native, options) {
   // 其它 realm 的全局对象满足 `window === 自身`。
   function isPlatformObject(value) {
     if (value === global || weakMapGet(wrapperIds, value) !== undefined) return true;
-    let isProxyWindow = false;
-    mapForEach(crossOriginWindows, (w) => {
-      if (w === value) isProxyWindow = true;
-    });
-    if (isProxyWindow) return true;
+    if (weakMapGet(windowProxies, value) !== undefined) return true;
     const id = objectGetOwnPropertyDescriptor(value, '_id');
     if (id !== undefined && typeof id.value === 'number' && !id.writable && !id.enumerable && !id.configurable) {
       return true;
@@ -1776,7 +1807,7 @@ function installDom(global, native, options) {
   function runHandler(rec, event) {
     const fn = currentHandler(rec);
     if (fn === null) return;
-    const self = rec.target === windowEvents ? global : rec.target;
+    const self = rec.target === windowEvents ? selfWindow : rec.target;
     if (typeof fn !== 'function') {
       throw new intrinsicTypeError('The provided event handler is not callable.');
     }
@@ -3076,6 +3107,7 @@ function installDom(global, native, options) {
     EventTarget, Node, Element, HTMLElement, Document, DocumentFragment, Text, Comment,
     DOMTokenList, documentNode, windowEvents, reportError, scheduleCallback, setOpen,
     nowMs: () => native.now(),
+    currentWindow: () => selfWindow,
     devicePixelRatio,
     pastNamesDetaching,
     pastNamesDetachingChildren,
@@ -3780,7 +3812,7 @@ function installDom(global, native, options) {
       // HTML「更新渲染」：本帧的 scroll 事件先于 requestAnimationFrame 回调派发（web_shim.js）。
       if (entry.frame && webHooks !== null) webHooks.runScrollSteps();
       try {
-        reflectApply(entry.fn, global, args);
+        reflectApply(entry.fn, selfWindow, args);
       } catch (err) {
         reportError(err);
       }
@@ -3804,6 +3836,8 @@ function installDom(global, native, options) {
     wrapNode(id) {
       return wrapNode(id);
     },
+    makeWindow,
+    bindWindow,
     // anim_shim.js（Web Animations / CSS 动画与过渡）用的内部构件，只交给 Rust 转手，不挂到全局。
     animationHooks: {
       __proto__: null,

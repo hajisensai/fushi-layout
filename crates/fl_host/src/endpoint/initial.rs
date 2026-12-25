@@ -18,6 +18,17 @@ pub(crate) struct Recorded {
     previous: Option<Box<reflow::Previous>>,
 }
 
+impl Recorded {
+    pub(super) fn version(&self) -> Version {
+        self.version
+    }
+
+    /// 当前版面已交付的首帧。
+    pub(super) fn png(&self) -> &[u8] {
+        &self.current.png
+    }
+}
+
 impl Endpoint {
     pub(super) fn static_request(&mut self, request: &[u8], cmd: Request) -> Result<Reply, Error> {
         let old = self.session.recorded.as_ref().filter(|frame| {
@@ -137,6 +148,7 @@ impl crate::Session {
         frame.version = next;
         doc.snapshot.layout_revision = next.revision;
         doc.snapshot.version = next;
+        doc.snapshot.page_origin.renew();
         doc.pages = None;
         self.inputs.clear();
 

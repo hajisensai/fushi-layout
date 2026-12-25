@@ -259,7 +259,7 @@ impl ScriptDom {
     /// iframe 被移除时销毁子可导航对象，不能因同一任务内重新插入而恢复旧文档。
     pub(crate) fn forget_detached_state(&mut self, root: NodeId) {
         if self.scroll_offsets.is_empty()
-            && self.frame_revisions.is_empty()
+            && self.frames.is_empty()
             && self.disabled_styles.is_empty()
         {
             return;
@@ -271,7 +271,7 @@ impl ScriptDom {
                 return;
             }
             self.scroll_offsets.remove(&id);
-            self.frame_revisions.remove(&id);
+            self.frames.remove(&id);
             self.disabled_styles.remove(&id);
             if let Some(node) = self.nodes.get(id) {
                 stack.extend(node.children.iter().copied());
@@ -292,7 +292,7 @@ impl ScriptDom {
     pub(crate) fn forget_node_state(&mut self, id: NodeId) {
         self.template_contents.remove(&id);
         self.scroll_offsets.remove(&id);
-        self.frame_revisions.remove(&id);
+        self.frames.remove(&id);
         self.disabled_styles.remove(&id);
     }
 }

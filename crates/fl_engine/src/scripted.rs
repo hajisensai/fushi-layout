@@ -380,6 +380,8 @@ impl Page {
                 self.load_context(child)?;
                 self.session(index)
                     .dispatch_frame_load(element.handle, revision)?;
+            } else {
+                self.session(index).commit_empty_frame(element.handle)?;
             }
         }
         Ok(())

@@ -1280,7 +1280,7 @@ fn p14_gc_timing_is_deterministic() {
               cleared(function (i) { return function () { return i; }; })].join(',')",
         )
         .unwrap();
-    assert_eq!(out, "2893,5637,11306,12029,24424");
+    assert_eq!(out, "2907,5655,11337,12059,24483");
     // FinalizationRegistry 的清理回调在同一时刻入队，随后的任务里执行。
     let out = sess
         .eval_script(
@@ -1291,7 +1291,7 @@ fn p14_gc_timing_is_deterministic() {
              keep2 = null; n + ':' + fired.length",
         )
         .unwrap();
-    assert_eq!(out, "74533:0");
+    assert_eq!(out, "74716:0");
     assert_eq!(sess.eval_script("fired.join(',')").unwrap(), "a");
 }
 
@@ -1323,17 +1323,17 @@ fn p14_memory_limit_trip_point_is_deterministic() {
         count("function () { return i; }"),
         count("new Uint8Array(1000)"),
     ];
-    // 行内声明共用简写、物理轴与逻辑轴的解析，改变常驻字节码。触顶时第二和第六种探针还能分配 InternalError，其余抛出 null。
+    // 行内声明共用简写、物理轴与逻辑轴的解析，改变常驻字节码。触顶时第二种探针还能分配 InternalError，其余抛出 null。
     // 同时锁定首次触顶的位置和异常类型，防止跨平台分配序列分岔。
     assert_eq!(
         got,
         [
-            "49527:null",
+            "49515:null",
             "92171:out of memory",
-            "8029:null",
-            "20612:null",
-            "49526:null",
-            "7853:out of memory"
+            "8027:null",
+            "20607:null",
+            "49514:null",
+            "7851:null"
         ]
     );
 }
@@ -4243,4 +4243,74 @@ fn media_requests_share_limits_with_links() {
         s.take_host_actions().unwrap(),
         vec![HostAction::PlaySound("ok".into())]
     );
+}
+
+/// 释放已卸载的子框架：堆能回收，脚本仍持有的旧对象照常可用，同一 iframe 的窗口代理跨过
+/// 不可用的来源后仍是同一个；活动的框架和主框架拒绝释放。
+#[test]
+fn closing_replaced_frames_reclaims_the_heap_and_keeps_held_objects() {
+    let mut page = session("<html><body><iframe id=f></iframe></body></html>");
+    let open = |page: &mut ScriptSession, html: &str| {
+        let handle = page.frame_navigations().unwrap()[0].0.handle;
+        page.open_frame(
+            handle,
+            html,
+            ScriptConfig::default(),
+            fl_script::OriginPolicy::Inherit,
+        )
+        .unwrap()
+    };
+    let mut old = open(&mut page, "<body id=v0>");
+    page.eval_script(
+        "var f = document.getElementById('f'), w = f.contentWindow, doc = f.contentDocument; \
+         w.big = 'held'; 0",
+    )
+    .unwrap();
+    let mut texts = Vec::new();
+    // 每份文档留住 4 MiB，累计 128 MiB，超过 64 MiB 的堆上限。
+    for n in 1..=32 {
+        old.eval_script("globalThis.junk = new Uint8Array(4 << 20); 0")
+            .unwrap();
+        page.eval_script("f.srcdoc = 'x'; 0").unwrap();
+        let next = open(&mut page, &format!("<body id=v{n}>"));
+        old.close_frame().unwrap();
+        texts.push(
+            page.eval_script("[f.contentWindow === w, w.document.body.id].join()")
+                .unwrap(),
+        );
+        old = next;
+    }
+    let want: Vec<_> = (1..=32).map(|n| format!("true,v{n}")).collect();
+    assert_eq!(texts, want);
+    assert_eq!(
+        page.eval_script("doc.body.id + doc.body.appendChild(doc.createElement('p')).tagName")
+            .unwrap(),
+        "v0P"
+    );
+
+    // 来源不可用：窗口变为 null，再次成功后仍是原来的代理。
+    let handle = page.frame_navigations().unwrap()[0].0.handle;
+    page.commit_empty_frame(handle).unwrap();
+    assert_eq!(page.eval_script("String(f.contentWindow)").unwrap(), "null");
+    old.close_frame().unwrap();
+    let live = open(&mut page, "<body id=again>");
+    assert_eq!(
+        page.eval_script("[f.contentWindow === w, w.document.body.id].join()")
+            .unwrap(),
+        "true,again"
+    );
+    assert_eq!(live.close_frame().unwrap_err(), "不能释放仍活动的框架");
+    assert_eq!(page.eval_script("w.document.body.id").unwrap(), "again");
+
+    // 移除元素后释放，仍被持有的代理继续指向最后一份文档。
+    page.eval_script("f.srcdoc = 'x'; 0").unwrap();
+    let last = open(&mut page, "<body id=last>");
+    page.eval_script("f.remove(); 0").unwrap();
+    last.close_frame().unwrap();
+    assert_eq!(
+        page.eval_script("[w.document.body.id, String(w.frameElement)].join()")
+            .unwrap(),
+        "last,null"
+    );
+    assert!(page.close_frame().is_err());
 }

@@ -66,6 +66,16 @@ fn child_mutations_survive_reflow_and_input() {
     );
 }
 
+fn click(host: &mut Endpoint, page: &Reply) -> Result<Reply, Error> {
+    let r = &page.metadata["semantics"][0]["rect"];
+    let center = |at: &str, size: &str| r[at].as_f64().unwrap() + r[size].as_f64().unwrap() / 2.;
+    call(
+        host,
+        json!({"op":"activate","version":version(page),
+            "x":center("x", "width"),"y":center("y", "height")}),
+    )
+}
+
 #[test]
 fn nested_permissions_and_budgets() {
     let pkg = Arc::new(Package::default());
@@ -90,6 +100,98 @@ fn nested_permissions_and_budgets() {
             .png,
         page.png
     );
+}
+
+/// #241：配额按存活子文档计。逐次点击替换同一个子文档，次数远超同时存在的上限仍可用。
+#[test]
+fn replacing_one_child_across_commands_never_exhausts_the_live_quota() {
+    struct Assets;
+    impl ResourceProvider for Assets {
+        fn read(&self, kind: ResourceKind, key: &str, _: u64) -> Option<Vec<u8>> {
+            match (kind, key) {
+                (ResourceKind::Font, "a.woff") => {
+                    Some(include_bytes!("../../fl_engine/tests/corpus/assets/ahem.woff").to_vec())
+                }
+                // 每份 200 KiB。累计 40 次为 8 MiB，超过 4 MiB 的存活上限。
+                (ResourceKind::Script, "child.js") => {
+                    Some(format!("parent.note(name)//{}", " ".repeat(200 * 1024)).into_bytes())
+                }
+                _ => None,
+            }
+        }
+    }
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let mut page = call(
+        &mut host,
+        request(
+            r#"<button id=log onclick="turn()">0</button><script>
+        let n=0,first=null;
+        function note(name){document.getElementById('log').textContent=n+name}
+        function turn(){
+          n++;
+          const f=document.getElementById('f');
+          first=first||f.contentWindow;
+          if(first!==f.contentWindow)throw Error('proxy');
+          if(n%5===0){f.remove();first=null;const g=document.createElement('iframe');g.id='f';document.body.append(g)}
+          document.getElementById('f').srcdoc='<script>var name="v'+n+'"</'+'script><script src=child.js></'+'script><iframe></iframe>';
+        }</script><iframe id=f></iframe>"#,
+        ),
+    )
+    .unwrap();
+    for n in 1..=40 {
+        page = click(&mut host, &page).unwrap_or_else(|e| panic!("第 {n} 次点击：{e:?}"));
+        assert_eq!(page.metadata["semantics"][0]["label"], format!("{n}v{n}"));
+    }
+}
+
+/// 一条宿主命令内的导航次数与脚本地址仍有上限，已卸载的文档不退还本命令的用量。
+/// 字节上限见 `endpoint/frames.rs` 的单元测试，大文档在慢机器上会先触发墙钟限制。
+#[test]
+fn one_command_cannot_navigate_without_bound() {
+    let change = |count: usize, html: &str| {
+        request(&format!(
+            r#"<button id=log onclick="left={count};nextFrame()">Ready</button><script>
+        let left=0;
+        function nextFrame(){{
+          if(left--===0){{document.getElementById('log').textContent='Done';return}}
+          document.getElementById('f').srcdoc={html};
+        }}</script><iframe id=f onload="nextFrame()" srcdoc="<p>x</p>"></iframe>"#
+        ))
+    };
+    let run = |count: usize, html: &str| {
+        let mut host = Endpoint::interactive(Arc::new(Package::default()));
+        // 载入时 left 为 0，首个 load 事件只写入 Done。
+        let page = call(&mut host, change(count, html)).unwrap();
+        assert_eq!(page.metadata["semantics"][0]["label"], "Done");
+        click(&mut host, &page).map(|page| page.metadata["semantics"][0]["label"].clone())
+    };
+    assert_eq!(run(16, "'<p>'+left+'</p>'").unwrap(), "Done");
+    assert!(matches!(
+        run(17, "'<p>'+left+'</p>'"),
+        Err(Error::Render(_))
+    ));
+    // 每份 17 个地址，两份合计 34 个。
+    let scripts =
+        "Array.from({length:17},(_,i)=>'<script src=m'+left+'_'+i+'.js></'+'script>').join('')";
+    assert!(matches!(run(2, scripts), Err(Error::Render(_))));
+}
+
+/// 同时存活的上限不变：跨命令逐个追加，第 17 个仍被拒绝。
+#[test]
+fn live_children_stay_bounded_across_commands() {
+    let mut host = Endpoint::interactive(Arc::new(Package::default()));
+    let mut page = call(
+        &mut host,
+        request(
+            r#"<button id=log onclick="document.body.append(document.createElement('iframe'));this.textContent=frames.length+1">0</button>"#,
+        ),
+    )
+    .unwrap();
+    for n in 1..=16 {
+        page = click(&mut host, &page).unwrap();
+        assert_eq!(page.metadata["semantics"][0]["label"], n.to_string());
+    }
+    assert!(matches!(click(&mut host, &page), Err(Error::Render(_))));
 }
 
 #[test]
@@ -204,6 +306,69 @@ fn activate_targets_painted_child_across_hidden_frames_and_transforms() {
         json!({"op":"activate","version":version(&page),"x":50,"y":15})
     )
     .is_err());
+}
+
+/// #241：子视口内没有命中区域的空白处属于子文档，不得派发给父文档的 iframe 元素。
+#[test]
+fn blank_space_in_a_child_viewport_never_activates_the_parent() {
+    for (sandbox, nested, allowed) in [
+        ("", false, true),
+        ("sandbox='allow-scripts allow-same-origin'", false, true),
+        ("sandbox='allow-scripts'", false, false),
+        ("sandbox='allow-same-origin'", false, false),
+        ("", true, true),
+        ("sandbox='allow-scripts'", true, false),
+    ] {
+        let mut host = Endpoint::interactive(Arc::new(Package::default()));
+        let listen =
+            "<script>document.addEventListener('click',e=>top.note('C'+e.target.tagName))</script>";
+        // 内容只有 10px 高，其余子视口没有任何命中区域。
+        let short = "<body style='margin:0'><div style='height:10px;background:red'></div>";
+        let inner = if nested {
+            format!("<body style='margin:0'><iframe style='border:0;display:block;width:70px;height:40px' srcdoc=\"{short}{listen}\"></iframe>")
+        } else {
+            format!("{short}{listen}")
+        }
+        .replace('&', "&amp;")
+        .replace('"', "&quot;");
+        let page = call(
+            &mut host,
+            request(&format!(
+                r#"<iframe {sandbox} onclick="note('P')" srcdoc="{inner}"></iframe><div id=log>S</div><script>function note(s){{document.getElementById('log').textContent+=s}}</script>"#
+            )),
+        )
+        .unwrap();
+        let mut current = version(&page);
+        for (y, target) in [(5, "CDIV"), (30, "CHTML")] {
+            let reply = call(
+                &mut host,
+                json!({"op":"activate","version":current,"x":12,"y":y}),
+            );
+            if allowed {
+                let reply = reply.unwrap();
+                let want = if y == 5 { "SCDIV" } else { "SCDIVCHTML" };
+                assert!(want.ends_with(target));
+                assert_eq!(
+                    reply.metadata["semantics"]
+                        .to_string()
+                        .matches(want)
+                        .count(),
+                    1,
+                    "{sandbox} {nested} {}",
+                    reply.metadata["semantics"]
+                );
+                current = version(&reply);
+            } else {
+                assert!(
+                    matches!(reply, Err(Error::InvalidRequest)),
+                    "{sandbox} {nested} {y}"
+                );
+            }
+        }
+        // 拒绝发生在派发之前，已发布的帧仍可用，父文档没有收到点击。
+        let last = call(&mut host, json!({"op":"frame","version":current})).unwrap();
+        assert!(!last.metadata["semantics"].to_string().contains('P'));
+    }
 }
 
 #[test]
@@ -325,7 +490,7 @@ fn only_effective_source_changes_navigate_and_use_the_new_sandbox() {
             setTimeout(()=>{
               add(old===f.contentWindow?'A':'wrong');
               f.srcdoc=f.srcdoc;
-              setTimeout(()=>add(old!==f.contentWindow?'B':'wrong'),1);
+              setTimeout(()=>add(old===f.contentWindow?'B':'wrong'),1);
             },1);
           }
         </script>
@@ -335,6 +500,64 @@ fn only_effective_source_changes_navigate_and_use_the_new_sandbox() {
     )
     .unwrap();
     assert_eq!(page.metadata["semantics"][0]["label"], "LAB");
+}
+
+/// #241：导航提交前仍是旧窗口，代理对象前后不变。旧文档的消息与定时器不得进入新文档。
+#[test]
+fn the_window_proxy_survives_navigation_without_leaking_old_tasks() {
+    let mut host = Endpoint::interactive(Arc::new(Package::default()));
+    let body = r#"<div id=log></div><script>
+        const log=[];
+        function note(s){log.push(s);document.getElementById('log').textContent=log.join(' ')}
+        function listener(name){
+          return "<body id="+name+"><script>window.name='"+name+"';addEventListener('message',e=>parent.note('"+name+":'+e.data));"+
+            "parent.note('"+name+":'+[frameElement.contentWindow===window,parent.frames[0]===window,self===window,document.defaultView===window]);"+
+            (name==='old'?"setTimeout(()=>parent.note('stale'),40)":"")+"<\/script>";
+        }
+        function change(){
+          const f=document.getElementById('f'), w=f.contentWindow;
+          w.postMessage('queued','*');
+          f.srcdoc=listener('new');
+          note('same:'+[f.contentWindow===w,frames[0]===w,frames.length,w.document.body.id]);
+          f.contentWindow.postMessage('late','*');
+          setTimeout(()=>{
+            note('after:'+[f.contentWindow===w,frames[0]===w,w.document.body.id,w.name,w.document===f.contentDocument]);
+            w.postMessage('hello','*');
+          },1);
+        }</script>
+        <iframe id=f></iframe><script>document.getElementById('f').srcdoc=listener('old');setTimeout(change,5)</script>"#;
+    let page = call(&mut host, request(body)).unwrap();
+    assert_eq!(
+        page.metadata["semantics"][0]["label"],
+        "old:true,true,true,true same:true,true,1,old new:true,true,true,true \
+         after:true,true,new,new,true new:hello"
+    );
+}
+
+/// 代理跟随导航换源：转到不透明源后只剩跨源属性，转回同源后恢复，对象始终是同一个。
+#[test]
+fn a_stable_proxy_rechecks_the_origin_of_the_committed_document() {
+    let mut host = Endpoint::interactive(Arc::new(Package::default()));
+    let body = r#"<div id=log></div><script>
+        const log=[];
+        function note(s){log.push(s);document.getElementById('log').textContent=log.join(' ')}
+        function probe(w){try{return w.document.body.id}catch(e){return e.name}}
+        const f=()=>document.getElementById('f');
+        let w=null, reply=null;
+        addEventListener('message',e=>{reply=e;note(e.data+':'+[e.source===w,e.origin])});
+        function step(n){
+          if(n===0){w=f().contentWindow;note(probe(w));f().setAttribute('sandbox','allow-scripts');
+            f().srcdoc="<body id=opaque><script>parent.postMessage([self===window,window.document===document,(()=>{try{return top.document&&'open'}catch(e){return e.name}})()].join('/'),'*')<\/script>";}
+          if(n===1){note([f().contentWindow===w,probe(w),f().contentDocument]);f().removeAttribute('sandbox');f().srcdoc='<body id=back>';}
+          if(n===2){note([f().contentWindow===w,probe(w)]);return}
+          setTimeout(()=>step(n+1),5);
+        }</script>
+        <iframe id=f srcdoc="<body id=first>"></iframe><script>setTimeout(()=>step(0),1)</script>"#;
+    let page = call(&mut host, request(body)).unwrap();
+    assert_eq!(
+        page.metadata["semantics"][0]["label"],
+        "first true/true/SecurityError:true,null true,SecurityError, true,back"
+    );
 }
 
 #[test]

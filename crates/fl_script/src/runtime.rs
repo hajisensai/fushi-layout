@@ -963,6 +963,16 @@ impl ScriptSession {
         })
     }
 
+    /// 释放已被替换或移出文档的子框架：脚本入口、排队任务与登记表引用立即释放并回收一次堆。
+    /// 其它同源文档仍持有的对象照常可用，占用的 DOM 配额到对象回收时才退还。
+    /// 主框架和仍活动的子框架返回错误。
+    pub fn close_frame(mut self) -> Result<(), String> {
+        match self.call(Request::CloseRealm)? {
+            Reply::Realm(result) => result.map(|_| ()),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
     /// 按文档顺序执行所有 `<script>`（含本地沙箱 `<script src>`），随后派发
     /// `DOMContentLoaded`、`load` 并结算虚拟定时器。
     ///
@@ -1138,6 +1148,14 @@ impl ScriptSession {
     /// 在句柄所指的元素上派发不冒泡的 `load`（子框架加载完成）。句柄已失效时什么都不做。
     pub fn dispatch_load(&mut self, handle: u64) -> Result<(), String> {
         self.frame_load(handle, None)
+    }
+
+    /// 句柄所指 iframe 的导航没有得到文档（来源不可用）：旧文档卸载，`contentWindow` 变为 `null`。
+    pub fn commit_empty_frame(&mut self, handle: u64) -> Result<(), String> {
+        match self.call(Request::EmptyFrame(handle))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
     }
 
     /// 导航期间子脚本可能再次改写父文档。仅让本次导航的承载元素收到 load。
@@ -1443,6 +1461,8 @@ enum Request {
     ViewportChange(bool),
     Frames,
     DispatchLoad(u64, Option<u64>),
+    EmptyFrame(u64),
+    CloseRealm,
     NextTimer(u64),
     FireTimer(u64),
     PendingExternal(bool),
@@ -1580,6 +1600,9 @@ impl FrameOrigin {
 /// 同一页面（同一工作线程、同一 QuickJS `Runtime`）里全部浏览上下文的登记表。
 struct AgentState {
     realms: RefCell<Vec<RealmLink>>,
+    /// 0 是主框架。编号不复用。
+    navigables: RefCell<Vec<Navigable>>,
+    windows: RefCell<Vec<WindowProxy>>,
     /// 当前宿主请求所在的 realm：`postMessage` 的来源窗口（近似 HTML 的 incumbent settings object：
     /// 宿主一次请求只驱动一个框架的任务，任务里的脚本调用谁的 `postMessage`，来源都是这个框架）。
     current: Cell<usize>,
@@ -1595,20 +1618,203 @@ struct AgentState {
     page_dom_limits: DomLimits,
 }
 
+#[derive(Clone, Copy)]
+struct Navigable {
+    /// 当前文档的 realm。
+    active: usize,
+    /// 父 realm 与承载元素，主框架为空。
+    container: Option<(usize, NodeId)>,
+}
+
 /// 一个 realm 的登记项。
 struct RealmLink {
     shared: Weak<Shared>,
     /// realm 的全局对象（WindowProxy）；线程退出前清空（持久引用须先于运行时释放）。
     global: Option<Persistent<Object<'static>>>,
-    /// 垫片的 `wrapNode`（把本 realm 的节点句柄包装成本 realm 的节点对象，供 `frameElement`）。
-    wrap_node: Option<Persistent<Function<'static>>>,
+    hooks: Option<RealmHooks>,
     parent: Option<usize>,
+    /// 所属可导航对象（[`AgentState::navigables`] 的下标），主框架为 0。
+    navigable: usize,
     /// 父文档里承载本框架的 `<iframe>` 元素。
     owner: Option<(NodeId, u64)>,
     origin: FrameOrigin,
 }
 
+/// 其它 realm 经登记表调用的垫片函数。
+#[derive(Clone)]
+struct RealmHooks {
+    /// 把本 realm 的节点句柄包装成本 realm 的节点对象，供 `frameElement`。
+    wrap_node: Persistent<Function<'static>>,
+    /// 建立一个窗口代理，返回 `{ proxy, update }`。
+    make_window: Persistent<Function<'static>>,
+    /// 把本 realm 的 `window` / `self` / `frames` 换成窗口代理。
+    bind_window: Persistent<Function<'static>>,
+}
+
+/// 可导航对象在一个源里的 WindowProxy（HTML §7.2.3）。同源的 realm 共用同一个对象，导航提交时
+/// 只更换它指向的文档；代理建在该源最外层的 realm 里，那个文档不会先于共用者卸载。
+struct WindowProxy {
+    navigable: usize,
+    origin: FrameOrigin,
+    proxy: Persistent<Object<'static>>,
+    /// `update(realm, window)`，`window` 为 `null` 时按跨源访问。
+    update: Persistent<Function<'static>>,
+}
+
 impl AgentState {
+    /// `realm` 所属源最外层的 realm。
+    fn origin_root(&self, realm: usize) -> usize {
+        let mut found = realm;
+        let mut at = realm;
+        while let Some(parent) = self.parent(at) {
+            if self.same_origin(parent, realm) {
+                found = parent;
+            }
+            at = parent;
+        }
+        found
+    }
+
+    /// `realm` 的全局对象，与 `origin` 不同源时为 `null`。
+    fn visible_global<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        origin: FrameOrigin,
+        realm: usize,
+    ) -> JsResult<Value<'js>> {
+        let global = {
+            let realms = self.realms.borrow();
+            realms
+                .get(realm)
+                .filter(|link| link.origin == origin)
+                .and_then(|link| link.global.clone())
+        };
+        match global {
+            Some(global) => Ok(global.restore(ctx)?.into_value()),
+            None => Ok(Value::new_null(ctx.clone())),
+        }
+    }
+
+    /// `from` 看到的 `target` 所属可导航对象的窗口。主框架从不导航，同源时直接用它的全局对象。
+    fn window<'js>(&self, ctx: &Ctx<'js>, from: usize, target: usize) -> JsResult<Value<'js>> {
+        let (Some(origin), Some(navigable)) = (
+            self.origin(from),
+            self.realms.borrow().get(target).map(|link| link.navigable),
+        ) else {
+            return Ok(Value::new_null(ctx.clone()));
+        };
+        let active = self.navigables.borrow()[navigable].active;
+        if navigable == 0 && self.same_origin(from, active) {
+            return self.visible_global(ctx, origin, active);
+        }
+        let known = self
+            .windows
+            .borrow()
+            .iter()
+            .find(|w| w.navigable == navigable && w.origin == origin)
+            .map(|w| w.proxy.clone());
+        if let Some(proxy) = known {
+            return Ok(proxy.restore(ctx)?.into_value());
+        }
+        let hooks = self
+            .realms
+            .borrow()
+            .get(self.origin_root(from))
+            .and_then(|link| link.hooks.clone())
+            .ok_or_else(|| Exception::throw_message(ctx, "窗口所在的框架已卸载"))?;
+        let global = self.visible_global(ctx, origin, active)?;
+        let made: Object = hooks
+            .make_window
+            .restore(ctx)?
+            .call((active as f64, global))?;
+        let proxy: Object = made.get("proxy")?;
+        let update: Function = made.get("update")?;
+        self.windows.borrow_mut().push(WindowProxy {
+            navigable,
+            origin,
+            proxy: Persistent::save(ctx, proxy.clone()),
+            update: Persistent::save(ctx, update),
+        });
+        Ok(proxy.into_value())
+    }
+
+    /// 让已有代理指向可导航对象当前的文档。
+    fn update_windows(&self, ctx: &Ctx<'_>, navigable: usize) -> JsResult<()> {
+        let realm = self.navigables.borrow()[navigable].active;
+        let updates: Vec<_> = self
+            .windows
+            .borrow()
+            .iter()
+            .filter(|w| w.navigable == navigable)
+            .map(|w| (w.origin, w.update.clone()))
+            .collect();
+        for (origin, update) in updates {
+            let global = self.visible_global(ctx, origin, realm)?;
+            let _: () = update.restore(ctx)?.call((realm as f64, global))?;
+        }
+        Ok(())
+    }
+
+    /// iframe 元素的这次插入是否还在。
+    fn navigable_exists(&self, navigable: usize) -> bool {
+        let Some((parent, owner)) = self.navigables.borrow()[navigable].container else {
+            return true;
+        };
+        self.shared(parent).is_some_and(|parent| {
+            let inner = parent.state.borrow();
+            inner
+                .dom
+                .frames
+                .get(&owner)
+                .is_some_and(|f| f.navigable == Some(navigable))
+        })
+    }
+
+    /// 放下 `realm` 的登记引用。登记项保留，编号不复用。
+    fn close(&self, ctx: &Ctx<'_>, realm: usize) -> JsResult<()> {
+        let navigable = {
+            let mut realms = self.realms.borrow_mut();
+            let link = &mut realms[realm];
+            link.global = None;
+            link.hooks = None;
+            link.navigable
+        };
+        // iframe 已移除：代理留给仍持有它的脚本，继续指向最后一份文档，登记表不再保留。
+        // 某个源的文档全部释放后，为它建的代理也不再需要。
+        let origins: Vec<_> = self
+            .realms
+            .borrow()
+            .iter()
+            .filter(|link| link.global.is_some())
+            .map(|link| link.origin)
+            .collect();
+        let windows = std::mem::take(&mut *self.windows.borrow_mut());
+        let kept = windows
+            .into_iter()
+            .filter(|w| origins.contains(&w.origin) && self.navigable_exists(w.navigable))
+            .collect();
+        *self.windows.borrow_mut() = kept;
+        if self.navigables.borrow()[navigable].active == realm {
+            self.update_windows(ctx, navigable)?;
+        }
+        Ok(())
+    }
+
+    /// 导航提交：可导航对象改指 `realm`，已有代理随之更新，再把代理交给新文档作 `window`。
+    fn commit_window(&self, ctx: &Ctx<'_>, realm: usize) -> JsResult<()> {
+        let (navigable, hooks) = {
+            let realms = self.realms.borrow();
+            (realms[realm].navigable, realms[realm].hooks.clone())
+        };
+        self.navigables.borrow_mut()[navigable].active = realm;
+        self.update_windows(ctx, navigable)?;
+        if let Some(hooks) = hooks {
+            let own = self.window(ctx, realm, realm)?;
+            let _: () = hooks.bind_window.restore(ctx)?.call((own,))?;
+        }
+        Ok(())
+    }
+
     fn origin(&self, realm: usize) -> Option<FrameOrigin> {
         self.realms.borrow().get(realm).map(|r| r.origin)
     }
@@ -1630,7 +1836,17 @@ impl AgentState {
 
     /// 框架的文档是否完全活跃（HTML「fully active」）：顶层框架总是；子框架要求承载它的 iframe 仍在
     /// 父文档里，且父框架完全活跃。父文档状态正被借用（重入）时按活跃处理。
-    fn fully_active(&self, mut realm: usize) -> bool {
+    fn fully_active(&self, realm: usize) -> bool {
+        self.active_chain(realm, false)
+    }
+
+    /// 完全活跃，且自身与祖先都没有等待提交的新导航。HTML 导航会中止尚未加载完的旧文档，
+    /// 旧文档不再加载子框架，也不再派发 load。
+    fn settled(&self, realm: usize) -> bool {
+        self.active_chain(realm, true)
+    }
+
+    fn active_chain(&self, mut realm: usize, latest: bool) -> bool {
         loop {
             let (parent, owner) = {
                 let realms = self.realms.borrow();
@@ -1649,7 +1865,8 @@ impl AgentState {
                 return false;
             };
             if let Ok(inner) = parent_shared.state.try_borrow() {
-                if inner.dom.frame_revisions.get(&owner) != Some(&revision)
+                if !inner.dom.frame_is_active(owner, revision)
+                    || (latest && !inner.dom.frame_is_latest(owner, revision))
                     || !inner.dom.is_connected(owner)
                 {
                     return false;
@@ -1693,8 +1910,9 @@ impl AgentState {
     fn release(&self) {
         for link in self.realms.borrow_mut().iter_mut() {
             link.global = None;
-            link.wrap_node = None;
+            link.hooks = None;
         }
+        self.windows.borrow_mut().clear();
     }
 }
 
@@ -2118,6 +2336,11 @@ fn worker_main(
 ) {
     let agent = Rc::new(AgentState {
         realms: RefCell::new(Vec::new()),
+        navigables: RefCell::new(vec![Navigable {
+            active: 0,
+            container: None,
+        }]),
+        windows: RefCell::default(),
         current: Cell::new(0),
         next_opaque: Cell::new(0),
         message_bytes: Rc::new(Cell::new(0)),
@@ -2216,11 +2439,29 @@ impl Realms {
                 config,
                 origin,
             } => self.open_realm(realm, owner, &html, *config, origin),
+            Request::CloseRealm => self.close_realm(realm).map(Reply::Realm),
             other => match self.list.get_mut(realm).and_then(Option::as_mut) {
                 Some(worker) => worker.handle(other),
                 None => Err("脚本会话的 realm 不存在".to_owned()),
             },
         }
+    }
+
+    fn close_realm(&mut self, realm: usize) -> Result<Result<usize, String>, String> {
+        if realm == 0 || self.agent.fully_active(realm) {
+            return Ok(Err("不能释放仍活动的框架".to_owned()));
+        }
+        let Some(worker) = self.list.get_mut(realm).and_then(Option::take) else {
+            return Ok(Err("脚本会话的 realm 不存在".to_owned()));
+        };
+        self.agent.current.set(0);
+        let root = self.root();
+        root.context
+            .with(|ctx| self.agent.close(&ctx, realm))
+            .map_err(|e| format!("释放子框架失败：{e}"))?;
+        drop(worker);
+        root.runtime.run_gc();
+        Ok(Ok(realm))
     }
 
     fn open_realm(
@@ -2234,16 +2475,29 @@ impl Realms {
         let Some(parent_worker) = self.get(parent) else {
             return Ok(Reply::Realm(Err("父框架 realm 不存在".to_owned())));
         };
-        let owner_id = {
-            let mut inner = parent_worker.shared.state.borrow_mut();
-            match inner.dom.resolve(owner) {
-                Ok(id)
-                    if inner.dom.tag_name(id) == Some("iframe") && inner.dom.is_connected(id) =>
-                {
-                    (id, inner.dom.frame_revision(id))
-                }
+        // 先登记提交，垫片安装时就能查询承载元素。建立失败则恢复旧文档。
+        let parent_shared = Rc::clone(&parent_worker.shared);
+        let (owner, previous, navigable) = {
+            let mut inner = parent_shared.state.borrow_mut();
+            let dom = &mut inner.dom;
+            let id = match dom.resolve(owner) {
+                Ok(id) if dom.tag_name(id) == Some("iframe") && dom.is_connected(id) => id,
                 _ => return Ok(Reply::Realm(Err("子框架的承载元素已失效".to_owned()))),
-            }
+            };
+            let revision = dom.frame_revision(id);
+            let Some(frame) = dom.frames.get_mut(&id) else {
+                return Ok(Reply::Realm(Err("子框架的承载元素已失效".to_owned())));
+            };
+            let navigable = *frame.navigable.get_or_insert_with(|| {
+                let mut navigables = self.agent.navigables.borrow_mut();
+                navigables.push(Navigable {
+                    active: parent,
+                    container: Some((parent, id)),
+                });
+                navigables.len() - 1
+            });
+            let previous = frame.committed.replace(revision);
+            ((id, revision), previous, navigable)
         };
         let origin = match origin {
             OriginPolicy::Inherit => self.agent.origin(parent).unwrap_or(FrameOrigin::Tuple),
@@ -2260,7 +2514,8 @@ impl Realms {
                 runtime: root.runtime.clone(),
                 guard: Rc::clone(&root.shared.guard),
                 parent,
-                owner: owner_id,
+                owner,
+                navigable,
                 origin,
             }
         };
@@ -2277,6 +2532,15 @@ impl Realms {
                 Ok(Reply::Realm(Ok(index)))
             }
             Err(e) => {
+                if let Some(frame) = parent_shared
+                    .state
+                    .borrow_mut()
+                    .dom
+                    .frames
+                    .get_mut(&owner.0)
+                {
+                    frame.committed = previous;
+                }
                 while self.list.len() < self.agent.realms.borrow().len() {
                     self.list.push(None);
                 }
@@ -2295,6 +2559,7 @@ struct RealmBase {
     guard: Rc<Guard>,
     parent: usize,
     owner: (NodeId, u64),
+    navigable: usize,
     origin: FrameOrigin,
 }
 
@@ -2435,7 +2700,8 @@ impl Worker {
         agent.realms.borrow_mut().push(RealmLink {
             shared: Rc::downgrade(&shared),
             global: None,
-            wrap_node: None,
+            hooks: None,
+            navigable: base.as_ref().map_or(0, |b| b.navigable),
             parent: base.as_ref().map(|b| b.parent),
             owner: base.as_ref().map(|b| b.owner),
             origin: base.as_ref().map_or(FrameOrigin::Tuple, |b| b.origin),
@@ -2457,9 +2723,9 @@ impl Worker {
         let installed =
             context.with(
                 |ctx| match install_shim(&ctx, &shared, time_origin, max_error_bytes) {
-                    Ok((entry, wrap_node)) => {
+                    Ok((entry, hooks)) => {
                         let global = Persistent::save(&ctx, ctx.globals());
-                        Ok((entry, wrap_node, global))
+                        Ok((entry, hooks, global))
                     }
                     Err(e) if e.is_exception() => {
                         let exc = ctx.catch();
@@ -2484,7 +2750,7 @@ impl Worker {
             // 预算不足时 charge_native 记下 Trip::Budget，会话随即作废。
             let _exhausted = shared.guard.charge_native(shim_steps);
         }
-        let (entry, wrap_node, global) = match installed {
+        let (entry, hooks, global) = match installed {
             Ok(parts) => parts,
             Err(detail) => {
                 // 登记项保留（编号不复用），但不再指向任何对象；它没有承载元素，不会被找到。
@@ -2503,7 +2769,12 @@ impl Worker {
         }
         if let Some(link) = agent.realms.borrow_mut().get_mut(realm) {
             link.global = Some(global);
-            link.wrap_node = Some(wrap_node);
+            link.hooks = Some(hooks);
+        }
+        if is_subframe {
+            context
+                .with(|ctx| agent.commit_window(&ctx, realm))
+                .map_err(|e| format!("登记子框架窗口失败：{e}"))?;
         }
         Ok(Self {
             gaps: BTreeMap::new(),
@@ -2577,7 +2848,7 @@ impl Worker {
                 Ok(Reply::Count(0))
             }
             Request::FireLoad | Request::DispatchLoad(_, _)
-                if !self.shared.agent.fully_active(self.shared.realm) =>
+                if !self.shared.agent.settled(self.shared.realm) =>
             {
                 Ok(Reply::Count(0))
             }
@@ -2586,7 +2857,7 @@ impl Worker {
                 self.call_entry(&load, &[]).map(|()| Reply::Count(0))
             }
             Request::Frames => {
-                if !self.shared.agent.fully_active(self.shared.realm) {
+                if !self.shared.agent.settled(self.shared.realm) {
                     return Ok(Reply::Frames(Vec::new()));
                 }
                 let mut inner = self.shared.state.borrow_mut();
@@ -2609,13 +2880,23 @@ impl Worker {
                     .collect();
                 Ok(Reply::Frames(frames))
             }
+            Request::EmptyFrame(handle) => {
+                let mut inner = self.shared.state.borrow_mut();
+                if let Ok(id) = inner.dom.resolve(handle) {
+                    if let Some(frame) = inner.dom.frames.get_mut(&id) {
+                        frame.committed = None;
+                    }
+                }
+                Ok(Reply::Count(0))
+            }
             Request::DispatchLoad(handle, revision) => {
                 let live = {
                     let inner = self.shared.state.borrow();
                     inner.dom.resolve(handle).is_ok_and(|id| {
                         inner.dom.is_connected(id)
-                            && revision
-                                .is_none_or(|n| inner.dom.frame_revisions.get(&id) == Some(&n))
+                            && revision.is_none_or(|n| {
+                                inner.dom.frame_is_active(id, n) && inner.dom.frame_is_latest(id, n)
+                            })
                     })
                 };
                 if live {
@@ -2626,7 +2907,7 @@ impl Worker {
             }
             Request::NextTimer(deadline) => Ok(Reply::Timer(self.earliest_timer(deadline))),
             Request::FireTimer(id) => self.fire_queued_timer(id).map(|()| Reply::Count(0)),
-            Request::OpenRealm { .. } | Request::Shutdown => {
+            Request::OpenRealm { .. } | Request::CloseRealm | Request::Shutdown => {
                 Err("脚本工作线程收到了错位的请求".to_owned())
             }
             Request::PendingExternal(_) if !self.shared.agent.fully_active(self.shared.realm) => {
@@ -4071,7 +4352,7 @@ fn install_shim<'js>(
     shared: &Rc<Shared>,
     time_origin: u64,
     max_error_bytes: usize,
-) -> JsResult<(HostEntry, Persistent<Function<'static>>)> {
+) -> JsResult<(HostEntry, RealmHooks)> {
     let bridge = build_native_bridge(ctx, shared)?;
     // 包宿主在执行页面脚本前绑定布局提供者，是否创建滚动入口与媒体环境一致。
     let enable_reveal = shared.state.borrow().config.media_environment();
@@ -4152,10 +4433,14 @@ fn install_shim<'js>(
         animations_sample: realtime.then(|| get_anim_fn("sample")).transpose()?,
         export_animations: get_anim_fn("exportJson")?,
     };
-    let wrap_node = get_fn("wrapNode")?;
+    let hooks = RealmHooks {
+        wrap_node: get_fn("wrapNode")?,
+        make_window: get_fn("makeWindow")?,
+        bind_window: get_fn("bindWindow")?,
+    };
     // 最后一步才存进 Shared：之后 Worker 一定建成，由它的 Drop 负责清空。
     *shared.invalid_node_error.borrow_mut() = Some(get_fn("invalidNodeError")?);
-    Ok((host_entry, wrap_node))
+    Ok((host_entry, hooks))
 }
 
 type NativeFn = for<'js> fn(&Ctx<'js>, &Shared, &[Value<'js>]) -> JsResult<Value<'js>>;
@@ -4218,6 +4503,7 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         ("topRealm", native_top_realm),
         ("childRealmsJson", native_child_realms_json),
         ("realmWindow", native_realm_window),
+        ("windowOf", native_window_of),
         ("realmOrigin", native_realm_origin),
         ("frameElement", native_frame_element),
         ("postMessage", native_post_message),
@@ -5112,6 +5398,12 @@ fn native_realm_window<'js>(
     }
 }
 
+/// realm 所属可导航对象的窗口代理，见 [`AgentState::window`]。
+fn native_window_of<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
+    let realm = arg_realm(ctx, sh, args, 0)?;
+    sh.agent.window(ctx, sh.realm, realm)
+}
+
 /// realm 的源的序列化（`MessageEvent.origin`）。
 fn native_realm_origin<'js>(
     ctx: &Ctx<'js>,
@@ -5141,7 +5433,7 @@ fn native_frame_element<'js>(
         realms.get(realm).and_then(|link| {
             let parent = link.parent?;
             let (owner, _) = link.owner?;
-            let wrap = realms.get(parent)?.wrap_node.clone()?;
+            let wrap = realms.get(parent)?.hooks.as_ref()?.wrap_node.clone();
             Some((parent, owner, wrap))
         })
     };
@@ -5203,9 +5495,9 @@ fn parse_target_origin(text: &str, source: FrameOrigin) -> Result<TargetOrigin, 
 }
 
 /// `window.postMessage(message, targetOrigin)`，参数为（目标 realm, 结构化克隆序列化串, targetOrigin）。
-/// 来源窗口：经跨源窗口代理调用时是代理所在的 realm；调用目标窗口自己的 `postMessage`（同源直接访问
-/// 或自己发给自己）时，是当前宿主任务所在的 realm。消息作为任务排进目标窗口的事件循环（与定时器同一条
-/// 虚拟时钟队列，到期时刻为发送时刻），见 `docs/interaction-steps.md`「脚本时间模型」。
+/// 来源窗口是当前宿主任务所在的 realm；经跨源窗口代理调用、而当前任务与代理不同源时，是代理所在的 realm。
+/// 消息作为任务排进目标窗口的事件循环（与定时器同一条虚拟时钟队列，
+/// 到期时刻为发送时刻），见 `docs/interaction-steps.md`「脚本时间模型」。
 /// 返回 `undefined`，或 `"Name:message"` 由垫片抛 `DOMException`。
 fn native_post_message<'js>(
     ctx: &Ctx<'js>,
@@ -5215,8 +5507,10 @@ fn native_post_message<'js>(
     let target = arg_realm(ctx, sh, args, 0)?;
     let data = arg_str(ctx, args, 1)?;
     let target_origin = arg_str(ctx, args, 2)?;
-    let source = if target == sh.realm {
-        sh.agent.current.get()
+    // 同源的 realm 共用一个跨源代理，代理所在 realm 不一定是调用方，优先取当前任务所在的同源 realm。
+    let current = sh.agent.current.get();
+    let source = if target == sh.realm || sh.agent.same_origin(current, sh.realm) {
+        current
     } else {
         sh.realm
     };

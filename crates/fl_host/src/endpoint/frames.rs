@@ -1,4 +1,5 @@
-//! 离线包的交互子文档。每页共享一个脚本工作线程，资源与执行预算不随导航重置。
+//! 离线包的交互子文档。每页共享一个脚本工作线程。资源配额按存活文档计，另对每条宿主命令
+//! 内的导航设同样的上限。执行步预算在整个会话内累计。
 use crate::{Error, Resources};
 use fl_engine::{
     dom::{DomTree, ParsedDocument},
@@ -16,26 +17,67 @@ use std::{
 };
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+/// 整页同时存在的子框架数，也是一条宿主命令内的导航次数上限。
 const MAX_CHILDREN: usize = 16;
 const MAX_DEPTH: usize = 6;
+const MAX_SCRIPTS: usize = 32;
 
-/// 主文档、子文档和后续导航累计使用同一份配额。相同相对地址在不同目录下可能指向不同脚本。
-#[derive(Default)]
-pub(super) struct ScriptBudget {
-    requests: usize,
-    bytes: usize,
+#[derive(Clone, Copy, Default)]
+pub(super) struct Cost {
+    children: usize,
+    html: usize,
+    scripts: usize,
+    script_bytes: usize,
 }
 
-impl ScriptBudget {
+impl Cost {
+    fn add(&mut self, other: Self) {
+        self.children += other.children;
+        self.html += other.html;
+        self.scripts += other.scripts;
+        self.script_bytes += other.script_bytes;
+    }
+
+    fn remove(&mut self, other: Self) {
+        self.children -= other.children;
+        self.html -= other.html;
+        self.scripts -= other.scripts;
+        self.script_bytes -= other.script_bytes;
+    }
+}
+
+/// `live` 是仍存活的文档合计，主文档与预载一直计入，子文档卸载时退还。`task` 是当前宿主命令
+/// 已消耗的合计，卸载不退还，防止一条命令内无限导航。两者受同一组上限约束。
+#[derive(Default)]
+pub(super) struct Budget {
+    live: Cost,
+    task: Cost,
+}
+
+impl Budget {
+    fn charge(&mut self, cost: Cost) -> bool {
+        self.live.add(cost);
+        self.task.add(cost);
+        [self.live, self.task].iter().all(|used| {
+            used.children <= MAX_CHILDREN
+                && used.html <= MAX_BYTES
+                && used.scripts <= MAX_SCRIPTS
+                && used.script_bytes <= MAX_BYTES
+        })
+    }
+
+    fn html_left(&self) -> usize {
+        MAX_BYTES.saturating_sub(self.live.html.max(self.task.html))
+    }
+
     pub(super) fn sources(
         &mut self,
         root: &ResourceRoot,
         dir: &Path,
         html: &str,
         preloads: &[String],
-    ) -> Result<BTreeMap<String, String>, Error> {
-        const REQUESTS: usize = 32;
-        if preloads.len() > REQUESTS {
+    ) -> Result<(BTreeMap<String, String>, Cost), Error> {
+        if preloads.len() > MAX_SCRIPTS {
             return Err(Error::InvalidRequest);
         }
         let dom = DomTree::parse_document(html).dom;
@@ -48,10 +90,13 @@ impl ScriptBudget {
         let requested: Vec<_> = declared
             .chain(preloads.iter().map(String::as_str))
             .filter(|src| seen.insert(*src))
-            .take(REQUESTS + 1)
+            .take(MAX_SCRIPTS + 1)
             .collect();
-        self.requests += requested.len();
-        if self.requests > REQUESTS {
+        let mut cost = Cost {
+            scripts: requested.len(),
+            ..Cost::default()
+        };
+        if !self.charge(cost) {
             return Err(Error::InvalidRequest);
         }
         let mut sources = BTreeMap::new();
@@ -60,18 +105,28 @@ impl ScriptBudget {
             // 若用余量作为单项限额，提供方返回 None 会把合计超限误判为缺失，
             // 还可能让拒绝超限字节的桌面管道断开，丢失此前的有效帧。
             if let Some(bytes) = root.media(crate::ResourceKind::Script, dir, src) {
-                if bytes.len() > MAX_BYTES - self.bytes {
+                let read = Cost {
+                    script_bytes: bytes.len(),
+                    ..Cost::default()
+                };
+                if !self.charge(read) {
                     return Err(Error::InvalidRequest);
                 }
-                self.bytes += bytes.len();
+                cost.add(read);
                 // 无效编码照样扣费，执行时仍按缺失脚本处理。
                 if let Ok(code) = String::from_utf8(bytes) {
                     sources.insert(src.to_owned(), code);
                 }
             }
         }
-        Ok(sources)
+        Ok((sources, cost))
     }
+}
+
+struct Child {
+    revision: u64,
+    // None 表示来源不可用，不在每个计时器回调后重试读取。
+    context: Option<usize>,
 }
 
 struct Context {
@@ -83,24 +138,27 @@ struct Context {
     srcdoc: bool,
     depth: usize,
     ancestors: Vec<PathBuf>,
-    // None 表示来源不可用，不在每个计时器回调后重试读取。
-    children: BTreeMap<u64, Option<usize>>,
+    // 按 iframe 元素句柄登记最近一次导航。
+    children: BTreeMap<u64, Child>,
+    cost: Cost,
     // 由已发布快照的树序映回稳定上下文，隐藏和不可加载的框架仍占序号。
     published: Vec<Option<usize>>,
 }
 
 pub(super) struct Page {
-    contexts: Vec<Context>,
+    // 编号只增不减，已卸载文档的编号不会指向别的文档。
+    contexts: BTreeMap<usize, Context>,
+    next: usize,
     shared: Vec<usize>,
+    // 已卸载的文档到下一条命令开始才释放，结算途中的框架序号保持不变。
+    retired: Vec<usize>,
     root: ResourceRoot,
     dpr: f64,
     enabled: bool,
     // 仅单窗口比较，快照仍受 MAX_BYTES 限制。页面各窗口可独立导航，不能只比较父 DOM。
     published_content: Option<ScriptInput>,
     realtime: bool,
-    remaining: usize,
-    attempts: usize,
-    budget: ScriptBudget,
+    budget: Budget,
     layout: Option<std::sync::Arc<EngineLayout>>,
 }
 
@@ -164,7 +222,7 @@ impl Page {
         mut config: ScriptConfig,
         resources: &Resources,
         key: Option<PathBuf>,
-        budget: ScriptBudget,
+        budget: Budget,
     ) -> Result<Self, String> {
         let enabled = key.is_some();
         let clock = SharedClock::new(config.random_seed);
@@ -176,26 +234,30 @@ impl Page {
         let realtime = config.realtime;
         let js = ScriptSession::new(html, config)?;
         Ok(Self {
-            contexts: vec![Context {
-                js,
-                clock,
-                shared: true,
-                sandbox: Sandbox::NONE,
-                dir: resources.dir.clone(),
-                srcdoc: false,
-                depth: 0,
-                ancestors: key.into_iter().collect(),
-                published: Vec::new(),
-                children: Default::default(),
-            }],
+            contexts: BTreeMap::from([(
+                0,
+                Context {
+                    js,
+                    clock,
+                    shared: true,
+                    sandbox: Sandbox::NONE,
+                    dir: resources.dir.clone(),
+                    srcdoc: false,
+                    depth: 0,
+                    ancestors: key.into_iter().collect(),
+                    published: Vec::new(),
+                    children: Default::default(),
+                    cost: Cost::default(),
+                },
+            )]),
+            next: 1,
             shared: vec![0],
+            retired: Vec::new(),
             root: resources.source.clone(),
             dpr,
             enabled,
             published_content: None,
             realtime,
-            remaining: MAX_BYTES,
-            attempts: 0,
             budget,
             layout: None,
         })
@@ -208,7 +270,7 @@ impl Page {
         self.dpr = dpr;
         self.main().sync_layout(layout.clone(), dpr)?;
         for &index in self.shared.iter().skip(1) {
-            let context = &mut self.contexts[index];
+            let context = self.contexts.get_mut(&index).ok_or("子文档已卸载")?;
             let child = layout
                 .package_child(context.dir.clone(), context.srcdoc)
                 .ok_or("无效的子文档资源")?;
@@ -219,14 +281,55 @@ impl Page {
     }
 
     pub(super) fn main(&mut self) -> &mut ScriptSession {
-        &mut self.contexts[0].js
+        self.window(0)
+    }
+
+    /// 一条宿主命令开始。释放上一条命令卸载的文档，重新计当前命令的配额。
+    pub(super) fn begin(&mut self) -> Result<(), String> {
+        self.budget.task = Cost::default();
+        for id in std::mem::take(&mut self.retired) {
+            if let Some(context) = self.contexts.remove(&id) {
+                self.shared.retain(|&n| n != id);
+                context.js.close_frame()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 卸载一个子文档及其全部后代，退还存活配额。
+    fn retire(&mut self, id: usize) {
+        let mut pending = vec![id];
+        while let Some(id) = pending.pop() {
+            let Some(context) = self.contexts.get_mut(&id) else {
+                continue;
+            };
+            let cost = std::mem::take(&mut context.cost);
+            let children = std::mem::take(&mut context.children);
+            self.budget.live.remove(cost);
+            self.budget.live.children -= children.len();
+            pending.extend(children.into_values().filter_map(|child| child.context));
+            self.retired.push(id);
+        }
+    }
+
+    fn unload(&mut self, i: usize, handle: u64) {
+        let old = self
+            .contexts
+            .get_mut(&i)
+            .and_then(|parent| parent.children.remove(&handle));
+        if let Some(old) = old {
+            self.budget.live.children -= 1;
+            if let Some(id) = old.context {
+                self.retire(id);
+            }
+        }
     }
 
     pub(super) fn target(&self, route: &[usize]) -> Option<usize> {
         let mut i = 0;
         for &ordinal in route {
-            i = (*self.contexts[i].published.get(ordinal)?)?;
-            let context = &self.contexts[i];
+            i = (*self.contexts.get(&i)?.published.get(ordinal)?)?;
+            let context = self.contexts.get(&i)?;
             if !context.shared || !context.sandbox.scripts {
                 return None;
             }
@@ -234,7 +337,7 @@ impl Page {
         Some(i)
     }
     pub(super) fn window(&mut self, i: usize) -> &mut ScriptSession {
-        &mut self.contexts[i].js
+        &mut self.contexts.get_mut(&i).expect("只使用存活的上下文").js
     }
 
     pub(super) fn load(&mut self) -> Result<(), String> {
@@ -243,11 +346,11 @@ impl Page {
     }
 
     fn load_context(&mut self, i: usize) -> Result<(), String> {
-        let report = self.contexts[i].js.run_document_scripts()?;
+        let report = self.window(i).run_document_scripts()?;
         unsupported::script_report(&report);
         if self.enabled {
             self.load_children(i)?;
-            self.contexts[i].js.fire_load()?;
+            self.window(i).fire_load()?;
             self.load_children(i)?;
         }
         Ok(())
@@ -255,31 +358,57 @@ impl Page {
 
     fn load_children(&mut self, i: usize) -> Result<(), String> {
         loop {
-            let next = self.contexts[i]
-                .js
-                .frame_navigations()?
-                .into_iter()
-                .find(|(_, revision)| !self.contexts[i].children.contains_key(revision));
+            let frames = self.window(i).frame_navigations()?;
+            let parent = &self.contexts[&i];
+            let gone: Vec<_> = parent
+                .children
+                .keys()
+                .copied()
+                .filter(|handle| frames.iter().all(|(e, _)| e.handle != *handle))
+                .collect();
+            let next = frames.into_iter().find(|(element, revision)| {
+                parent
+                    .children
+                    .get(&element.handle)
+                    .is_none_or(|child| child.revision != *revision)
+            });
+            let depth = parent.depth;
+            for handle in gone {
+                self.unload(i, handle);
+            }
             let Some((element, revision)) = next else {
                 return Ok(());
             };
-            self.attempts += 1;
-            if self.attempts > MAX_CHILDREN || self.contexts[i].depth >= MAX_DEPTH {
+            self.unload(i, element.handle);
+            let slot = Cost {
+                children: 1,
+                ..Cost::default()
+            };
+            if !self.budget.charge(slot) || depth >= MAX_DEPTH {
                 return Err("子文档数量或深度超限".into());
             }
             let child = self.open(i, &element)?;
-            self.contexts[i].children.insert(revision, child);
+            if let Some(parent) = self.contexts.get_mut(&i) {
+                parent.children.insert(
+                    element.handle,
+                    Child {
+                        revision,
+                        context: child,
+                    },
+                );
+            }
             if let Some(child) = child {
                 self.load_context(child)?;
-                self.contexts[i]
-                    .js
+                self.window(i)
                     .dispatch_frame_load(element.handle, revision)?;
+            } else {
+                self.window(i).commit_empty_frame(element.handle)?;
             }
         }
     }
 
     fn open(&mut self, i: usize, element: &FrameElement) -> Result<Option<usize>, String> {
-        let parent = &self.contexts[i];
+        let parent = &self.contexts[&i];
         let sandbox = Sandbox::parse(element.sandbox.as_deref()).within(parent.sandbox);
         let mut dir = parent.dir.clone();
         let mut ancestors = parent.ancestors.clone();
@@ -292,7 +421,7 @@ impl Page {
                 FrameSource::File(path) => {
                     let Some((key, html)) =
                         self.root
-                            .package_frame(&path, self.remaining as u64, &ancestors)
+                            .package_frame(&path, self.budget.html_left() as u64, &ancestors)
                     else {
                         return Ok(None);
                     };
@@ -301,10 +430,13 @@ impl Page {
                     (html, false, OriginPolicy::File)
                 }
             };
-        self.remaining = self
-            .remaining
-            .checked_sub(html.len())
-            .ok_or("子文档总大小超限")?;
+        let mut cost = Cost {
+            html: html.len(),
+            ..Cost::default()
+        };
+        if !self.budget.charge(cost) {
+            return Err("子文档总大小超限".into());
+        }
         let origin = if sandbox.same_origin {
             origin
         } else {
@@ -319,9 +451,12 @@ impl Page {
         let depth = parent.depth + 1;
         // 每次导航只读取本子文档声明的脚本，既不继承主文档的预载和动作权限，也不读磁盘。
         let sources = if shared && sandbox.scripts {
-            self.budget
+            let (sources, read) = self
+                .budget
                 .sources(&self.root, &dir, &html, &[])
-                .map_err(|_| "子文档外链脚本超限")?
+                .map_err(|_| "子文档外链脚本超限")?;
+            cost.add(read);
+            sources
         } else {
             BTreeMap::new()
         };
@@ -344,22 +479,27 @@ impl Page {
             script_sources: Some(sources),
             ..ScriptConfig::default()
         };
-        let js = self.contexts[i]
-            .js
+        let js = self
+            .window(i)
             .open_frame(element.handle, &html, config, origin)?;
-        let child = self.contexts.len();
-        self.contexts.push(Context {
-            js,
-            clock,
-            shared,
-            sandbox,
-            dir,
-            srcdoc,
-            depth,
-            ancestors,
-            published: Vec::new(),
-            children: Default::default(),
-        });
+        let child = self.next;
+        self.next += 1;
+        self.contexts.insert(
+            child,
+            Context {
+                js,
+                clock,
+                shared,
+                sandbox,
+                dir,
+                srcdoc,
+                depth,
+                ancestors,
+                published: Vec::new(),
+                children: Default::default(),
+                cost,
+            },
+        );
         if shared {
             self.shared.push(child);
         }
@@ -368,11 +508,14 @@ impl Page {
 
     fn discover(&mut self) -> Result<(), String> {
         loop {
-            let before = self.contexts.len();
-            for i in 0..before {
-                self.load_children(i)?;
+            let before = self.next;
+            let live: Vec<_> = self.contexts.keys().copied().collect();
+            for i in live {
+                if !self.retired.contains(&i) {
+                    self.load_children(i)?;
+                }
             }
-            if before == self.contexts.len() {
+            if before == self.next {
                 return Ok(());
             }
         }
@@ -383,7 +526,7 @@ impl Page {
             return self.main().advance_frame(elapsed);
         }
         self.discover()?;
-        let clock = self.contexts[0].clock.clone();
+        let clock = self.contexts[&0].clock.clone();
         fl_script::advance_frames(self, &clock, &ScriptConfig::default(), elapsed)
     }
 
@@ -391,12 +534,12 @@ impl Page {
         if self.enabled {
             self.discover()?;
             if !self.realtime {
-                let clock = self.contexts[0].clock.clone();
+                let clock = self.contexts[&0].clock.clone();
                 settle_frames(self, &clock, &ScriptConfig::default())?;
             }
         }
         let mut errors = 0;
-        for context in &mut self.contexts {
+        for context in self.contexts.values_mut() {
             errors += context.js.take_script_errors()?.len();
         }
         unsupported::script_errors(errors);
@@ -410,7 +553,7 @@ impl Page {
     /// 只向宿主汇总次数，和导致脚本失败的未捕获异常分列。
     pub(super) fn take_console_errors(&mut self) -> Result<usize, Error> {
         let mut count = 0usize;
-        for context in &mut self.contexts {
+        for context in self.contexts.values_mut() {
             let report = context
                 .js
                 .take_console_report()
@@ -445,8 +588,8 @@ impl Page {
 
     fn access(&self, i: usize) -> crate::semantics::FrameAccess {
         let mut access = crate::semantics::FrameAccess::default();
-        for (ordinal, child) in self.contexts[i].published.iter().enumerate() {
-            if let Some(index) = child.filter(|&n| self.contexts[n].shared) {
+        for (ordinal, child) in self.contexts[&i].published.iter().enumerate() {
+            if let Some(index) = child.filter(|&n| self.contexts[&n].shared) {
                 access.0.insert(ordinal, self.access(index));
             }
         }
@@ -454,8 +597,8 @@ impl Page {
     }
 
     fn serialize(&mut self, i: usize, left: &mut usize) -> Result<String, Error> {
-        let html = self.contexts[i]
-            .js
+        let html = self
+            .window(i)
             .serialize_html()
             .map_err(super::interactive::failed)?;
         *left = left.checked_sub(html.len()).ok_or(Error::InvalidRequest)?;
@@ -465,12 +608,16 @@ impl Page {
     fn children(&mut self, i: usize, left: &mut usize) -> Result<Vec<Option<SubframeDoc>>, Error> {
         let mut frames = Vec::new();
         let mut published = Vec::new();
-        for (_, revision) in self.contexts[i]
-            .js
+        for (element, revision) in self
+            .window(i)
             .frame_navigations()
             .map_err(super::interactive::failed)?
         {
-            let child = self.contexts[i].children.get(&revision).copied().flatten();
+            let child = self.contexts[&i]
+                .children
+                .get(&element.handle)
+                .filter(|child| child.revision == revision)
+                .and_then(|child| child.context);
             published.push(child);
             let Some(child) = child else {
                 frames.push(None);
@@ -478,13 +625,15 @@ impl Page {
             };
             frames.push(Some(SubframeDoc {
                 html: self.serialize(child, left)?,
-                base_dir: self.contexts[child].dir.clone(),
-                srcdoc: self.contexts[child].srcdoc,
-                scripting: self.contexts[child].sandbox.scripts,
+                base_dir: self.contexts[&child].dir.clone(),
+                srcdoc: self.contexts[&child].srcdoc,
+                scripting: self.contexts[&child].sandbox.scripts,
                 children: self.children(child, left)?,
             }));
         }
-        self.contexts[i].published = published;
+        if let Some(context) = self.contexts.get_mut(&i) {
+            context.published = published;
+        }
         Ok(frames)
     }
 }
@@ -494,9 +643,46 @@ impl FrameSet for Page {
         self.shared.len()
     }
     fn session(&mut self, index: usize) -> &mut ScriptSession {
-        &mut self.contexts[self.shared[index]].js
+        self.window(self.shared[index])
     }
     fn after_task(&mut self, _: usize) -> Result<(), String> {
         self.discover()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 每份 1.5 MiB，依次替换。存活合计从未超过一份，第三份仍因本命令合计超限被拒绝，
+    /// 下一条命令重新计。存活文档的份额跨命令保留。
+    #[test]
+    fn unloading_refunds_live_bytes_but_not_the_current_command() {
+        for doc in [
+            Cost {
+                html: 3 << 19,
+                ..Cost::default()
+            },
+            Cost {
+                script_bytes: 3 << 19,
+                ..Cost::default()
+            },
+        ] {
+            let mut budget = Budget::default();
+            for _ in 0..2 {
+                assert!(budget.charge(doc));
+                budget.live.remove(doc);
+            }
+            assert_eq!(budget.html_left(), MAX_BYTES - 2 * doc.html);
+            assert!(!budget.charge(doc));
+
+            let mut budget = Budget::default();
+            for _ in 0..2 {
+                assert!(budget.charge(doc));
+                budget.task = Cost::default();
+            }
+            assert_eq!(budget.html_left(), MAX_BYTES - 2 * doc.html);
+            assert!(!budget.charge(doc));
+        }
     }
 }

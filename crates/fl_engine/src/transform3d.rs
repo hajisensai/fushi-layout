@@ -599,19 +599,22 @@ impl HitMap {
     }
 
     /// 按实际绘制的嵌入变换进入子视口，返回树序路径和子文档命中。边框不属于子视口。
+    /// 进入子视口后即归子文档：没有命中区域的空白处取其根元素（CSSOM View
+    /// `elementFromPoint` 同义），只有主图未进入任何子框架时才返回 `None`。
     pub fn embedded_hit(&self, x: f64, y: f64) -> Option<FrameHit<'_>> {
         let mut map = self;
         let mut point = [x, y];
         let mut route = Vec::new();
-        let mut dom = None;
+        let mut dom: Option<&crate::dom::DomTree> = None;
         loop {
-            let (region, local) = map.region_at(point)?;
-            let Some((p, input)) = region.child_at(local) else {
-                return Some(FrameHit {
-                    route,
-                    dom: dom?,
-                    node: region.node,
-                });
+            let hit = map.region_at(point);
+            let Some((p, input)) = hit.and_then(|(region, local)| region.child_at(local)) else {
+                let dom = dom?;
+                let node = hit
+                    .map(|(region, _)| region.node)
+                    .or_else(|| dom.document_element())
+                    .unwrap_or(dom.document);
+                return Some(FrameHit { route, dom, node });
             };
             route.push(input.ordinal);
             point = p;

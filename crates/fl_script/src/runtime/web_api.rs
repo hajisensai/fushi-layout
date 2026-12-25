@@ -126,7 +126,7 @@ fn owner_size(sh: &Shared) -> Option<[f64; 2]> {
     };
     sync_embedded(&parent);
     let mut inner = parent.state.try_borrow_mut().ok()?;
-    if inner.dom.frame_revisions.get(&owner) != Some(&revision) || !inner.dom.is_connected(owner) {
+    if !inner.dom.frame_is_active(owner, revision) || !inner.dom.is_connected(owner) {
         return None;
     }
     let path = crate::layout_bridge::element_path(&inner.dom, owner)?;

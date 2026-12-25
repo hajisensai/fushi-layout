@@ -64,7 +64,7 @@ impl ChapterFlow {
 }
 
 struct Snapshot {
-    inputs: Inputs,
+    inputs: Arc<Inputs>,
     size: (f64, f64),
     flow: Flow,
 }
@@ -187,6 +187,12 @@ macro_rules! flow_fields {
                     overflow: ctx.overflow.copy_flow(),
                 }
             }
+            fn copy(&self) -> Self {
+                Self {
+                    $($field: self.$field.clone(),)*
+                    overflow: self.overflow.copy_flow(),
+                }
+            }
             fn install(self, ctx: &mut LayoutContext<'_>) {
                 // 逐层换栏标记由连续媒体的预扫描写入，不是流内布局的结果。
                 // 沿用本次排版自己的值，避免把它带进原生分页。
@@ -238,6 +244,27 @@ impl ChapterFlow {
             blocks: Arc::new(Mutex::new(blocks)),
             ..Self::default()
         }
+    }
+
+    /// 版面还可能以新代号重新发布时，把块流副本交给一次分页，原槽保留。
+    /// 比较输入只读，两份共用。
+    pub fn fork(&self) -> Self {
+        let flow = self.flow.lock().ok().and_then(|slot| {
+            slot.as_ref().map(|saved| Snapshot {
+                inputs: saved.inputs.clone(),
+                size: saved.size,
+                flow: saved.flow.copy(),
+            })
+        });
+        Self {
+            flow: Arc::new(Mutex::new(flow)),
+            ..self.clone()
+        }
+    }
+
+    /// 首次整章分页能否沿用块流。
+    pub fn is_ready(&self) -> bool {
+        self.flow.lock().is_ok_and(|slot| slot.is_some())
     }
 
     pub(super) fn begin_paragraphs(&self, env: &RunEnv<'_>, ctx: &mut LayoutContext<'_>) {
@@ -307,7 +334,7 @@ impl Snapshot {
             return None;
         }
         Some(Self {
-            inputs: Inputs::capture(env, ctx)?,
+            inputs: Arc::new(Inputs::capture(env, ctx)?),
             size,
             flow: Flow::capture(ctx),
         })
