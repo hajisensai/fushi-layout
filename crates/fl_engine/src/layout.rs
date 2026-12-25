@@ -172,7 +172,7 @@ pub struct LayoutConfig {
 }
 
 /// 逻辑行内格式化流里的单个项的载体。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum InlinePayload {
     /// 普通 DOM 文本字素簇。
     Text {
@@ -205,6 +205,8 @@ enum InlinePayload {
         root: NodeId,
         children: Vec<InlineItem>,
     },
+    /// HTML `<wbr>` 在断行与双向缓冲区里是零宽空格，不属于任何文本节点。
+    WordBreakOpportunity { elem_id: NodeId },
     /// `<br>` 强制断行。
     ForcedBreak {
         elem_id: NodeId,
@@ -217,7 +219,7 @@ enum InlinePayload {
 }
 
 /// 逻辑行内格式化流里的单个可见项（字素簇、Ruby 列或纵中横单元）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct InlineItem {
     /// 附着在首尾可见项上的水平盒边。断成多行后只在元素的真正首尾占宽。
     edges: Vec<InlineEdge>,
@@ -278,7 +280,7 @@ fn rejoin_cluster_fragments(items: &[InlineItem]) -> std::borrow::Cow<'_, [Inlin
     std::borrow::Cow::Owned(out)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct InlineEdge {
     elem: NodeId,
     side: usize,
@@ -298,6 +300,7 @@ impl InlineItem {
     fn paint_owner(&self) -> NodeId {
         match self.payload {
             InlinePayload::Text { text_node_id, .. } => text_node_id,
+            InlinePayload::WordBreakOpportunity { elem_id } => elem_id,
             _ => self.owner_elem,
         }
     }
@@ -335,6 +338,13 @@ impl InlineItem {
         )
     }
 
+    /// `<wbr>` 与同一文本中的 U+200B 一样随两侧字符一起整形。提前拆成三段
+    /// 会截断连写、改变字偶距，并在每段末尾分别取整。
+    #[inline]
+    fn is_shape_text(&self) -> bool {
+        self.is_plain_text() || matches!(self.payload, InlinePayload::WordBreakOpportunity { .. })
+    }
+
     #[inline]
     fn is_plain_text(&self) -> bool {
         matches!(self.payload, InlinePayload::Text { .. })
@@ -346,6 +356,7 @@ struct LayoutContext<'a> {
     ink: decoration_paint::InkSource,
     dom: &'a DomTree,
     styles: &'a BTreeMap<NodeId, ComputedStyle>,
+    boxes: &'a context::BoxRelations,
     fonts: &'a FontRegistry,
     face_pool: crate::text::FacePool<'a>,
     hyphenation: &'a HyphenationRegistry,
@@ -903,6 +914,7 @@ fn layout_scene_pass(
     let mixed = page.and_then(|_| page_anon::expand(dom, styles));
     let (dom, styles) = mixed.as_ref().map_or((dom, styles), |(d, s)| (d, s));
     let env = RunEnv {
+        boxes: &context::BoxRelations::new(dom, styles),
         resources,
         dom,
         styles,
@@ -966,6 +978,7 @@ pub(super) struct RunEnv<'e> {
     resources: Option<ImageResources<'e>>,
     dom: &'e DomTree,
     styles: &'e BTreeMap<NodeId, ComputedStyle>,
+    boxes: &'e context::BoxRelations,
     fonts: &'e FontRegistry,
     hyphenation: &'e HyphenationRegistry,
     cfg: &'e LayoutConfig,
@@ -1183,6 +1196,8 @@ mod horizontal_line;
 mod inline_flow;
 mod inline_items;
 mod intrinsic;
+mod korean;
+mod optimal;
 mod orthogonal_flow;
 mod paint;
 mod ruby_line;
@@ -1364,8 +1379,7 @@ impl RubyRun {
                 ruby_expansion_gap(&pair[0].shaped_text, &pair[1].shaped_text).then_some(i)
             })
             .collect();
-        // Blink 的 ApplyJustificationInternal 先按 LayoutUnit 整除得到首尾的合计
-        // 内缩，再分给两侧。奇数余量不能转移给末字，否则会把后续整行向后推。
+        // 先按 LayoutUnit 整除得到首尾的合计内缩，再分给两侧。
         let outer = if gaps.is_empty() || align == RubyAlign::Center {
             extra
         } else if align == RubyAlign::SpaceBetween {
@@ -1376,7 +1390,17 @@ impl RubyRun {
         };
         self.inset = floor_layout_unit(outer / 2.0);
         self.advances[0] += self.inset;
-        self.advances[items.len() - 1] += self.inset;
+        // Exact 按三轨最大宽度占位，末端补足奇数个布局单位的余量，
+        // 保持选择范围、占用框和后文的起点一致。首字笔尖和字间距不变。
+        // 平台对照模式沿用 Blink 两端分别向下取整的行为。
+        let trailing = if crate::glyph_metrics::backend()
+            == crate::glyph_metrics::GlyphMetricsBackend::Exact
+        {
+            outer - self.inset
+        } else {
+            self.inset
+        };
+        self.advances[items.len() - 1] += trailing;
         if !gaps.is_empty() {
             let step = (extra - outer) / gaps.len() as f64;
             for i in gaps {
@@ -1395,6 +1419,7 @@ struct RubySubLine {
     /// `breaks[j]`：第 `lead + j` 项之后是否为合法断点。
     breaks: Vec<bool>,
     glyphs: usize,
+    independent: bool,
 }
 
 impl RubySubLine {
@@ -1558,6 +1583,28 @@ fn line_indent(style: &ComputedStyle, inline_size: f64, first: bool) -> f64 {
     (value * 64.).trunc() / 64.
 }
 
+/// CSS Text 3 §6.4.3。实际扩展后仍未填满的行（含没有可用机会的行）
+/// 按末行规则放置。末行也指定两端对齐时改用居中，不能再次分配间距。
+fn alignment_after_justification(
+    style: &ComputedStyle,
+    align: TextAlign,
+    available: f64,
+    used: f64,
+) -> TextAlign {
+    if align != TextAlign::Justify
+        || !available.is_finite()
+        || ceil_layout_unit(used) >= available
+        || crate::glyph_metrics::backend() != crate::glyph_metrics::GlyphMetricsBackend::Exact
+    {
+        return align;
+    }
+    match style.text_align_last {
+        Some(TextAlign::Justify) => TextAlign::Center,
+        Some(other) => other,
+        None => TextAlign::Start,
+    }
+}
+
 fn compute_horizontal_start_x(
     origin_x: f64,
     max_width: f64,
@@ -1629,7 +1676,7 @@ fn next_line_char(items: &[InlineItem], next_idx: usize) -> Option<char> {
 // HarfBuzz 缓冲区前后文各最多保留的字符数，与整形缓存键的截断共用一个上限。
 use crate::text::SHAPE_CONTEXT_CHARS;
 
-/// 非文本项在 Blink 文本内容里的占位字符：`<br>` 为换行，其余原子项为 U+FFFC。
+/// 非文本项上下文与断行缓冲区一致。显式机会与强制换行分别处理。
 fn context_placeholder(item: &InlineItem) -> char {
     match item.payload {
         InlinePayload::ForcedBreak { .. } => '\n',
@@ -1679,7 +1726,8 @@ impl<'a> ParagraphContext<'a> {
 /// 对齐 Blink：`HarfBuzzShaper` 持有整个行内格式化上下文的文本内容，分段整形时段外字符
 /// 仍是 pre/post context，所以连写文字在不能合并整形的元素边界两侧照常取连接形。
 /// 行内项取完后接着取 `para` 里行外的项，行首 / 行尾因此与段中位置一致。
-/// 遇到非文本项时只放入它在文本内容里的占位字符并停止（占位字符不参与连写）。
+/// 非文本对象和强制换行只取占位字符，随后停止。可选断点对应的 U+200B
+/// 在阿拉伯连写中透明，不能挡住另一侧参与连写的字母（CSS Text 3 §7.3）。
 fn line_shape_context(
     items: &[InlineItem],
     first: usize,
@@ -1689,7 +1737,7 @@ fn line_shape_context(
     let mut before: Vec<char> = Vec::with_capacity(SHAPE_CONTEXT_CHARS);
     let line_before = items[..first.min(items.len())].iter().rev();
     'before: for item in line_before.chain(para.before.iter().rev()) {
-        if !item.is_plain_text() {
+        if !item.is_shape_text() {
             before.push(context_placeholder(item));
             break;
         }
@@ -1705,7 +1753,7 @@ fn line_shape_context(
     let mut after: Vec<char> = Vec::with_capacity(SHAPE_CONTEXT_CHARS);
     let line_after = items.get(end..).unwrap_or(&[]).iter();
     'after: for item in line_after.chain(para.after.iter()) {
-        if !item.is_plain_text() {
+        if !item.is_shape_text() {
             after.push(context_placeholder(item));
             break;
         }
@@ -1782,9 +1830,12 @@ fn distribute_glyph_advances(
 }
 
 fn find_sub_item_for_byte(ranges: &[(usize, usize)], byte: usize) -> Option<usize> {
+    // 子段按逻辑次序追加，空项与上一项共用末端。按上界找首个覆盖字节的项。
+    let index = ranges.partition_point(|&(_, end)| end <= byte);
     ranges
-        .iter()
-        .position(|&(s, e)| s < e && byte >= s && byte < e)
+        .get(index)
+        .filter(|&&(start, _)| start <= byte)
+        .map(|_| index)
         .or_else(|| ranges.iter().rposition(|&(s, e)| s < e))
 }
 
