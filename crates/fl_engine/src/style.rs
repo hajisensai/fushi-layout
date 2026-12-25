@@ -63,6 +63,8 @@ mod list_style;
 pub(crate) mod media;
 #[path = "overflow_style.rs"]
 pub(crate) mod overflow_style;
+#[path = "pointer_input.rs"]
+pub(crate) mod pointer_input;
 #[path = "position_style.rs"]
 mod position_style;
 #[path = "quirks.rs"]
@@ -912,6 +914,7 @@ pub struct ComputedStyle {
     /// `visibility`（继承），见 visibility.rs。
     pub visibility: Visibility,
     pub user_select: UserSelect,
+    pointer_input: Option<std::sync::Arc<pointer_input::Input>>,
     /// HTML 盒的 pointer-events，继承后仍允许后代显式恢复 auto。
     pub(crate) pointer_events: bool,
     pub box_sizing: BoxSizing,
@@ -1134,6 +1137,7 @@ impl ComputedStyle {
             table: TableStyle::default(),
             visibility: Visibility::Visible,
             user_select: UserSelect::Auto,
+            pointer_input: None,
             pointer_events: true,
             box_sizing: BoxSizing::ContentBox,
             list_style_type: ListStyleType::Disc,
@@ -1329,6 +1333,7 @@ impl ComputedStyle {
             table: parent.table.inherited(),
             visibility: parent.visibility,
             user_select: parent.user_select,
+            pointer_input: pointer_input::inherited(parent),
             pointer_events: parent.pointer_events,
             box_sizing: BoxSizing::ContentBox,
             list_style_type: parent.list_style_type.clone(),
@@ -3533,6 +3538,7 @@ fn apply_declaration(
     // 图片属性先于 display 类：object-fit 的完整取值在这里解析。
     image_style::apply(style, parent, key, val, ctx)
         || table_style::apply(style, parent, key, val, ctx)
+        || pointer_input::apply(style, parent, key, val)
         || visibility::apply(style, parent, key, val)
         || list_style::apply(style, parent, key, val, ctx)
         || apply_display_declaration(style, parent, key, val)

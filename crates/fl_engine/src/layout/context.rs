@@ -152,6 +152,7 @@ impl<'a> LayoutContext<'a> {
                 env.generated_images,
             ),
             rotated: BTreeMap::new(),
+            pointer_styles: Default::default(),
             general: BTreeMap::new(),
             transform_scroll: [0.; 2],
             split_inlines: BTreeSet::new(),

@@ -409,6 +409,7 @@ struct LayoutContext<'a> {
     /// `img` 按 srcset / picture 选中的来源、`video` 的 poster 与内联 SVG `<image>` 的位图来源。
     image_sources: BTreeMap<NodeId, crate::images::srcset::Selected>,
     rotated: BTreeMap<NodeId, crate::rotated_surface::Surface>,
+    pointer_styles: crate::transform3d::Pointers,
     /// 一般变换（旋转、斜切、矩阵、3D、透视）元素的矩阵与绘制分组。
     general: BTreeMap<NodeId, transform_layout::General>,
     /// 整页平移时保留文档原点。一般变换的行内片段先在同一坐标系求并集，再投到视口。
