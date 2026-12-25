@@ -206,6 +206,69 @@ fn activate_targets_painted_child_across_hidden_frames_and_transforms() {
     .is_err());
 }
 
+/// #241：子视口内没有命中区域的空白处属于子文档，不得派发给父文档的 iframe 元素。
+#[test]
+fn blank_space_in_a_child_viewport_never_activates_the_parent() {
+    for (sandbox, nested, allowed) in [
+        ("", false, true),
+        ("sandbox='allow-scripts allow-same-origin'", false, true),
+        ("sandbox='allow-scripts'", false, false),
+        ("sandbox='allow-same-origin'", false, false),
+        ("", true, true),
+        ("sandbox='allow-scripts'", true, false),
+    ] {
+        let mut host = Endpoint::interactive(Arc::new(Package::default()));
+        let listen =
+            "<script>document.addEventListener('click',e=>top.note('C'+e.target.tagName))</script>";
+        // 内容只有 10px 高，其余子视口没有任何命中区域。
+        let short = "<body style='margin:0'><div style='height:10px;background:red'></div>";
+        let inner = if nested {
+            format!("<body style='margin:0'><iframe style='border:0;display:block;width:70px;height:40px' srcdoc=\"{short}{listen}\"></iframe>")
+        } else {
+            format!("{short}{listen}")
+        }
+        .replace('&', "&amp;")
+        .replace('"', "&quot;");
+        let page = call(
+            &mut host,
+            request(&format!(
+                r#"<iframe {sandbox} onclick="note('P')" srcdoc="{inner}"></iframe><div id=log>S</div><script>function note(s){{document.getElementById('log').textContent+=s}}</script>"#
+            )),
+        )
+        .unwrap();
+        let mut current = version(&page);
+        for (y, target) in [(5, "CDIV"), (30, "CHTML")] {
+            let reply = call(
+                &mut host,
+                json!({"op":"activate","version":current,"x":12,"y":y}),
+            );
+            if allowed {
+                let reply = reply.unwrap();
+                let want = if y == 5 { "SCDIV" } else { "SCDIVCHTML" };
+                assert!(want.ends_with(target));
+                assert_eq!(
+                    reply.metadata["semantics"]
+                        .to_string()
+                        .matches(want)
+                        .count(),
+                    1,
+                    "{sandbox} {nested} {}",
+                    reply.metadata["semantics"]
+                );
+                current = version(&reply);
+            } else {
+                assert!(
+                    matches!(reply, Err(Error::InvalidRequest)),
+                    "{sandbox} {nested} {y}"
+                );
+            }
+        }
+        // 拒绝发生在派发之前，已发布的帧仍可用，父文档没有收到点击。
+        let last = call(&mut host, json!({"op":"frame","version":current})).unwrap();
+        assert!(!last.metadata["semantics"].to_string().contains('P'));
+    }
+}
+
 #[test]
 fn child_input_uses_live_field_and_rejects_password_and_opaque_origins() {
     for (sandbox, kind, allowed) in [
