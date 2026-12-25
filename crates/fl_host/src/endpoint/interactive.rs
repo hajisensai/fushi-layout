@@ -1,7 +1,7 @@
 //! 脚本仅由宿主以包模式显式启用。页面不能自行打开脚本或跳转到文件系统。
 mod buttons;
 use super::{
-    frames::{Page, ScriptBudget, ScriptInput},
+    frames::{Budget, Page, ScriptInput},
     Endpoint, Reply, Retained,
 };
 use crate::{Error, Session, Version, View};
@@ -215,8 +215,8 @@ impl Endpoint {
         } else {
             None
         };
-        let mut budget = ScriptBudget::default();
-        let sources = budget.sources(&root.source, &root.dir, html, preloads)?;
+        let mut budget = Budget::default();
+        let (sources, _) = budget.sources(&root.source, &root.dir, html, preloads)?;
         let config = ScriptConfig {
             script_sources: Some(sources),
             realtime,
@@ -459,6 +459,7 @@ impl Endpoint {
         else {
             unreachable!()
         };
+        page.begin().map_err(failed)?;
         let reads = sync_layout(
             &mut page,
             &self.session.current(version)?.root,

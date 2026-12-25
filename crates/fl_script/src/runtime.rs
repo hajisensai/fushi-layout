@@ -963,6 +963,16 @@ impl ScriptSession {
         })
     }
 
+    /// 释放已被替换或移出文档的子框架：脚本入口、排队任务与登记表引用立即释放并回收一次堆。
+    /// 其它同源文档仍持有的对象照常可用，占用的 DOM 配额到对象回收时才退还。
+    /// 主框架和仍活动的子框架返回错误。
+    pub fn close_frame(mut self) -> Result<(), String> {
+        match self.call(Request::CloseRealm)? {
+            Reply::Realm(result) => result.map(|_| ()),
+            _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
     /// 按文档顺序执行所有 `<script>`（含本地沙箱 `<script src>`），随后派发
     /// `DOMContentLoaded`、`load` 并结算虚拟定时器。
     ///
@@ -1452,6 +1462,7 @@ enum Request {
     Frames,
     DispatchLoad(u64, Option<u64>),
     EmptyFrame(u64),
+    CloseRealm,
     NextTimer(u64),
     FireTimer(u64),
     PendingExternal(bool),
@@ -1589,8 +1600,8 @@ impl FrameOrigin {
 /// 同一页面（同一工作线程、同一 QuickJS `Runtime`）里全部浏览上下文的登记表。
 struct AgentState {
     realms: RefCell<Vec<RealmLink>>,
-    /// 可导航对象 → 当前文档的 realm。0 是主框架。移除 iframe 后保留最后一份文档。
-    navigables: RefCell<Vec<usize>>,
+    /// 0 是主框架。编号不复用。
+    navigables: RefCell<Vec<Navigable>>,
     windows: RefCell<Vec<WindowProxy>>,
     /// 当前宿主请求所在的 realm：`postMessage` 的来源窗口（近似 HTML 的 incumbent settings object：
     /// 宿主一次请求只驱动一个框架的任务，任务里的脚本调用谁的 `postMessage`，来源都是这个框架）。
@@ -1605,6 +1616,14 @@ struct AgentState {
     dom_pool: Arc<DomPool>,
     /// 整个页面的 DOM 上限（取主框架的配置）。
     page_dom_limits: DomLimits,
+}
+
+#[derive(Clone, Copy)]
+struct Navigable {
+    /// 当前文档的 realm。
+    active: usize,
+    /// 父 realm 与承载元素，主框架为空。
+    container: Option<(usize, NodeId)>,
 }
 
 /// 一个 realm 的登记项。
@@ -1684,7 +1703,7 @@ impl AgentState {
         ) else {
             return Ok(Value::new_null(ctx.clone()));
         };
-        let active = self.navigables.borrow()[navigable];
+        let active = self.navigables.borrow()[navigable].active;
         if navigable == 0 && self.same_origin(from, active) {
             return self.visible_global(ctx, origin, active);
         }
@@ -1719,13 +1738,9 @@ impl AgentState {
         Ok(proxy.into_value())
     }
 
-    /// 导航提交：可导航对象改指 `realm`，已有代理随之更新，再把代理交给新文档作 `window`。
-    fn commit_window(&self, ctx: &Ctx<'_>, realm: usize) -> JsResult<()> {
-        let (navigable, hooks) = {
-            let realms = self.realms.borrow();
-            (realms[realm].navigable, realms[realm].hooks.clone())
-        };
-        self.navigables.borrow_mut()[navigable] = realm;
+    /// 让已有代理指向可导航对象当前的文档。
+    fn update_windows(&self, ctx: &Ctx<'_>, navigable: usize) -> JsResult<()> {
+        let realm = self.navigables.borrow()[navigable].active;
         let updates: Vec<_> = self
             .windows
             .borrow()
@@ -1737,6 +1752,62 @@ impl AgentState {
             let global = self.visible_global(ctx, origin, realm)?;
             let _: () = update.restore(ctx)?.call((realm as f64, global))?;
         }
+        Ok(())
+    }
+
+    /// iframe 元素的这次插入是否还在。
+    fn navigable_exists(&self, navigable: usize) -> bool {
+        let Some((parent, owner)) = self.navigables.borrow()[navigable].container else {
+            return true;
+        };
+        self.shared(parent).is_some_and(|parent| {
+            let inner = parent.state.borrow();
+            inner
+                .dom
+                .frames
+                .get(&owner)
+                .is_some_and(|f| f.navigable == Some(navigable))
+        })
+    }
+
+    /// 放下 `realm` 的登记引用。登记项保留，编号不复用。
+    fn close(&self, ctx: &Ctx<'_>, realm: usize) -> JsResult<()> {
+        let navigable = {
+            let mut realms = self.realms.borrow_mut();
+            let link = &mut realms[realm];
+            link.global = None;
+            link.hooks = None;
+            link.navigable
+        };
+        // iframe 已移除：代理留给仍持有它的脚本，继续指向最后一份文档，登记表不再保留。
+        // 某个源的文档全部释放后，为它建的代理也不再需要。
+        let origins: Vec<_> = self
+            .realms
+            .borrow()
+            .iter()
+            .filter(|link| link.global.is_some())
+            .map(|link| link.origin)
+            .collect();
+        let windows = std::mem::take(&mut *self.windows.borrow_mut());
+        let kept = windows
+            .into_iter()
+            .filter(|w| origins.contains(&w.origin) && self.navigable_exists(w.navigable))
+            .collect();
+        *self.windows.borrow_mut() = kept;
+        if self.navigables.borrow()[navigable].active == realm {
+            self.update_windows(ctx, navigable)?;
+        }
+        Ok(())
+    }
+
+    /// 导航提交：可导航对象改指 `realm`，已有代理随之更新，再把代理交给新文档作 `window`。
+    fn commit_window(&self, ctx: &Ctx<'_>, realm: usize) -> JsResult<()> {
+        let (navigable, hooks) = {
+            let realms = self.realms.borrow();
+            (realms[realm].navigable, realms[realm].hooks.clone())
+        };
+        self.navigables.borrow_mut()[navigable].active = realm;
+        self.update_windows(ctx, navigable)?;
         if let Some(hooks) = hooks {
             let own = self.window(ctx, realm, realm)?;
             let _: () = hooks.bind_window.restore(ctx)?.call((own,))?;
@@ -2265,7 +2336,10 @@ fn worker_main(
 ) {
     let agent = Rc::new(AgentState {
         realms: RefCell::new(Vec::new()),
-        navigables: RefCell::new(vec![0]),
+        navigables: RefCell::new(vec![Navigable {
+            active: 0,
+            container: None,
+        }]),
         windows: RefCell::default(),
         current: Cell::new(0),
         next_opaque: Cell::new(0),
@@ -2365,11 +2439,29 @@ impl Realms {
                 config,
                 origin,
             } => self.open_realm(realm, owner, &html, *config, origin),
+            Request::CloseRealm => self.close_realm(realm).map(Reply::Realm),
             other => match self.list.get_mut(realm).and_then(Option::as_mut) {
                 Some(worker) => worker.handle(other),
                 None => Err("脚本会话的 realm 不存在".to_owned()),
             },
         }
+    }
+
+    fn close_realm(&mut self, realm: usize) -> Result<Result<usize, String>, String> {
+        if realm == 0 || self.agent.fully_active(realm) {
+            return Ok(Err("不能释放仍活动的框架".to_owned()));
+        }
+        let Some(worker) = self.list.get_mut(realm).and_then(Option::take) else {
+            return Ok(Err("脚本会话的 realm 不存在".to_owned()));
+        };
+        self.agent.current.set(0);
+        let root = self.root();
+        root.context
+            .with(|ctx| self.agent.close(&ctx, realm))
+            .map_err(|e| format!("释放子框架失败：{e}"))?;
+        drop(worker);
+        root.runtime.run_gc();
+        Ok(Ok(realm))
     }
 
     fn open_realm(
@@ -2398,7 +2490,10 @@ impl Realms {
             };
             let navigable = *frame.navigable.get_or_insert_with(|| {
                 let mut navigables = self.agent.navigables.borrow_mut();
-                navigables.push(parent);
+                navigables.push(Navigable {
+                    active: parent,
+                    container: Some((parent, id)),
+                });
                 navigables.len() - 1
             });
             let previous = frame.committed.replace(revision);
@@ -2812,7 +2907,7 @@ impl Worker {
             }
             Request::NextTimer(deadline) => Ok(Reply::Timer(self.earliest_timer(deadline))),
             Request::FireTimer(id) => self.fire_queued_timer(id).map(|()| Reply::Count(0)),
-            Request::OpenRealm { .. } | Request::Shutdown => {
+            Request::OpenRealm { .. } | Request::CloseRealm | Request::Shutdown => {
                 Err("脚本工作线程收到了错位的请求".to_owned())
             }
             Request::PendingExternal(_) if !self.shared.agent.fully_active(self.shared.realm) => {

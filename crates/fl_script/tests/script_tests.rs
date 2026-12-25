@@ -4244,3 +4244,73 @@ fn media_requests_share_limits_with_links() {
         vec![HostAction::PlaySound("ok".into())]
     );
 }
+
+/// 释放已卸载的子框架：堆能回收，脚本仍持有的旧对象照常可用，同一 iframe 的窗口代理跨过
+/// 不可用的来源后仍是同一个；活动的框架和主框架拒绝释放。
+#[test]
+fn closing_replaced_frames_reclaims_the_heap_and_keeps_held_objects() {
+    let mut page = session("<html><body><iframe id=f></iframe></body></html>");
+    let open = |page: &mut ScriptSession, html: &str| {
+        let handle = page.frame_navigations().unwrap()[0].0.handle;
+        page.open_frame(
+            handle,
+            html,
+            ScriptConfig::default(),
+            fl_script::OriginPolicy::Inherit,
+        )
+        .unwrap()
+    };
+    let mut old = open(&mut page, "<body id=v0>");
+    page.eval_script(
+        "var f = document.getElementById('f'), w = f.contentWindow, doc = f.contentDocument; \
+         w.big = 'held'; 0",
+    )
+    .unwrap();
+    let mut texts = Vec::new();
+    // 每份文档留住 4 MiB，累计 128 MiB，超过 64 MiB 的堆上限。
+    for n in 1..=32 {
+        old.eval_script("globalThis.junk = new Uint8Array(4 << 20); 0")
+            .unwrap();
+        page.eval_script("f.srcdoc = 'x'; 0").unwrap();
+        let next = open(&mut page, &format!("<body id=v{n}>"));
+        old.close_frame().unwrap();
+        texts.push(
+            page.eval_script("[f.contentWindow === w, w.document.body.id].join()")
+                .unwrap(),
+        );
+        old = next;
+    }
+    let want: Vec<_> = (1..=32).map(|n| format!("true,v{n}")).collect();
+    assert_eq!(texts, want);
+    assert_eq!(
+        page.eval_script("doc.body.id + doc.body.appendChild(doc.createElement('p')).tagName")
+            .unwrap(),
+        "v0P"
+    );
+
+    // 来源不可用：窗口变为 null，再次成功后仍是原来的代理。
+    let handle = page.frame_navigations().unwrap()[0].0.handle;
+    page.commit_empty_frame(handle).unwrap();
+    assert_eq!(page.eval_script("String(f.contentWindow)").unwrap(), "null");
+    old.close_frame().unwrap();
+    let live = open(&mut page, "<body id=again>");
+    assert_eq!(
+        page.eval_script("[f.contentWindow === w, w.document.body.id].join()")
+            .unwrap(),
+        "true,again"
+    );
+    assert_eq!(live.close_frame().unwrap_err(), "不能释放仍活动的框架");
+    assert_eq!(page.eval_script("w.document.body.id").unwrap(), "again");
+
+    // 移除元素后释放，仍被持有的代理继续指向最后一份文档。
+    page.eval_script("f.srcdoc = 'x'; 0").unwrap();
+    let last = open(&mut page, "<body id=last>");
+    page.eval_script("f.remove(); 0").unwrap();
+    last.close_frame().unwrap();
+    assert_eq!(
+        page.eval_script("[w.document.body.id, String(w.frameElement)].join()")
+            .unwrap(),
+        "last,null"
+    );
+    assert!(page.close_frame().is_err());
+}
