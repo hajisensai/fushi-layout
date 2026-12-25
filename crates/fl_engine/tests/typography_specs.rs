@@ -35,6 +35,8 @@ mod arabic;
 mod justification_ancestry;
 #[path = "typography_specs/kerning.rs"]
 mod kerning;
+#[path = "typography_specs/sea_phrase.rs"]
+mod sea_phrase;
 
 fn base_options(case_id: &str) -> RenderOptions {
     RenderOptions {
