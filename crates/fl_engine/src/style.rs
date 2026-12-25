@@ -64,6 +64,8 @@ mod quirks;
 mod quirks_sheet;
 #[path = "quotes.rs"]
 pub(crate) mod quotes;
+#[path = "scroll_style.rs"]
+pub(crate) mod scroll_style;
 #[path = "visibility.rs"]
 mod visibility;
 pub use visibility::{UserSelect, Visibility};
@@ -1221,8 +1223,11 @@ impl ComputedStyle {
     pub(crate) fn follows_viewport_scroll(&self) -> bool {
         !matches!(self.position, Position::Fixed | Position::Sticky)
             && self.overflow_ext.content_visibility != overflow_style::ContentVisibility::Auto
-            && self.transforms.is_empty()
-            && self.transform3d.is_none()
+            // CSS Transforms 1 §4：纯平移与视口平移可交换。百分比的参照盒不随滚动改变，
+            // 已应用到片段和图元的位移应保留，不能二次施加。
+            && self.transforms.iter().all(|op| matches!(op, TransformOp::Translate(_, _)))
+            && self.rotated_surface.is_none()
+            && self.transform3d().is_none_or(transform_style::Transform3d::translation_only)
             && self
                 .generated
                 .iter()
@@ -3117,7 +3122,7 @@ fn load_font_face_rule(
             continue;
         }
         // 本地字体同样限定在资源根之下（UNC、设备路径、根外的文件按加载失败跳过）。
-        if root.is_package() {
+        if let Some(package) = &root.package_fonts {
             let path = resolve_local_path(css_dir, &url);
             if let Some(bytes) = root.bytes(
                 crate::local_resource::ResourceKind::Font,
@@ -3125,7 +3130,7 @@ fn load_font_face_rule(
                 crate::local_resource::MAX_FONT_BYTES,
             ) {
                 if fonts
-                    .load_bytes_with_capabilities(&fam, bytes, &ranges, caps)
+                    .load_package_face(package, &path, &fam, bytes, &ranges, caps)
                     .is_ok()
                 {
                     return;
@@ -3371,6 +3376,7 @@ fn apply_declaration(
         || position_style::apply(style, parent, key, val, ctx)
         || stacking_style::apply(style, parent, key, val)
         || overflow_style::apply(style, parent, key, val, ctx)
+        || scroll_style::apply(style, parent, key, val, ctx)
         || apply_sizing_declaration(style, key, val, ctx)
         || apply_margin_padding_declaration(style, parent, key, val, ctx)
         || apply_border_declaration(style, parent, key, val, ctx)
