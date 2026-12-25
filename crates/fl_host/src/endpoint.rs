@@ -184,6 +184,8 @@ enum Request {
     },
     LoadResilient {
         #[serde(default)]
+        report_console: bool,
+        #[serde(default)]
         frame_document: Option<String>,
         #[serde(default)]
         script_preloads: Vec<String>,
@@ -202,6 +204,8 @@ enum Request {
         view: Settings,
     },
     LoadRealtime {
+        #[serde(default)]
+        frame_document: Option<String>,
         #[serde(default)]
         script_preloads: Vec<String>,
         html: String,
@@ -265,6 +269,17 @@ impl Snapshot {
             "limits":self.layout.script_geometry.viewport_scroll_range,
             "semantics":entries,"document":self.version.document,"revision":self.version.revision,
             "schema":self.frame.schema,"viewport":self.frame.viewport,"dpr":self.frame.dpr});
+        let layer = self.layout.hit_map.pointer_layer(|route| {
+            route
+                .iter()
+                .try_fold(&self.text.frame_access, |scope, ordinal| {
+                    scope.0.get(ordinal)
+                })
+                .is_some()
+        });
+        if let Some(pointer) = layer {
+            result["pointer"] = pointer;
+        }
         if self.scroll_plan.is_some() {
             result["generation"] = json!(self.layout_revision);
         }
@@ -377,6 +392,7 @@ impl Endpoint {
                 Ok(reply)
             }
             Request::LoadResilient {
+                report_console,
                 frame_document,
                 entry,
                 html,
@@ -386,10 +402,13 @@ impl Endpoint {
             } => self.load_resilient(
                 &html,
                 view.checked()?,
-                scripts,
-                &script_preloads,
-                frame_document,
-                entry,
+                interactive::LoadOptions {
+                    scripts,
+                    report_console,
+                    preloads: &script_preloads,
+                    frames: frame_document,
+                    entry,
+                },
             ),
             Request::LoadInteractive {
                 frame_document,
@@ -407,7 +426,14 @@ impl Endpoint {
                 html,
                 view,
                 script_preloads,
-            } => self.load_interactive(&html, view.checked()?, true, &script_preloads, None),
+                frame_document,
+            } => self.load_interactive(
+                &html,
+                view.checked()?,
+                true,
+                &script_preloads,
+                frame_document,
+            ),
             Request::Tick {
                 version,
                 elapsed_ms,
@@ -434,7 +460,7 @@ impl Endpoint {
                 retained,
             } => {
                 if matches!(self.scripts, Scripts::Running(..)) {
-                    self.scroll_interactive(version, [x, y])
+                    self.scroll_interactive(version, [x, y], retained.as_ref())
                 } else {
                     self.session.scroll_with(version, [x, y], |snapshot| {
                         Self::scrolled(snapshot, retained.as_ref())
@@ -472,16 +498,8 @@ impl Endpoint {
                 }
                 if let Some(h) = hit {
                     result.metadata["path"] = json!(h.path);
-                    if matches!(self.scripts, Scripts::Running(..)) {
-                        let doc = self.session.current(version)?;
-                        if let Some(kind) = s
-                            .layout
-                            .hit_map
-                            .hit_test(x, y)
-                            .and_then(|id| interactive::field_kind(&doc.parsed.dom, id))
-                        {
-                            result.metadata["field"] = json!(kind);
-                        }
+                    if let Some(kind) = self.interactive_field(version, x, y)? {
+                        result.metadata["field"] = json!(kind);
                     }
                     if let Some(caret) = h.caret {
                         result.metadata["caret"] = json!({"path":caret.path,"node_index":caret.node_index,"offset":caret.offset});
