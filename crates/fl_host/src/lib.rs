@@ -1,6 +1,8 @@
 //! 静态文档会话原型，公共契约评审见 #144。所有操作由所属窗口串行调用。
 pub mod endpoint;
 pub mod overlay;
+mod page_origin;
+mod patch_png;
 mod reveal;
 pub mod semantics;
 pub mod text;
@@ -130,6 +132,8 @@ pub struct Snapshot {
     scroll_context: fl_script::scroll_view::Context,
     scroll_plan: Option<fl_engine::ScrollPlan>,
     layout_revision: u64,
+    chapter_flow: Option<fl_engine::layout::ChapterFlow>,
+    page_origin: page_origin::Origin,
     rasters: fl_engine::RasterCache,
 }
 
@@ -182,6 +186,7 @@ impl Drop for PendingScroll<'_> {
 
 #[derive(Clone)]
 struct Resources {
+    chapter: bool,
     dir: PathBuf,
     source: ResourceRoot,
     frames: Option<Vec<Option<fl_engine::subframe::SubframeDoc>>>,
@@ -194,6 +199,7 @@ impl Resources {
         Ok(Self {
             dir,
             source,
+            chapter: false,
             frames: None,
             frame_access: Default::default(),
         })
@@ -203,9 +209,20 @@ impl Resources {
         Self {
             dir: PathBuf::new(),
             source: ResourceRoot::package(provider),
+            chapter: false,
             frames: None,
             frame_access: Default::default(),
         }
+    }
+}
+
+fn chapter_source(
+    root: &ResourceRoot,
+    flow: &Option<fl_engine::layout::ChapterFlow>,
+) -> ResourceRoot {
+    match flow {
+        Some(flow) => root.clone().with_chapter_flow(flow.clone()),
+        None => root.clone(),
     }
 }
 
@@ -320,6 +337,8 @@ fn render(
             .set_viewport_scroll(scroll)
             .map_err(Error::Render)?;
     }
+    let chapter_flow =
+        (root.chapter && scroll == [0., 0.]).then(fl_engine::layout::ChapterFlow::default);
     let HostFrame {
         scroll_plan,
         layout,
@@ -331,7 +350,7 @@ fn render(
         &root.dir,
         &opts,
         &axes,
-        reads.map_or(&root.source, ScriptReads::root).clone(),
+        chapter_source(reads.map_or(&root.source, ScriptReads::root), &chapter_flow),
         root.frames.as_deref(),
         view.pointers,
     )
@@ -339,6 +358,8 @@ fn render(
     let mut snapshot = Snapshot {
         scroll_context: Default::default(),
         layout_revision: version.revision,
+        chapter_flow,
+        page_origin: Default::default(),
         rasters,
         scroll_plan,
         text: text::Model::with_context(

@@ -381,8 +381,10 @@ dependencies = [
  "fl_script",
  "fl_tree",
  "icu_properties",
+ "png",
  "serde",
  "serde_json",
+ "tiny-skia",
  "unicode-segmentation",
 ]
 

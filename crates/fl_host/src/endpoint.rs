@@ -321,6 +321,9 @@ impl Snapshot {
         if self.scroll_plan.is_some() {
             result["generation"] = json!(self.layout_revision);
             result["preview_scroll"] = json!(true);
+            if self.page_origin.available() {
+                result["page_origin"] = json!(true);
+            }
         }
         result
     }
@@ -334,10 +337,17 @@ impl Snapshot {
             ),
             None => self.rasters.rasterize(&self.frame, &self.fonts),
         };
-        pixels
-            .map_err(Error::Render)?
+        let pixels = pixels.map_err(Error::Render)?;
+        let png = pixels
             .encode_png()
-            .map_err(|e| Error::Render(e.to_string()))
+            .map_err(|e| Error::Render(e.to_string()))?;
+        if self.chapter_flow.is_some()
+            && self.scroll_plan.is_some()
+            && self.layout.script_geometry.viewport_scroll == [0., 0.]
+        {
+            self.page_origin.remember(pixels);
+        }
+        Ok(png)
     }
 }
 
@@ -649,9 +659,10 @@ impl Endpoint {
     }
 
     fn frame(s: &Snapshot) -> Result<Reply, Error> {
+        let png = s.png()?;
         Ok(Reply {
             metadata: s.metadata(),
-            png: s.png()?,
+            png,
         })
     }
 

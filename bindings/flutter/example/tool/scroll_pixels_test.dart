@@ -10,10 +10,14 @@ import 'package:fushi_layout/session.dart';
 class RecordingTransport implements FlTransport {
   RecordingTransport(this.transport);
   final FlTransport transport;
+  int originPatches = 0;
   int complete = 0, partial = 0, reused = 0, prepared = 0;
   @override
   Future<Map<String, dynamic>> send(Map<String, dynamic> request) async {
     final Map<String, dynamic> data = await transport.send(request);
+    if (request['request']['op'] == 'native_page' &&
+        data['origin_patch'] != null &&
+        data['png'] != null) originPatches++;
     if (request['request']['op'] == 'preview_scroll') prepared++;
     if (request['request']['op'] == 'scroll') {
       if (data['reuse'] == null) {
@@ -114,4 +118,90 @@ void main() {
     expect(record.reused, greaterThanOrEqualTo(3));
     expect(record.complete, greaterThanOrEqualTo(3));
   }, timeout: const Timeout(Duration(minutes: 2)));
+  test('连续章滚动后分页，原点补片逐像素等于完整页，命中、语义和学习单位一致', () async {
+    final root = Directory.current.parent.parent.parent.path;
+    final exe = Platform.environment['FL_TEST_EXE'] ??
+        '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}';
+    Future<RecordingTransport> start() async =>
+        RecordingTransport(await PreviewTransport.start(
+            executable: exe,
+            read: (kind, key, limit) async => kind == 'font' &&
+                    key == 'face.woff'
+                ? File('$root/crates/fl_engine/tests/corpus/assets/ahem.woff')
+                    .readAsBytes()
+                : null));
+    final record = await start();
+    // 三张双倍密度图。滚动超出一个视口后，原点和最近两帧仍能同时保留。
+    final fast = FlSession(record, retainedBytes: 3 * 240 * 150 * 4 * 4);
+    final full = FlSession(await start(), retainedBytes: 0);
+    addTearDown(fast.close);
+    addTearDown(full.close);
+    final html = '''<!doctype html><html data-fl-flow="neutral"><style>
+      @font-face{font-family:A;src:url(face.woff)}
+      body{margin:0;font-family:A}p{margin:0;line-height:32px;orphans:1;widows:1}</style>
+      <body>${'<p>abcd</p>' * 28}''';
+    for (final mode in ['horizontal-tb', 'vertical-rl', 'vertical-lr']) {
+      final move = mode == 'horizontal-tb'
+          ? const ui.Offset(0, 64)
+          : ui.Offset(mode == 'vertical-lr' ? 64 : -64, 0);
+      for (final scale in [1.0, 1.5, 2.0]) {
+        final view =
+            FlSettings(size: const ui.Size(240, 150), dpr: scale, mode: mode);
+        Future<FlNativePage> open(FlSession session) async {
+          var current =
+              await session.loadChapter(html, view, chapter: 'c', units: 28);
+          for (int i = 1; i <= 8; i++) {
+            final prior = current;
+            current =
+                await session.scrollTo(prior.version, move * i.toDouble());
+            try {
+              expect(current.offset, move * i.toDouble());
+              if (session == fast) {
+                expect(
+                    await session.prepareScroll(current, prior.offset), isTrue);
+              }
+            } finally {
+              prior.image.dispose();
+            }
+          }
+          current.image.dispose();
+          return session.pageAt(current.version, 0);
+        }
+
+        final a = await open(fast);
+        final b = await open(full);
+        try {
+          final aa = (await a.image.toByteData())!.buffer.asUint8List();
+          final bb = (await b.image.toByteData())!.buffer.asUint8List();
+          expect(listEquals(aa, bb), isTrue, reason: '$mode $scale');
+          expect(a.first?.rect, b.first?.rect);
+          expect(a.last?.rect, b.last?.rect);
+          expect(a.unplaced, 0);
+          expect(a.count, b.count);
+          List<Object> entries(FlNativePage page) => [
+                for (final n in page.semantics)
+                  (n.label, n.path, n.bounds, n.role, n.level)
+              ];
+          expect(entries(a), entries(b));
+          final first = await fast.pickPage(a, a.first!.rect.center);
+          final last = await fast.pickPage(a, a.last!.rect.center);
+          final start = await full.pickPage(b, b.first!.rect.center);
+          final end = await full.pickPage(b, b.last!.rect.center);
+          expect(first.position, isNotNull);
+          expect(first.position, start.position);
+          expect(last.caret, end.caret);
+          expect(first.anchor?.toJson(), start.anchor?.toJson());
+          final selection = (await fast.selectPages(a, first, last)).selection!;
+          final reference = (await full.selectPages(b, start, end)).selection!;
+          expect(selection.text, reference.text);
+          expect(selection.ranges, reference.ranges);
+          expect(selection.rects, reference.rects);
+        } finally {
+          a.image.dispose();
+          b.image.dispose();
+        }
+      }
+    }
+    expect(record.originPatches, 9);
+  });
 }
