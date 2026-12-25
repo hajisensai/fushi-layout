@@ -16,7 +16,9 @@ use super::floats::{
     anchor_on_line, first_segment_end, line_capacity, ExclusionSpace, LineSlot, SlotRounds,
 };
 use super::{line_indent, rejoin_cluster_fragments, trim_trailing_spaces};
-use super::{ComputedStyle, InlineItem, LayoutContext, LengthOrAuto, LineInfo};
+use super::{
+    ComputedStyle, InlineItem, LayoutContext, LengthOrAuto, LineInfo, VerticalInlineSpace,
+};
 use crate::dom::NodeId;
 use crate::style::{FloatSide, WritingMode};
 
@@ -119,10 +121,9 @@ impl LayoutContext<'_> {
             id,
             0.,
             content_y + inline_start + mt,
-            inline_size,
+            VerticalInlineSpace::definite(inline_size).with_fixed(height_override),
             true,
             false,
-            height_override,
             writing_mode,
         );
         let outer_block = (ms + res.border_width + me).max(0.);

@@ -368,10 +368,6 @@ impl<'a> LayoutContext<'a> {
         let mt = style.margin[0];
         let mb = style.margin[2];
         let ml = style.margin[3];
-        let pt = style.padding[0];
-        let pb = style.padding[2];
-        let bt = style.border_width[0];
-        let bb = style.border_width[2];
         let box_x = avail_x + ml;
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
         let definite_cb_h = self.containing_block_definite_height(id);
@@ -394,6 +390,11 @@ impl<'a> LayoutContext<'a> {
                 );
             }
         }
+        let space = VerticalInlineSpace {
+            available: avail_space,
+            percent_base: definite_cb_h,
+            fixed: None,
+        };
         // 替换元素按自身逻辑轴求替换尺寸，行内轴的可用尺寸即上面的可用空间。
         if crate::images::is_replaced(self.dom.tag_name(id)) {
             let fixed = self.height_override.get(&id).copied();
@@ -401,10 +402,9 @@ impl<'a> LayoutContext<'a> {
                 id,
                 box_x,
                 box_y,
-                avail_space,
+                space.with_fixed(fixed),
                 true,
                 false,
-                fixed,
                 style.writing_mode,
             );
             let rect = self.box_rects[&id];
@@ -417,41 +417,19 @@ impl<'a> LayoutContext<'a> {
                 last_baseline: None,
             };
         }
-        let resolved = style.has_inline_keywords().then(|| {
-            let mut copy = style.clone();
-            self.resolve_inline_keywords(id, &mut copy, Some(avail_space));
-            copy
+        let fixed = self.height_override.get(&id).copied();
+        // 表格按列约束求自己的行内尺寸，只需要可用空间与百分比基准（table_layout.rs）。
+        let table = style.table.role == crate::style::TableRole::Table;
+        let fixed = fixed.or_else(|| {
+            (!table).then(|| self.orthogonal_vertical_content_height(id, style, space))
         });
-        let style = resolved.as_ref().unwrap_or(style);
-        let resolved_content_h = match self.resolve_length_raw(style.height, definite_cb_h) {
-            Some(h) => Self::to_content_size(h, bt + bb + pt + pb, style.box_sizing),
-            // aspect-ratio：正交盒的行内轴（高度）auto 按 fit-content；块尺寸（宽度）确定时
-            // 取比例换算值（Blink `ComputeInlineSizeForFragmentInternal`）。
-            None => {
-                match self.aspect_auto_inline_size(id, style, InlineSpace::fit_content(avail_space))
-                {
-                    Some(h) => h,
-                    None => {
-                        let avail_content_h = (avail_space - mt - mb - bt - bb - pt - pb).max(0.0);
-                        let (min_c, max_c) = self.vertical_intrinsic_heights(id);
-                        max_c.min(min_c.max(avail_content_h))
-                    }
-                }
-            }
-        };
-        let resolved_content_h = self
-            .height_override
-            .get(&id)
-            .copied()
-            .unwrap_or(resolved_content_h);
         let _ = self.layout_vertical_block(
             id,
             box_x,
             box_y,
-            resolved_content_h,
+            space.with_fixed(fixed),
             true,
             false,
-            Some(resolved_content_h),
             style.writing_mode,
         );
         let rect = self.box_rects[&id];
@@ -465,23 +443,50 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// 正交竖排盒的内容区高度：`fit-content` 取可用空间，百分比取包含块的确定高度。
+    fn orthogonal_vertical_content_height(
+        &mut self,
+        id: NodeId,
+        style: &ComputedStyle,
+        space: VerticalInlineSpace,
+    ) -> f64 {
+        let vp =
+            style.padding[0] + style.padding[2] + style.border_width[0] + style.border_width[2];
+        let mut style = style.clone();
+        self.resolve_inline_keywords(id, &mut style, Some(space.available));
+        let preferred = match self.resolve_length_raw(style.height, space.percent_base) {
+            Some(h) => Self::to_content_size(h, vp, style.box_sizing),
+            // aspect-ratio：正交盒的行内轴（高度）auto 按 fit-content；块尺寸（宽度）确定时
+            // 取比例换算值（Blink `ComputeInlineSizeForFragmentInternal`）。
+            None => {
+                let fit = InlineSpace::fit_content(space.available);
+                self.aspect_auto_inline_size(id, &style, fit)
+                    .unwrap_or_else(|| {
+                        let sizes = self.vertical_intrinsic_heights(id);
+                        let margins = style.margin[0] + style.margin[2];
+                        Self::fit_inline_size(sizes, Some(space.available - margins - vp))
+                    })
+            }
+        };
+        self.clamp_content_height(preferred, &style, space.percent_base, vp)
+    }
+
     /// 竖排替换元素的边框盒（Blink `ComputeReplacedSize` 在子盒书写模式下求解）。
-    /// `containing_height` 是行内轴的可用尺寸与百分比基准；`fixed_inline` 是父级给定的内容区
-    /// 行内尺寸（弹性主尺寸、网格拉伸等），与 `width_override` 给定的块尺寸一样按固定尺寸处理。
+    /// 父级给定的行内尺寸（弹性主尺寸、网格拉伸等）与 `width_override` 给定的块尺寸一样
+    /// 按固定尺寸处理。
     pub(super) fn layout_vertical_replaced(
         &mut self,
         id: NodeId,
         origin_x: f64,
         avail_y: f64,
-        containing_height: f64,
+        space: VerticalInlineSpace,
         is_bfc_root: bool,
-        fixed_inline: Option<f64>,
     ) -> VerticalBlockResult {
         let mut style = self.style(id).clone();
-        style.resolve_box_percentages(containing_height);
+        style.resolve_box_percentages(space.available);
         self.record_resolved_insets(id, &style);
-        let saved = fixed_inline.map(|h| self.height_override.insert(id, h));
-        let (content_w, content_h) = self.replaced_content_size(id, &style, containing_height);
+        let saved = space.fixed.map(|h| self.height_override.insert(id, h));
+        let (content_w, content_h) = self.replaced_content_size(id, &style, space.available);
         match saved {
             Some(Some(prev)) => {
                 self.height_override.insert(id, prev);
@@ -527,12 +532,12 @@ impl<'a> LayoutContext<'a> {
         id: NodeId,
         origin_x: f64,
         avail_y: f64,
-        containing_height: f64,
+        space: VerticalInlineSpace,
         is_bfc_root: bool,
         is_root_html: bool,
-        content_height_override: Option<f64>,
         parent_wm: WritingMode,
     ) -> VerticalBlockResult {
+        let containing_height = space.available;
         let mut style = self.style(id).clone();
         style.resolve_box_percentages(containing_height);
         self.record_resolved_insets(id, &style);
@@ -559,14 +564,7 @@ impl<'a> LayoutContext<'a> {
         }
         // 竖排替换元素：按自身书写模式的逻辑轴求替换尺寸（行内轴为物理高度），不做块流排版。
         if crate::images::is_replaced(self.dom.tag_name(id)) {
-            return self.layout_vertical_replaced(
-                id,
-                origin_x,
-                avail_y,
-                containing_height,
-                is_bfc_root,
-                content_height_override,
-            );
+            return self.layout_vertical_replaced(id, origin_x, avail_y, space, is_bfc_root);
         }
 
         let effective_wm = if is_root_html {
@@ -597,13 +595,10 @@ impl<'a> LayoutContext<'a> {
         // 竖排行内轴对应物理高度。先按盒模型解析首选尺寸，再应用逻辑 min/max，
         // 使断行、后代百分比、最终边框盒三者使用相同的内容高度。
         let vp = bt + bb + pt + pb;
-        let height_base = if content_height_override.is_some() {
-            self.containing_block_definite_height(id)
-        } else {
-            Some(containing_height)
-        };
-        self.resolve_inline_keywords(id, &mut style, height_base.or(Some(containing_height)));
-        let preferred_h = content_height_override
+        let height_base = space.percent_base;
+        self.resolve_inline_keywords(id, &mut style, Some(containing_height));
+        let preferred_h = space
+            .fixed
             .or_else(|| {
                 self.resolve_length_raw(style.height, height_base)
                     .map(|h| Self::to_content_size(h, vp, style.box_sizing))
@@ -1097,10 +1092,9 @@ impl<'a> LayoutContext<'a> {
                 child,
                 0.0,
                 content_y,
-                content_height,
+                VerticalInlineSpace::definite(content_height),
                 false,
                 false,
-                None,
                 writing_mode,
             );
             if is_none {

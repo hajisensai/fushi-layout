@@ -329,6 +329,8 @@ impl LayoutContext<'_> {
             (s.width, s.height)
         };
         let both_inline = i0.is_some() && i1.is_some();
+        // CSS Sizing 3 §3.2：块轴的固有尺寸关键字等于内容块尺寸，只有计算值 auto 才随两侧偏移拉伸。
+        let block_auto = b_len == crate::style::LengthOrAuto::Auto && s.block_keyword().is_none();
         let inline = self
             .resolve_length_raw(i_len, Some(i_cb))
             .map(|v| Self::to_content_size(v, i_pb, s.box_sizing))
@@ -339,8 +341,8 @@ impl LayoutContext<'_> {
                 let avail = (available - i_m - i_pb).max(0.);
                 // aspect-ratio（Blink ComputeOofInlineDimensions）：块尺寸确定时按 fit-content 取比例
                 // 换算值；块轴两侧偏移都给定时，单侧行内偏移的 fit-content 以拉伸后的块尺寸换算。
-                let inset_block = match (b0, b1, b_len) {
-                    (Some(b0), Some(b1), crate::style::LengthOrAuto::Auto) => {
+                let inset_block = match (b0, b1) {
+                    (Some(b0), Some(b1)) if block_auto => {
                         let border = (b_cb - b0 - b1 - b_m).max(b_pb);
                         let content = if vertical {
                             self.clamp_content_width(border - b_pb, &s, cb.width, b_pb)
@@ -385,7 +387,7 @@ impl LayoutContext<'_> {
             .map(|v| Self::to_content_size(v, b_pb, s.box_sizing))
             .or_else(|| {
                 // 有比例的盒在块尺寸 auto 时由行内尺寸换算，不随块轴两侧偏移拉伸。
-                if replaced || table || self.aspect_applies(id, &s) {
+                if replaced || table || !block_auto || self.aspect_applies(id, &s) {
                     None
                 } else {
                     Some((b_cb - b_m - b_pb - b0? - b1?).max(0.))

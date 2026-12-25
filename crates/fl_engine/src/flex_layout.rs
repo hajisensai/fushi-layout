@@ -1714,6 +1714,14 @@ impl LayoutContext<'_> {
                     .map(|v| Self::to_content_size(v, hp, s.box_sizing))
             });
             if is_column {
+                // CSS Flexbox 1 §4.5：内容尺寸建议是主轴的 min-content。正交横排项目的主轴是
+                // 自身行内轴，不能用按首选宽度排出的结果代替；竖排项目的块轴则由排版得出。
+                let min_content_w = match it.kind {
+                    FlexItemKind::Element(c) if !self.style(c).writing_mode.is_vertical() => {
+                        Some(self.intrinsic_widths(c).0)
+                    }
+                    _ => None,
+                };
                 // 交叉轴是行内轴（物理高度）。
                 let avail = (inline_size - lm[0] - lm[1] - vp).max(0.0);
                 let raw = match specified_h {
@@ -1755,7 +1763,8 @@ impl LayoutContext<'_> {
                         let min_w = match s.min_width {
                             MinSize::Auto if s.overflow_scroll_or_clip => 0.0,
                             MinSize::Auto => {
-                                specified_w.map_or(natural, |w| w.min(natural)).min(max_w)
+                                let content = min_content_w.unwrap_or(natural);
+                                specified_w.map_or(content, |w| w.min(content)).min(max_w)
                             }
                             other => self
                                 .resolve_min_size_content(
@@ -2271,10 +2280,9 @@ impl LayoutContext<'_> {
                         c,
                         0.0,
                         0.0,
-                        inline_size,
+                        VerticalInlineSpace::definite(inline_size).with_fixed(Some(phys_h)),
                         true,
                         false,
-                        Some(phys_h),
                         cs.writing_mode,
                     );
                     if phys_w.is_some() {

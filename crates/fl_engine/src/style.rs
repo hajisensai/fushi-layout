@@ -1145,6 +1145,15 @@ impl ComputedStyle {
         }
     }
 
+    /// 块轴尺寸写成固有尺寸关键字时长度部分仍为 auto，但计算值不是 auto，不参与拉伸。
+    pub(crate) fn block_keyword(&self) -> Option<IntrinsicSize> {
+        if self.writing_mode.is_vertical() {
+            self.width_keyword
+        } else {
+            self.height_keyword
+        }
+    }
+
     pub(crate) fn has_inline_keywords(&self) -> bool {
         let (min, max) = if self.writing_mode.is_vertical() {
             (self.min_height, self.max_height)

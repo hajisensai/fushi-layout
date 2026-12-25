@@ -25,7 +25,7 @@ pub(super) use oof::GridOofArea;
 use super::aspect_ratio::{AutoSize, InlineSpace};
 use super::{
     floor_layout_unit, snap_layout_unit, ComputedStyle, Direction, Display, FlexItem, FlexItemKind,
-    LayoutContext, LengthOrAuto, MinSize, NodeId, NodeKind, WritingMode,
+    LayoutContext, LengthOrAuto, MinSize, NodeId, NodeKind, VerticalInlineSpace, WritingMode,
 };
 use crate::style::grid_style::{Breadth, ContentAlign, Placement, TrackList, TrackSize};
 use crate::style::{AlignItems, LengthPercentage, MaxSize};
@@ -784,23 +784,25 @@ impl LayoutContext<'_> {
                         (cs.height, cs.min_height)
                     };
                     // §6.6 最小贡献：首选尺寸确定时取最小内容贡献；否则以使用的最小尺寸为首选尺寸。
-                    let minimum = if matches!(pref, LengthOrAuto::Px(_)) {
-                        mn
-                    } else if !matches!(min_size, MinSize::Auto) {
-                        self.resolve_min_size_content(
-                            min_size,
-                            None,
-                            pb,
-                            cs.box_sizing,
-                            Some((mn - mbp, mx - mbp)),
-                        )
-                        .unwrap_or(0.)
-                            + mbp
-                    } else if auto_min && !cs.overflow_scroll_or_clip {
-                        cap.map_or(mn, |cap| mn.min(cap.max(mbp)))
-                    } else {
-                        mbp
-                    };
+                    // 最小贡献取最小内容约束，此时 fit-content 等于 min-content（CSS Sizing 3 §5.2）。
+                    let minimum =
+                        if matches!(pref, LengthOrAuto::Px(_)) || min_size == MinSize::FitContent {
+                            mn
+                        } else if !matches!(min_size, MinSize::Auto) {
+                            self.resolve_min_size_content(
+                                min_size,
+                                None,
+                                pb,
+                                cs.box_sizing,
+                                Some((mn - mbp, mx - mbp)),
+                            )
+                            .unwrap_or(0.)
+                                + mbp
+                        } else if auto_min && !cs.overflow_scroll_or_clip {
+                            cap.map_or(mn, |cap| mn.min(cap.max(mbp)))
+                        } else {
+                            mbp
+                        };
                     (mn, mx, minimum)
                 }
             };
@@ -2257,10 +2259,9 @@ impl LayoutContext<'_> {
                 c,
                 0.,
                 top + cs.margin[0],
-                area_h,
+                VerticalInlineSpace::definite(area_h).with_fixed(Some(content_h)),
                 true,
                 false,
-                Some(content_h),
                 wm,
             )
             .border_width
@@ -2271,7 +2272,15 @@ impl LayoutContext<'_> {
                 self.height_override.insert(c, content_h);
             }
             let w = self
-                .layout_vertical_block(c, 0., top, area_h, true, false, None, wm)
+                .layout_vertical_block(
+                    c,
+                    0.,
+                    top,
+                    VerticalInlineSpace::definite(area_h),
+                    true,
+                    false,
+                    wm,
+                )
                 .border_width;
             if stretched {
                 self.height_override.remove(&c);

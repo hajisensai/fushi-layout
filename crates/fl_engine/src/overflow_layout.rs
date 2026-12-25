@@ -26,7 +26,8 @@ use std::ops::Range;
 
 use super::{
     snap_layout_unit, BlockResult, DisplayItem, InlineItem, InlinePayload, LayoutContext, LineGeom,
-    MarginStrut, NodeId, PositionedGlyph, Rect, StyledFontSubrun, VerticalBlockResult, IDENTITY,
+    MarginStrut, NodeId, PositionedGlyph, Rect, StyledFontSubrun, VerticalBlockResult,
+    VerticalInlineSpace, IDENTITY,
 };
 use crate::style::overflow_style::{ClipBox, ContentVisibility, ScrollbarWidth, TextOverflow};
 use crate::style::{ComputedStyle, Direction, LengthOrAuto, Overflow, WritingMode};
@@ -427,10 +428,9 @@ impl LayoutContext<'_> {
         id: NodeId,
         origin_x: f64,
         avail_y: f64,
-        containing_height: f64,
+        space: VerticalInlineSpace,
         is_bfc_root: bool,
         is_root_html: bool,
-        content_height_override: Option<f64>,
         parent_wm: WritingMode,
     ) -> VerticalBlockResult {
         let style = self.style(id);
@@ -460,23 +460,15 @@ impl LayoutContext<'_> {
         let clamped_before = self.overflow.clamp.is_some_and(|c| c.bottom.is_some());
         let outer_first = self.enter_past_clamp(clamped_before);
         let mut result = if table {
-            self.layout_vertical_table(
-                id,
-                origin_x,
-                avail_y,
-                containing_height,
-                is_bfc_root,
-                content_height_override,
-            )
+            self.layout_vertical_table(id, origin_x, avail_y, space, is_bfc_root)
         } else {
             self.layout_vertical_block_flow(
                 id,
                 origin_x,
                 avail_y,
-                containing_height,
+                space,
                 is_bfc_root,
                 is_root_html,
-                content_height_override,
                 parent_wm,
             )
         };

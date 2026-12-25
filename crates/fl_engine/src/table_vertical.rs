@@ -13,7 +13,7 @@
 use super::table_borders::{BLOCK_END, BLOCK_START, INLINE_END, INLINE_START};
 use super::table_grid::GridCell;
 use super::table_layout::{cell_block_size, has_content, table_sections, MeasuredCell, Plan};
-use super::{Direction, LayoutContext, NodeId, Rect, VerticalBlockResult};
+use super::{Direction, LayoutContext, NodeId, Rect, VerticalBlockResult, VerticalInlineSpace};
 use crate::style::{ComputedStyle, LengthOrAuto, WritingMode};
 
 /// 竖排单元格一次排版的结果。
@@ -40,9 +40,8 @@ impl LayoutContext<'_> {
         id: NodeId,
         origin_x: f64,
         avail_y: f64,
-        containing_height: f64,
+        space: VerticalInlineSpace,
         is_bfc_root: bool,
-        content_height_override: Option<f64>,
     ) -> VerticalBlockResult {
         let style = self.style(id).clone();
         let wm = style.writing_mode;
@@ -51,18 +50,13 @@ impl LayoutContext<'_> {
         self.vertical_baselines.remove(&id);
         let plan = self.table_plan(id);
         let caption_min = self.caption_min(&plan);
-        let margins = style.margin[0] + style.margin[2];
-        let available = match content_height_override {
-            Some(h) => {
-                h + style.padding[0]
-                    + style.padding[2]
-                    + style.border_width[0]
-                    + style.border_width[2]
-                    + margins
-            }
-            None => containing_height,
-        };
-        let assigned = self.table_inline_size(&plan, &style, available, None, caption_min);
+        let assigned = self.table_inline_size(
+            &plan,
+            &style,
+            (space.available, space.percent_base),
+            space.fixed,
+            caption_min,
+        );
         let widths = plan.column_widths(assigned);
         // 求行高用折叠前的列位置；有折叠列时单元格最终按折叠后的列位置排版（table_collapse.rs）。
         let measure_offsets = plan.column_offsets(&widths);
@@ -72,7 +66,7 @@ impl LayoutContext<'_> {
         } else {
             measure_offsets.clone()
         };
-        let height = if columns_collapsed && content_height_override.is_none() {
+        let height = if columns_collapsed && space.fixed.is_none() {
             plan.collapsed_inline_size(&offsets, caption_min)
         } else {
             assigned
@@ -329,10 +323,13 @@ impl LayoutContext<'_> {
                 cell.id,
                 0.,
                 y + res[0] - cs.border_width[0],
-                w,
+                VerticalInlineSpace {
+                    available: w,
+                    percent_base: None,
+                    fixed: Some(content),
+                },
                 true,
                 false,
-                Some(content),
                 wm,
             )
             .border_width;
@@ -375,10 +372,9 @@ impl LayoutContext<'_> {
             caption,
             0.,
             y + cs.margin[0],
-            height,
+            VerticalInlineSpace::definite(height).with_fixed(Some(content)),
             true,
             false,
-            Some(content),
             wm,
         )
         .border_width
