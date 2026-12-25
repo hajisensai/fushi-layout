@@ -15,10 +15,13 @@ enum FlEpubSide { auto, left, right, center }
 
 enum FlEpubOrientation { auto, portrait, landscape }
 
+/// 固定页的作者视口。null 表示该轴取阅读器视口。
+typedef _Viewport = ({double? width, double? height});
+
 /// 按书脊出现位置解析，不按资源路径去重。宿主传入 OPF 全局元数据和当前
 /// itemref 的 properties，已将词汇表前缀解析为标准 rendition: 名称。
 final class FlRendition {
-  const FlRendition._(this.flow, this.viewport, this.center, this.writingMode,
+  const FlRendition._(this.flow, this._viewport, this.center, this.writingMode,
       this.orientation, this.spread, this.side);
 
   factory FlRendition.resolve({
@@ -44,8 +47,8 @@ final class FlRendition {
           .map((t) => t.substring(prefix.length))
           .where(allowed.contains)
           .toList();
-      if (local.length > 1) throw FormatException('重复指定章节的 $key');
-      if (local.isNotEmpty) return local.single;
+      // EPUB RS 3.3：同一属性有多个覆盖值时必须只用第一个。集合保留书写顺序。
+      if (local.isNotEmpty) return local.first;
       final global = metadata['rendition:$key']?.trim();
       return global != null && allowed.contains(global) ? global : 'auto';
     }
@@ -86,7 +89,25 @@ final class FlRendition {
   }
 
   final FlEpubFlow flow;
-  final Size? viewport;
+  final _Viewport? _viewport;
+
+  /// 作者以数字给全宽高的固定页尺寸。可重排章节，以及有一轴声明为
+  /// device-width / device-height 的固定页为 null，后者见 [viewportIn]。
+  Size? get viewport => switch (_viewport) {
+        (width: final width?, height: final height?) => Size(width, height),
+        _ => null,
+      };
+
+  /// 固定页是否有一轴声明为 device-width / device-height，须由阅读器视口补足。
+  bool get usesReaderViewport => _viewport != null && viewport == null;
+
+  /// 固定页在阅读器视口 [reader] 中的尺寸，未定的轴取视口的 100%。可重排章节为 null。
+  Size? viewportIn(Size reader) => switch (_viewport) {
+        (:final width, :final height) =>
+          Size(width ?? reader.width, height ?? reader.height),
+        null => null,
+      };
+
   final bool center;
   final String? writingMode;
   final FlEpubOrientation orientation;
@@ -113,14 +134,19 @@ final class FlRendition {
       center || side == FlEpubSide.center || spread == FlEpubSpread.none;
 
   // EPUB RS 3.3 §8.1.2。首次声明优先，允许取 900px 等值开头的数字。
-  static Size _size(String? viewport) {
-    final size = <String, double>{};
+  // device-width 与 device-height 是 EPUB 3.3 的合法取值，记为 null。
+  static _Viewport _size(String? viewport) {
+    final size = <String, double?>{};
     final property = RegExp(r'(?:^|[,;\s])\s*(width|height)\s*=\s*([^,;\s]*)',
         caseSensitive: false);
     final leading = RegExp(r'^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)');
     for (final part in property.allMatches(viewport ?? '')) {
       final key = part[1]!.toLowerCase();
       if (size.containsKey(key)) continue;
+      if (part[2]!.toLowerCase() == 'device-$key') {
+        size[key] = null;
+        continue;
+      }
       final number = double.tryParse(leading.stringMatch(part[2]!) ?? '');
       if (number == null || !number.isFinite || number <= 0) {
         throw const FormatException('固定版式视口尺寸无效');
@@ -128,7 +154,7 @@ final class FlRendition {
       size[key] = number;
     }
     if (size.length != 2) throw const FormatException('固定版式缺少视口宽高');
-    return Size(size['width']!, size['height']!);
+    return (width: size['width'], height: size['height']);
   }
 
   /// 设备方向由应用控制。视口变化后用新尺寸重新决定能否对开。
@@ -141,8 +167,9 @@ final class FlRendition {
         FlEpubSpread.both => true,
       };
 
-  FlSettings settings(FlSettings base) =>
-      base.copyWith(size: viewport, mode: writingMode);
+  /// [screen] 是阅读器的实际视口，只用来补足固定页未定的轴，省略时取 [base] 的尺寸。
+  FlSettings settings(FlSettings base, {Size? screen}) =>
+      base.copyWith(size: viewportIn(screen ?? base.size), mode: writingMode);
 }
 
 final class _FixedPage {
@@ -278,7 +305,7 @@ final class FlRenditionReader {
 
   Future<_FixedPage> _loadPage(int n) async {
     final item = spine.items[n];
-    final view = renditions[n].settings(settings);
+    final view = renditions[n].settings(settings, screen: screen);
     final input = await source.load(item, view);
     if (_closed) throw StateError('阅读会话已关闭');
     final session = FlSession(await source.connect(item));
