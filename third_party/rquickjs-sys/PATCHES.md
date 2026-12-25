@@ -26,7 +26,7 @@
 | `build.rs` | P0、P9 |
 | `quickjs/cutils.c`、`quickjs/cutils.h` | P7、P8 |
 | `quickjs/libregexp.c`、`quickjs/libregexp.h` | P7、P8、P13、P14 |
-| `quickjs/quickjs.c` | P1–P16 |
+| `quickjs/quickjs.c` | P1–P17 |
 | `quickjs/quickjs.h` | P12 |
 | `src/bindings/aarch64-linux-android.rs`、`src/bindings/x86_64-linux-android.rs`、`src/bindings/i686-linux-android.rs`、`src/bindings/armv7-linux-androideabi.rs` | B1（新增） |
 | `src/bindings/i686-pc-windows-msvc.rs`、`src/bindings/i686-unknown-linux-gnu.rs` | B1（新增 / P12 重新生成） |
@@ -416,7 +416,7 @@
 
 **宿主**：`JS_SetMaxStackSize()` 的参数仍是原生栈上限（兜底），确定性预算是它的 1/8。fl_script 的 `max_stack_size` 从 1 MiB 改为 32 MiB（预算 4 MiB：JS 递归 1015 层，与修改前 Windows x86_64 的 305 层、Linux 上更深的层数相比取了中间偏宽的值，能覆盖 `max_dom_depth` 512 层的递归遍历），工作线程栈从 16 MiB 改为 48 MiB：实测最大比值 3.59 时触顶处实际用栈约 14.4 MiB，兜底在 32 MiB，再留 16 MiB 给 JS 之外的 Rust 栈帧（HTML 解析、rquickjs 桥）。线程栈只保留地址空间、按需提交。
 
-**仍未覆盖**：模块链接 / 求值（`js_inner_module_linking` 等）与字节码读写（`JS_ReadObjectRec` / `JS_WriteObjectRec`）只有栈指针检查——fl_script 不加载模块也不读写字节码，脚本走不到；`next_token()` / `json_next_token()` / `get_proxy_method()` / `async_func_resume()` 里的检查保留为兜底。上游既没有栈检查、本补丁也没有发现的其他原生递归，仍只受线程栈约束。兜底倍数 8 是按本机 MSVC 实测定的，GCC / Clang 的 `-O0` 构建没有在本机测过（CI 跑 release）。
+**仍未覆盖**：模块链接 / 求值（`js_inner_module_linking` 等）与字节码读写（`JS_ReadObjectRec` / `JS_WriteObjectRec`）只有栈指针检查——fl_script 不加载模块，P18 只读写同进程生成的固定内置程序，页面不能提交字节码；`next_token()` / `json_next_token()` / `get_proxy_method()` / `async_func_resume()` 里的检查保留为兜底。上游既没有栈检查、本补丁也没有发现的其他原生递归，仍只受线程栈约束。兜底倍数 8 是按本机 MSVC 实测定的，GCC / Clang 的 `-O0` 构建没有在本机测过（CI 跑 release）。
 
 ## P14 `quickjs/quickjs.c`、`quickjs/libregexp.c`：内存计费按规范大小
 
@@ -466,6 +466,25 @@
 页面脚本用 rquickjs 的默认文件名 `eval_script` 求值，页面里的 `eval` / `Function` 用 `<input>`，都不受影响；文件名只能由宿主经 `EvalOptions::filename` 指定，fl_script 只对垫片使用（`runtime.rs` 的 `SHIM_FILENAME`，两处必须一致）。不改 `quickjs.h`、不改公开结构体，预生成绑定不变。
 
 **结果**：垫片的编译与常驻都不再有随注释 / 空白变化的分配（注释不产生词法单元；局部标识符是共享 atom，88 字节以下的名字都按 128 规范字节计）。空文档会话装完垫片后的规范堆由 2 709 416 字节降到 2 215 056 字节（`js_func_size` 少了 338 429 字节源码，行号表少 14 953 字节，其余是这 961 个函数各两次分配的规范开销）。自动 GC 阈值与内存余量随之变化，`p14_*` 的期望值相应更新（x86_64 与 `--target i686-pc-windows-msvc` 相同）。回归测试 `gc_schedule_does_not_depend_on_shim_source_text` 在 DOM 垫片三处（只属外层闭包、常驻的嵌套函数开头、`installDom` 末尾）注入 6.5 万 / 78.6 万字符的注释与换行，断言 GC 探针、16 MiB 下链表的触顶长度与调用栈文本逐字不变；去掉本补丁时 GC 探针为 `3064,6374,9733`（无填充 `6787,10112,13870`）、触顶长度为 51445（无填充 51716）。
+
+## P17 `quickjs/quickjs.c` 主框架安装结束时隔离首个轮询区间
+
+主框架安装内建脚本有独立的执行步上限。原先归还页面额度时只恢复 Rust 的剩余步数，QuickJS 上下文仍沿用安装阶段的 `interrupt_counter`。在同一个空文档上连续求值同一段 107 次迭代的循环，仅切换宿主选项，首笔 1000 步就可能落在第 1 次或第 4 次调用。初始化的最后一个不完整区间也可能让下一段按块计费的原生工作多算一次轮询。
+
+主框架安装成功后，宿主在执行页面脚本前重绑同一个守卫。仅当运行时空闲、仅有一个上下文且用非空回调替换已有回调时，`JS_SetInterruptHandler` 把该上下文的轮询计数器恢复到新建时的 0。第一次可轮询操作立即检查守卫，之后仍每 1000 步检查一次。安装上限、剩余页面额度、墙钟、取消与累计计费不变。首次注册和卸载均不重置计数器。子框架复用运行时，安装开销从页面扣除，不重绑回调。
+
+`cargo test -p fl_script --test budget_boundary` 覆盖三项宿主开关的八种组合、跨多次脚本求值的累计序列和子框架安装前后的父框架进度。原有的计数排序、脚本耗尽、超时、回收与内存上限测试继续使用原断言。
+
+## P18 `quickjs/quickjs.c` 只复用内置程序的编译结果
+
+Rust 端只有主框架安装 DOM 与动画垫片时给 `JS_Eval` 传入保留名 `<host-prepared>`。入口要求全局非严格模式、无执行栈。页面、子框架、直接或间接 `eval`、`Function` 和模块都不走这个入口。该入口的输入仍是源码。程序只能由同一进程内本次构建的 QuickJS 自行生成，没有从宿主请求、脚本、文件、网络或共享内存接收二进制程序的路径。
+
+- 首次编译使用短命、独立的运行时，堆上限 16 MiB，只编译源码，不执行。用 P16 的文件名，保留文件名原子和起始位置。向内置表写入完整的源码及 `JS_WriteObject` 的结果，禁用共享缓冲区和对象引用选项。保存编译期间实际检查守卫的次数。取消后不再重入宿主，编译失败不发布条目。
+- 表有 14 项，覆盖 12 种 DOM 配置与两种动画配置。每项的源码和程序各有 384 KiB 上限，静态数据区最多 10.5 MiB 加固定元数据。按长度和全部源码字节比较。并发查找及发布使用 QuickJS 原有的跨平台互斥原语，发布后缓冲区不可变。锁外编译、检查守卫、读取及执行。表已满或程序较大时按同一流程临时编译和读取，页面的分配序列不变。
+- 每次安装在当前窗口读取程序、分配新函数和闭包。只在内部读入时还原 P16 标志，嵌套函数同样隐藏源码和行号。保留公开读写接口和序列化格式。P14 的函数头和局部变量规范尺寸由编译器和读取器共用。冷、热路径在安装阶段执行相同次数的守卫检查，主框架仍由 P17 隔离页面预算。子框架仍在共享运行时中按源码安装。
+- 低堆额度下，`Function.prototype.bind` 可能创建了对象，但后续的绑定记录分配失败。清理、标记与内存统计均须允许这个中间状态。窗口创建失败不会让后续窗口继承未完成的安装。
+
+`fl_script` 的 `builtin_sources_only_share_with_the_same_modules` 逐一核对组合、大小及实际二进制读取次数。`prepared_programs_replay_polls_and_keep_source_private` 检查取消、计费和普通源码的隔离。并发窗口、低堆额度、P14、P16 和 `budget_boundary` 分别约束权限、资源回收、分配序列和父子框架的执行预算。
 
 ## B1 `src/bindings/`：新增 Android 与 32 位 Windows 的预生成绑定
 
