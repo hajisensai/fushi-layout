@@ -170,6 +170,12 @@ impl<'a> LayoutContext<'a> {
                 let end = last.text.len();
                 last.item_indices.push(li);
                 last.local_ranges.push((start, end));
+                if it.is_word_break() {
+                    match last.word_breaks.last_mut() {
+                        Some(range) if range.1 == start => range.1 = end,
+                        _ => last.word_breaks.push((start, end)),
+                    }
+                }
             } else {
                 let end = it.shaped_text.len();
                 out.push(StyledFontSubrun {
@@ -179,6 +185,7 @@ impl<'a> LayoutContext<'a> {
                     text: it.shaped_text.clone(),
                     item_indices: vec![li],
                     local_ranges: vec![(0, end)],
+                    word_breaks: it.is_word_break().then_some((0, end)).into_iter().collect(),
                 });
             }
         }

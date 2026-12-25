@@ -31,6 +31,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "typography_specs/arabic.rs"]
 mod arabic;
+#[path = "typography_specs/invisible_neighbors.rs"]
+mod invisible_neighbors;
 #[path = "typography_specs/justification_ancestry.rs"]
 mod justification_ancestry;
 #[path = "typography_specs/kerning.rs"]

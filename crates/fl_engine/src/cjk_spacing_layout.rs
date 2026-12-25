@@ -13,7 +13,7 @@
 use rustybuzz::ttf_parser::Tag;
 use rustybuzz::Feature;
 
-use super::{InlineItem, InlinePayload, LayoutContext, StyledFontSubrun};
+use super::{item_after, item_before, InlineItem, InlinePayload, LayoutContext, StyledFontSubrun};
 use crate::dom::NodeId;
 use crate::style::{ComputedStyle, Display, PunctuationStyle, TextAutospace, TextJustify};
 use crate::text::cjk_spacing::{
@@ -30,23 +30,17 @@ struct JustifyUnit {
     last: usize,
     owner: Option<NodeId>,
     ch: char,
-    previous: Option<char>,
+    /// 本身是同一东南亚文字内的短语空格，见 [`phrase_spaces`]。
+    phrase_space: bool,
     method: TextJustify,
     emoji: bool,
 }
 
 impl JustifyUnit {
-    /// 空格自身的扩展方式取其所属元素。仅同一东南亚文字内部的普通短语空格
+    /// 空格自身的扩展方式取其所属元素。仅同一东南亚文字内部的短语空格
     /// 与音节间距同档，保留跨语种词间距及作者指定的逐词对齐。
-    fn priority_to(self, next: char, exact: bool) -> cjk_spacing::JustifyPriority {
-        if exact
-            && self.method == TextJustify::Auto
-            && self.ch == ' '
-            && self
-                .previous
-                .and_then(sea_script)
-                .is_some_and(|sc| sea_script(next) == Some(sc))
-        {
+    fn priority_to(self, next: char) -> cjk_spacing::JustifyPriority {
+        if self.method == TextJustify::Auto && self.phrase_space {
             cjk_spacing::JustifyPriority::SeaSyllable
         } else {
             cjk_spacing::justify_boundary_priority(Some(self.ch), Some(next))
@@ -90,6 +84,20 @@ impl JustifyText {
             ends,
             graphemes,
         }
+    }
+
+    /// 去掉独立成字素的不可见项。选择符、连接符等附着在前一字素上的仍属于该字素。
+    fn visible_entries(&self, items: &[InlineItem], entries: &[JustifyEntry]) -> Vec<JustifyEntry> {
+        let start = |idx: usize| idx.checked_sub(1).map_or(0, |k| self.ends[k]);
+        entries
+            .iter()
+            .enumerate()
+            .filter(|&(idx, &(unit, _, _))| {
+                !items.get(unit).is_some_and(InlineItem::is_invisible)
+                    || self.graphemes.binary_search(&start(idx)).is_err()
+            })
+            .map(|(_, &entry)| entry)
+            .collect()
     }
 
     /// 只合并完整的连续文字项。行内原子、换行和分词边界不能成为修饰符的基字。
@@ -137,6 +145,47 @@ fn sea_script(ch: char) -> Option<icu_properties::Script> {
         Script::Thai | Script::Lao | Script::Khmer | Script::Myanmar
     )
     .then_some(sc)
+}
+
+/// 逐项标出分隔短语的空格：U+0020 或 U+00A0，且两侧属于同一东南亚文字。
+///
+/// 标点、数字与空格的 Script 为 Common，按 UAX #24 §5.1 随相邻文字判定，因此越过它们取
+/// 最近的有明确 Script 的字符；一侧直到行端都没有时取另一侧。行内原子不是文字，不能越过。
+fn phrase_spaces(entries: &[JustifyEntry]) -> Vec<bool> {
+    use icu_properties::{maps, Script};
+    let mut out = vec![false; entries.len()];
+    let is_space = |ch| matches!(ch, ' ' | '\u{00A0}');
+    if !entries.iter().any(|&(_, ch, _)| is_space(ch))
+        || !entries.iter().any(|&(_, ch, _)| sea_script(ch).is_some())
+    {
+        return out;
+    }
+    let scripts = maps::script();
+    let step = |near: &mut Option<Script>, ch: char| {
+        match scripts.get(ch) {
+            _ if ch == '\u{FFFC}' => *near = Some(Script::Unknown),
+            Script::Common | Script::Inherited => {}
+            sc => *near = Some(sc),
+        }
+        *near
+    };
+    let mut near = None;
+    let before: Vec<_> = entries
+        .iter()
+        .map(|&(_, ch, _)| step(&mut near, ch))
+        .collect();
+    let mut near = None;
+    for (idx, &(_, ch, _)) in entries.iter().enumerate().rev() {
+        let after = step(&mut near, ch);
+        let sc = before[idx].or(after);
+        out[idx] = is_space(ch)
+            && after.or(sc) == sc
+            && matches!(
+                sc,
+                Some(Script::Thai | Script::Lao | Script::Khmer | Script::Myanmar)
+            );
+    }
+    out
 }
 
 /// CLREQ 开明制收窄为半宽的句末全角标点：句号（`。`）、叹号（`！`）、问号（`？`）。
@@ -261,7 +310,7 @@ pub(super) fn line_start_trim_feature(text: &str, axis_vertical: bool) -> Option
     Some(Feature::new(tag, 1, 0..ch.len_utf8()))
 }
 
-/// 压缩机会存左右两项之间的边界号。试排可只核算容量，落字时才分配位移数组。
+/// 压缩机会存左右两项的下标，两项之间可夹断行标记。试排可只核算容量，落字时才分配位移数组。
 /// 分组内沿用从左到右的加法顺序，避免长段前缀相减的舍入改变临界断点。
 #[derive(Default)]
 pub(super) struct CompressionIndex {
@@ -270,7 +319,10 @@ pub(super) struct CompressionIndex {
 }
 
 struct Gap {
-    boundary: usize,
+    /// 机会成立所需的最早一项，西文空格还要求前一个字母在本行。
+    first: usize,
+    left: usize,
+    right: usize,
     before: bool,
     capacity: f64,
 }
@@ -300,11 +352,11 @@ impl CompressionIndex {
             return false;
         }
         let mut left = need;
-        for (k, group) in self.groups.iter().enumerate() {
-            // 西文空格要求前一个字母也在本行，跨过行首的机会不能计入。
-            let lo = group.partition_point(|g| g.boundary <= start + usize::from(k == 2));
+        for group in &self.groups {
+            // 跨过行首的机会不能计入。
+            let lo = group.partition_point(|g| g.first < start);
             let rest = &group[lo..];
-            let line = &rest[..rest.partition_point(|g| g.boundary < end)];
+            let line = &rest[..rest.partition_point(|g| g.right < end)];
             let capacity = line.iter().map(|g| g.capacity).sum::<f64>();
             if capacity <= 0. {
                 continue;
@@ -312,11 +364,10 @@ impl CompressionIndex {
             let ratio = (left / capacity).min(1.);
             if let Some(out) = offsets.as_deref_mut() {
                 for gap in line {
-                    let right = gap.boundary - start;
                     let slot = if gap.before {
-                        &mut out[right].0
+                        &mut out[gap.right - start].0
                     } else {
-                        &mut out[right - 1].1
+                        &mut out[gap.left - start].1
                     };
                     *slot -= gap.capacity * ratio;
                 }
@@ -345,13 +396,9 @@ impl CompressionIndex {
         if data.letters.is_empty() {
             return data;
         }
-        for i in 1..items.len() {
-            if let Some((tier, before, capacity)) = ctx.compression_gap(items, i - 1) {
-                data.groups[tier].push(Gap {
-                    boundary: i,
-                    before,
-                    capacity,
-                });
+        for right in 1..items.len() {
+            if let Some((tier, gap)) = ctx.compression_gap(items, right) {
+                data.groups[tier].push(gap);
             }
         }
         data
@@ -470,10 +517,14 @@ impl LayoutContext<'_> {
     /// 如果上个机会仍停在更早的文本项，这次跨过整个左项才找到边界，
     /// 空隙属于右项的开头。禁用间距的文本项也会推进游标，但其内部会跳过。
     fn space_at_start(&self, items: &[InlineItem], at: usize, chinese: bool) -> bool {
-        if at == 0 || at >= items.len() {
+        let marker = InlineItem::is_break_marker;
+        let Some(at) = item_after(items, at, marker) else {
             return false;
-        }
-        let left = &items[at - 1];
+        };
+        let Some(mut before) = item_before(items, at, marker) else {
+            return false;
+        };
+        let left = &items[before];
         let right = &items[at];
         if !left.is_plain_text()
             || !right.is_plain_text()
@@ -484,8 +535,9 @@ impl LayoutContext<'_> {
         {
             return false;
         }
-        for pair in items[..at].windows(2).rev() {
-            let (a, b) = (&pair[0], &pair[1]);
+        while let Some(prev) = item_before(items, before, marker) {
+            let (a, b) = (&items[prev], &items[before]);
+            before = prev;
             if !a.is_plain_text() || !b.is_plain_text() {
                 break;
             }
@@ -500,9 +552,44 @@ impl LayoutContext<'_> {
         false
     }
 
+    /// 未断开的 `<wbr>` 两侧的标点仍然相邻，照常挤压。`kern` 为该子段是否启用标点挤压，
+    /// `outer` 为子段外的前后邻字。
+    pub(super) fn push_word_break_kerning(
+        &self,
+        sub: &StyledFontSubrun,
+        font: &crate::fonts::LoadedFont,
+        axis_vertical: bool,
+        kern: bool,
+        outer: (Option<char>, Option<char>),
+        features: &mut Vec<Feature>,
+    ) {
+        if sub.word_breaks.is_empty() || !kern {
+            return;
+        }
+        let style = self.style(sub.owner_elem);
+        let lang = self.dom.effective_lang(sub.owner_elem);
+        let data = font.han_kerning_data(axis_vertical, lang.as_deref());
+        let ranges = crate::text::han_kerning_across(&sub.text, &sub.word_breaks, &data, outer);
+        if ranges.is_empty()
+            || !self
+                .font_context_for_style(style)
+                .features(
+                    font,
+                    style.font_variant.caps,
+                    style.letter_spacing,
+                    axis_vertical,
+                )
+                .1
+        {
+            return;
+        }
+        let tag = Tag::from_bytes(if axis_vertical { b"vhal" } else { b"halt" });
+        features.extend(ranges.into_iter().map(|range| Feature::new(tag, 1, range)));
+    }
+
     /// 对一个样式 / 字体子段的整形结果加上 `text-autospace` 间距。
     ///
-    /// `end` 是子段之后的第一项在 `items` 里的下标：只有该项是同样启用 `text-autospace` 的文本时，
+    /// `end` 是子段之后的第一项在 `items` 里的下标：越过断行标记后，只有该项是同样启用 `text-autospace` 的文本时，
     /// 子段末尾与它之间的边界才加间距（Blink `SpacingApplier` 两侧都未禁用才插入）。
     /// `axis_vertical` 表示字形沿竖排轴整形（直立字形）。
     pub(super) fn apply_text_autospace(
@@ -518,8 +605,8 @@ impl LayoutContext<'_> {
         if style.text_autospace != TextAutospace::Normal {
             return;
         }
-        let next = items
-            .get(end)
+        let next = item_after(items, end, InlineItem::is_break_marker)
+            .map(|at| &items[at])
             .filter(|it| {
                 it.is_plain_text()
                     && self.style(it.owner_elem).text_autospace == TextAutospace::Normal
@@ -527,11 +614,18 @@ impl LayoutContext<'_> {
             .and_then(|it| it.shaped_text.chars().next());
         let lang = self.autospace_lang(sub.owner_elem);
         let is_chinese = cjk_spacing::is_macrolanguage_chinese(lang.as_deref());
-        let mut offsets = cjk_spacing::autospace_offsets(&sub.text, next, is_chinese);
+        let mut offsets =
+            cjk_spacing::autospace_offsets(&sub.text, &sub.word_breaks, next, is_chinese);
         let mut leading = Vec::new();
         if !rtl {
+            // 间距归右侧文字时加在它的首字之前，不是断行标记处。
+            let start_of = |at: usize| {
+                let right = item_after(items, at, InlineItem::is_break_marker)?;
+                let local = sub.item_indices.binary_search(&right).ok()?;
+                Some(sub.local_ranges[local].0)
+            };
             if self.space_at_start(items, sub.item_indices[0], is_chinese) {
-                leading.push(0);
+                leading.extend(start_of(sub.item_indices[0]));
             }
             offsets.retain(|&offset| {
                 let index = sub.local_ranges.partition_point(|&(_, hi)| hi <= offset);
@@ -539,9 +633,7 @@ impl LayoutContext<'_> {
                 if !self.space_at_start(items, at, is_chinese) {
                     return true;
                 }
-                if offset < sub.text.len() {
-                    leading.push(offset);
-                }
+                leading.extend(start_of(at));
                 false
             });
         }
@@ -578,12 +670,27 @@ impl LayoutContext<'_> {
         CompressionIndex::build(self, items)
     }
 
-    fn compression_gap(&self, items: &[InlineItem], i: usize) -> Option<(usize, bool, f64)> {
+    fn compression_gap(&self, items: &[InlineItem], right: usize) -> Option<(usize, Gap)> {
         use cjk_spacing::JlreqCharClass::*;
-        let (a, b) = (&items[i], &items[i + 1]);
-        if !a.is_plain_text() || !b.is_plain_text() || !a.edges.is_empty() || !b.edges.is_empty() {
+        let marker = InlineItem::is_break_marker;
+        if marker(&items[right]) {
             return None;
         }
+        let left = item_before(items, right, marker)?;
+        let (a, b) = (&items[left], &items[right]);
+        if !a.is_plain_text()
+            || !b.is_plain_text()
+            || items[left..=right].iter().any(|it| !it.edges.is_empty())
+        {
+            return None;
+        }
+        let gap = |first, before, capacity| Gap {
+            first,
+            left,
+            right,
+            before,
+            capacity,
+        };
         let (sa, sb) = (self.style(a.owner_elem), self.style(b.owner_elem));
         if sa.text_justify == TextJustify::None || sb.text_justify == TextJustify::None {
             return None;
@@ -608,10 +715,10 @@ impl LayoutContext<'_> {
         ) && letter(r)
             && punct(sa)
         {
-            return Some((0, false, cap(sa.font_size, l)));
+            return Some((0, gap(left, false, cap(sa.font_size, l))));
         }
         if matches!(r, '「' | '『' | '（' | '【' | '《' | '・') && letter(l) && punct(sb) {
-            return Some((0, true, cap(sb.font_size, r)));
+            return Some((0, gap(left, true, cap(sb.font_size, r))));
         }
         if sa.text_autospace == TextAutospace::Normal
             && sb.text_autospace == TextAutospace::Normal
@@ -621,21 +728,19 @@ impl LayoutContext<'_> {
                 cjk_spacing::is_macrolanguage_chinese(self.autospace_lang(a.owner_elem).as_deref()),
             )
         {
-            return Some((1, false, self.autospace_inline_size(sa) / 3.));
+            return Some((1, gap(left, false, self.autospace_inline_size(sa) / 3.)));
         }
-        let space = l == ' '
-            && i > 0
-            && r.is_ascii_alphanumeric()
-            && items[i - 1]
-                .shaped_text
-                .ends_with(|c: char| c.is_ascii_alphanumeric());
-        space.then(|| {
-            (
-                2,
-                false,
-                (sa.font_size / 12. + sa.word_spacing.min(0.)).max(0.),
-            )
-        })
+        if l != ' ' || !r.is_ascii_alphanumeric() {
+            return None;
+        }
+        let word = item_before(items, left, marker)?;
+        items[word]
+            .shaped_text
+            .ends_with(|c: char| c.is_ascii_alphanumeric())
+            .then(|| {
+                let capacity = (sa.font_size / 12. + sa.word_spacing.min(0.)).max(0.);
+                (2, gap(word, false, capacity))
+            })
     }
 
     /// JLREQ 附录 A 的复合类别取决于排版单元及相邻内容，不能由码点唯一决定。
@@ -675,12 +780,10 @@ impl LayoutContext<'_> {
         if self.style(owner).emphasis_mark().is_some() {
             return Cl21Ornament;
         }
-        let prev = i
-            .checked_sub(1)
+        let prev = item_before(items, i, InlineItem::is_invisible)
             .and_then(|j| items[j].shaped_text.chars().next_back());
-        let next = items
-            .get(i + 1)
-            .and_then(|it| it.shaped_text.chars().next());
+        let next = item_after(items, i + 1, InlineItem::is_invisible)
+            .and_then(|j| items[j].shaped_text.chars().next());
         use crate::text::{decimal_digit, decimal_separator};
         if decimal_digit(ch) && (prev.is_some_and(decimal_digit) || next.is_some_and(decimal_digit))
             || decimal_separator(ch)
@@ -702,7 +805,7 @@ impl LayoutContext<'_> {
 
     /// CSS Text 3 §6.4.1。沿两个排印单元的 DOM 祖先链各走一遍，
     /// 路径长度之差由交换起点抵消。无盒元素也能控制子项之间的机会。
-    fn shared_justify_owner(&self, left: NodeId, right: NodeId) -> Option<NodeId> {
+    pub(super) fn shared_justify_owner(&self, left: NodeId, right: NodeId) -> Option<NodeId> {
         let mut a = Some(left);
         let mut b = Some(right);
         let next = |owner: Option<NodeId>, other| match owner {
@@ -783,11 +886,17 @@ impl LayoutContext<'_> {
         let mut slots = Vec::new();
         let mut boundaries = input.map_or(&[][..], |t| t.graphemes.as_slice());
         let mut previous: Option<JustifyUnit> = None;
+        let phrase = if exact {
+            phrase_spaces(entries)
+        } else {
+            Vec::new()
+        };
         let mut idx = 0;
         while let Some(&(unit, ch, method)) = entries.get(idx) {
             let (last, next) = input.map_or((idx, None), |t| {
                 t.cluster(items, entries, idx, &mut boundaries)
             });
+            let phrase_space = phrase.get(idx) == Some(&true);
             idx = last + 1;
             if cjk_spacing::is_default_ignorable(ch) {
                 continue;
@@ -809,7 +918,7 @@ impl LayoutContext<'_> {
                 last,
                 owner,
                 ch,
-                previous: ctx.previous_char(),
+                phrase_space,
                 method,
                 emoji: self.justify_emoji(items.get(unit), ch, next, exact),
             };
@@ -822,7 +931,7 @@ impl LayoutContext<'_> {
                     slots.push(JustifySlot {
                         unit: if after { left.last } else { current.first },
                         before: !after,
-                        priority: left.priority_to(ch, exact),
+                        priority: left.priority_to(ch),
                     });
                 }
             }
@@ -878,12 +987,17 @@ impl LayoutContext<'_> {
         .then(|| JustifyText::new(items, &entries));
         let mut slots = self.character_slots(items, &entries, input.as_ref(), exact);
         // 字素内部不生成机会。跨字素的音节、数字和其他禁止扩展的边界仍与断行共用。
-        if let Some(JustifyText {
-            text,
-            ends,
-            graphemes,
-        }) = input
-        {
+        if let Some(input) = input {
+            let visible = input.visible_entries(items, &entries);
+            let JustifyText {
+                text,
+                ends,
+                graphemes,
+            } = if visible.len() == entries.len() {
+                input
+            } else {
+                JustifyText::new(items, &visible)
+            };
             let bounds = crate::akshara::merge_graphemes(&text, graphemes);
             let mut occupied = vec![[false; 2]; items.len()];
             let mut blocked = vec![[false; 2]; items.len()];
@@ -893,12 +1007,12 @@ impl LayoutContext<'_> {
                 }
             }
             let mut added = false;
-            for (idx, pair) in entries.windows(2).enumerate() {
+            for (idx, pair) in visible.windows(2).enumerate() {
                 let (left, lc, lm) = pair[0];
                 let (right, rc, rm) = pair[1];
-                // 行内未断开的 `<wbr>` 不隔开两侧文字，其余不参与对齐的项目仍隔断。
+                // 行内未断开的不可见项不隔开两侧文字，其余不参与对齐的项目仍隔断。
                 if right >= items.len()
-                    || !items[left + 1..right].iter().all(InlineItem::is_word_break)
+                    || !items[left + 1..right].iter().all(InlineItem::is_invisible)
                 {
                     continue;
                 }
@@ -1027,7 +1141,9 @@ mod tests {
         // 第 2 项是汉字。边界 2 的标点压在右项之前，边界 3 的中西间距
         // 压在左项之后。边界 6 要求第 4 项的字母也在本行内。
         let gap = |boundary, before, capacity| Gap {
-            boundary,
+            first: boundary - if boundary == 6 { 2 } else { 1 },
+            left: boundary - 1,
+            right: boundary,
             before,
             capacity,
         };

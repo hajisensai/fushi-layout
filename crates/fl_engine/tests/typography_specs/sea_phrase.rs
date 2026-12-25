@@ -24,8 +24,17 @@ fn rectangles(node: &BoxNode, out: &mut Vec<Rect>) {
     }
 }
 
-/// 用同版面起边对齐的字素作差，消掉字体本身的空格宽度和字距。
 fn gains(script: &str, mode: &str, method: &str, sample: &str) -> Vec<f64> {
+    let (gains, slack) = measure(script, mode, method, sample);
+    assert!(
+        (gains.iter().sum::<f64>() - slack).abs() < 0.1,
+        "{script} {mode} {sample} {gains:?}"
+    );
+    gains
+}
+
+/// 用同版面起边对齐的字素作差，消掉字体本身的空格宽度和字距。另返回整行余量。
+fn measure(script: &str, mode: &str, method: &str, sample: &str) -> (Vec<f64>, f64) {
     // 直立字形用字体的竖向前进量，缅甸文字号相同时也远大于横排字宽。
     let horizontal = mode == "horizontal-tb";
     let inline = if horizontal { 180. } else { 420. };
@@ -53,12 +62,10 @@ fn gains(script: &str, mode: &str, method: &str, sample: &str) -> Vec<f64> {
     let start = line(&body.children[0]);
     let justified = line(&body.children[1]);
     assert_eq!(start.len(), justified.len());
-    assert!(start.iter().sum::<f64>() < inline);
-    assert!(
-        (justified.iter().sum::<f64>() - inline).abs() < 0.1,
-        "{script} {mode} {sample} {justified:?}"
-    );
-    justified.iter().zip(start).map(|(j, s)| j - s).collect()
+    let slack = inline - start.iter().sum::<f64>();
+    assert!(slack > 0.);
+    let gains = justified.iter().zip(start).map(|(j, s)| j - s).collect();
+    (gains, slack)
 }
 
 #[test]
@@ -143,6 +150,61 @@ fn a_separator_keeps_the_method_of_its_own_parent() {
                 word[2] > word[0] && word[2] > word[3],
                 "{script} {mode} {word:?}"
             );
+        }
+    }
+}
+
+/// 各机会均摊整行余量，`open` 列出含机会的字素下标，其余为 0。
+fn assert_even((amounts, slack): &(Vec<f64>, f64), open: &[usize], case: &str) {
+    let share = slack / open.len() as f64;
+    for (i, value) in amounts.iter().enumerate() {
+        let expected = if open.contains(&i) { share } else { 0. };
+        assert!((value - expected).abs() < 0.1, "{case} {amounts:?}");
+    }
+}
+
+#[test]
+fn every_separator_inside_one_script_shares_the_syllable_budget() {
+    for (script, c) in SCRIPTS {
+        for mode in MODES {
+            for (text, open) in [
+                // U+00A0 只禁止断行，扩展与普通空格相同。
+                (format!("{c}{c}&nbsp;{c}{c} {c}"), vec![0, 2, 3, 5]),
+                (format!("{c} &nbsp;{c} {c}"), vec![1, 2, 4]),
+                (
+                    format!("<span style='white-space:pre-wrap'>{c}  {c} {c}</span>"),
+                    vec![1, 2, 4],
+                ),
+                // 引号、括号和 ASCII 数字的 Script 为 Common，不构成另一种文字。
+                (format!("{c} \"{c}{c}\" {c}"), vec![1, 3, 6]),
+                (format!("{c} ({c}) {c}"), vec![1, 5]),
+                (format!("{c}{c} 12 {c}"), vec![0, 2, 5]),
+                // 行端没有另一侧文字时随已有的一侧。
+                (format!("{c}{c} 12"), vec![0, 2]),
+                (format!("12 {c}{c}"), vec![2, 3]),
+            ] {
+                let amounts = measure(script, mode, "auto", &text);
+                assert_even(&amounts, &open, &format!("{script} {mode} {text}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn common_characters_do_not_hide_another_script() {
+    for (script, c) in SCRIPTS {
+        for mode in MODES {
+            // 括号内是拉丁文字，两侧空格仍是跨文字的词间空格，权重比为 3 : 0.35。
+            let (amounts, _) = measure(script, mode, "auto", &format!("{c}{c} (A) {c}"));
+            let [syllable, _, left, _, _, _, right, _] = amounts.as_slice() else {
+                panic!("{script} {mode} {amounts:?}");
+            };
+            for word in [left, right] {
+                assert!(
+                    (word - syllable * 3. / 0.35).abs() < 0.2,
+                    "{script} {mode} {amounts:?}"
+                );
+            }
         }
     }
 }

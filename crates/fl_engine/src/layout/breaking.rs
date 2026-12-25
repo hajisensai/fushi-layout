@@ -2147,14 +2147,14 @@ impl<'a> LayoutContext<'a> {
         self.joins_digits(items, at - 1, at, |_| true)
     }
 
-    /// 对齐时 `<wbr>` 未断开，数字串在它两侧连续。断行仍可使用这个机会。
+    /// 对齐时不可见的项未断开，数字串在它两侧连续。断行仍可使用这个机会。
     pub(super) fn joins_justified_digits(
         &self,
         items: &[InlineItem],
         left: usize,
         right: usize,
     ) -> bool {
-        self.joins_digits(items, left, right, |it| !it.is_word_break())
+        self.joins_digits(items, left, right, |it| !it.is_invisible())
     }
 
     fn joins_digits(
