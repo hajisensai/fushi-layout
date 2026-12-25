@@ -15,8 +15,11 @@ typedef FlTap = void Function(FlVersion version, Offset cssPoint);
 
 /// 只携带可朗读内容与元素路径。宿主负责在用户激活时校验版本和导航权限。
 final class FlReadingNode {
-  const FlReadingNode._(
-      this.label, this.path, this.bounds, this.role, this.level);
+  const FlReadingNode._(this.label, this.path, this.bounds, this.role,
+      this.level, this.buttonEnabled);
+
+  /// 普通阅读节点为 null。按钮可用性由当前帧的宿主状态决定。
+  final bool? buttonEnabled;
   final String label, path, role;
   final int level;
   final Rect bounds;
@@ -35,13 +38,23 @@ final class FlReadingNode {
           w > 0 &&
           h > 0 &&
           [x, y, w, h, x + w, y + h].every((num n) => n.isFinite)) {
+        bool? enabled;
+        if (entry.containsKey('control')) {
+          if (entry['control'] case {'kind': 'button', 'enabled': bool value}
+              when role == 'text' && path.isNotEmpty) {
+            enabled = value;
+          } else {
+            throw const FormatException('无效的阅读控件');
+          }
+        }
         return FlReadingNode._(
             label,
             path,
             Rect.fromLTWH(
                 x.toDouble(), y.toDouble(), w.toDouble(), h.toDouble()),
             role,
-            level);
+            level,
+            enabled);
       }
     }
     throw const FormatException('无效的阅读节点');
@@ -183,6 +196,7 @@ class FlView extends StatefulWidget {
       this.onScroll,
       this.onScrollAt,
       this.onActivateLink,
+      this.onActivateButton,
       this.controller});
   final FlRaster raster;
   final FlOverlay? overlay;
@@ -202,6 +216,7 @@ class FlView extends StatefulWidget {
   final void Function(FlVersion version, Offset cssPoint, Offset cssDelta)?
       onScrollAt;
   final void Function(FlVersion version, String path)? onActivateLink;
+  final void Function(FlVersion version, String path)? onActivateButton;
   final TransformationController? controller;
   @override
   State<FlView> createState() => _FlViewState();
@@ -510,7 +525,10 @@ class _FlViewState extends State<FlView> {
       throw StateError('高亮与帧的版本不同');
     }
     Widget surface = FlRasterSurface(
-        raster: page, overlay: overlay, onActivateLink: widget.onActivateLink);
+        raster: page,
+        overlay: overlay,
+        onActivateLink: widget.onActivateLink,
+        onActivateButton: widget.onActivateButton);
     if (page.hasPointerStyles) {
       surface = CustomPaint(
           foregroundPainter:
@@ -571,6 +589,7 @@ class FlRasterSurface extends StatelessWidget {
       required this.raster,
       this.overlay,
       this.onActivateLink,
+      this.onActivateButton,
       this.readingNodes,
       this.readingOrder});
   final List<FlReadingNode>? readingNodes;
@@ -578,6 +597,7 @@ class FlRasterSurface extends StatelessWidget {
   final FlRaster raster;
   final FlOverlay? overlay;
   final void Function(FlVersion version, String path)? onActivateLink;
+  final void Function(FlVersion version, String path)? onActivateButton;
   @override
   Widget build(BuildContext context) {
     final page = raster;
@@ -601,6 +621,9 @@ class FlRasterSurface extends StatelessWidget {
           FlReadingLayer(
               nodes: readingNodes ?? page.semantics,
               order: readingOrder,
+              onActivateButton: onActivateButton == null
+                  ? null
+                  : (path) => onActivateButton!(page.version, path),
               onActivateLink: onActivateLink == null
                   ? null
                   : (path) => onActivateLink!(page.version, path)),
@@ -626,10 +649,25 @@ class _HighlightPainter extends CustomPainter {
 /// 页面之间按阅读序号排列，页面内部按 DOM 顺序。原始 URL 不进入语义树。
 class FlReadingLayer extends StatelessWidget {
   const FlReadingLayer(
-      {super.key, required this.nodes, this.order, this.onActivateLink});
+      {super.key,
+      required this.nodes,
+      this.order,
+      this.onActivateLink,
+      this.onActivateButton});
   final List<FlReadingNode> nodes;
   final int? order;
   final ValueChanged<String>? onActivateLink;
+  final ValueChanged<String>? onActivateButton;
+
+  VoidCallback? _activation(FlReadingNode node) {
+    final callback = node.buttonEnabled == true
+        ? onActivateButton
+        : node.role == 'link'
+            ? onActivateLink
+            : null;
+    return callback == null ? null : () => callback(node.path);
+  }
+
   @override
   Widget build(BuildContext context) {
     if (nodes.isEmpty) return const SizedBox.shrink();
@@ -643,9 +681,7 @@ class FlReadingLayer extends StatelessWidget {
                 index: i,
                 focusOrder:
                     order == null ? null : order! + i / (nodes.length + 1),
-                activate: node.role == 'link' && onActivateLink != null
-                    ? () => onActivateLink!(node.path)
-                    : null))
+                activate: _activation(node)))
     ]);
     if (order == null) return children;
     return Semantics(
@@ -674,6 +710,8 @@ class _ReadingTarget extends StatelessWidget {
       label: node.label,
       headingLevel: node.role == 'heading' ? node.level : null,
       link: node.role == 'link',
+      button: node.buttonEnabled != null,
+      enabled: node.buttonEnabled,
       image: node.role == 'image',
       onTap: activate,
       focusable: focused == null ? null : true,
@@ -686,23 +724,28 @@ class _ReadingTarget extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (focusOrder == null) return _semantics(null);
+    // 单页也允许键盘激活按钮。禁用项可被朗读，但不能接收键盘事件。
+    if (node.buttonEnabled == false ||
+        (focusOrder == null && activate == null)) {
+      return _semantics(null);
+    }
+    final target = Focus(
+        includeSemantics: false,
+        onKeyEvent: (_, event) {
+          if (activate != null &&
+              event is KeyDownEvent &&
+              (event.logicalKey == LogicalKeyboardKey.enter ||
+                  event.logicalKey == LogicalKeyboardKey.space)) {
+            activate!();
+            return KeyEventResult.handled;
+          }
+          return KeyEventResult.ignored;
+        },
+        child: Builder(
+            builder: (context) =>
+                _semantics(Focus.of(context).hasPrimaryFocus)));
+    if (focusOrder == null) return target;
     return FocusTraversalOrder(
-        order: NumericFocusOrder(focusOrder!),
-        child: Focus(
-            includeSemantics: false,
-            onKeyEvent: (_, event) {
-              if (activate != null &&
-                  event is KeyDownEvent &&
-                  (event.logicalKey == LogicalKeyboardKey.enter ||
-                      event.logicalKey == LogicalKeyboardKey.space)) {
-                activate!();
-                return KeyEventResult.handled;
-              }
-              return KeyEventResult.ignored;
-            },
-            child: Builder(
-                builder: (context) =>
-                    _semantics(Focus.of(context).hasPrimaryFocus))));
+        order: NumericFocusOrder(focusOrder!), child: target);
   }
 }

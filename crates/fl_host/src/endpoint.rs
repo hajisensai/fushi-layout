@@ -296,6 +296,10 @@ enum Request {
     Frame {
         version: Version,
     },
+    ActivateButton {
+        version: Version,
+        path: String,
+    },
     Close,
 }
 
@@ -310,7 +314,7 @@ impl Snapshot {
     }
 
     fn reading_metadata(&self) -> Value {
-        Value::Array(crate::semantics::metadata(&self.text.semantics))
+        Value::Array(crate::semantics::metadata(&self.text, &self.text.semantics))
     }
 
     // 已经交付过的版面可以把节点展开推迟到派发出口。空值只在端点内部存在。
@@ -661,6 +665,7 @@ impl Endpoint {
                 let ranges = text.find_ranges(&query);
                 self.highlight(version, Track::Body, ranges, [81, 178, 235, 105])
             }
+            Request::ActivateButton { version, path } => self.activate_button(version, &path),
             Request::Close => {
                 self.scripts.reset();
                 self.session.close();

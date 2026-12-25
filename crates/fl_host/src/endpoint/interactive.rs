@@ -1,4 +1,5 @@
 //! 脚本仅由宿主以包模式显式启用。页面不能自行打开脚本或跳转到文件系统。
+mod buttons;
 use super::{
     frames::{Page, ScriptBudget, ScriptInput},
     Endpoint, Reply, Retained,
@@ -542,21 +543,13 @@ pub(super) fn verified_handle(
     path: &str,
     selector: &str,
 ) -> Result<fl_script::dom::NodeHandle, Error> {
-    js.with_dom(|live| {
-        let id = live
-            .query_selector(live.document, selector)
-            .ok()
-            .flatten()?;
-        if live.tag_name(id) != dom.tag_name(hit)
-            || ["id", "href"]
-                .iter()
-                .any(|name| live.attr(id, name) != dom.attr(hit, name))
-            || fl_script::layout_bridge::element_path(live, id).as_deref() != Some(path)
-        {
-            return None;
-        }
-        Some(live.handle_of(id))
-    })
+    let tag = dom.tag_name(hit).ok_or(Error::InvalidPoint)?;
+    js.verified_element(
+        selector,
+        path,
+        tag,
+        ["id", "href"].map(|key| (key, dom.attr(hit, key))),
+    )
     .map_err(failed)?
     .ok_or(Error::InvalidPoint)
 }
