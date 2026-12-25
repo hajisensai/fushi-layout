@@ -328,14 +328,6 @@ fn margin_box(
     if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("normal") {
         return None;
     }
-    let ctx = LengthContext {
-        em: style.font_size,
-        root_fs: page_style.font_size,
-        viewport_w: page_size[0],
-        viewport_h: page_size[1],
-        percent_base: None,
-    };
-    let content = super::generated::PageContent::new(trimmed, engine.image_source(*order), ctx)?;
     let (ua_text_align, ua_vertical_align) = slot.ua_alignment();
     if let Some(align) = super::parse_text_align(ua_text_align) {
         style.text_align = align;
@@ -356,6 +348,15 @@ fn margin_box(
         page_size,
         &["content", "vertical-align", "display", "position", "float"],
     );
+    // 内容里的 `em` 相对本盒的最终字号，须在应用 font-size 之后解析。
+    let ctx = LengthContext {
+        em: style.font_size,
+        root_fs: page_style.font_size,
+        viewport_w: page_size[0],
+        viewport_h: page_size[1],
+        percent_base: None,
+    };
+    let content = super::generated::PageContent::new(trimmed, engine.image_source(*order), ctx)?;
     Some(MarginBoxSpec {
         slot,
         style,

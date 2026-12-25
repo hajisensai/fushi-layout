@@ -1,27 +1,40 @@
 // 离线核验同一份 Linux Chrome 参考下的格子，保留现有 ratchet，不执行更新。
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {linuxScope} from './verify_paragraph_linux.mjs';
 
 const read = path => JSON.parse(readFileSync(path, 'utf8'));
-const official = read(new URL('../conformance/ratchet.json',import.meta.url)).cells;
+// 实测表是 3bf12748 的语料与登记的历史快照，不随现行 ratchet 变化。
+// digest 覆盖全部格子名、组合数和登记通过数（按格子名排序）。
+export const snapshot = {
+  commit:'3bf12748',
+  cells:170,
+  digest:'7a0d51b5444f5e7a41807b83def80d032c492a637ac71833d3c8229a302040ec',
+};
 const table = new URL('../docs/paragraph-linux-cells.csv',import.meta.url);
+
+export function registrationDigest(rows) {
+  const lines = rows.map(row => row.join(',')).sort();
+  return createHash('sha256').update(lines.join('\n')).digest('hex');
+}
 
 export function parseCells(csv) {
   const [header,...lines] = csv.trimEnd().split(/\r?\n/);
   assert.equal(header,'格子,曾列入111,组合数,登记通过数,主线Exact,全段断行Exact,叠加分片Exact,主线与断行FreeType,主线与断行DirectWrite');
   const columns = Array.from({length:5},() => new Map());
+  const registered = [];
   let history = 0;
   for (const line of lines) {
     const [name,reported,total,baseline,...scores] = line.split(',');
-    assert.ok(Object.hasOwn(official,name),name);
     assert.ok(!columns[0].has(name),name + ' 重复');
     assert.match(reported,/^[01]$/,name);
     history += Number(reported);
-    assert.equal(total,String(official[name].total),name);
-    assert.equal(baseline,String(official[name].pass),name);
+    for (const n of [total,baseline]) assert.match(n,/^(?:0|[1-9]\d*)$/,name);
+    assert.ok(Number(baseline)<=Number(total),name);
+    registered.push([name,total,baseline]);
     assert.equal(scores.length,columns.length,name);
     for (const [i,score] of scores.entries()) {
       assert.match(score,/^(?:0|[1-9]\d*)$/,name);
@@ -30,7 +43,8 @@ export function parseCells(csv) {
     }
   }
   assert.equal(history,29,'原工单格子数');
-  assert.equal(columns[0].size,Object.keys(official).length,'格子不齐');
+  assert.equal(columns[0].size,snapshot.cells,'格子不齐');
+  assert.equal(registrationDigest(registered),snapshot.digest,'格子名或登记数与快照不同');
   return columns.map(column => Object.fromEntries(column));
 }
 
@@ -79,7 +93,7 @@ export function verifyCells(paths) {
     const after = checkRun(paths[4+2*i],metric,columns[3+i]);
     passed[metric] = sameArchivedResults(before,after,exact[0]);
   }
-  return {格子数:Object.keys(official).length,归档L1通过数:passed};
+  return {格子数:snapshot.cells,归档L1通过数:passed};
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

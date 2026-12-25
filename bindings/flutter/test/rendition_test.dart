@@ -35,10 +35,6 @@ void main() {
                     'rendition:layout-reflowable rendition:flow-scrolled-doc')
             .flow,
         FlEpubFlow.scrolledDoc);
-    expect(
-        () => FlRendition.resolve(
-            properties: 'rendition:flow-scrolled-doc rendition:flow-paginated'),
-        throwsFormatException);
     expect(() => FlRendition.resolve(fallback: FlEpubFlow.fixed),
         throwsArgumentError);
     expect(() => FlRendition.resolve(writingMode: 'rtl'), throwsArgumentError);
@@ -64,13 +60,92 @@ void main() {
       'width=-2 height=4',
       'width=NaN,height=5',
       'width=0,width=300,height=200',
-      'width=device-width, height=1',
+      'width=device-size, height=1',
+      'width=device-height, height=1',
       'width=,height=1'
     ]) {
       expect(() => FlRendition.resolve(metadata: fixed, viewport: v),
           throwsFormatException,
           reason: v);
     }
+  });
+
+  // EPUB RS 3.3：properties 对同一属性给出多个覆盖值时，必须只用第一个。
+  test('同一属性的多个覆盖值只取书写顺序中的第一个', () {
+    FlRendition of(String properties) => FlRendition.resolve(
+        metadata: const {'rendition:flow': 'scrolled-continuous'},
+        properties: properties,
+        viewport: 'width=800,height=600');
+    expect(of('rendition:flow-scrolled-doc rendition:flow-paginated').flow,
+        FlEpubFlow.scrolledDoc);
+    expect(of('rendition:flow-paginated rendition:flow-scrolled-doc').flow,
+        FlEpubFlow.paginated);
+    expect(
+        of('rendition:layout-pre-paginated rendition:layout-reflowable').flow,
+        FlEpubFlow.fixed);
+    expect(
+        of('rendition:layout-reflowable rendition:layout-pre-paginated').flow,
+        FlEpubFlow.scrolledContinuous);
+    expect(of('rendition:spread-none rendition:spread-both').spread,
+        FlEpubSpread.none);
+    expect(of('rendition:spread-both rendition:spread-none').spread,
+        FlEpubSpread.both);
+    expect(
+        of('rendition:orientation-landscape rendition:orientation-portrait')
+            .orientation,
+        FlEpubOrientation.landscape);
+  });
+
+  // EPUB 3.3：device-width / device-height 是阅读器视口的 100%。
+  test('device-width 与 device-height 由阅读器视口补足，另一轴保留作者数值', () {
+    const base = FlSettings(size: Size(360, 640));
+    for (final (viewport, size) in const [
+      ('width=device-width, height=device-height', wide),
+      ('WIDTH = Device-Width; height=1000', Size(800, 1000)),
+      ('width=300 height=device-height', Size(300, 600)),
+      ('width=device-width,height=device-height,width=5,height=5', wide),
+    ]) {
+      final page = FlRendition.resolve(metadata: fixed, viewport: viewport);
+      expect(page.flow, FlEpubFlow.fixed, reason: viewport);
+      expect(page.viewport, isNull, reason: viewport);
+      expect(page.usesReaderViewport, isTrue, reason: viewport);
+      expect(page.viewportIn(wide), size, reason: viewport);
+      expect(page.settings(base, screen: wide).size, size, reason: viewport);
+    }
+    final page = FlRendition.resolve(
+        metadata: fixed, viewport: 'width=device-width,height=50');
+    expect(page.settings(base).size, const Size(360, 50));
+    final author =
+        FlRendition.resolve(metadata: fixed, viewport: 'width=9,height=8');
+    expect(author.usesReaderViewport, isFalse);
+    expect(author.viewportIn(wide), const Size(9, 8));
+    final flow = FlRendition.resolve(viewport: 'width=device-width');
+    expect(flow.usesReaderViewport, isFalse);
+    expect(flow.viewportIn(wide), isNull);
+    expect(flow.settings(base, screen: wide).size, base.size);
+  });
+
+  test('阅读器用实际视口而不是页面设置补足固定页尺寸', () async {
+    final sizes = <Size>[];
+    final reader = FlRenditionReader(
+        spine: FlSpine([const FlSpineItem('a', 'EPUB/a.xhtml')]),
+        source: (
+          connect: (_) async => fail('载入已中断，不应该再连接'),
+          load: (_, view) async {
+            sizes.add(view.size);
+            throw const FormatException('中断');
+          }
+        ),
+        settings: const FlSettings(size: Size(360, 640)),
+        screen: wide,
+        renditions: [
+          FlRendition.resolve(
+              metadata: fixed,
+              viewport: 'width=device-width, height=device-height')
+        ]);
+    await expectLater(reader.open(), throwsFormatException);
+    expect(sizes, [wide]);
+    await reader.close();
   });
 
   test('对开、方向、居中和指定页侧各按当前书脊覆盖', () {

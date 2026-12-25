@@ -74,6 +74,35 @@ fn nested_size_dependencies_reach_the_innermost_container() {
     }
 }
 
+// 每层元素都是容器，末级伪元素再查询最深的容器：它只改变查询不到的块轴，不占收敛轮数。
+#[test]
+fn pseudo_element_of_the_innermost_container_settles_with_its_ancestors() {
+    for (mode, queried, sized) in [
+        ("horizontal-tb", "width", "height"),
+        ("vertical-rl", "height", "width"),
+    ] {
+        let s = snapshot(&format!(
+            r#"<!doctype html><style>
+        html{{writing-mode:{mode}}}
+        html,body,div{{container-type:inline-size;margin:0}}
+        @container({queried}:640px){{body{{{queried}:400px}}}}
+        @container({queried}:400px){{div{{{queried}:200px}}}}
+        div::before{{content:"";display:block;{sized}:10px}}
+        @container({queried}:200px){{div::before{{{sized}:40px}}}}
+        </style><div></div>"#
+        ));
+        let rect = s.elements["1/0"].border_box;
+        let axes = |r: fl_script::LayoutRect| {
+            if queried == "width" {
+                [r.width, r.height]
+            } else {
+                [r.height, r.width]
+            }
+        };
+        assert_eq!(axes(rect), [200., 40.], "{mode}");
+    }
+}
+
 #[test]
 fn padding_and_scrollbar_gutters_are_not_queryable_content() {
     for (gutter, width) in [

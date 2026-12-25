@@ -424,7 +424,7 @@ node tools/verify_paragraph_linux.mjs "$BASE" "$PARAGRAPH" "$FRAGMENTS" \
 
 ### 格子与平台度量
 
-[Linux 格子表](paragraph-linux-cells.csv) 按现有登记的 170 个键列出各阶段通过数。每个用例可以属于多个格子，不能把通过数相加当成用例数。历史列只标记 [#111](https://github.com/hajisensai/fushi-layout/issues/111) 曾列出的 29 个格子。工单取自 `290a92e`，本次以 `3bf12748` 的语料和登记为基准，各行分母采用本次实测值。
+[Linux 格子表](paragraph-linux-cells.csv) 按 `3bf12748` 登记的 170 个键列出各阶段通过数，不随现行 `ratchet.json` 变化。每个用例可以属于多个格子，不能把通过数相加当成用例数。历史列只标记 [#111](https://github.com/hajisensai/fushi-layout/issues/111) 曾列出的 29 个格子。工单取自 `290a92e`，本次以 `3bf12748` 的语料和登记为基准，各行分母采用本次实测值。
 
 | 低于仓库登记数的格子 | 主线 Exact | 断行 Exact | 叠加分片 Exact | 主线、断行 FreeType | 主线、断行 DirectWrite |
 |---|---:|---:|---:|---:|---:|

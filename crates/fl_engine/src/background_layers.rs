@@ -11,6 +11,7 @@ use super::super::{
     parse_length_percentage, split_top_level, split_top_level_ws, CascadedColor, LengthContext,
     LengthPercentage,
 };
+use super::legacy;
 use super::syntax::Gradient;
 use crate::{
     fragments::Rect,
@@ -125,7 +126,10 @@ fn image(token: &str, ctx: LengthContext) -> Option<Option<LayerImage>> {
     if let Some(v) = parse_with_context(token, Some(ctx)) {
         return Some(v.has_candidates().then_some(LayerImage::Url(v)));
     }
-    // 其他图片函数暂不绘制，但仍是合法的层。无效的 url 和 image-set 则整条丢弃。
+    // 其他图片函数暂不绘制，但仍是合法的层。无效的 url、image-set 和旧渐变则整条丢弃。
+    if legacy::valid(token, ctx, |t| image(t, ctx).is_some()) {
+        return Some(None);
+    }
     for prefix in ["cross-fade(", "image("] {
         if lower.starts_with(prefix) && lower.ends_with(')') {
             return Some(None);
