@@ -1,93 +1,98 @@
 //! 动画级联依赖可匹配的树和按当前条件激活的规则。布局快照还包含滚动偏移，
-//! 不能用它判断样式是否变化。这里保存有边界的精确输入，超出预算则正常级联。
+//! 不能用它判断样式是否变化。这里对有序输入做流式摘要，只留定长结果，
+//! 判等与文档大小无关，也不另存一份样式文本。
 use super::{CompiledRule, CssRule, NodeId, NodeKind, ScriptDom};
 use crate::LayoutProvider;
+use std::hash::{BuildHasher, DefaultHasher, Hasher, RandomState};
 
-const MAX_BYTES: usize = 256 * 1024;
+type Digest = [u64; 2];
 
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Key(Vec<u8>);
+/// 两路独立随机密钥的 SipHash 合为 128 位。密钥不离开本进程，页面无法离线构造碰撞。
+/// 变长字段都先写长度，相邻字段不能互相借位。
+#[derive(Debug, Clone)]
+struct Key([DefaultHasher; 2]);
 
 impl Key {
-    fn append(&mut self, data: &[u8]) -> Option<()> {
-        if data.len() > MAX_BYTES - self.0.len() {
-            return None;
+    fn append(&mut self, data: &[u8]) {
+        for h in &mut self.0 {
+            h.write(data);
         }
-        self.0.extend_from_slice(data);
-        Some(())
     }
 
-    fn count(&mut self, n: usize) -> Option<()> {
+    fn digest(&self) -> Digest {
+        self.0.each_ref().map(Hasher::finish)
+    }
+
+    fn count(&mut self, n: usize) {
         self.append(&n.to_ne_bytes())
     }
 
-    fn text(&mut self, s: &str) -> Option<()> {
-        self.count(s.len())?;
+    fn text(&mut self, s: &str) {
+        self.count(s.len());
         self.append(s.as_bytes())
     }
 
-    fn node(&mut self, dom: &ScriptDom, id: NodeId) -> Option<()> {
+    fn node(&mut self, dom: &ScriptDom, id: NodeId) {
         let node = &dom.nodes[id];
         // 先序和子节点数共同确定树。元素即使是用同样的标记重建，也需要独立句柄。
-        self.count(node.children.len())?;
-        self.append(&node.kind.node_type().to_ne_bytes())?;
+        self.count(node.children.len());
+        self.append(&node.kind.node_type().to_ne_bytes());
         match &node.kind {
             NodeKind::Element { tag, attrs } => {
-                self.append(&dom.handle_of(id).to_ne_bytes())?;
-                self.append(&[u8::from(dom.disabled_styles.contains(&id))])?;
-                self.text(tag)?;
-                self.count(attrs.len())?;
+                self.append(&dom.handle_of(id).to_ne_bytes());
+                self.append(&[u8::from(dom.disabled_styles.contains(&id))]);
+                self.text(tag);
+                self.count(attrs.len());
                 for (k, v) in attrs.iter() {
-                    self.text(k)?;
-                    self.text(v)?;
+                    self.text(k);
+                    self.text(v);
                 }
                 // CSSOM 中待替换的简写和拆开的长属性可能序列化成同一个 style。
                 if let Some(groups) = dom.inline_groups(id) {
-                    self.count(groups.len() + 1)?;
+                    self.count(groups.len() + 1);
                     for g in groups {
-                        self.count(g.index)?;
-                        self.text(&g.name)?;
-                        self.text(&g.value)?;
-                        self.append(&[u8::from(g.important), u8::from(g.pending)])?;
+                        self.count(g.index);
+                        self.text(&g.name);
+                        self.text(&g.value);
+                        self.append(&[u8::from(g.important), u8::from(g.pending)]);
                     }
                 } else {
-                    self.count(0)?;
+                    self.count(0);
                 }
-                Some(())
             }
             NodeKind::Text(t) => self.text(t),
-            NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Comment(_) => Some(()),
+            NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Comment(_) => {}
         }
     }
 
-    fn tree(dom: &ScriptDom) -> Option<Self> {
-        let mut key = Self::default();
-        let mut fits = true;
+    /// 遍历被中断时没有完整输入，返回 `None`。
+    fn tree(mut self, dom: &ScriptDom) -> Option<Self> {
         dom.walk_polled(dom.document, true, &mut |id| {
-            fits = key.node(dom, id).is_some();
-            fits
+            self.node(dom, id);
+            true
         })
         .ok()?;
-        fits.then_some(key)
+        Some(self)
     }
 
-    fn rules(&mut self, rules: &[CssRule]) -> Option<()> {
+    fn rules(&mut self, rules: &[CssRule]) {
         for rule in rules {
-            self.text(&rule.selector)?;
-            self.count(rule.decls.len())?;
+            self.text(&rule.selector);
+            self.count(rule.decls.len());
             for (name, value, important) in &rule.decls {
-                self.text(name)?;
-                self.text(value)?;
-                self.append(&[u8::from(*important)])?;
+                self.text(name);
+                self.text(value);
+                self.append(&[u8::from(*important)]);
             }
         }
-        Some(())
     }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Inputs {
-    saved: Option<(usize, Key)>,
+    seeds: [RandomState; 2],
+    /// 仅树的摘要，以及树加激活规则的摘要。
+    saved: Option<(Digest, Digest)>,
     recheck: bool,
 }
 
@@ -105,25 +110,21 @@ impl Inputs {
         dom: &ScriptDom,
         provider: Option<&dyn LayoutProvider>,
     ) -> Option<Vec<CompiledRule>> {
-        let tree = Key::tree(dom);
+        let tree = Key(self.seeds.each_ref().map(BuildHasher::build_hasher)).tree(dom);
         let recheck = std::mem::take(&mut self.recheck);
-        if !recheck
-            && self
-                .saved
-                .as_ref()
-                .zip(tree.as_ref())
-                .is_some_and(|((n, last), now)| last.0[..*n] == now.0)
-        {
-            return None;
+        if let (false, Some((last, _)), Some(now)) = (recheck, &self.saved, &tree) {
+            if *last == now.digest() {
+                return None;
+            }
         }
 
         // 用同一遍解析判断 style[media]、嵌套 @media 和 @supports。
         // 条件相同才允许跳过级联，变化时把本次规则直接交给选择器编译器。
         let raw = dom.collect_inline_css_rules(provider);
-        let key = tree.and_then(|mut key| {
-            let n = key.0.len();
-            key.rules(&raw)?;
-            Some((n, key))
+        let key = tree.map(|mut key| {
+            let nodes = key.digest();
+            key.rules(&raw);
+            (nodes, key.digest())
         });
         if key.is_some() && self.saved == key {
             return None;

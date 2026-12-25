@@ -282,8 +282,10 @@ fn oversized_documents_still_resolve_each_transition_after_a_scroll() {
     sync(&dom, &mut state, "", None);
     dom.set_viewport_scroll([0., 21.]);
     state.invalidate_conditions();
+    STYLE_BUILDS.set(0);
     let after = sync(&dom, &mut state, "", None);
-    assert!(!after.unchanged);
+    assert!(after.unchanged);
+    assert_eq!(STYLE_BUILDS.get(), 0);
     assert!(after.transitions.is_empty());
     dom.set_attr(one(&dom, "section"), "class", "on").unwrap();
     let result = sync(&dom, &mut state, "", None);
@@ -316,4 +318,48 @@ fn a_running_transition_keeps_its_progress_across_provider_refresh_and_reversal(
     assert_eq!(back.from, "0.75");
     assert_eq!(back.to, "1");
     assert_eq!(back.duration, 250.);
+}
+
+/// #268：样式文本远大于旧快照上限时，未变更的重复读取不得重建样式，任一处改动仍要察觉。
+#[test]
+fn large_stylesheets_are_not_rebuilt_by_unchanged_reads() {
+    use std::fmt::Write;
+    let mut css = String::from("i{opacity:1;transition:opacity 1s}.on i{opacity:.2}");
+    let mut n = 0;
+    while css.len() < 600 * 1024 {
+        write!(
+            &mut css,
+            ".entry-{n} .sense{{color:rgb(1,2,3);margin:{n}px}}"
+        )
+        .unwrap();
+        n += 1;
+    }
+    let mut dom = ScriptDom::parse_document(&format!(
+        "<style>{css}</style><section>{}</section>",
+        "<p><b>词</b><i>条</i></p>".repeat(40)
+    ));
+    let mut state = AnimState::default();
+    STYLE_BUILDS.set(0);
+    assert!(!sync(&dom, &mut state, "", None).unchanged);
+    assert!(STYLE_BUILDS.get() > 0);
+    STYLE_BUILDS.set(0);
+    for _ in 0..100 {
+        assert!(sync(&dom, &mut state, "", None).unchanged);
+    }
+    assert_eq!(STYLE_BUILDS.get(), 0);
+    let section = one(&dom, "section");
+    dom.set_attr(section, "class", "on").unwrap();
+    let changed = sync(&dom, &mut state, "", None);
+    assert_eq!(changed.transitions.len(), 40);
+    assert_eq!(changed.transitions[0].to, ".2");
+    // 只改样式表末尾的一个值，长度不变。
+    let text = dom.nodes[one(&dom, "style")].children[0];
+    dom.set_text_content(text, &format!("{css}.on i{{opacity:.3}}"))
+        .unwrap();
+    sync(&dom, &mut state, "", None);
+    dom.set_text_content(text, &format!("{css}.on i{{opacity:.4}}"))
+        .unwrap();
+    assert!(!sync(&dom, &mut state, "", None).unchanged);
+    let h = dom.handle_of(one(&dom, "i"));
+    assert_eq!(state.before[&h]["opacity"], ".4");
 }
