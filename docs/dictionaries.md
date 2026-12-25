@@ -44,5 +44,5 @@ fushi-layout 的做法（2026-12-11 拍板）：**内嵌 JS 引擎 + 词典用 D
 
 - `conformance/dict_formats.txt`（从 Fushi 同步的可导入格式）每个都在 `dictionaries.toml` 登记；
 - 每个格式在 `conformance/corpus/dict/<格式>/` 有冒烟用例；
-- 每个格式的每项能力在 `ratchet.json` 有 `dict-<格式>/<能力>` 格子，只升不降；
+- 每个格式的每项能力在 `ratchet.json` 有 `dict-<格式>/<能力>` 格子（格子的数值已冻结为历史基线，见[对照标准](conformance.md#ratchetjson-的地位)）；
 - 兼容目标只引用已登记的格式和能力。

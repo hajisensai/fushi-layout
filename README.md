@@ -8,34 +8,36 @@ It takes controlled HTML and CSS (reader pages, dictionary entries, lyrics, SRS 
 
 **需求重定（2026-12-19）**：替换 WebView 的核心目标升级为**参照各语言 W3C 排版规范做出超越通用浏览器的显示效果**（详见[多语种排版规范设计](docs/typography-specs.md)、[路线图](docs/roadmap.md)与[治理规则](GOVERNANCE.md)）。文字排版与度量优先遵循语言规范（默认启用 `Exact` 双精度精确字形度量与规范排版增强，导入的 MDX 词典与 Anki 模板同样默认开启）；旧版为迁就 Blink `1/64 px` 对照而复刻的浏览器文字怪癖已归档。下方保留历史浏览器对照快照与语料诊断表备查。
 
-**总体交付进度　0/6 类内容通过切换验收**　·　2026-12-19 快照
+**总体交付进度　0/6 类内容通过切换验收**　·　2026-12-25 口径
 
-2026-12-19 已批准[路线图](docs/roadmap.md)与[D1–D7 治理裁定](docs/roadmap-governance.md)，[切换门槛](GOVERNANCE.md#切换门槛)按六类内容分别以 **Q0 = 100%、Q1 ≥ 95%、Q2 保留逐格只升不降、Q3 真机 Flutter 最终帧无阻断缺陷** 及交互/无障碍/沙箱/同设备性能验收。下表由 [`tools/scoreboard.mjs`](tools/scoreboard.mjs) 维护（破折号表示未验证），另见[旧宿主测试记录](docs/host-inventory/baseline.md)、[Windows 核心矩阵对比](docs/roadmap-validation.md)和[性能与设备验收缺口](docs/performance.md)。
+[切换门槛](GOVERNANCE.md#切换门槛)按六类内容分别验收：规范不变量（V1）、排版量化指标（V2）、容器与自绘 Reftest（V3）、跨平台确定性（V4）全部通过，**可见正文不丢失**，并通过真机画面、交互、无障碍、沙箱与性能验收。替换顺序为查词弹窗 → 歌词 / 有声书 → 阅读器 → Anki 卡面 → 漫画叠加层 → 小工具。2026-12-25 的七项裁定见[裁定记录](GOVERNANCE.md#裁定记录)，抽样与回退细则见[治理变更裁定](docs/roadmap-governance.md)。
+
+下表由 [`tools/scoreboard.mjs`](tools/scoreboard.mjs) 维护。与 Chromium 的几何对照（Q0–Q2）只作诊断，不计入切换，破折号表示没有数据。查词一行沿用此前 3 份静态文档的诊断结果，没有重新测量。另见[旧宿主测试记录](docs/host-inventory/baseline.md)、[路线图验证记录](docs/roadmap-validation.md)和[性能与设备验收缺口](docs/performance.md)。
 
 <!-- fl-corpus:start -->
-| 内容 | 文档 | 可见文本一致 | Q1 几何候选 | Q1 含断点 | Q2 | 证据缺口 |
-|---|---:|---:|---:|---:|---:|---|
-| 查词与混排弹窗 | 3 | 3/3 | 3/3 | — | 3/3 | 运行时、Q3、交互、性能待测，3 份 Q1 未验证 |
-| 歌词与有声书 | — | — | — | — | — | 未验证 |
-| 阅读器 | — | — | — | — | — | 未验证 |
-| Anki / SRS | — | — | — | — | — | 未验证 |
-| 漫画叠加层 | — | — | — | — | — | 未验证 |
-| 小工具 | — | — | — | — | — | 未验证 |
+| 内容 | V1–V4 | 真机与宿主验收 | 诊断文档 | Q0 文本 | Q1 几何候选 | Q1 含断点 | Q2 | 说明 |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| 查词与混排弹窗 | 未验证 | 未验证 | 3 | 3/3 | 3/3 | — | 3/3 | 仅诊断，不计入切换，3 份 Q1 缺断点证据 |
+| 歌词与有声书 | 未验证 | 未验证 | — | — | — | — | — | 无诊断样本 |
+| 阅读器 | 未验证 | 未验证 | — | — | — | — | — | 无诊断样本 |
+| Anki / SRS | 未验证 | 未验证 | — | — | — | — | — | 无诊断样本 |
+| 漫画叠加层 | 未验证 | 未验证 | — | — | — | — | — | 无诊断样本 |
+| 小工具 | 未验证 | 未验证 | — | — | — | — | — | 无诊断样本 |
 <!-- fl-corpus:end -->
 
 ### 工程对照与历史矩阵快照
 
-**Q2（严格 L1 1/64 px）逐格基线已全部达标**：截至主线 [`b4cf7a7`](https://github.com/hajisensai/fushi-layout/tree/b4cf7a7dbca6cc71c6bc7c8756aef42729d2d705)（2026-12-17，PR #222/#223 合入后），[`conformance/ratchet.json`](conformance/ratchet.json) 全部 **170/170 格（1407/1407 项 L1 检查）** 已 100% 通过，Linux 核心矩阵四个 L1 跟踪工单已清零。
+[`conformance/ratchet.json`](conformance/ratchet.json) 是归档浏览器度量的历史基线，自 2026-12-25 起冻结，**不代表项目进度**。它记录 [`b4cf7a7`](https://github.com/hajisensai/fushi-layout/tree/b4cf7a7dbca6cc71c6bc7c8756aef42729d2d705)（2026-12-17）时与 Linux Chrome 对照的严格 L1（1/64 px）结果。当前默认的 `Exact` 度量按语种规范排版，逐格实测与差异归因见[实现审计](docs/typography-audit.md#格子与平台度量)。守卫的实际行为见[对照标准](docs/conformance.md#ratchetjson-的地位)。
 
-| 主线 L1（Q2）基线（`b4cf7a7`） | L1 全过格子 | 进度 | 距目标还差 |
-|---|---:|---|---|
-| [T0 · 8 种界面文字](docs/scripts.md) | 83/83 | `██████████` 100% | 0 格 |
-| ↳ 其中东亚排版（日、中、韩） | 49/49 | `██████████` 100% | 0 格 |
-| [T1 · 18 种扩展文字](https://github.com/hajisensai/fushi-layout/issues/99) | 40/40 | `██████████` 100% | 0 格 |
-| [词典 · 4 种格式](docs/dictionaries.md) | 47/47 | `██████████` 100% | 0 格 |
-| **合计** | **170/170** | `██████████` **100%** | **0 格（1407/1407 项通过）** |
+| 历史 L1 基线（`b4cf7a7`） | L1 全过格子 |
+|---|---:|
+| [T0 · 8 种界面文字](docs/scripts.md) | 83/83 |
+| ↳ 其中东亚排版（日、中、韩） | 49/49 |
+| [T1 · 18 种扩展文字](https://github.com/hajisensai/fushi-layout/issues/99) | 40/40 |
+| [词典 · 4 种格式](docs/dictionaries.md) | 47/47 |
+| **合计** | **170/170（1407/1407 项）** |
 
-下表保留既有全量 L1 / L2 / L3 历史快照（2026-12-15 `abb9f71` / 2026-12-12 30 组 Windows 矩阵），供诊断对照；L2 CPU 绘制不能代替 Q3 真机 Flutter 最终画面验收。
+下表保留既有全量 L1 / L2 / L3 历史快照（2026-12-15 `abb9f71` / 2026-12-12 30 组 Windows 矩阵），供诊断对照；L2 CPU 绘制不能代替真机 Flutter 最终画面验收。
 
 | 验证层级（历史快照） | 主线 [`abb9f71`](https://github.com/hajisensai/fushi-layout/tree/abb9f71815f6d3f20e5aa44eb95b16fc7d4a097f) · 核心 3 组 | Windows Skia · 30 组 | tiny-skia · 30 组 |
 |---|---|---:|---:|
@@ -70,46 +72,6 @@ It takes controlled HTML and CSS (reader pages, dictionary entries, lyrics, SRS 
 
 </details>
 
-## 项目进度 · Progress
-
-截至 2026-12-14，**23 个格子有认领记录，22 个已有相关 PR 合入**，繁中注音 [#97](https://github.com/hajisensai/fushi-layout/pull/97) 待合并。[参与认领 →](CONTRIBUTING.md)
-
-全仓 issue　[10 个已完成](https://github.com/hajisensai/fushi-layout/issues?q=is%3Aissue+is%3Aclosed+reason%3Acompleted) · [25 个仍开放](https://github.com/hajisensai/fushi-layout/issues?q=is%3Aissue+is%3Aopen) · [1 个不再计划处理](https://github.com/hajisensai/fushi-layout/issues/63)
-
-| 主线目标 | L1 全过格子 | 进度 | 距目标还差 |
-|---|---:|---|---|
-| [T0 · 8 种界面文字](docs/scripts.md) | 40/46 | `█████████░` 87.0% | 6 格，16 项检查 |
-| ↳ 其中东亚排版（日、中、韩） | 22/26 | `████████░░` 84.6% | 4 格，12 项检查 |
-| [T1 · 18 种扩展文字](https://github.com/hajisensai/fushi-layout/issues/99) | 31/38 | `████████░░` 81.6% | 7 格，30 项检查 |
-| [词典 · 4 种格式](docs/dictionaries.md) | 0/37 | `░░░░░░░░░░` 待测 | 37 格待建立有效基线 |
-| **合计** | **71/121** | `██████░░░░` **58.7%** | **13 格未全过，37 格待测** |
-
-[主线基线 `fa4591b`](https://github.com/hajisensai/fushi-layout/blob/fa4591b02152ffcfd8f19a64f19647cc734d3820/conformance/ratchet.json) 中有 **500/546** 项 L1 检查通过。每格代表一项文字特性或词典能力，至少有一项检查且全部通过才算全过。`0/0` 记为待测。[Linux 和 Windows 的差异](https://github.com/hajisensai/fushi-layout/issues/111)仍需复核。
-
-<details>
-<summary>展开查看认领人、已合并的工作和剩余格子</summary>
-
-按下列 issue 中明确认领的格子去重，同一格的多次修复只计一次。认领记录包含已交付的子任务，接手前请查看对应讨论。
-
-| 讨论 | 认领人及相关工作（链接指向已合并 PR） | L1 全过 | 仍有差异的特性 |
-|---|---|---:|---|
-| [拉丁 #9](https://github.com/hajisensai/fushi-layout/issues/9) | Hanwill-3139 [大小写](https://github.com/hajisensai/fushi-layout/pull/73)<br>jiongzzzz214-spec [文本装饰](https://github.com/hajisensai/fushi-layout/pull/83)、[断行](https://github.com/hajisensai/fushi-layout/pull/88) | 6/7 | `text-transform` |
-| [西里尔 #10](https://github.com/hajisensai/fushi-layout/issues/10) | Hanwill-3139 [组合符](https://github.com/hajisensai/fushi-layout/pull/77)<br>jiongzzzz214-spec [文本装饰](https://github.com/hajisensai/fushi-layout/pull/82) | 4/4 | — |
-| [阿拉伯 #11](https://github.com/hajisensai/fushi-layout/issues/11) | Hanwill-3139 [附标](https://github.com/hajisensai/fushi-layout/pull/93)、[双向排版](https://github.com/hajisensai/fushi-layout/pull/95)<br>jiongzzzz214-spec [两端对齐](https://github.com/hajisensai/fushi-layout/pull/90) | 5/6 | `bidi` |
-| [泰文 #12](https://github.com/hajisensai/fushi-layout/issues/12) | Hanwill-3139 [词典断行](https://github.com/hajisensai/fushi-layout/pull/86) | 3/3 | — |
-| [日文 #13](https://github.com/hajisensai/fushi-layout/issues/13) | Hanwill-3139 [横排](https://github.com/hajisensai/fushi-layout/pull/68)、[纵中横](https://github.com/hajisensai/fushi-layout/pull/74)、[注音](https://github.com/hajisensai/fushi-layout/pull/72)<br>jiongzzzz214-spec [着重号](https://github.com/hajisensai/fushi-layout/pull/89)、[竖排注音](https://github.com/hajisensai/fushi-layout/pull/92)、[标点挤压](https://github.com/hajisensai/fushi-layout/pull/98) | 8/9 | `font-fallback` |
-| [简中 #14](https://github.com/hajisensai/fushi-layout/issues/14) | zitons [禁则](https://github.com/hajisensai/fushi-layout/pull/40)<br>Hanwill-3139 [字体回退](https://github.com/hajisensai/fushi-layout/pull/75)<br>jiongzzzz214-spec [竖排](https://github.com/hajisensai/fushi-layout/pull/84)、[注音](https://github.com/hajisensai/fushi-layout/pull/94) | 6/6 | — |
-| [繁中 #15](https://github.com/hajisensai/fushi-layout/issues/15) | jiongzzzz214-spec 注音（待合并） | 4/6 | `ruby`、`vertical` |
-| [韩文 #16](https://github.com/hajisensai/fushi-layout/issues/16) | Hanwill-3139 [字体回退](https://github.com/hajisensai/fushi-layout/pull/76) | 4/5 | `font-fallback` |
-| [T1 #99](https://github.com/hajisensai/fushi-layout/issues/99) | samutw [希腊文大小写](https://github.com/hajisensai/fushi-layout/pull/102) | 31/38 | [老挝文](https://github.com/hajisensai/fushi-layout/issues/112) 2 格、蒙古文 2 格、Emoji 3 格 |
-| [词典 #6](https://github.com/hajisensai/fushi-layout/issues/6) | jiongzzzz214-spec [MDX 网页字体语料](https://github.com/hajisensai/fushi-layout/pull/80) | 待测 | MDX 21 格、Yomitan 6 格、DSL 和 StarDict 各 5 格 |
-
-</details>
-
-**距离替换 WebView** · 查词弹窗 → 歌词 / Anki 模板 → 阅读器。各场景都要在全矩阵、全部 T0 格子上通过 [L1、L2、L3 三层验收](GOVERNANCE.md#切换门槛)。T0 的验收清单目前勾选 **0/46** 格。
-
-[开发分支 #85](https://github.com/hajisensai/fushi-layout/pull/85) 的 Windows Skia 对照记录为 L1 **3000/3000**、L2 **3000/3000**、原始 L3 **958/990**，还差 **32** 项。该分支的 L2 使用 CPU 绘制，Flutter 最终画面仍待验证。
-
 ## Why
 
 A WebView is a general-purpose browser burdened by legacy web-compatibility compromises. Replacing WebView for controlled content (books, dictionary entries, lyrics, flashcard templates) serves two goals—**dramatically better typographic display quality** and **lean, predictable host integration**:
@@ -141,7 +103,7 @@ Fonts are pinned and hash-checked for reproducible tests. Historical browser com
 
 ## Status
 
-HTML parsing, style, shaping, layout and CPU painting run end to end. The [versioned display frame](docs/display.md) and the `fl-tree/2` conformance export share a layout pass. The offline dictionary harness can run scripts in [fl_script](crates/fl_script/README.md). See [engine verification](crates/fl_engine/README.md) for the full matrix, optional Windows renderer and remaining limitations. [WPT diagnostic runs](conformance/corpus/wpt/isolate_reftests.md) are reported separately. See [project progress](#项目进度-progress) for the current L1 baseline and separate L2 and L3 results.
+HTML parsing, style, shaping, layout and CPU painting run end to end. The [versioned display frame](docs/display.md) and the `fl-tree/2` conformance export share a layout pass. The offline dictionary harness can run scripts in [fl_script](crates/fl_script/README.md). See [engine verification](crates/fl_engine/README.md) for the full matrix, optional Windows renderer and remaining limitations. [WPT diagnostic runs](conformance/corpus/wpt/isolate_reftests.md) are reported separately. See [project progress](#项目进度-progress) for the switch-over status and the archived L1, L2 and L3 snapshots.
 
 ## Quick start
 
@@ -164,6 +126,7 @@ cargo run -p fl_conformance -- diff reference.json actual.json
 - [docs/architecture.md](docs/architecture.md): engine design and crate layout
 - [docs/conformance.md](docs/conformance.md): verification layers, cross-platform determinism, and diagnostic harnesses
 - [docs/scripts.md](docs/scripts.md): script tiers and per-language typographic targets
+- [docs/typography-specs.md#13-字体要求](docs/typography-specs.md#13-字体要求): font requirements for regional punctuation and seamless dashes
 - [docs/dictionaries.md](docs/dictionaries.md): dictionary formats and capabilities
 - [docs/matrix-injection.md](docs/matrix-injection.md), [docs/interaction-steps.md](docs/interaction-steps.md): how test variants and scripted interactions are defined
 

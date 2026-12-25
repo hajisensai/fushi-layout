@@ -1,4 +1,6 @@
 // 只消费脱敏的 report.mjs 输出。原文、样本名、来源路径和错误字符串不进入 README。
+// 切换以 V1–V4、可见正文不丢失和真机宿主验收为准（GOVERNANCE.md 裁定 R1）。report.mjs 不采集
+// 这些证据，对应两列固定为未验证，报告里出现同名字段也不采信。Q 系列只作诊断。
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
@@ -7,6 +9,7 @@ const types = new Map([
   ['srs', 'Anki / SRS'], ['manga', '漫画叠加层'], ['tools', '小工具'],
 ]);
 const keys = ['q0Text', 'q1Geometry', 'q1', 'q2'];
+const unproven = '未验证 | 未验证';
 const start = '<!-- fl-corpus:start -->';
 const end = '<!-- fl-corpus:end -->';
 function valid(ok) {
@@ -41,21 +44,21 @@ export function table(reports) {
     }
     byType.set(report.category, report);
   }
-  const rows = [start, '| 内容 | 文档 | 可见文本一致 | Q1 几何候选 | Q1 含断点 | Q2 | 证据缺口 |',
-    '|---|---:|---:|---:|---:|---:|---|'];
+  const rows = [start, '| 内容 | V1–V4 | 真机与宿主验收 | 诊断文档 | Q0 文本 | Q1 几何候选 | Q1 含断点 | Q2 | 说明 |',
+    '|---|---|---|---:|---:|---:|---:|---:|---|'];
   for (const [id, title] of types) {
     const r = byType.get(id);
     if (!r) {
-      rows.push(`| ${title} | — | — | — | — | — | 未验证 |`);
+      rows.push(`| ${title} | ${unproven} | — | — | — | — | — | 无诊断样本 |`);
       continue;
     }
     const missing = r.groups.filter(g => g.documents < g.minimum).length;
-    const gaps = ['运行时、Q3、交互、性能待测'];
+    const gaps = ['仅诊断，不计入切换'];
     if (missing) gaps.push(`${missing} 组样本不足`);
     if (r.errors) gaps.push(`${r.errors} 次输入或工具错误`);
-    if (r.q1.unverified) gaps.push(`${r.q1.unverified} 份 Q1 未验证`);
+    if (r.q1.unverified) gaps.push(`${r.q1.unverified} 份 Q1 缺断点证据`);
     const scores = keys.map(k => r.documents && r[k].unverified !== r.documents ? `${r[k].pass}/${r.documents}` : '—');
-    rows.push(`| ${title} | ${r.documents} | ${scores.join(' | ')} | ${gaps.join('，')} |`);
+    rows.push(`| ${title} | ${unproven} | ${r.documents} | ${scores.join(' | ')} | ${gaps.join('，')} |`);
   }
   return [...rows, end].join('\n');
 }

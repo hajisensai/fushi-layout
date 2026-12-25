@@ -1,6 +1,6 @@
-# 架构（草案）
+# 架构
 
-当前工作区有九个 crate。[`fl_host`](host-api.md)（[#144](https://github.com/hajisensai/fushi-layout/issues/144)）提供有状态文档会话，[`fl_ffi`](host-api.md#h5-句柄与结果所有权)（[#145](https://github.com/hajisensai/fushi-layout/issues/145)）提供 C ABI 与句柄/缓冲所有权边界，`fl_engine` 负责解析与排版，`fl_tree` 定义对照格式，`fl_conformance` 负责矩阵、差异与覆盖，`fl_script` 在单独的 QuickJS 运行时处理离线词典脚本，`fl_selectors` 是样式系统与脚本 DOM 共用的 CSS 选择器解析与匹配，`fl_blur` 是从 Skia 移植的模糊核（no_std，图像模糊与蒙版模糊两套，内置 resvg 的 SVG 滤镜也经补丁使用它；另含复现参考端 C 库单精度超越函数的 `glibc_mathf`），`fl_aaa` 是从 Skia 移植的路径光栅化（解析式抗锯齿扫描器、裁剪栈、描边与虚线，内置 tiny-skia 也经补丁使用它）。接口接入和验证范围见 [引擎说明](../crates/fl_engine/README.md)。
+当前工作区有九个 crate。[`fl_host`](host-api.md)（[#144](https://github.com/hajisensai/fushi-layout/issues/144)）提供有状态文档会话，[`fl_ffi`](host-api.md#h5-句柄与结果所有权d5--145)（[#145](https://github.com/hajisensai/fushi-layout/issues/145)）提供 C ABI 与句柄/缓冲所有权边界，`fl_engine` 负责解析与排版，`fl_tree` 定义对照格式，`fl_conformance` 负责矩阵、差异与覆盖，`fl_script` 在单独的 QuickJS 运行时处理离线词典脚本，`fl_selectors` 是样式系统与脚本 DOM 共用的 CSS 选择器解析与匹配，`fl_blur` 是从 Skia 移植的模糊核（no_std，图像模糊与蒙版模糊两套，内置 resvg 的 SVG 滤镜也经补丁使用它；另含复现参考端 C 库单精度超越函数的 `glibc_mathf`），`fl_aaa` 是从 Skia 移植的路径光栅化（解析式抗锯齿扫描器、裁剪栈、描边与虚线，内置 tiny-skia 也经补丁使用它）。接口接入和验证范围见 [引擎说明](../crates/fl_engine/README.md)。
 
 ## Crate 划分与依赖（Issue #8）
 
@@ -18,13 +18,15 @@
 
 依赖取舍（相对于 issue 中列出的候选）：
 
-- **样式**：自研级联与计算值，不引入 Stylo。原因是计算值必须逐项对齐 Blink 的 `LayoutUnit` 量化与字体度量取整，且要支持矩阵基准层注入；Stylo 带来大量与对照无关的代码和 Servo 侧的数据结构。[dictionaries.md](dictionaries.md) 的抽样结论（级联、选择器、自定义属性是基本盘）由自研实现覆盖：`dict-mdx/css-cascade`、`selectors`、`custom-properties` 等格子 L1 全过。
-- **布局**：自研，不引入 Taffy。行内排版、ruby、竖排、表格与弹性盒的基线都要与 Blink LayoutNG 同一套取整规则，通用布局库无法按这一口径逐项对齐。
+- **样式**：自研级联与计算值，不引入 Stylo。选型时要求计算值能逐项对齐 Blink 的 `LayoutUnit` 量化与字体度量取整，并支持矩阵基准层注入；Stylo 带来大量与对照无关的代码和 Servo 侧的数据结构。[dictionaries.md](dictionaries.md) 的抽样结论（级联、选择器、自定义属性是基本盘）由自研实现覆盖：`dict-mdx/css-cascade`、`selectors`、`custom-properties` 等格子的归档 L1 基线全过。
+- **布局**：自研，不引入 Taffy。选型时要求行内排版、ruby、竖排、表格与弹性盒的基线沿用 Blink LayoutNG 的取整规则，通用布局库无法按这一口径逐项对齐。
 - **文本**：ICU4X 负责字素 / 词 / 断行（含与参考端同一套 ICU 词典数据），unicode-bidi 负责双向，rustybuzz 负责整形（纯 Rust，便于跨平台逐字节一致）。不引入 Parley：其行内排版模型与 Blink 的断行和量化口径不同，只取了与它同类的底层组件。
 
-里程碑「查词弹窗 CSS 子集 + 全部 T0 文字横排」的 L1 证据（main CI run 49266090039，核心矩阵 3 组）：
+上述取舍形成于以 Chromium 逐项对齐为目标的阶段。2026-12-19 起文字排版改以语种规范为准，默认度量为 `Exact`，浏览器只作容器盒布局的参考（见 [GOVERNANCE.md](../GOVERNANCE.md#排版规范与参考仲裁顺序)）。因此「逐项对齐 Blink」只说明当时的选型理由，不再是设计约束。沿用自研实现，没有重新评估候选库。
+
+历史里程碑「查词弹窗 CSS 子集 + 全部 T0 文字横排」的 L1 记录（归档浏览器度量，main CI run 49266090039，核心矩阵 3 组，不代表当前进度）：
 smoke 87/87、features 243/243、dict 72/72、交互步 18/18、引擎回归 189/189；`ratchet.json` 中全部 T0 格子通过数等于总数。
-L2（CPU 绘制对照）与两两覆盖全矩阵尚未达标，不在本里程碑内。
+当时 L2（CPU 绘制对照）与两两覆盖全矩阵未达标，不在该里程碑内。现行验收见 [V1–V4](typography-specs.md#6-四层自动化验证体系v1v4与宿主配置落地状态)。
 
 未做的部分：issue 要求「每个候选先用冒烟语料跑 L1 再决定」，Stylo / Taffy / Parley 的候选实现没有做过并排对照，上面的取舍依据是自研实现的对照结果与上述对齐要求，不是候选间的实测比较。
 
@@ -32,8 +34,8 @@ L2（CPU 绘制对照）与两两覆盖全矩阵尚未达标，不在本里程�
 
 - **输入**：HTML 字符串 + CSS + 字体集 + 视口参数，以及词典条目自带的脚本（见下「脚本」）。
 - **输出**：[版本化显示列表](display.md)（字形 run、矩形、边框、图片引用）+ L1 布局树（`fl-tree/2`，供对照）。
-- **宿主目标**：Flutter（Impeller）按显示列表绘制。引擎不依赖 GPU 或窗口系统。命令行自测使用 CPU 绘制，[Flutter 离屏原型](display.md)已验证三种绘制方法，Fushi 产品接入和设备验收尚未完成。
-- 计划中的 Fushi 接口遵守 Fushi「Rust 胖核心、Flutter 薄 UI」规则：C ABI + `dart:ffi`，粗粒度命令（加载文档、设视口、分页、命中测试、取选区）+ 快照，不逐元素跨边界。
+- **宿主目标**：Flutter 界面。引擎不依赖 GPU 或窗口系统，当前会话在 Rust 侧完成 CPU 绘制并交付 PNG，高亮等覆盖层以绘制命令交给 Flutter。由 Flutter 直接按显示列表绘制正文的方案只做过[离屏性能试验](display.md)，未选为生产路径。Fushi 产品接入和设备验收尚未完成。
+- Fushi 接口遵守 Fushi「Rust 胖核心、Flutter 薄 UI」规则：C ABI + `dart:ffi`（[进程内会话](../bindings/flutter/native/README.md)已实现），粗粒度命令（加载文档、设视口、分页、命中测试、取选区）+ 快照，不逐元素跨边界。
 
 ## 流水线
 
@@ -62,8 +64,8 @@ HTML 解析 → 样式（级联 / 计算值）→ 盒树 → 布局（块 / 行�
 
 ## 文本是成败关键
 
-- 切分与 bidi 用 ICU4X；泰 / 老挝 / 高棉 / 缅甸断词必须用与参考端同一套 **ICU 词典数据**，不用 LSTM 模型，否则断行点必然对不上。
-- 整形用 HarfBuzz 系实现，并与参考端 Chromium 内置的 HarfBuzz 行为对齐。
+- 切分与 bidi 用 ICU4X；泰 / 老挝 / 高棉 / 缅甸断词使用 **ICU 词典数据**，不用 LSTM 模型。词典断点再叠加正字法音节簇保护。
+- 整形用 HarfBuzz 系的 rustybuzz。升级为 HarfRust 的评估已完成，结论是保留现有实现，见[整形库评估](shaping-evaluation.md)。
 - 竖排：`writing-mode`、`text-orientation`、纵中横、标点按地区的位置（日 / 简体 / 港台不同）。
 - ruby：只渲染来源自带的 `<ruby>`，**不做任何自动注音**（Fushi 功能黑名单）。
 

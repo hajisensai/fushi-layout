@@ -1,8 +1,8 @@
 //! 通过率只升不降守卫。
 //!
-//! `conformance/ratchet.json` 记录每个「文字/特性」格子当前的通过数。CI 用本次结果比对：
-//! 任何格子的通过数下降、或格子消失，都判红。通过数上升后用 `ratchet bump` 把基线抬上去，
-//! 和改动同一个 PR 提交。
+//! `conformance/ratchet.json` 记录每个「文字/特性」格子的通过数。[`check`] 把任何格子的通过数
+//! 下降或格子消失报为错误，[`bump`] 只写入不低于原值的通过数。仓库内的基线自 2026-12-25 起冻结
+//! （GOVERNANCE.md 裁定 R2），CI 中与引擎实测的比较只作归档报告，见 docs/conformance.md。
 
 use std::collections::BTreeMap;
 

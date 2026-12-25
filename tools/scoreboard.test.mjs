@@ -10,9 +10,20 @@ const report = aggregate({ category: 'popup', groups: [
 test('区分缺少证据、失败和样本不足，忽略不在白名单里的字段', () => {
   const out = table([{ ...report, title: 'private' }]);
   assert.ok(out.includes('1 组样本不足'));
-  assert.ok(out.includes('1 份 Q1 未验证'));
+  assert.ok(out.includes('1 份 Q1 缺断点证据'));
   assert.ok(!out.includes('private'));
-  assert.equal(out.match(/未验证 \|/g).length, 6);
+  assert.equal(out.match(/无诊断样本 \|/g).length, 5);
+});
+test('诊断全过或报告自称验收通过时，切换验收仍为未验证', () => {
+  const pass = aggregate({ category: 'popup', groups: [
+    { minimum: 1, variants: ['v'], documents: [{ id: 'private', samples: { v: 1 } }] },
+  ] }, () => ({ q0Text: true, q1Geometry: true, q1: true, q2: true }));
+  const claimed = { ...pass, v1: 'pass', v4: { pass: 1 }, device: true, accepted: true };
+  assert.equal(table([claimed]), table([pass]));
+  const rows = table([claimed]).split('\n').slice(3, -1);
+  assert.equal(rows.length, 6);
+  for (const row of rows) assert.match(row, /^\| [^|]+ \| 未验证 \| 未验证 \| /);
+  assert.ok(rows[0].endsWith('| 1 | 1/1 | 1/1 | 1/1 | 1/1 | 仅诊断，不计入切换 |'));
 });
 test('拒绝重复类别、组和总计不符、数值注入', () => {
   assert.throws(() => table([report, report]));

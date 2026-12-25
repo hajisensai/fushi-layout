@@ -1,4 +1,4 @@
-# 原生分页规范（草案）
+# 原生分页规范
 
 本文落实 [#44](https://github.com/hajisensai/fushi-layout/issues/44) 的第二、三部分：阅读器分页由引擎**原生**实现。本文规定分页要遵守的规则、引擎的实现机制，以及怎样和参考端对照。EPUB 阅读系统层面的测试集见 [corpus/epub](../conformance/corpus/epub/README.md)，阅读器宿主见 [hosts/reader](../conformance/hosts/reader/README.md)。
 
@@ -11,7 +11,7 @@
 | 页盒、`@page`、页边距、左右页 | [CSS Paged Media 3](https://www.w3.org/TR/css-page-3/) |
 | 书脊顺序、`linear`、翻页方向、`rendition:*` | [EPUB 3.3](https://www.w3.org/TR/epub-33/)、[EPUB Reading Systems 3.3](https://www.w3.org/TR/epub-rs-33/) |
 
-仲裁顺序按 [GOVERNANCE](../GOVERNANCE.md)：规范明确的按规范，未定的按 Chromium，Chromium 与 WebKit 的分歧记进 `conformance/divergences.toml`。Chromium 的打印输出与 Fushi 现有的多栏模拟分页只是对照手段，不是参考答案本身。
+仲裁顺序按 [GOVERNANCE](../GOVERNANCE.md)：规范明确的按规范，规范留有实现空间时以出版质量与跨平台确定性为准，浏览器只作容器盒布局的参考。左右页与空白页按 CSS Fragmentation 3 与 CSS Paged Media 3，不跟随 Chrome 的打印结果（[裁定 R3](../GOVERNANCE.md#裁定记录)）。规范与浏览器行为不同的点记进 `conformance/divergences.toml`。Chromium 的打印输出与 Fushi 现有的多栏模拟分页只是对照手段，不是参考答案本身。
 
 ## 模型
 
@@ -165,11 +165,11 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 - 页面区域的尺寸取页盒减去页边距，排版视口就是页面区域（`vw` / `vh` 与初始包含块都按它求值）。
 - 页面区域变化（旋转、字号变化）时，按新的可用空间从头重排，不对旧分页结果做增量修补。
 
-### 原生分页入口（新增 API，需 Maintainer 评审）
+### 原生分页入口
 
-分页入口是引擎对外 API 的**新增**（「分页」粗粒度命令，见 [architecture](architecture.md)），以加法方式扩展，不改动 `RenderOptions`、`LayoutConfig` 等已有类型的字段，**合并前须经 Maintainer 评审**：
+`render_paged` 与 `PageOptions` 是引擎的正式公共接口（2026-12-25 [裁定 R4](../GOVERNANCE.md#裁定记录)），对应「分页」粗粒度命令，见 [architecture](architecture.md)。接口以加法方式扩展，没有改动 `RenderOptions`、`LayoutConfig` 等已有类型的字段。后续变更按公共契约处理，先开 issue 再由 Maintainer 决定。
 
-| 新增项 | 说明 |
+| 接口 | 说明 |
 |---|---|
 | `fl_engine::render_html_paged(html, base_dir, &RenderOptions, &PageOptions) -> Result<PagedOutput, String>` | 原生分页渲染。`RenderOptions` 的视口尺寸在这里是 `@page { size: auto }` 时的页盒尺寸 |
 | `fl_engine::pipeline::render_paged(..., &Axes, &PageOptions)` | 同上，带书写模式 / 主题 / 缩放轴 |
@@ -217,7 +217,9 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 
 只有一段时（各页行内尺寸相同）不做任何拼接，输出与逐段之前完全相同。
 
-已知限制：样式（`vw` / `vh`、`@media`）仍按首页的页面区域求一次，重排只改变初始包含块与碎片容器的尺寸；竖排与含脱流定位的文档按上述降级路径每段排整份文档；拼接后多出的裁剪图层在 8 位合成时可能与不分段的结果差 1 个色阶。
+已知限制：样式（`vw` / `vh`、`@media`）仍按首页的页面区域求一次，重排只改变初始包含块与碎片容器的尺寸；竖排与含脱流定位的文档按上述降级路径每段排整份文档。
+
+拼接后多出的裁剪图层在 8 位合成时可能与不分段的结果差 1 个色阶。几何不受影响，各平台结果确定。该差异已接受（2026-12-25 [裁定 R5](../GOVERNANCE.md#裁定记录)），不要求改为无图层的裁剪。
 
 #### 页边距盒（`page_margins.rs`、`page_margin_layout.rs`）
 
@@ -237,7 +239,7 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 1. **参考端**：章节放进与页面等大的分栏容器（`column-fill: auto`、`height` = 页面区域高度、`column-width` = 页面区域宽度、`column-gap` = 页间距）。Chromium 在每一栏里的布局就是每一页的参考几何。阅读器宿主的「分页参考组」（`conformance/hosts/reader/profiles.mjs`）就是这样生成的。
 2. 在两种上下文的可用尺寸、断点指令与几何条件一致时，用各页的页面区域原点和相应栏的原点做平移，再逐元素、逐片段和逐字素簇比较 L1。空白页不消耗栏序号，页宽变化、页侧和页边距盒须独立测试。
 3. **只在分页上下文生效的行为**（`page` / `left` / `right` / `recto` / `verso` 的强制断开、`avoid-page`、`@page`）在 Chromium 分栏里没有对应，不能拿分栏截图当答案，也不能修改参考答案去迁就。用明确的页号和片段几何断言这些规则。`fl_host/tests/chapter.rs` 还用两次普通强制断页独立构造参考页，与指定页侧生成的三页 PNG 逐字节比对。规范与 Chromium 打印行为不一致的点登记进 `divergences.toml`。
-4. **允许多个合法断点时**（规范只约束优先级，不规定唯一位置），以 Chromium 的选择为参考答案（GOVERNANCE 第 2 条）。但引擎自测只断言约束本身（不违反避免断开、孤行寡行、向前推进），避免把实现细节当成规范。
+4. **允许多个合法断点时**（规范只约束优先级，不规定唯一位置），按 [GOVERNANCE](../GOVERNANCE.md) 第 2 条以排版质量与确定性选取，Chromium 的选择只作诊断对照。引擎自测只断言约束本身（不违反避免断开、孤行寡行、向前推进），避免把实现细节当成规范。
 
 阅读系统层面的断言（书脊顺序、`linear`、翻页方向、`rendition:flow` / `layout`）不放进 L1，另用结果格式 `fl-epub-rs/1`：
 
@@ -278,27 +280,27 @@ Flutter 应用从 `package:fushi_layout/rendition.dart` 导入接口。对每个
 
 | 机制 | 状态 | 位置 |
 |---|---|---|
-| 顺序填充的等宽栏（`column-fill: auto`） | 已有 | `column_layout.rs` |
-| `orphans` / `widows` | 已有，改为按断点吸引力回退 | `column_layout.rs::fragment_lines` |
-| `break-inside`（四个取值、两种旧别名，区分上下文） | 已有 | `columns.rs`、`column_layout.rs` |
-| `break-before` / `break-after`（全部取值、两种旧别名） | 已有 | `columns.rs` |
-| 强制断点、传播、合并优先级、强制断点后保留外边距 | 已有 | `column_layout.rs::fragment_siblings` |
-| 断点吸引力与提前断点（兄弟间 avoid、孤行寡行、已分段兄弟的末行回退） | 本次 | `column_layout.rs::Pass`、`settle` |
-| 碎片化种类参数（分栏 / 分页共用规则） | 已有 | `FragmentationKind` |
-| 分页中的多栏、末排平衡与内层续排 | 已有 | `column_pages.rs`、`column_trials.rs` |
-| 流内块跨栏和同源片段 | 已有 | `column_span.rs`、`page_anon.rs` |
-| 竖排分栏 | 本次 | `column_layout.rs::Flow`、`layout.rs::layout_vertical_block` |
-| 列平衡（`column-fill: balance`、无约束块向尺寸） | 本次 | `column_layout.rs::balance_columns` |
-| `box-decoration-break`（slice / clone）、跨段边框与背景 | 本次（块盒） | `columns.rs`、`column_layout.rs::fragment_block`、`layout.rs::paint_block_fragments` |
-| 原生分页入口、`@page` size / margin、左右页 | 本次（新增 API，待 Maintainer 评审） | `paged.rs`、`pipeline.rs::render_paged`、`column_layout.rs::fragment_pages`、`style.rs::page_declarations` |
+| 顺序填充的等宽栏（`column-fill: auto`） | 已实现 | `column_layout.rs` |
+| `orphans` / `widows` | 已实现，按断点吸引力回退 | `column_layout.rs::fragment_lines` |
+| `break-inside`（四个取值、两种旧别名，区分上下文） | 已实现 | `columns.rs`、`column_layout.rs` |
+| `break-before` / `break-after`（全部取值、两种旧别名） | 已实现 | `columns.rs` |
+| 强制断点、传播、合并优先级、强制断点后保留外边距 | 已实现 | `column_layout.rs::fragment_siblings` |
+| 断点吸引力与提前断点（兄弟间 avoid、孤行寡行、已分段兄弟的末行回退） | 已实现 | `column_layout.rs::Pass`、`settle` |
+| 碎片化种类参数（分栏 / 分页共用规则） | 已实现 | `FragmentationKind` |
+| 分页中的多栏、末排平衡与内层续排 | 已实现 | `column_pages.rs`、`column_trials.rs` |
+| 流内块跨栏和同源片段 | 已实现 | `column_span.rs`、`page_anon.rs` |
+| 竖排分栏 | 已实现 | `column_layout.rs::Flow`、`layout/vertical_flow.rs::layout_vertical_block` |
+| 列平衡（`column-fill: balance`、无约束块向尺寸） | 已实现 | `column_layout.rs::balance_columns` |
+| `box-decoration-break`（slice / clone）、跨段边框与背景 | 已实现（块盒） | `columns.rs`、`column_layout.rs::fragment_block`、`layout/paint.rs::paint_block_fragments` |
+| 原生分页入口、`@page` size / margin、左右页 | 已实现，正式公共接口（R4） | `paged.rs`、`pipeline.rs::render_paged`、`column_layout.rs::fragment_pages`、`page_style.rs` |
 | 页面选择器列表、组合伪类、命名页与不同页面区域 | 已实现 | `fl_selectors/src/page.rs`、`page_style.rs`、`paged.rs::PageModel` |
-| 主书写模式、首页覆盖、左右页、空白页 | 已实现，旧 Blink 裁定待维护者复核 | `column_layout.rs::first_page_key`、`PageChain` |
-| 行内尺寸不同的页逐页重排（断点记号、前导区、续排窗口、拼接） | 本次 | `page_reflow.rs`、`column_layout.rs::Resume`、`frame.rs::Scene::append_clipped` |
-| 行内盒的 `box-decoration-break: clone` | 本次 | `inline_clone.rs`、`layout/breaking.rs`、`layout/optimal.rs`、`paint_inline_surface` |
-| 页边距盒（16 个位置） | 本次 | `page_margins.rs`、`page_margin_layout.rs` |
-| 根元素与 body 书写模式不同：主书写模式传播并整体分页 | 本次 | `column_layout.rs::principal_writing_mode`、`fragment_pages` |
-| 只有高度的空块按块向尺寸拆开 | 本次 | `column_layout.rs::fragment_block` |
-| 竖排行内盒逐列片段 | 本次 | `layout.rs::layout_inline_vertical`、`paint_vertical_inline_surface` |
-| `slice` 盒阴影按断开的边裁切 | 本次 | `shadow.rs::enqueue_sides` |
-| 含浮动的块照常断开；浮动的碎片化接口 | 本次（接口，浮动本身由 swarm/floats2 负责） | `column_layout.rs::place_floats`、`fragment_float` |
+| 主书写模式、首页覆盖、左右页、空白页 | 已实现，按规范而非 Chrome（R3） | `column_layout.rs::first_page_key`、`PageChain` |
+| 行内尺寸不同的页逐页重排（断点记号、前导区、续排窗口、拼接） | 已实现 | `page_reflow.rs`、`column_layout.rs::Resume`、`frame.rs::Scene::append_clipped` |
+| 行内盒的 `box-decoration-break: clone` | 已实现 | `inline_clone.rs`、`layout/breaking.rs`、`layout/optimal.rs`、`paint_inline_surface` |
+| 页边距盒（16 个位置） | 已实现 | `page_margins.rs`、`page_margin_layout.rs` |
+| 根元素与 body 书写模式不同：主书写模式传播并整体分页 | 已实现 | `column_layout.rs::principal_writing_mode`、`fragment_pages` |
+| 只有高度的空块按块向尺寸拆开 | 已实现 | `column_layout.rs::fragment_block` |
+| 竖排行内盒逐列片段 | 已实现 | `layout/vertical_flow.rs::layout_inline_vertical`、`layout/paint.rs::paint_vertical_inline_surface` |
+| `slice` 盒阴影按断开的边裁切 | 已实现 | `shadow.rs::enqueue_sides` |
+| 含浮动的块照常断开，浮动按平行流碎片化 | 已实现 | `column_layout.rs::place_floats`、`fragment_float` |
 | 逐段 L1 导出与几何差异定位 | 已实现 | `fl_tree::BoxNode::fragment_rects`、`fl_conformance::diff::compare` |

@@ -133,9 +133,9 @@ cargo test -p fl_engine --test font_cascade
 | §2.1.3 Ruby 与着重号 | `ruby_overhang.rs` 限制本行邻字类别、可借宽度、同侧圈点与熟语兄弟柱余量。10px 注音居中单侧最多借 5px，双侧空间充足时各借 10px，肩付可向末端借 10px。以关闭探出的同字体段落核对实际位移。圈点在 `emphasis.rs` 取 0.5em，随注音偏移。 |
 | §2.1.4 混排与纵中横 | `autospace_inline_size` 从八分字宽改为精确模式四分字宽，旧后端保留原值，两种数值各有断言。`ruby.rs` 尝试 hwid、twid、qwid 并支持缩放。未验证所有窄字形组合的光学居中。 |
 | §2.1.5 禁则与行调整 | `text.rs` 和 `layout/breaking.rs` 保护不可分割对与音节边界。日文连数字按 Unicode 十进制数字及夹在数字间的全角或半角逗号、小数点识别，普通断行、应急断行和两端对齐均检查。作者指定逐字断行时尊重 `line-break:anywhere` 或 `word-break:break-all`。`compression_plan` 先挤约物，再缩和欧空隙与词间空格。候选与横竖排落位共享容量。横排含注音行与普通行共用悬挂边缘判定，横竖排均可在独立柱间分配余量，同一熟语内部禁止额外扩展。扩展按 `distribute_priority_justification` 分档分配，超过各档容量的剩余量按机会权重分摊。 |
-| §2.2.1 简繁及港台 | `layout/font_runs.rs` 在语言变化处分开整形，`text.rs` 传递 OpenType 语言。开明制按标点集合收窄。区域定位依赖字体提供的字形，缺字时未证明可重建地区专属标点位置。 CSS 自动引号的地区选择见下文。 |
+| §2.2.1 简繁及港台 | `layout/font_runs.rs` 在语言变化处分开整形，`text.rs` 传递 OpenType 语言。开明制按标点集合收窄。区域定位依赖字体提供的字形，缺字时不重建地区专属标点位置，已裁定为[字体要求](typography-specs.md#13-字体要求)。 CSS 自动引号的地区选择见下文。 |
 | §2.2.2 台湾注音与双轨 | `layout/ruby_line.rs` 与 `layout/vertical_line.rs` 共用注音专列，声调置侧列，轻声点置顶。横排按台湾语种或 `ruby-position:inter-character` 启用，显式 over、under 保留上下位置。双轨分割同时检查基文、rt、rtc。 |
-| §2.2.3 专名号及连贯标点 | 横竖排存在相邻名称断口处理。断行和扩展现共同保护破折号、省略号对；字形本身能否无缝相接依赖字体。 |
+| §2.2.3 专名号及连贯标点 | 横竖排存在相邻名称断口处理。断行和扩展现共同保护破折号、省略号对；字形本身能否无缝相接依赖字体，引擎不合成连线，已裁定为[字体要求](typography-specs.md#13-字体要求)。 |
 | §2.2.4 中西混排 | 与 §2.1.4 共用度量、边界消重和作者关闭路径。压缩时自动空隙从四分之一字收至六分之一字，实际字位和断行使用同一份容量计算。 |
 | §2.3.1 字体路由及基线 | `layout/font_runs.rs`、`fonts.rs` 和 `vertical_baseline.rs` 处理字体选择、字号协调和基线。字高协调需要配置，测试未覆盖任意 CJK 与西文字体的全部基线组合。 |
 | §2.3.2 光学字号及灰阶 | `font_match.rs` 选择 opsz。`glyph_mask.rs` 根据前景亮度、字号和显示配置调整 A8 字干覆盖率，保留 sRGB 查表。进程启动时可设置 `FL_DISPLAY_PROFILE=epaper`。曲线单测与灰阶检查无法替代实机墨水屏观感。 |

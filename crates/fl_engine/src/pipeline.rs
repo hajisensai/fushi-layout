@@ -556,7 +556,7 @@ pub(crate) fn script_media_env(opts: &RenderOptions) -> crate::style::MediaEnv {
     )
 }
 
-/// 静态宿主的原生分页结果（#144，待评审）。在同一条分页带上选择页盒，
+/// 静态宿主的原生分页结果（#144）。在同一条分页带上选择页盒，
 /// 每次只分配目标页的位图。与连续帧一样，字体必须取自该次排版。
 pub struct HostPages {
     pub layout: LayoutOutput,
