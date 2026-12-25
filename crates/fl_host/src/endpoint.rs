@@ -10,6 +10,7 @@ use std::{ops::Range, path::Path};
 pub(crate) mod chapter;
 mod frames;
 mod interactive;
+mod patch;
 use interactive::Scripts;
 
 pub const PROTOCOL: u32 = 1;
@@ -42,7 +43,7 @@ struct Settings {
     #[serde(default)]
     kihon_hanmen: bool,
     #[serde(default)]
-    hanging_punctuation: bool,
+    hanging_punctuation: Option<bool>,
     #[serde(default)]
     harmonize_fonts: bool,
     #[serde(default)]
@@ -137,6 +138,7 @@ enum Request {
     NativePage {
         version: Version,
         target: chapter::pages::Target,
+        retained: Option<chapter::pages::RetainedPages>,
     },
     FlowSelect {
         version: Version,
@@ -172,6 +174,20 @@ enum Request {
         chapter: String,
         norm: u16,
     },
+    RefreshChapter {
+        version: Version,
+        anchor: Option<chapter::Anchor>,
+    },
+    FreezeChapter {
+        version: Version,
+        chapter: String,
+        units: Option<usize>,
+    },
+    RestoreFragment {
+        version: Version,
+        chapter: String,
+        fragment: String,
+    },
     RestoreAnchor {
         version: Version,
         anchor: chapter::Anchor,
@@ -183,6 +199,8 @@ enum Request {
         entry: Option<String>,
     },
     LoadResilient {
+        #[serde(default)]
+        report_console: bool,
         #[serde(default)]
         frame_document: Option<String>,
         #[serde(default)]
@@ -202,6 +220,8 @@ enum Request {
         view: Settings,
     },
     LoadRealtime {
+        #[serde(default)]
+        frame_document: Option<String>,
         #[serde(default)]
         script_preloads: Vec<String>,
         html: String,
@@ -225,6 +245,11 @@ enum Request {
     Reflow {
         version: Version,
         view: Settings,
+    },
+    PreviewScroll {
+        version: Version,
+        x: f64,
+        y: f64,
     },
     Scroll {
         version: Version,
@@ -265,18 +290,47 @@ impl Snapshot {
             "limits":self.layout.script_geometry.viewport_scroll_range,
             "semantics":entries,"document":self.version.document,"revision":self.version.revision,
             "schema":self.frame.schema,"viewport":self.frame.viewport,"dpr":self.frame.dpr});
+        let layer = self.layout.hit_map.pointer_layer(|route| {
+            route
+                .iter()
+                .try_fold(&self.text.frame_access, |scope, ordinal| {
+                    scope.0.get(ordinal)
+                })
+                .is_some()
+        });
+        if let Some(pointer) = layer {
+            result["pointer"] = pointer;
+        }
         if self.scroll_plan.is_some() {
             result["generation"] = json!(self.layout_revision);
+            result["preview_scroll"] = json!(true);
+            if self.page_origin.available() {
+                result["page_origin"] = json!(true);
+            }
         }
         result
     }
 
     pub fn png(&self) -> Result<Vec<u8>, Error> {
-        self.rasters
-            .rasterize(&self.frame, &self.fonts)
-            .map_err(Error::Render)?
+        let pixels = match &self.scroll_plan {
+            Some(plan) => plan.rasterize(
+                &self.frame,
+                &self.fonts,
+                self.layout.script_geometry.viewport_scroll,
+            ),
+            None => self.rasters.rasterize(&self.frame, &self.fonts),
+        };
+        let pixels = pixels.map_err(Error::Render)?;
+        let png = pixels
             .encode_png()
-            .map_err(|e| Error::Render(e.to_string()))
+            .map_err(|e| Error::Render(e.to_string()))?;
+        if self.is_chapter
+            && self.scroll_plan.is_some()
+            && self.layout.script_geometry.viewport_scroll == [0., 0.]
+        {
+            self.page_origin.remember(pixels);
+        }
+        Ok(png)
     }
 }
 
@@ -320,15 +374,30 @@ impl Endpoint {
         Ok(root)
     }
 
-    /// 每个请求都检查协议版本，错误不包含输入正文或本机路径。
-    pub fn dispatch(&mut self, protocol: u32, request: &[u8]) -> Result<Reply, Error> {
+    fn decode_request(protocol: u32, request: &[u8]) -> Result<Request, Error> {
         if protocol != PROTOCOL {
             return Err(Error::UnsupportedVersion);
         }
         if request.len() > 1_048_576 {
             return Err(Error::InvalidRequest);
         }
-        let cmd = serde_json::from_slice(request).map_err(|_| Error::InvalidRequest)?;
+        serde_json::from_slice(request).map_err(|_| Error::InvalidRequest)
+    }
+
+    /// 静态加载成功后才释放上一个交互文档的脚本环境。
+    fn load_static(&mut self, html: &str, view: View, entry: Option<&str>) -> Result<Reply, Error> {
+        if self.session.closed {
+            return Err(Error::Closed);
+        }
+        let root = self.package_root(entry)?;
+        let reply = self.session.load_in(html, root, view, Self::frame)?;
+        self.scripts.reset();
+        Ok(reply)
+    }
+
+    /// 每个请求都检查协议版本，错误不包含输入正文或本机路径。
+    pub fn dispatch(&mut self, protocol: u32, request: &[u8]) -> Result<Reply, Error> {
+        let cmd = Self::decode_request(protocol, request)?;
         let mut reply = match cmd {
             Request::LoadChapter {
                 html,
@@ -343,7 +412,11 @@ impl Endpoint {
                 origin,
                 focus,
             } => self.page_pick(version, page, origin, focus),
-            Request::NativePage { version, target } => self.native_page(version, target),
+            Request::NativePage {
+                version,
+                target,
+                retained,
+            } => self.native_page(version, target, retained),
             Request::FlowSelect {
                 version,
                 origin,
@@ -365,18 +438,23 @@ impl Endpoint {
                 chapter,
                 norm,
             } => self.restore_progress(version, &chapter, norm),
+            Request::RefreshChapter { version, anchor } => self.refresh_chapter(version, anchor),
+            Request::FreezeChapter {
+                version,
+                chapter,
+                units,
+            } => self.freeze_chapter(version, chapter, units),
+            Request::RestoreFragment {
+                version,
+                chapter,
+                fragment,
+            } => self.restore_fragment(version, &chapter, &fragment),
             Request::RestoreAnchor { version, anchor } => self.restore_anchor(version, anchor),
             Request::Load { html, view, entry } => {
-                let view = view.checked()?;
-                if self.session.closed {
-                    return Err(Error::Closed);
-                }
-                let root = self.package_root(entry.as_deref())?;
-                let reply = self.session.load_in(&html, root, view, Self::frame)?;
-                self.scripts.reset();
-                Ok(reply)
+                self.load_static(&html, view.checked()?, entry.as_deref())
             }
             Request::LoadResilient {
+                report_console,
                 frame_document,
                 entry,
                 html,
@@ -386,10 +464,13 @@ impl Endpoint {
             } => self.load_resilient(
                 &html,
                 view.checked()?,
-                scripts,
-                &script_preloads,
-                frame_document,
-                entry,
+                interactive::LoadOptions {
+                    scripts,
+                    report_console,
+                    preloads: &script_preloads,
+                    frames: frame_document,
+                    entry,
+                },
             ),
             Request::LoadInteractive {
                 frame_document,
@@ -407,7 +488,14 @@ impl Endpoint {
                 html,
                 view,
                 script_preloads,
-            } => self.load_interactive(&html, view.checked()?, true, &script_preloads, None),
+                frame_document,
+            } => self.load_interactive(
+                &html,
+                view.checked()?,
+                true,
+                &script_preloads,
+                frame_document,
+            ),
             Request::Tick {
                 version,
                 elapsed_ms,
@@ -434,32 +522,35 @@ impl Endpoint {
                 retained,
             } => {
                 if matches!(self.scripts, Scripts::Running(..)) {
-                    self.scroll_interactive(version, [x, y])
+                    self.scroll_interactive(version, [x, y], retained.as_ref())
                 } else {
                     self.session.scroll_with(version, [x, y], |snapshot| {
                         Self::scrolled(snapshot, retained.as_ref())
                     })
                 }
             }
+            Request::PreviewScroll { version, x, y } => self.preview_scroll(version, [x, y]),
             Request::Frame { version } => Self::frame(self.session.snapshot(version)?),
             Request::Hit { version, x, y } => {
                 let hit = self.session.hit(version, x, y)?;
                 let s = self.session.snapshot(version)?;
                 let position = hit.as_ref().and_then(|h| h.position);
-                let (track, ranges) = if let Some(i) = position.and_then(|p| s.text.body.offset(p))
-                {
-                    (Track::Body, s.text.body.user_ranges(i))
-                } else {
-                    let ranges = position
-                        .and_then(|p| s.text.ruby.offset(p))
-                        .map(|i| s.text.ruby.user_ranges(i))
-                        .unwrap_or_default();
-                    (Track::Ruby, ranges)
+                let target = position.and_then(|p| s.text.track(p));
+                let (track, ranges) = match target {
+                    Some((text, span, ruby)) => (
+                        if ruby { Track::Ruby } else { Track::Body },
+                        text.user_ranges(span.range.start),
+                    ),
+                    None => (Track::Body, Vec::new()),
                 };
                 let selected = !ranges.is_empty();
                 let mut result = self.highlight(version, track, ranges, [241, 177, 37, 92])?;
                 // 排除不可选片段后可能留下几段矩形，仍是一次点选。
                 result.metadata["matches"] = json!(usize::from(selected));
+                if let Some((text, span, _)) = target {
+                    result.metadata["position"] = json!(span.source);
+                    result.metadata["cluster_end"] = json!(text.cluster_end(span));
+                }
                 if let Some(point) = position.and_then(|pos| {
                     self.session
                         .document
@@ -472,19 +563,11 @@ impl Endpoint {
                 }
                 if let Some(h) = hit {
                     result.metadata["path"] = json!(h.path);
-                    if matches!(self.scripts, Scripts::Running(..)) {
-                        let doc = self.session.current(version)?;
-                        if let Some(kind) = s
-                            .layout
-                            .hit_map
-                            .hit_test(x, y)
-                            .and_then(|id| interactive::field_kind(&doc.parsed.dom, id))
-                        {
-                            result.metadata["field"] = json!(kind);
-                        }
+                    if let Some(kind) = self.interactive_field(version, x, y)? {
+                        result.metadata["field"] = json!(kind);
                     }
                     if let Some(caret) = h.caret {
-                        result.metadata["caret"] = json!({"path":caret.path,"node_index":caret.node_index,"offset":caret.offset});
+                        result.metadata["caret"] = json!(caret);
                     }
                 }
                 Ok(result)
@@ -520,60 +603,11 @@ impl Endpoint {
         Ok(reply)
     }
 
-    fn scrolled(s: &Snapshot, retained: Option<&Retained>) -> Result<Reply, Error> {
-        let (Some(plan), Some(cache)) = (&s.scroll_plan, retained) else {
-            return Self::frame(s);
-        };
-        if cache.generation != s.layout_revision || cache.offsets.len() > 8 {
-            return Self::frame(s);
-        }
-        let [x, y] = s.layout.script_geometry.viewport_scroll;
-        let [w, h] = s.frame.viewport;
-        // 在可复用图像里选择覆盖面积最大的一个。斜向滚动需要两条补片，先走完整帧。
-        let mut best = None;
-        let mut min_area = w * h;
-        for (index, [cx, cy]) in cache.offsets.iter().copied().enumerate() {
-            let (dx, dy) = (cx - x, cy - y);
-            if !dx.is_finite() || !dy.is_finite() || (dx != 0. && dy != 0.) {
-                continue;
-            }
-            let strip = if dy == 0. {
-                [if dx < 0. { w + dx } else { 0. }, 0., dx.abs(), h]
-            } else {
-                [0., if dy < 0. { h + dy } else { 0. }, w, dy.abs()]
-            };
-            let area = strip[2] * strip[3];
-            if area < min_area {
-                min_area = area;
-                best = Some((index, dx, dy, strip));
-            }
-        }
-        let Some((index, dx, dy, strip)) = best else {
-            return Self::frame(s);
-        };
-        let png = if dx == 0. && dy == 0. {
-            Vec::new()
-        } else {
-            let Some(part) = plan.strip(&s.frame, strip) else {
-                return Self::frame(s);
-            };
-            s.rasters
-                .rasterize(&part, &s.fonts)
-                .map_err(Error::Render)?
-                .encode_png()
-                .map_err(|e| Error::Render(e.to_string()))?
-        };
-        let dpr = s.frame.dpr;
-        let mut metadata = s.metadata();
-        metadata["reuse"] =
-            json!({"index":index,"delta":[dx*dpr,dy*dpr],"strip":strip.map(|v|v*dpr)});
-        Ok(Reply { metadata, png })
-    }
-
     fn frame(s: &Snapshot) -> Result<Reply, Error> {
+        let png = s.png()?;
         Ok(Reply {
             metadata: s.metadata(),
-            png: s.png()?,
+            png,
         })
     }
 
@@ -681,7 +715,14 @@ mod tests {
 
         let defaults = parse_with(json!({})).unwrap();
         assert!(!defaults.kihon_hanmen);
-        assert!(!defaults.hanging_punctuation);
+        assert_eq!(defaults.hanging_punctuation, None);
+        assert!(defaults.host_matrix_css().is_none());
+        let disabled = parse_with(json!({"hanging_punctuation":false})).unwrap();
+        assert_eq!(disabled.hanging_punctuation, Some(false));
+        assert!(disabled
+            .host_matrix_css()
+            .unwrap()
+            .contains("hanging-punctuation: none"));
         assert!(!defaults.harmonize_fonts);
         assert_eq!(defaults.punctuation_style, None);
 
@@ -693,7 +734,7 @@ mod tests {
         }))
         .unwrap();
         assert!(enabled.kihon_hanmen);
-        assert!(enabled.hanging_punctuation);
+        assert_eq!(enabled.hanging_punctuation, Some(true));
         assert!(enabled.harmonize_fonts);
         assert_eq!(enabled.punctuation_style.as_deref(), Some("kaiming"));
 
