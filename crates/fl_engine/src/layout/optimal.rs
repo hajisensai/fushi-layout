@@ -73,6 +73,8 @@ struct Graph {
     planner: Planner,
     points: Vec<Point>,
     emergency: BTreeSet<usize>,
+    /// 段内最后一个不带连字符的断点。其后的连字符若受末行限制，便没有合法后继。
+    last_plain: usize,
     korean: Vec<(usize, usize)>,
     orphan: usize,
     nonmonotone: bool,
@@ -119,6 +121,9 @@ struct Search {
     arrivals: Vec<BTreeMap<Arrival, usize>>,
     gaps: Vec<Vec<GapRow>>,
     overflow_bound: Option<f64>,
+    complete: bool,
+    /// 按行位保存余下全文可在该行放完的连字符断点，供末行断字限制判定。
+    tails: BTreeMap<usize, BTreeSet<usize>>,
 }
 
 type EdgeKey = (usize, usize, Option<[usize; 3]>, Option<[usize; 3]>);
@@ -169,24 +174,21 @@ struct Measured<'a> {
 #[derive(Default)]
 struct Scan {
     leading_shy: bool,
-    seen_word: bool,
-    found_fit: bool,
-    /// 本行内已有能放下的常规断点，此后不得再用应急断点。
+    /// 已接受过不受末行限制的常规断点。
+    regular_word: bool,
+    /// 本行内已有能放下且可接受的常规断点，整行不得使用应急断点。
     regular_fit: bool,
+    found_fit: bool,
+    /// 应急断点先于词尾扫描到，须待整行扫完才能决定是否入图。
+    emergency: Vec<(usize, Path)>,
+    emergency_word: bool,
+    /// 应急断点作废后，不再据以排除更远的常规断点。
+    complete: bool,
 }
 
 impl Scan {
-    fn record(&mut self, result: Split, word: bool, regular: bool) -> bool {
-        match result {
-            Split::Stop => return true,
-            Split::Skip => {}
-            Split::Cost(v) => {
-                self.found_fit |= v == 0.;
-                self.regular_fit |= regular && v == 0.;
-                self.seen_word |= word;
-            }
-        }
-        false
+    fn seen_word(&self) -> bool {
+        self.regular_word || (self.emergency_word && !(self.complete && self.regular_fit))
     }
 }
 
@@ -210,6 +212,17 @@ impl Search {
             ..lower
         };
         Some(best.overflow == 0. && best.better(two, para.balance))
+    }
+
+    fn insert(&mut self, para: Paragraph<'_>, j: usize, next: Path, terminal: bool) {
+        insert_path(
+            &mut self.paths[j],
+            &mut self.arrivals[j],
+            next,
+            terminal,
+            |p| (para.base + p.lines).min(para.slots),
+            para.balance,
+        );
     }
 
     fn limits(&self, row: Row<'_>, width: f64) -> Limits {
@@ -720,6 +733,10 @@ impl LayoutContext<'_> {
             .rev()
             .find(|&i| points[i].1.is_none() && !emergency.contains(&points[i].0))
             .unwrap_or(1);
+        let last_plain = (1..last)
+            .rev()
+            .find(|&i| points[i].1.is_none())
+            .unwrap_or(0);
         let nonmonotone = items[first..end].iter().any(|item| {
             let st = self.style(item.owner_elem);
             st.letter_spacing < 0.
@@ -733,6 +750,7 @@ impl LayoutContext<'_> {
             planner,
             points,
             emergency,
+            last_plain,
             korean,
             orphan,
             nonmonotone,
@@ -834,6 +852,14 @@ impl LayoutContext<'_> {
         let last = graph.points.len() - 1;
         let mut first_overlay = None;
         let mut proved = None;
+        if para.base == 0 && graph.has_emergency() && self.limits_last(para) {
+            if let Some(normal) = self.lines.continuation.take() {
+                // 首行之后按正文样式排版，余文宽度也须按正文样式测量。
+                let head = std::mem::replace(&mut self.lines.overlay, normal);
+                self.final_line_tails(para, graph, search, 1);
+                self.lines.continuation = Some(std::mem::replace(&mut self.lines.overlay, head));
+            }
+        }
         for i in 0..last {
             if i > 0 || para.base != 0 {
                 if let Some(normal) = self.lines.continuation.take() {
@@ -873,6 +899,7 @@ impl LayoutContext<'_> {
         let mut guide = !graph.planner.columns.is_empty();
         let mut goal = None;
         let mut overflow_bound = None;
+        let mut complete = false;
         loop {
             let mut search = Search {
                 sets: Sets::default(),
@@ -882,6 +909,8 @@ impl LayoutContext<'_> {
                 arrivals: vec![BTreeMap::new(); last + 1],
                 gaps: vec![Vec::new(); last + 1],
                 overflow_bound,
+                complete,
+                tails: BTreeMap::new(),
             };
             search.paths[0].push(Path::default());
             let first_overlay = self.expand_graph(para, graph, &mut search);
@@ -891,6 +920,13 @@ impl LayoutContext<'_> {
                 goal = best;
                 guide = false;
                 overflow_bound = Some(best.map_or(f64::INFINITY, |p| p.overflow));
+            } else if best.is_none() && !complete {
+                // 试排只看部分注音切片，可能误用应急断点，得到不可达的上界。
+                // 末行限制也可能使放得下的连字符断点没有后继，而更远的断点已因
+                // 作废的应急断点被略过。改为无上界求解，并保留更远的常规断点。
+                complete = true;
+                goal = None;
+                overflow_bound = None;
             } else {
                 let best = best.expect("段尾必有可达路径");
                 // 只要首轮发生超宽，就在相同的作者约束下重搜。后续
@@ -908,7 +944,6 @@ impl LayoutContext<'_> {
     }
     fn expand_node(&self, para: Paragraph<'_>, graph: &Graph, search: &mut Search, i: usize) {
         let Paragraph {
-            container,
             items,
             slots,
             base,
@@ -919,7 +954,6 @@ impl LayoutContext<'_> {
         let end = points.last().unwrap().0;
         let paths = &mut search.paths;
         let gaps = &mut search.gaps;
-        let style = self.style(container);
         let (mut start, prev_hyphen, from) = points[i];
         while start < end && items[start].is_space() {
             start += 1;
@@ -938,7 +972,7 @@ impl LayoutContext<'_> {
         let incoming = std::mem::take(&mut gaps[i]);
         let trim = self.line_start_trim(items, start);
         let cloned = para.clones.opening(start, from.is_some());
-        let protect_last = style.hyphenate.limit_last == HyphenateLimitLast::Always;
+        let protect_last = self.limits_last(para);
         let forbid_last = prev_hyphen.is_some() && protect_last;
         // 到达节点后再删除被支配的路径，此时还没有后继引用它的下标。
         // 相同浮动行号和词距分布下，代价不高且连字符更少的路径对任何后缀都不会更差。
@@ -960,6 +994,105 @@ impl LayoutContext<'_> {
             self.expand_path(para, graph, search, origin_node, k, &mut cache);
         }
     }
+
+    fn limits_last(&self, para: Paragraph<'_>) -> bool {
+        self.style(para.container).hyphenate.limit_last == HyphenateLimitLast::Always
+    }
+
+    /// 行内容的起点坐标与可用宽度。
+    fn line_box(&self, para: Paragraph<'_>, line: usize, cloned: f64) -> (f64, f64) {
+        let style = self.style(para.container);
+        let indent = line_indent(style, para.width, line == 0);
+        let offset = if para.vertical {
+            0.
+        } else {
+            self.line_float_offset(line, para.width, style.direction == Direction::Rtl)
+        };
+        (
+            indent + cloned + offset,
+            (self.line_width_at(line, para.width) - indent - cloned).max(0.),
+        )
+    }
+
+    /// 从哪些连字符断点起，余下全文能在 `line` 行放完。
+    fn final_line_tails<'s>(
+        &self,
+        para: Paragraph<'_>,
+        graph: &Graph,
+        search: &'s mut Search,
+        line: usize,
+    ) -> &'s BTreeSet<usize> {
+        search.tails.entry(line.min(para.slots)).or_insert_with(|| {
+            let mut tails = BTreeSet::new();
+            for j in (1..graph.points.len() - 1).rev() {
+                if graph.points[j].1.is_none() {
+                    continue;
+                }
+                if self.tail_fits(para, graph, j, line) {
+                    tails.insert(j);
+                } else if !graph.nonmonotone {
+                    // 更早的断点只会留下更长的余文。
+                    break;
+                }
+            }
+            tails
+        })
+    }
+
+    fn tail_fits(&self, para: Paragraph<'_>, graph: &Graph, j: usize, line: usize) -> bool {
+        let Paragraph { items, text, .. } = para;
+        let last = graph.points.len() - 1;
+        let end = graph.points[last].0;
+        let mut start = graph.points[j].0;
+        while start < end && items[start].is_space() {
+            start += 1;
+        }
+        if start == end {
+            return true;
+        }
+        let cloned = para.clones.opening(start, false);
+        let (origin, avail) = self.line_box(para, line, cloned);
+        let forced = items[end - 1].is_forced_break();
+        let row = Row {
+            node: Origin {
+                i: j,
+                start,
+                from: None,
+                trim: self.line_start_trim(items, start),
+                cloned,
+                forbid_last: false,
+                protect_last: true,
+                incoming: &[],
+                shared: false,
+            },
+            k: 0,
+            path: Path {
+                lines: line - para.base,
+                ..Path::default()
+            },
+            origin,
+            avail,
+            j: last,
+            split_cost: 0.,
+            forced,
+            seen_word: false,
+            leading_shy: false,
+            hyphen: None,
+            terminal: true,
+        };
+        let fit = self.candidate_fit_end(items, text, start, end, forced);
+        let edge = Fragment {
+            start,
+            fit,
+            boundary: end,
+            from: None,
+            until: None,
+        };
+        let mut cache = MeasureCache::default();
+        self.measure_edge(para, edge, &items[start..fit], row, None, &mut cache)
+            .2
+    }
+
     fn split_cost(
         &self,
         para: Paragraph<'_>,
@@ -1384,8 +1517,6 @@ impl LayoutContext<'_> {
         let Paragraph {
             container,
             items,
-            width,
-            vertical,
             base,
             ..
         } = para;
@@ -1399,15 +1530,18 @@ impl LayoutContext<'_> {
         };
         let overflow_bound = search.overflow_bound;
         let line = base + path.lines;
-        let indent = line_indent(style, width, line == 0);
-        let offset = if vertical {
-            0.
-        } else {
-            self.line_float_offset(line, width, style.direction == Direction::Rtl)
+        let (origin, avail) = self.line_box(para, line, cloned);
+        // 末行限制只禁止直接到段尾。余文本就放得下时没有溢出，
+        // 不能为了绕开该限制而在词内应急断开。
+        let whole_tail = origin_node.forbid_last
+            && graph.has_emergency()
+            && self
+                .final_line_tails(para, graph, search, line)
+                .contains(&i);
+        let mut scan = Scan {
+            complete: search.complete,
+            ..Scan::default()
         };
-        let origin = indent + cloned + offset;
-        let avail = (self.line_width_at(line, width) - indent - cloned).max(0.);
-        let mut scan = Scan::default();
         for j in graph
             .planner
             .candidates(points[i], i, last, terminal_only, line < para.slots)
@@ -1419,8 +1553,8 @@ impl LayoutContext<'_> {
             }
             let to = boundary + usize::from(until.is_some());
             // CSS Text 3 §5.5：只有本行没有其他可接受的断点时，才能在词内任意处断开。
-            // 仅按全段最少次数择优，会把长词接在短词后面切开。
-            if scan.regular_fit && graph.emergency_at(to, i == 0) {
+            // 仅按全段最少次数择优，会把短词切开或把长词接在短词后面切开。
+            if (scan.regular_fit || whole_tail) && graph.emergency_at(to, i == 0) {
                 continue;
             }
             let mut row = Row {
@@ -1432,7 +1566,7 @@ impl LayoutContext<'_> {
                 j,
                 split_cost: 0.,
                 forced: items[to - 1].is_forced_break(),
-                seen_word: scan.seen_word,
+                seen_word: scan.seen_word(),
                 leading_shy: scan.leading_shy,
                 hyphen,
                 terminal: j == last,
@@ -1448,13 +1582,18 @@ impl LayoutContext<'_> {
             // 第一个合法断点若是明示 SHY，不能靠省去行尾字形把后文一起
             // 挤进溢出行。仍考察能放下的整词。限制连续断字或末行断字时，
             // 当前断点可能使后缀不可行，须保留跨过它的路径。
-            scan.leading_shy |= !scan.seen_word
+            scan.leading_shy |= !scan.seen_word()
                 && hyphen.is_some()
                 && items[to - 1].is_soft_hyphen()
                 && !origin_node.protect_last
                 && style.hyphenate.limit_lines.is_none();
             if self.visit(para, graph, search, row, cache, &mut scan) {
                 break;
+            }
+        }
+        if !scan.regular_fit {
+            for (j, next) in scan.emergency {
+                search.insert(para, j, next, false);
             }
         }
     }
@@ -1479,8 +1618,6 @@ impl LayoutContext<'_> {
             from,
             until,
         };
-        let word = graph.points[row.j].1.is_none() || !row.node.protect_last;
-        let regular = !graph.emergency_at(to, row.node.i == 0);
         if !graph.planner.contains(edge.start, edge.from)
             && !graph.planner.contains(edge.boundary, edge.until)
         {
@@ -1488,8 +1625,8 @@ impl LayoutContext<'_> {
                 || Transition::new(edge),
                 |track| track.transition(self, para, edge),
             );
-            let result = self.try_edge(para, graph, search, row, step, cache);
-            return scan.record(result, word, regular);
+            let result = self.try_edge(para, graph, search, row, step, cache, scan);
+            return matches!(result, Split::Stop);
         }
         let limits = search.limits(row, para.width);
         let variants = graph.planner.variants(
@@ -1501,14 +1638,38 @@ impl LayoutContext<'_> {
             limits,
         );
         for candidate in variants {
-            row.seen_word = scan.seen_word;
-            let result = self.try_edge(para, graph, search, row, candidate, cache);
+            row.seen_word = scan.seen_word();
             // 某个读音分片过宽，不能据此排除同一基文的其他分片。
-            scan.record(result, word, regular);
+            self.try_edge(para, graph, search, row, candidate, cache, scan);
         }
         false
     }
 
+    /// 常规断点能放下且后缀合法时，本行不得使用应急断点。
+    fn record_regular(
+        &self,
+        para: Paragraph<'_>,
+        graph: &Graph,
+        search: &mut Search,
+        row: Row<'_>,
+        fits: bool,
+        scan: &mut Scan,
+    ) {
+        let limited = row.hyphen.is_some() && row.node.protect_last;
+        scan.regular_word |= !limited;
+        scan.found_fit |= fits;
+        if !fits || scan.regular_fit {
+            return;
+        }
+        scan.regular_fit = !limited
+            || !graph.has_emergency()
+            || row.j < graph.last_plain
+                && !self
+                    .final_line_tails(para, graph, search, para.base + row.path.lines + 1)
+                    .contains(&row.j);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn try_edge(
         &self,
         para: Paragraph<'_>,
@@ -1517,12 +1678,12 @@ impl LayoutContext<'_> {
         row: Row<'_>,
         candidate: Transition,
         cache: &mut MeasureCache,
+        scan: &mut Scan,
     ) -> Split {
         let edge = candidate.edge;
         let mut row = row;
         row.node.from = edge.from;
         let j = row.j;
-        let slot = |p: &Path| (para.base + p.lines).min(para.slots);
         let prefix_width = candidate.standalone.or_else(|| edge.width(para));
         let mut pieces = Vec::new();
         let slice = edge.slice(para.items, prefix_width.is_some(), &mut pieces);
@@ -1540,22 +1701,23 @@ impl LayoutContext<'_> {
             other => return other,
         };
         let mut next = self.advance(para, graph, row, candidate, used, overflow);
-        let accepted = Split::Cost(if fits { 0. } else { 1. });
-        if !self.competitive(para, graph, search, next, j) {
-            return accepted;
+        let emergency = next.emergency > row.path.emergency;
+        if emergency {
+            scan.emergency_word = true;
+        } else {
+            self.record_regular(para, graph, search, row, fits, scan);
         }
-        let (gap_id, river) = self.gap_score(para, measured, cache, &mut search.gaps);
-        next.cost += river;
-        next.gaps = gap_id;
-        insert_path(
-            &mut search.paths[j],
-            &mut search.arrivals[j],
-            next,
-            row.terminal,
-            slot,
-            para.balance,
-        );
-        accepted
+        if self.competitive(para, graph, search, next, j) {
+            let (gap_id, river) = self.gap_score(para, measured, cache, &mut search.gaps);
+            next.cost += river;
+            next.gaps = gap_id;
+            if emergency {
+                scan.emergency.push((j, next));
+            } else {
+                search.insert(para, j, next, row.terminal);
+            }
+        }
+        Split::Cost(overflow)
     }
 
     fn advance(
