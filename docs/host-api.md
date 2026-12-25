@@ -75,6 +75,7 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 在 native_page 成功后用相同 version 调用 `page_pick`。page 指要显示高亮的页号，origin 与可选 focus 分别带 page、x、y。坐标是从对应页盒左上角量起的 CSS px，不乘 DPR。命中先恢复为整条页带坐标，按变换、裁剪、绘制层次找元素，再取子树内字素。用字形矩形的横向中心判定所属页，防止分页带相邻页之间的分数像素外扩串页。
 
 - 缺省 focus 时按句选择。指定 focus 时选取两个端点之间包含两端的完整字素。返回 DOM 坐标 position、最近字素边界 caret、可选正文学习单位 anchor 和所选文本。链接与图片地址只作数据，调用方须按资源策略判断，不自动访问。
+- 连续流的 `hit` 和分页的 `page_pick` 同时报告起点 `position`、末尾后一位置 `cluster_end` 和靠近点击处的 `caret`。每个端点有独立的 path、node_index 和节点内 UTF-16 offset。跨节点音节的起点和终点可以分属不同元素，光标只能是两端之一。Flutter 的 `FlMark.offset` 保留旧语义，表示光标所在节点内的偏移。保存位置须使用完整的 `caret`。旧宿主没有 `cluster_end` 时连续流仍可单独返回光标，分页仅接受同一文本节点的起点和光标。
 - 跨页范围按正文顺序返回，backward 单独表示反向拖动。ruby 注音与基文分开，禁止混选。user-select:none 从范围及文本中剔除，user-select:all 扩展到整个目标。空白点按可无选区。没有有效文字端点的拖选拒绝。
 - selection.ranges 是该分页版本所属文本层的 UTF-16 半开区间，rects 只含请求页内的裁切结果。最多 4096 段、65536 字节 UTF-8 文本和 8192 个页内矩形，超出时拒绝整次请求。重排后重新命中，不能复用旧页的选区。返回值含阅读内容，不得写入遥测。
 
@@ -213,15 +214,17 @@ Rust 端 `View.default_lang: Option<String>` 与协议 1 JSON `view.default_lang
 
 ### 宿主多语种排版增强开关与层叠退回规则
 
-Rust 端 `View`、协议 1 JSON `view`、Flutter `FlSettings` 与命令行 `fl-engine` 统一支持四项可选的多语种排版增强开关（均默认为关闭/`None`，零开销且向后兼容）：
+Rust 端 `View`、协议 1 JSON `view`、Flutter `FlSettings` 与命令行 `fl-engine` 支持以下四项排版设置。缺省时不注入相应的宿主规则，正文可以使用引擎的语种默认值。
 
 | Rust `View` / 协议 1 JSON | Flutter `FlSettings` | `fl-engine` CLI | 注入的零特指度矩阵规则 |
 |---|---|---|---|
 | `kihon_hanmen: bool` | `kihonHanmen` | `--kihon-hanmen` | `:where(body) { line-grid: create kihon-hanmen; line-snap: baseline; }` |
-| `hanging_punctuation: bool` | `hangingPunctuation` | `--hanging-punctuation` | `:where(p, li, blockquote, dd) { hanging-punctuation: first allow-end; }` |
+| `hanging_punctuation: Option<bool>` | `hangingPunctuation` | `--hanging-punctuation` | `:where(p, li, blockquote, dd) { hanging-punctuation: first allow-end; }` |
 | `harmonize_fonts: bool` | `harmonizeFonts` | `--harmonize-fonts` | `:where(:root) { -fl-font-harmonize: auto; }` |
 | `punctuation_style: Option<String>` | `punctuationStyle` | `--punctuation-style <normal\|kaiming\|fullwidth>` | `:where(:root) { -fl-punctuation-style: <mode>; }` |
 
+- 协议 1 的 `hanging_punctuation` 缺省或为 null 时，中日韩正文按语言自动启用 `allow-end`。true 启用表中规则，false 在根元素上注入 `none`。Rust 的 `View::hanging_punctuation` 使用 `Option<bool>`，原来使用 true 的调用方改为 Some(true)，沿用语种默认用 None，显式关闭用 Some(false)。Flutter 的 `hangingPunctuation` 返回 `bool?`，保留同样的三态。该接口方案待 #144 定案。
+- Flutter 的 `FlSettings(hangingPunctuation: false)` 会明确发送 false。`copyWith(hangingPunctuation: null)` 恢复按语种选择。读取时可用 `== true` 判断是否强制启用，用 `== null` 判断是否跟随语种。
 - **默认尊重作者显式 CSS 退回**：上述规则全部以零特指度 `:where(...)` 注入到位于所有作者 `@layer` 与未分层样式表之前的最低优先级宿主矩阵级联层（`fl-matrix`）中。页面作者在 `<style>`、外链样式表、作者 `@layer` 或行内 `style="..."` 中显式声明的任何属性（例如 `p { hanging-punctuation: none; }`、`body { line-grid: match-parent; }` 或 `:root { -fl-punctuation-style: fullwidth; }`）都将按标准 CSS 层叠优先级无条件覆盖宿主默认值。
 - **输入白名单校验**：协议 1 的 `view.punctuation_style` 去除首尾空白后仅接受 `"normal"`、`"kaiming"`、`"fullwidth"`（大小写不敏感归一为小写），空串、纯空白与省略/null 均归一为 `None`；含控制字符或其他任意字符串一律返回 `Error::InvalidView`，杜绝任何 CSS 注入风险。
 - **会话一致性与跨层闭环**：`Session` 的连续视图、原生分页（`native_page` / `Deck`）与交互脚本同步排版（`EngineLayout`）均同步注入 `default_lang` 与 `host_matrix_css`；经 `reflow` 切换任意开关时自动递增修订号并触发重排，`fl_ffi` C ABI 端到端透传上述字段并对非法输入精确返回 `InvalidView`（`18`）。Flutter `FlSettings` 提供全字段 `copyWith`（省略可空字段 `defaultLang` / `punctuationStyle` 保留原值，显式传 `null` 清空）与 11 字段值相等比较（`operator ==` / `hashCode`，按序比对 `pointers`），`FlSpineReader` 据此在值相等的新实例间复用会话并在任意排版开关变化时精确重建重排；`FlSettings.toJson()` 仅在字段非默认/非空时才序列化对应 JSON 键，未开启时消息报文保持不变。
@@ -258,7 +261,9 @@ pointer-events:none 与不可见的盒不进入命中区域。仍逐个检查后
 
 ### 阿拉伯语连写与婆罗米系 Akshara 无损覆盖层高亮
 
-`Session::overlay_commands` 与 `Session::highlighted_frame` 直接读取完整整形后生成的字素簇几何矩形并在正文帧之上追加独立高亮图层（`Command::Push` / `Command::Box` / `Command::Pop`），无需改写或拆分 DOM：
+Rust 宿主可调用 `Session::ink_highlighted_frame(version, layers)` 获取墨迹着色帧。每层使用原字素几何组成裁剪路径，在原有变换和裁剪下重放已有字形与描边。重叠选区使用非零绕数合并。该方法不改动快照，也不重新整形。矩形背景高亮仍使用下列接口。
+
+`Session::overlay_commands` 与 `Session::highlighted_frame` 直接读取完整整形后生成的字素簇几何矩形并在正文帧之上追加独立的高亮图层。普通矩形使用 `Command::Box`，绘制端须保留随附的变换和裁剪分组。高亮无需改写或拆分 DOM。
 
 - **阿拉伯语连写词与合字子簇**：对阿拉伯语词中连写字母以及 `لا` / `لإ` 等强制合字的前后两个逻辑字符，覆盖层按各自逻辑 UTF-16 区间分别生成独立不重合的正宽度选区矩形；`highlighted_frame` 中的正文字形绘制命令（`GlyphRun`）与原始 `snapshot.frame` 完全一致，绝不破坏阿拉伯语连写形态（`init` / `medi` / `fina`）。
 - **婆罗米系正字法音节簇（Akshara）**：天城文等婆罗米系复合音节（如 `क्ष`、`त्रि`）作为不可拆分的原子字素簇整块高亮；传入落入 Akshara 内部的 UTF-16 偏移时返回 `Error::InvalidRange`。
