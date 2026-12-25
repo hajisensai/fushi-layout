@@ -24,6 +24,59 @@ fn display_of(sess: &mut ScriptSession, selector: &str) -> String {
 }
 
 #[test]
+fn verified_element_checks_the_live_window_without_executing_handlers() {
+    let mut js = session(
+        r#"<!doctype html><body>前<!--中--><a id="go" role="button" aria-label="" href="entry://星">星</a><a id="next">下一条</a>"#,
+    );
+    let key = ":root > :nth-child(2) > :nth-child(1)";
+    let path = "1/0";
+    let expected = [
+        ("id", Some("go")),
+        ("role", Some("button")),
+        ("aria-label", Some("")),
+        ("type", None),
+        ("href", Some("entry://星")),
+    ];
+    js.eval_script("document.getElementById('go').onclick = () => document.body.id='clicked'")
+        .unwrap();
+    let original = js
+        .with_dom(|dom| {
+            let found = dom.query_selector(dom.document, key).unwrap().unwrap();
+            dom.handle_of(found)
+        })
+        .unwrap();
+    let mut check = |selector: &str, path: &str, tag: &str| {
+        js.verified_element(selector, path, tag, expected).unwrap()
+    };
+    assert_eq!(check(key, path, "a"), Some(original));
+    assert_eq!(check(key, "1/1", "a"), None);
+    assert_eq!(check(key, path, "button"), None);
+    assert_eq!(check("#next", path, "a"), None);
+    assert_eq!(check("#missing", path, "a"), None);
+    assert_eq!(check("[", path, "a"), None);
+    for i in 0..expected.len() {
+        let mut wrong = expected;
+        wrong[i].1 = if expected[i].1.is_some() {
+            None
+        } else {
+            Some("")
+        };
+        assert_eq!(js.verified_element(key, path, "a", wrong).unwrap(), None);
+    }
+    assert!(js.host_actions().unwrap().is_empty());
+    assert_eq!(js.eval_script("document.body.id").unwrap(), "");
+    js.eval_script("document.getElementById('go').setAttribute('href','entry://月')")
+        .unwrap();
+    assert_eq!(js.verified_element(key, path, "a", expected).unwrap(), None);
+    js.eval_script("let link = document.getElementById('go'); link.setAttribute('href','entry://星'); document.body.appendChild(link)").unwrap();
+    assert_eq!(js.verified_element(key, path, "a", expected).unwrap(), None);
+    assert_eq!(
+        js.verified_element("#go", "1/1", "a", expected).unwrap(),
+        Some(original)
+    );
+}
+
+#[test]
 fn mdx_styled_entry_script_matches_dom_and_click_toggle() {
     // 复刻词典 MDX 翻译开关与序号标注脚本结构。
     let html = r#"<!DOCTYPE html>
@@ -1227,7 +1280,7 @@ fn p14_gc_timing_is_deterministic() {
               cleared(function (i) { return function () { return i; }; })].join(',')",
         )
         .unwrap();
-    assert_eq!(out, "2590,5311,10529,11252,22870");
+    assert_eq!(out, "2893,5637,11306,12029,24424");
     // FinalizationRegistry 的清理回调在同一时刻入队，随后的任务里执行。
     let out = sess
         .eval_script(
@@ -1238,7 +1291,7 @@ fn p14_gc_timing_is_deterministic() {
              keep2 = null; n + ':' + fired.length",
         )
         .unwrap();
-    assert_eq!(out, "69676:0");
+    assert_eq!(out, "74533:0");
     assert_eq!(sess.eval_script("fired.join(',')").unwrap(), "a");
 }
 
@@ -1270,17 +1323,17 @@ fn p14_memory_limit_trip_point_is_deterministic() {
         count("function () { return i; }"),
         count("new Uint8Array(1000)"),
     ];
-    // 前五种每步分配都很小，触顶时连 InternalError 对象也分配不出来，QuickJS 抛出 null（上游行为）；
-    // 最后一种每步分配约 1 KiB，触顶时还能分配出错误对象。
+    // 行内声明共用简写、物理轴与逻辑轴的解析，改变常驻字节码。触顶时第二和第六种探针还能分配 InternalError，其余抛出 null。
+    // 同时锁定首次触顶的位置和异常类型，防止跨平台分配序列分岔。
     assert_eq!(
         got,
         [
-            "49916:null",
+            "49527:null",
             "92171:out of memory",
-            "8088:null",
-            "20768:null",
-            "49915:null",
-            "7911:out of memory"
+            "8029:null",
+            "20612:null",
+            "49526:null",
+            "7853:out of memory"
         ]
     );
 }

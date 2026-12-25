@@ -69,6 +69,24 @@ pub struct ParsedDocument {
 }
 
 impl ParsedDocument {
+    /// 写入命中后的元素滚动偏移。使用与脚本快照相同的私有属性，不能从协议指定属性名。
+    pub fn set_element_scroll(&mut self, id: NodeId, offset: [f64; 2]) -> Result<(), String> {
+        if !offset.iter().all(|v| v.is_finite()) {
+            return Err("滚动坐标必须有限".into());
+        }
+        let node = self.dom.nodes.get_mut(id).ok_or("无效滚动容器")?;
+        let NodeKind::Element { attrs, .. } = &mut node.kind else {
+            return Err("滚动容器必须是元素".into());
+        };
+        let key = fl_script::reserved_name(fl_script::SCROLL_OFFSET_ATTR);
+        if offset == [0.; 2] {
+            attrs.remove(key);
+        } else {
+            attrs.insert(key.to_owned(), format!("{} {}", offset[0], offset[1]));
+        }
+        Ok(())
+    }
+
     /// 宿主视口沿用脚本快照的滚动入口，排版时由 CSSOM View 范围夹取。
     pub fn set_viewport_scroll(&mut self, offset: [f64; 2]) -> Result<(), String> {
         if !offset.iter().all(|v| v.is_finite()) {
@@ -236,6 +254,7 @@ impl DomTree {
                 return;
             };
             if tag == "link"
+                && !attrs.contains_key("disabled")
                 && attrs.get("rel").is_some_and(|r| {
                     r.split_ascii_whitespace()
                         .any(|t| t.eq_ignore_ascii_case("stylesheet"))
@@ -244,7 +263,12 @@ impl DomTree {
                 if let Some(href) = attrs.get("href") {
                     out.push((id, StyleSource::Link(href.clone())));
                 }
-            } else if tag == "style" {
+            } else if tag == "style"
+                && fl_script::node_state::css_style_block(attrs.get("type").map(String::as_str))
+                && !attrs.contains_key(fl_script::reserved_name(
+                    fl_script::node_state::SHEET_DISABLED_ATTR,
+                ))
+            {
                 let mut text = String::new();
                 for &c in &self.nodes[id].children {
                     if let NodeKind::Text(t) = &self.nodes[c].kind {

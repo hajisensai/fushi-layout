@@ -256,6 +256,8 @@ pub struct Model {
     pub body: Text,
     pub ruby: Text,
     pub semantics: Vec<crate::semantics::Entry>,
+    /// 点击、无障碍与指针反馈共用这一轮导航的窗口授权，平移保留帧时保持不变。
+    pub(crate) frame_access: crate::semantics::FrameAccess,
     pub(crate) pieces: crate::semantics::Pieces,
     pub(crate) paths: HashMap<NodeId, String>,
     pub(crate) body_padding: [f64; 4],
@@ -287,13 +289,26 @@ impl Model {
         root: &BoxNode,
         styles: &BTreeMap<NodeId, ComputedStyle>,
     ) -> Self {
-        let mut model = Self::default();
+        Self::with_context(dom, root, styles, crate::semantics::Context::default())
+    }
+
+    pub(crate) fn with_context<'a>(
+        dom: &DomTree,
+        root: &'a BoxNode,
+        styles: &BTreeMap<NodeId, ComputedStyle>,
+        context: crate::semantics::Context<'a>,
+    ) -> Self {
+        let mut model = Self {
+            frame_access: context.frame_access(),
+            ..Self::default()
+        };
         if let Some(id) = dom.document_element() {
+            let names = crate::semantics::names::Names::new(dom, styles);
             model.walk(
                 dom,
                 id,
                 root,
-                crate::semantics::Context::default(),
+                context.with_names(&names),
                 styles,
                 Selection::Text,
             );
@@ -363,6 +378,9 @@ impl Model {
             self.body.finish_paragraph();
         }
         let ctx = parent.enter(dom, id, node, paragraph, visible, self);
+        if let Some(style) = style {
+            ctx.append_generated(self, style.spoken_prefix());
+        }
         let annotation = ctx.annotation;
         if visible && node.tag == "br" && (node.rect.width > 0. || node.rect.height > 0.) {
             ctx.append(self, "\n", &[]);
@@ -423,6 +441,9 @@ impl Model {
                 }
                 _ => {}
             }
+        }
+        if let Some(style) = style {
+            ctx.append_generated(self, style.spoken_suffix());
         }
         if paragraph {
             self.body.finish_paragraph();
