@@ -573,7 +573,11 @@ fn should_merge_akshara(text: &str, prev_start: usize, split: usize, next_end: u
 /// 且保证是 [`crate::grapheme::grapheme_boundaries`] 的子集。
 /// 对拉丁、汉字、假名、谚文、阿拉伯文等无需跨字素簇合并的文字，边界与扩展字素簇完全一致。
 pub fn akshara_boundaries(text: &str) -> Vec<usize> {
-    let raw = crate::grapheme::grapheme_boundaries(text);
+    merge_graphemes(text, crate::grapheme::grapheme_boundaries(text))
+}
+
+/// 已先按整行字素收集两端对齐机会时，直接使用同一份边界。
+pub(crate) fn merge_graphemes(text: &str, raw: Vec<usize>) -> Vec<usize> {
     if raw.len() <= 2 {
         return raw;
     }
@@ -750,7 +754,7 @@ pub fn tibetan_allows_line_break_at(text: &str, byte_offset: usize) -> Option<bo
 /// - `U+180B..=U+180D`、`U+180F`：蒙古文自由变体选择符（FVS1–FVS4）。
 #[inline]
 pub fn is_mongolian_formatting_joiner(ch: char) -> bool {
-    matches!(ch, '\u{202F}' | '\u{180B}'..='\u{180F}')
+    matches!(ch, '\u{202F}' | '\u{180A}'..='\u{180F}')
 }
 
 /// 判断字符对 `(prev, next)` 是否因传统蒙古文格式连接规范（W3C MLREQ）而禁止断行或两端对齐拉伸。
@@ -758,7 +762,7 @@ pub fn is_mongolian_formatting_joiner(ch: char) -> bool {
 /// 当任一侧为 `U+180E`（MVS）或自由变体选择符 `FVS1–FVS4`，或任一侧为 `U+202F`（NNBS）且
 /// 邻接蒙古文（`Script::Mongolian`）时返回 `true`，以保护格后缀整体性与上下文变形。
 pub fn mongolian_forbids_break_or_spacing(prev: char, next: char) -> bool {
-    let is_mvs_or_fvs = |ch: char| matches!(ch, '\u{180B}'..='\u{180F}');
+    let is_mvs_or_fvs = |ch: char| matches!(ch, '\u{180A}'..='\u{180F}');
     if is_mvs_or_fvs(prev) || is_mvs_or_fvs(next) {
         return true;
     }
@@ -1085,6 +1089,8 @@ mod tests {
 
     #[test]
     fn mlreq_mongolian_joiners_forbid_break_and_spacing() {
+        assert!(mongolian_forbids_break_or_spacing('ᠨ', '\u{180A}'));
+        assert!(mongolian_forbids_break_or_spacing('\u{180A}', 'ᠠ'));
         assert!(is_mongolian_formatting_joiner('\u{202F}'));
         assert!(is_mongolian_formatting_joiner('\u{180E}'));
         assert!(is_mongolian_formatting_joiner('\u{180B}'));

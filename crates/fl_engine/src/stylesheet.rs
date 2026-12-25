@@ -23,9 +23,8 @@ use super::selector_match::parse_rule_selectors;
 use super::sheet_items::{at_name, declaration_parts, items, Item};
 use super::{animation::keyframes, page_style};
 use super::{
-    find_matching_paren, font_shorthand, load_font_face_rule, resolve_local_path,
-    split_top_level_ws, strip_css_comments, strip_prefix_ci, supports, Declaration, Origin,
-    PageRule, StyleEngine,
+    font_shorthand, load_font_face_rule, resolve_local_path, split_top_level_ws,
+    strip_css_comments, strip_prefix_ci, supports, Declaration, Origin, PageRule, StyleEngine,
 };
 use crate::counter_style::CounterStyleRule;
 use crate::data_url::{is_data_url, is_remote_or_unsupported_scheme, parse_data_url};
@@ -156,7 +155,7 @@ enum Mode<'p> {
 
 /// 解析单条声明。非法（无冒号、属性名含空白、普通属性值为空）时为空。
 ///
-/// CSS Fonts 4 §2.8：`font` 简写在解析期展开成长属性（同 Blink），长属性沿用简写的位置；
+/// CSS Fonts 4 §2.7：`font` 简写在解析期展开成长属性（同 Blink），长属性沿用简写的位置；
 /// 含 `var()` 的简写是 pending-substitution 值，留到计算期代入后再展开（见 compute_node）。
 fn declaration(text: &str) -> Vec<Declaration> {
     let Some((key, val, important)) = declaration_parts(text) else {
@@ -167,8 +166,14 @@ fn declaration(text: &str) -> Vec<Declaration> {
     } else {
         key.to_ascii_lowercase()
     };
-    if key == "font" {
-        if let Some(longhands) = font_shorthand::expand(val.trim()) {
+    // font-width 和旧名 font-stretch 必须在排序和回滚前归一为同一属性。
+    let key = if key == "font-width" {
+        "font-stretch".to_owned()
+    } else {
+        key
+    };
+    if font_shorthand::is_shorthand(&key) {
+        if let Some(longhands) = font_shorthand::declarations(&key, val.trim()) {
             return longhands
                 .into_iter()
                 .map(|(k, v)| Declaration {
@@ -197,20 +202,7 @@ pub(super) fn declarations(body: &str) -> Vec<Declaration> {
         .collect()
 }
 
-/// 取 `url(...)` 或字符串形式的地址。
-fn import_url(token: &str) -> Option<String> {
-    let t = token.trim();
-    if let Some(inner) = strip_prefix_ci(t, "url(") {
-        let close = find_matching_paren(inner)?;
-        return Some(super::unquote(&inner[..close]).to_owned());
-    }
-    if (t.starts_with('"') && t.ends_with('"') || t.starts_with('\'') && t.ends_with('\''))
-        && t.len() >= 2
-    {
-        return Some(t[1..t.len() - 1].to_owned());
-    }
-    None
-}
+use super::css_url::url_or_string as import_url;
 
 /// 解析 `@namespace <prefix>? [ <string> | <url> ]`；有合法前缀时返回前缀名（默认命名空间返回 `None`）。
 fn parse_namespace_prefix(prelude: &str) -> Option<String> {
@@ -503,10 +495,8 @@ impl StyleEngine {
                     .push(self.add_condition(RuleCondition::Media(MediaQueryList::parse(rest))));
                 self.body(body, mode, &sub, fonts);
             }
-            AtRule::Supports => {
-                if supports::enabled(rest) {
-                    self.body(body, mode, &Self::deeper(ctx), fonts);
-                }
+            AtRule::Supports if supports::enabled(rest) => {
+                self.body(body, mode, &Self::deeper(ctx), fonts);
             }
             AtRule::Container => {
                 let Some(q) = ContainerQuery::parse(rest) else {
@@ -598,6 +588,10 @@ impl StyleEngine {
         let (top, nested) = page_style::split_page_body(body);
         let order = self.next_order;
         self.next_order += 1;
+        if ctx.origin == Origin::Author && self.resource_root.host_images() {
+            self.image_dirs
+                .insert(order, std::sync::Arc::new(ctx.css_dir.to_path_buf()));
+        }
         self.page_rules.push(PageRule {
             conds: ctx.conds.clone(),
             selectors,
