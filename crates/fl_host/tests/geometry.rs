@@ -190,3 +190,115 @@ fn transformed_multiline_link_uses_projected_fragment_bounds() {
         }
     }
 }
+
+#[test]
+fn split_akshara_has_no_interior_selection_or_search_endpoint() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut s = Session::default();
+    let html = r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>p{font:32px var(--fl-font-devanagari)}</style><p>क्<span>ष</span>त</p>"#;
+    let v = s.load(html, &root, View::default()).unwrap();
+    let text = &s.snapshot(v).unwrap().text.body;
+    assert_eq!(text.value, "क्षत");
+    assert_eq!(text.find_ranges("क्ष"), vec![0..3]);
+    assert!(text.find_ranges("ष").is_empty());
+    assert!(text.rects(0..2).is_none());
+    assert!(text.position(2).is_none());
+    assert!(text.position(3).is_some());
+    assert!(!text.rects(0..3).unwrap().is_empty());
+}
+
+#[test]
+fn split_akshara_hit_uses_the_whole_syllable_on_each_track() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    for mode in ["horizontal-tb", "vertical-lr"] {
+        let mut s = Session::default();
+        let html = format!(
+            r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>body{{writing-mode:{mode};font:32px/2 var(--fl-font-devanagari)}}rt{{font-size:20px}}</style><p>क्<span>ष</span>त</p><ruby>ततत<rt>क्<span>ष</span>त</rt></ruby>"#
+        );
+        let v = s.load(&html, &root, View::default()).unwrap();
+        let model = &s.snapshot(v).unwrap().text;
+        for text in [&model.body, &model.ruby] {
+            assert!(text.value.starts_with("क्षत"), "{mode}: {:?}", text.value);
+            let first = &text.spans[0];
+            let tail = &text.spans[1];
+            assert_eq!(tail.range.end, 3);
+            let mut end = tail.source.clone();
+            end.offset += tail.range.len() as u32;
+            let mut count = 0;
+            for span in [first, tail] {
+                for r in &span.rects {
+                    if r.width <= 0. || r.height <= 0. {
+                        continue;
+                    }
+                    for f in [0.25, 0.75] {
+                        let (u, w) = if mode == "horizontal-tb" {
+                            (f, 0.5)
+                        } else {
+                            (0.5, f)
+                        };
+                        let hit = s
+                            .hit(v, r.x + r.width * u, r.y + r.height * w)
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(
+                            hit.position,
+                            Some(&first.source),
+                            "{mode} {f} {:?}",
+                            span.source
+                        );
+                        assert_eq!(
+                            hit.caret.as_ref(),
+                            Some(if f < 0.5 { &first.source } else { &end }),
+                            "{mode} {f} {:?}",
+                            span.source
+                        );
+                        count += 1;
+                    }
+                }
+            }
+            assert!(count >= 2);
+        }
+    }
+}
+
+#[test]
+fn optional_break_keeps_search_and_dom_offsets_contiguous() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fl_engine/tests/corpus");
+    let mut s = Session::default();
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        let html = format!(
+            r#"<!doctype html><style>
+        @font-face{{font-family:Probe;src:url(assets/ahem.woff)}}
+        body{{margin:0;font:16px/20px Probe}}
+        p{{margin:0;inline-size:32px;writing-mode:{mode}}}
+        </style><p>AA<wbr>BB</p>"#
+        );
+        let v = s.load(&html, &root, View::default()).unwrap();
+        let text = &s.snapshot(v).unwrap().text.body;
+        assert_eq!(text.value, "AABB", "{mode}");
+        assert_eq!(text.find_ranges("AB"), vec![1..3]);
+        assert_eq!(text.spans.len(), 4);
+        for (i, span) in text.spans.iter().enumerate() {
+            assert_eq!(span.range, i..i + 1);
+            assert_eq!(span.source.node_index, if i < 2 { 0 } else { 2 });
+            assert_eq!(span.source.offset, (i % 2) as u32);
+            assert_eq!(text.offset(&span.source), Some(i));
+            let r = &span.rects[0];
+            let hit = s
+                .hit(v, r.x + r.width / 2., r.y + r.height / 2.)
+                .unwrap()
+                .unwrap();
+            assert_eq!(hit.position, Some(&span.source), "{mode} {i}");
+        }
+        let a = &text.spans[1].rects[0];
+        let b = &text.spans[2].rects[0];
+        assert_eq!(
+            if mode == "horizontal-tb" {
+                (b.y - a.y).abs()
+            } else {
+                (b.x - a.x).abs()
+            },
+            20.
+        );
+    }
+}

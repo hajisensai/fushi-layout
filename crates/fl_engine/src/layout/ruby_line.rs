@@ -13,6 +13,7 @@ impl<'a> LayoutContext<'a> {
         origin_x: f64,
         geom: LineGeom,
         max_width: f64,
+        is_last_line: bool,
         trim_start: bool,
         hyphen_owner: Option<NodeId>,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
@@ -23,13 +24,73 @@ impl<'a> LayoutContext<'a> {
         if let Some((_, runs)) = &hyphen {
             line_width += ceil_layout_unit(runs.iter().map(|r| r.total_advance).sum::<f64>());
         }
+        // 复合柱参与整行调整，柱内字形和注音仍在各自的轨道上独立对齐。
+        let exact =
+            crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
+        let (first, end, body_start, body_end) = if exact {
+            self.horizontal_hanging(
+                container_id,
+                container_style,
+                line_items,
+                para,
+                origin_x,
+                max_width,
+                line_width,
+                is_last_line,
+                hyphen.is_some(),
+                |i| {
+                    self.shape_ruby_run_with_trim(&line_items[i..=i], false, trim_start && i == 0)
+                        .advances[0]
+                },
+            )
+        } else {
+            (0., 0., 0, line_items.len())
+        };
+        self.last_line_hung_inline = first + end;
+        line_width = (line_width - first - end).max(0.);
+        let align = if exact && is_last_line {
+            container_style
+                .text_align_last
+                .unwrap_or(container_style.text_align)
+        } else {
+            container_style.text_align
+        };
+        let justify = exact
+            && align == TextAlign::Justify
+            && (!is_last_line || container_style.text_align_last.is_some());
+        let spacing = self
+            .compression_plan(line_items, container_style, line_width - max_width)
+            .unwrap_or_else(|| {
+                let slots = if justify && max_width.is_finite() && max_width > line_width {
+                    let mut slots = self
+                        .justification_slots(&line_items[body_start..body_end], hyphen.is_some());
+                    for slot in &mut slots {
+                        slot.unit = slot.unit.saturating_add(body_start);
+                    }
+                    slots
+                } else {
+                    Vec::new()
+                };
+                cjk_spacing_layout::spread_justification(
+                    &slots,
+                    max_width - line_width,
+                    line_items.len(),
+                    container_style.font_size,
+                    &|i| i,
+                )
+            });
+        line_width += spacing.iter().map(|(a, b)| a + b).sum::<f64>();
         let start_x = compute_horizontal_start_x(
             origin_x,
             max_width,
             line_width,
-            container_style.text_align,
+            align,
             container_style.direction,
-        );
+        ) - if container_style.direction == Direction::Rtl {
+            end
+        } else {
+            first
+        };
 
         let mut cursor_x = start_x;
         let mut i: usize = 0;
@@ -54,10 +115,10 @@ impl<'a> LayoutContext<'a> {
                 continue;
             }
             match &line_items[i].payload {
-                InlinePayload::Text { .. } => {
+                InlinePayload::Text { .. } | InlinePayload::WordBreakOpportunity { .. } => {
                     let start = i;
                     while i < line_items.len()
-                        && line_items[i].is_plain_text()
+                        && line_items[i].is_shape_text()
                         && !tab_stops::is_preserved_tab(&line_items[i])
                     {
                         i += 1;
@@ -78,7 +139,16 @@ impl<'a> LayoutContext<'a> {
                         })
                         .sum();
                     cursor_x += lead_edge;
-                    let run = self.shape_ruby_run_with_trim(slice, false, trim_start && start == 0);
+                    let mut run =
+                        self.shape_ruby_run_with_trim(slice, false, trim_start && start == 0);
+                    for (k, &(before, after)) in spacing[start..i].iter().enumerate() {
+                        if k == 0 {
+                            cursor_x += before;
+                        } else {
+                            run.advances[k - 1] += before;
+                        }
+                        run.advances[k] += after;
+                    }
                     let (end, origins) = self.place_ruby_run_on_line(
                         slice,
                         &run,
@@ -92,7 +162,7 @@ impl<'a> LayoutContext<'a> {
                     cursor_x = ceil_layout_unit(end + inner_edges) + tail_edge;
                 }
                 InlinePayload::RubyColumn { .. } => {
-                    cursor_x += line_items[i].edge_width(3);
+                    cursor_x += line_items[i].edge_width(3) + spacing[i].0;
                     let m = self.measure_ruby_column(line_items, i, false, para.after);
                     let metrics = self.resolve_font_metrics(self.style(line_items[i].owner_elem));
                     self.place_ruby_column_horizontal(
@@ -103,7 +173,9 @@ impl<'a> LayoutContext<'a> {
                         metrics,
                         inline_elem_bounds,
                     );
-                    cursor_x = snap_layout_unit(cursor_x + m.advance + line_items[i].edge_width(1));
+                    cursor_x = snap_layout_unit(
+                        cursor_x + m.advance + line_items[i].edge_width(1) + spacing[i].1,
+                    );
                     i += 1;
                 }
                 InlinePayload::ListMarker { width } => {
@@ -122,8 +194,8 @@ impl<'a> LayoutContext<'a> {
                     i += 1;
                 }
                 InlinePayload::Atomic { elem_id } => {
-                    cursor_x += line_items[i].edge_width(3);
-                    if let Some(atom) = self.atomic_boxes.get(elem_id).copied() {
+                    cursor_x += line_items[i].edge_width(3) + spacing[i].0;
+                    if let Some(atom) = self.placing_atomic(elem_id) {
                         let s = self.style(*elem_id);
                         let m = self.resolved_margin(*elem_id);
                         let item_x = cursor_x + m[3];
@@ -147,7 +219,10 @@ impl<'a> LayoutContext<'a> {
                             }
                         }
                         cursor_x = snap_layout_unit(
-                            cursor_x + atom.margin_width + line_items[i].edge_width(1),
+                            cursor_x
+                                + atom.margin_width
+                                + line_items[i].edge_width(1)
+                                + spacing[i].1,
                         );
                     }
                     i += 1;
@@ -360,12 +435,7 @@ impl<'a> LayoutContext<'a> {
             if let InlinePayload::Atomic { elem_id } = it.payload {
                 // 基文里的原子盒：首项的对齐内缩在盒前（Blink `ApplyLeftAndRightExpansion`），
                 // 外边距盒的基线落在基文基线上；所属行内盒按字体高度覆盖该项的行内跨度。
-                if let Some(atom) = self
-                    .atomic_boxes
-                    .get(&elem_id)
-                    .copied()
-                    .filter(|_| !vertical)
-                {
+                if let Some(atom) = self.placing_atomic(&elem_id).filter(|_| !vertical) {
                     self.shift_subtree_x(elem_id, origins[i]);
                     self.shift_subtree_y(elem_id, baseline - atom.baseline);
                     let metrics = self.resolve_font_metrics(self.style(it.owner_elem));
@@ -528,6 +598,7 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
+        let emphasis_starts = self.emphasis_starts(items);
         for (i, it) in items.iter().enumerate().take(origins.len()) {
             if !it.is_plain_text() {
                 continue;
@@ -564,7 +635,9 @@ impl<'a> LayoutContext<'a> {
                     height: box_cross,
                 }
             };
-            self.paint_emphasis_with_offset(it, rect, vertical, shift);
+            if emphasis_starts.get(i) == Some(&true) {
+                self.paint_emphasis_with_offset(it, rect, vertical, shift);
+            }
         }
     }
 
@@ -794,6 +867,52 @@ impl<'a> LayoutContext<'a> {
         (rect, ann_baseline, ann_em, shift)
     }
 
+    fn record_empty_base_tail(
+        &self,
+        ruby_elem: NodeId,
+        rt_elem: Option<NodeId>,
+        ruby_x1: f64,
+        base_baseline: f64,
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+    ) {
+        // 基文末尾的空行内容器本身仍产生零宽字体盒，脱流后代在这里取得静态位置。
+        if let Some(rt) = &rt_elem {
+            let siblings = &self.dom.node(ruby_elem).children;
+            if let Some(end) = siblings.iter().position(|id| id == rt) {
+                for &child in siblings[..end].iter().rev() {
+                    if self.is_out_of_flow(child) {
+                        continue;
+                    }
+                    match &self.dom.node(child).kind {
+                        NodeKind::Text(t) if t.trim().is_empty() => continue,
+                        NodeKind::Element { .. }
+                            if self.style(child).display == Display::Inline
+                                && self
+                                    .dom
+                                    .node(child)
+                                    .children
+                                    .iter()
+                                    .all(|&c| self.is_out_of_flow(c)) =>
+                        {
+                            let metrics = self.resolve_font_metrics(self.style(child));
+                            record_inline_bound(
+                                inline_elem_bounds,
+                                child,
+                                Rect {
+                                    x: ruby_x1,
+                                    y: base_baseline - metrics.ascent,
+                                    width: 0.,
+                                    height: metrics.ascent + metrics.descent,
+                                },
+                            );
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn place_ruby_column_horizontal(
         &mut self,
         item: &InlineItem,
@@ -843,43 +962,13 @@ impl<'a> LayoutContext<'a> {
             height: base_h,
         };
         record_inline_bound(inline_elem_bounds, *ruby_elem, ruby_rect);
-        // 基文末尾的空行内容器本身仍产生零宽字体盒，脱流后代在这里取得静态位置。
-        if let Some(rt) = rt_elem {
-            let siblings = &self.dom.node(*ruby_elem).children;
-            if let Some(end) = siblings.iter().position(|id| id == rt) {
-                for &child in siblings[..end].iter().rev() {
-                    if self.is_out_of_flow(child) {
-                        continue;
-                    }
-                    match &self.dom.node(child).kind {
-                        NodeKind::Text(t) if t.trim().is_empty() => continue,
-                        NodeKind::Element { .. }
-                            if self.style(child).display == Display::Inline
-                                && self
-                                    .dom
-                                    .node(child)
-                                    .children
-                                    .iter()
-                                    .all(|&c| self.is_out_of_flow(c)) =>
-                        {
-                            let metrics = self.resolve_font_metrics(self.style(child));
-                            record_inline_bound(
-                                inline_elem_bounds,
-                                child,
-                                Rect {
-                                    x: ruby_x1,
-                                    y: base_baseline - metrics.ascent,
-                                    width: 0.,
-                                    height: metrics.ascent + metrics.descent,
-                                },
-                            );
-                        }
-                        _ => break,
-                    }
-                }
-            }
-        }
-
+        self.record_empty_base_tail(
+            *ruby_elem,
+            *rt_elem,
+            ruby_x1,
+            base_baseline,
+            inline_elem_bounds,
+        );
         let (rt_under, rtc_side) = self.ruby_annotation_sides(*ruby_elem, *rt_elem, *rtc_elem);
         let mut over_shift = 0.0_f64;
         let mut under_shift = 0.0_f64;
@@ -888,32 +977,61 @@ impl<'a> LayoutContext<'a> {
         let mut rt_rect = None;
         let mut rt_layer: Option<(f64, VExtent)> = None;
         if let Some(rt_id) = rt_elem {
-            let (rect, bl, em, shift) = self.place_horizontal_annotation_track(
-                *ruby_elem,
-                base_items,
-                *rt_id,
-                rt_items,
-                &m.rt,
-                col_start_x,
-                m.col_size,
-                text_top_y,
-                geom,
-                base_metrics,
-                rt_under,
-                None,
-                inline_elem_bounds,
-            );
-            rt_rect = Some(rect);
-            if !visible_ruby_text(rt_items).is_empty() {
-                rt_layer = Some((bl, em));
-                if rt_under {
-                    under_shift += shift;
-                } else {
-                    over_shift += shift;
+            if self
+                .inter_character_width(base_items, Some(*rt_id), rt_items)
+                .is_some()
+            {
+                let em = self.style(*ruby_elem).font_size;
+                let rt_em = self.style(*rt_id).font_size;
+                let main_width = self
+                    .resolve_font_metrics(self.style(*rt_id))
+                    .line_height_normal;
+                // 把专列的实际左边缘定位在基文盒右侧，抵消竖排基线的半行距。
+                let x = col_start_x + m.col_size - em / 2. - (em / 2.).ceil() + main_width / 2.
+                    - (rt_em / 2.).ceil();
+                let top = text_top_y + (base_h - em) / 2.;
+                let (rect, _) = self.place_vertical_annotation_track(
+                    *rt_id,
+                    base_items,
+                    rt_items,
+                    &m.rt,
+                    em,
+                    x,
+                    em,
+                    top,
+                    em,
+                    false,
+                    0.,
+                    inline_elem_bounds,
+                );
+                rt_rect = Some(rect);
+            } else {
+                let (rect, bl, em, shift) = self.place_horizontal_annotation_track(
+                    *ruby_elem,
+                    base_items,
+                    *rt_id,
+                    rt_items,
+                    &m.rt,
+                    col_start_x,
+                    m.col_size,
+                    text_top_y,
+                    geom,
+                    base_metrics,
+                    rt_under,
+                    None,
+                    inline_elem_bounds,
+                );
+                rt_rect = Some(rect);
+                if !visible_ruby_text(rt_items).is_empty() {
+                    rt_layer = Some((bl, em));
+                    if rt_under {
+                        under_shift += shift;
+                    } else {
+                        over_shift += shift;
+                    }
                 }
             }
         }
-
         // 放置副 `<rtc>` 盒与其注音字素簇（默认对侧；显式同侧时向外叠放第二层）。
         let mut rtc_rect = None;
         if let (Some(rtc_id), Some((rtc_under, stacked_same_side))) = (rtc_elem, rtc_side) {
