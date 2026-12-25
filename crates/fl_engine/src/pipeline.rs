@@ -9,10 +9,7 @@ use crate::{
     hyphenation::HyphenationRegistry,
     layout::{layout_scene_paged, LayoutConfig, LayoutOutput, NativeLayout},
     paged::{Page, PageModel, PageOptions, PagedOutput},
-    style::{
-        load_document_styles_in, AdoptedSheet, ComputedStyle, ContainerSizes, MatrixInjection,
-        StyleEngine,
-    },
+    style::{load_document_styles_in, AdoptedSheet, ComputedStyle, MatrixInjection, StyleEngine},
     RenderOptions,
 };
 use html5ever::interface::QuirksMode;
@@ -934,7 +931,8 @@ impl<'a> FrameEnv<'a> {
     /// CSS Conditional 5 §6：只有祖先尺寸才能决定后代的样式。每轮至少稳定
     /// 一层祖先，再用一轮确认不动点。取真实 DOM 高度（包括动态建立的容器也
     /// 不会超过它），不借用脚本的轮数限制。若包含关系损坏，明确报错，避免
-    /// 发布未稳定的样式。未被查询的块轴改变也可在末轮反映到比较中。
+    /// 发布未稳定的样式。只比较建立了尺寸包含的轴：其余轴查询不到，且随内容
+    /// （含伪元素）变化，会比祖先依赖多占一轮。
     ///
     /// 量尺寸的各遍不嵌入子框架：iframe 的尺寸只由父文档的样式决定，子文档内容不影响容器尺寸，
     /// 也就不必消耗子框架预算（`subframe::MAX_FRAMES`）。最终排版由 [`Self::layout_styled`] 完成。
@@ -950,7 +948,7 @@ impl<'a> FrameEnv<'a> {
             return Ok(());
         }
         let env = engine.media_env(styled.viewport[0], styled.viewport[1]);
-        let mut sizes = ContainerSizes::new();
+        let mut seen = None;
         let depth = element_depth(&styled.dom);
         for _ in 0..=depth {
             let ids: Vec<_> = styled
@@ -961,7 +959,7 @@ impl<'a> FrameEnv<'a> {
                         .then_some(id)
                 })
                 .collect();
-            if ids.is_empty() && sizes.is_empty() {
+            if ids.is_empty() && seen.is_none() {
                 return Ok(());
             }
             let mut bound = styled.styles.clone();
@@ -987,11 +985,15 @@ impl<'a> FrameEnv<'a> {
                 }),
                 &ids,
             )?;
-            let measured = output.boxes.containers;
-            if measured == sizes {
+            let sizes = output.boxes.containers;
+            let queryable: BTreeMap<_, _> = sizes
+                .iter()
+                .map(|(id, &size)| (*id, styled.styles[id].queryable_size(size)))
+                .collect();
+            if seen.as_ref() == Some(&queryable) {
                 return Ok(());
             }
-            sizes = measured;
+            seen = Some(queryable);
             styled.styles = engine.compute_tree_with_env(&styled.dom, &env, &sizes);
             if !engine.container_dependent() {
                 return Ok(());

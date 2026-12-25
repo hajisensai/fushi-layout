@@ -35,6 +35,17 @@ pub(crate) enum ContainerKind {
     Size,
 }
 
+impl ContainerKind {
+    /// 可回答尺寸查询的物理轴 `(宽, 高)`，即建立了尺寸包含的轴。
+    fn axes(self, horizontal: bool) -> (bool, bool) {
+        match self {
+            Self::Normal => (false, false),
+            Self::Size => (true, true),
+            Self::InlineSize => (horizontal, !horizontal),
+        }
+    }
+}
+
 /// 元素的容器属性（计算值，不继承）。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Container {
@@ -276,12 +287,16 @@ impl Frame {
         if (need_w || need_h) && !self.size_capable {
             return false;
         }
-        let (has_w, has_h) = match self.kind {
-            ContainerKind::Normal => (false, false),
-            ContainerKind::Size => (true, true),
-            ContainerKind::InlineSize => (self.horizontal, !self.horizontal),
-        };
+        let (has_w, has_h) = self.kind.axes(self.horizontal);
         (!need_w || has_w) && (!need_h || has_h)
+    }
+}
+
+impl ComputedStyle {
+    /// 作为容器测得的 `(宽, 高)` 中，后代能查询到的部分。其余轴由内容决定，不参与收敛比较。
+    pub(crate) fn queryable_size(&self, (w, h): (f64, f64)) -> (Option<f64>, Option<f64>) {
+        let (has_w, has_h) = self.container.kind.axes(!self.writing_mode.is_vertical());
+        (has_w.then_some(w), has_h.then_some(h))
     }
 }
 
