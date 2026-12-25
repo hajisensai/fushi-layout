@@ -21,6 +21,8 @@ mod native;
 pub(crate) mod color;
 #[path = "background_layers.rs"]
 pub(crate) mod layers;
+#[path = "gradient_legacy.rs"]
+mod legacy;
 #[path = "gradient_ramp.rs"]
 pub(crate) mod ramp;
 #[path = "gradient_resolve.rs"]
