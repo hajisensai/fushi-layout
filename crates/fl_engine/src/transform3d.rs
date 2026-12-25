@@ -367,7 +367,11 @@ fn apply(m: &Projective, x: f64, y: f64) -> [f64; 3] {
 /// 映射一点；落在投影中心后方（w ≤ 0）时返回 `None`。
 pub fn projective_map_point(m: &Projective, x: f64, y: f64) -> Option<[f64; 2]> {
     let [px, py, w] = apply(m, x, y);
-    (w > 0.).then(|| [px / w, py / w])
+    if w > 0. {
+        Some([px / w, py / w])
+    } else {
+        None
+    }
 }
 
 /// 与 cc 的 `MathUtil` 相同，先在齐次空间里把多边形裁到 w ≥ ε 一侧，再做透视除法。
@@ -423,6 +427,9 @@ fn contains(r: &Rect, [x, y]: [f64; 2]) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height
 }
 
+#[path = "text_geometry.rs"]
+mod text_geometry;
+
 /// 一个可命中的盒：局部（变换前）边框盒、局部到视口的逆矩阵，以及所有祖先裁剪。
 #[derive(Debug, Clone)]
 pub struct HitRegion {
@@ -437,9 +444,63 @@ pub struct HitRegion {
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
     regions: Vec<HitRegion>,
+    pub(crate) mirrors: std::collections::BTreeMap<crate::dom::NodeId, [bool; 2]>,
+    pub(crate) directions: std::collections::BTreeMap<(crate::dom::NodeId, u32), bool>,
+    text_planes: std::collections::BTreeMap<crate::dom::NodeId, TextPlane>,
+    masks: text_geometry::Masks,
+}
+
+#[derive(Debug, Clone)]
+struct TextPlane {
+    inverse: Option<Projective>,
+    fragments: std::collections::BTreeMap<u32, Vec<Rect>>,
+}
+
+/// 宿主从转储中定位的源字素片段。方向是没有独立视觉段时的级联值。
+#[derive(Clone, Copy, Debug)]
+pub struct CaretFragment {
+    pub node: crate::dom::NodeId,
+    pub offset: u32,
+    pub fragment: usize,
+    pub viewport: Rect,
+    pub vertical: bool,
+    pub reversed: bool,
 }
 
 impl HitMap {
+    pub(crate) fn retain_plane(
+        &mut self,
+        node: crate::dom::NodeId,
+        m: &Projective,
+        text: &crate::fragments::TextNodeClusters,
+    ) {
+        let fragments = text
+            .slices
+            .iter()
+            .zip(&text.rects)
+            .filter(|(_, rs)| !rs.is_empty())
+            .map(|(s, rs)| (s.utf16_offset, rs.clone()))
+            .collect();
+        self.text_planes.insert(
+            node,
+            TextPlane {
+                inverse: projective_inverse(m),
+                fragments,
+            },
+        );
+    }
+
+    /// 给定源文本节点、UTF-16 字素起点和片段序号，在局部平面判断点击的是哪一半。
+    /// 普通文本复用视口矩形。不可逆变换和只命中包围盒空角的点均无结果。
+    pub fn caret_after(&self, target: CaretFragment, point: [f64; 2]) -> Option<bool> {
+        if !contains(&target.viewport, point) || !self.masks.contains(target.node, point) {
+            return None;
+        }
+        let rect = self.text_rect(target)?;
+        let local = self.text_point(target.node, point)?;
+        contains(&rect, local).then(|| self.after(target, rect, local))
+    }
+
     /// `to_viewport` 把局部平面映射到视口；`clips` 是祖先 `overflow` 裁剪（各自的局部到视口矩阵与内边距盒）。
     pub(crate) fn push(
         &mut self,
@@ -467,6 +528,12 @@ impl HitMap {
     /// 先把新视口坐标映回保留帧，再沿用原来的局部矩阵与裁剪。
     pub(crate) fn translate_viewport(&mut self, dx: f64, dy: f64) {
         let back = [1., 0., -dx, 0., 1., -dy, 0., 0., 1.];
+        self.masks.translate(dx, dy);
+        for plane in self.text_planes.values_mut() {
+            if let Some(inv) = &mut plane.inverse {
+                *inv = projective_mul(inv, &back);
+            }
+        }
         for hit in &mut self.regions {
             hit.inverse = projective_mul(&hit.inverse, &back);
             for (inverse, _) in &mut hit.clips {
@@ -483,7 +550,7 @@ impl HitMap {
     pub fn hit_test(&self, x: f64, y: f64) -> Option<crate::dom::NodeId> {
         self.regions.iter().rev().find_map(|region| {
             let local = unproject(&region.inverse, x, y)?;
-            if !contains(&region.rect, local) {
+            if !contains(&region.rect, local) || !self.masks.contains(region.node, [x, y]) {
                 return None;
             }
             region
@@ -498,6 +565,18 @@ impl HitMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_requires_a_point_in_front_of_the_center() {
+        let project = |w| {
+            let m = [1., 0., 0., 0., 1., 0., 0., 0., w];
+            projective_map_point(&m, 6., 4.)
+        };
+        assert_eq!(project(2.), Some([3., 2.]));
+        for w in [0., -0., -1., f64::NAN] {
+            assert_eq!(project(w), None);
+        }
+    }
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
         Rect {

@@ -232,6 +232,12 @@ enum Request {
         x: f64,
         y: f64,
     },
+    Caret {
+        version: Version,
+        page: Option<usize>,
+        x: f64,
+        y: f64,
+    },
     Hit {
         version: Version,
         x: f64,
@@ -320,15 +326,30 @@ impl Endpoint {
         Ok(root)
     }
 
-    /// 每个请求都检查协议版本，错误不包含输入正文或本机路径。
-    pub fn dispatch(&mut self, protocol: u32, request: &[u8]) -> Result<Reply, Error> {
+    fn decode_request(protocol: u32, request: &[u8]) -> Result<Request, Error> {
         if protocol != PROTOCOL {
             return Err(Error::UnsupportedVersion);
         }
         if request.len() > 1_048_576 {
             return Err(Error::InvalidRequest);
         }
-        let cmd = serde_json::from_slice(request).map_err(|_| Error::InvalidRequest)?;
+        serde_json::from_slice(request).map_err(|_| Error::InvalidRequest)
+    }
+
+    /// 静态加载成功后才释放上一个交互文档的脚本环境。
+    fn load_static(&mut self, html: &str, view: View, entry: Option<&str>) -> Result<Reply, Error> {
+        if self.session.closed {
+            return Err(Error::Closed);
+        }
+        let root = self.package_root(entry)?;
+        let reply = self.session.load_in(html, root, view, Self::frame)?;
+        self.scripts.reset();
+        Ok(reply)
+    }
+
+    /// 每个请求都检查协议版本，错误不包含输入正文或本机路径。
+    pub fn dispatch(&mut self, protocol: u32, request: &[u8]) -> Result<Reply, Error> {
+        let cmd = Self::decode_request(protocol, request)?;
         let mut reply = match cmd {
             Request::LoadChapter {
                 html,
@@ -367,14 +388,7 @@ impl Endpoint {
             } => self.restore_progress(version, &chapter, norm),
             Request::RestoreAnchor { version, anchor } => self.restore_anchor(version, anchor),
             Request::Load { html, view, entry } => {
-                let view = view.checked()?;
-                if self.session.closed {
-                    return Err(Error::Closed);
-                }
-                let root = self.package_root(entry.as_deref())?;
-                let reply = self.session.load_in(&html, root, view, Self::frame)?;
-                self.scripts.reset();
-                Ok(reply)
+                self.load_static(&html, view.checked()?, entry.as_deref())
             }
             Request::LoadResilient {
                 frame_document,
@@ -426,6 +440,29 @@ impl Endpoint {
                 } else {
                     self.session.reflow_with(version, view, Self::frame)
                 }
+            }
+            Request::Caret {
+                version,
+                page,
+                x,
+                y,
+            } => {
+                let pos = match page {
+                    None => self.session.caret_at(version, x, y)?,
+                    Some(n) => self
+                        .session
+                        .current(version)?
+                        .pages
+                        .as_ref()
+                        .ok_or(Error::InvalidRequest)?
+                        .caret_at(n, x, y)?,
+                };
+                let caret =
+                    pos.map(|p| json!({"path":p.path,"node_index":p.node_index,"offset":p.offset}));
+                Ok(Reply {
+                    metadata: json!({"document":version.document,"revision":version.revision,"page":page,"caret":caret}),
+                    png: Vec::new(),
+                })
             }
             Request::Scroll {
                 version,
