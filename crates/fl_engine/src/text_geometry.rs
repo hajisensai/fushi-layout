@@ -254,10 +254,11 @@ pub(crate) struct SplitText {
     pub(crate) plane: Option<(Option<Projective>, TextNodeClusters)>,
     pub(crate) directions: Vec<(usize, bool)>,
     mask: Option<usize>,
+    mirrors: Option<[bool; 2]>,
 }
 
 impl HitMap {
-    /// 取出一个拆分片段的局部矩形、视觉方向和裁剪，供并回来源节点。方向按字节偏移给出。
+    /// 取出一个拆分片段的局部矩形、视觉方向、裁剪和镜像，供并回来源节点。方向按字节偏移给出。
     pub(crate) fn take_split(
         &mut self,
         node: NodeId,
@@ -290,10 +291,11 @@ impl HitMap {
             plane,
             directions,
             mask: self.masks.nodes.get(&node).copied(),
+            mirrors: self.mirrors.get(&node).copied(),
         }
     }
 
-    /// 按来源节点的原文偏移登记合并结果。整段进入首字母的节点没有剩余片段，沿用首字母的平面和裁剪。
+    /// 按来源节点的原文偏移登记合并结果。整段进入首字母的节点没有剩余片段，沿用首字母的平面、裁剪和镜像。
     pub(crate) fn restore_split(
         &mut self,
         node: NodeId,
@@ -309,6 +311,9 @@ impl HitMap {
         }
         if let Some(mask) = letter.mask {
             self.masks.nodes.entry(node).or_insert(mask);
+        }
+        if let Some(mirrors) = letter.mirrors {
+            self.mirrors.entry(node).or_insert(mirrors);
         }
     }
 

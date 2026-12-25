@@ -97,6 +97,7 @@ fn anchor_properties(s: &ComputedStyle) -> Option<String> {
     if s.width == LengthOrAuto::Auto
         && s.height == LengthOrAuto::Auto
         && s.width_keyword.is_none()
+        && s.height_keyword.is_none()
         && s.inset.iter().all(Option::is_none)
         && s.transforms.is_empty()
         && functions.is_empty()
@@ -110,6 +111,7 @@ fn anchor_properties(s: &ComputedStyle) -> Option<String> {
             s.width,
             s.width_keyword,
             s.height,
+            s.height_keyword,
             &s.inset,
             &s.transforms,
             functions,

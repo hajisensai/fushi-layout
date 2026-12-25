@@ -89,6 +89,20 @@ fn explicit_position_size_and_margin_changes_suppress_only_the_current_adjustmen
             "{change}"
         );
     }
+    // 固有尺寸关键字在快照里与 auto 同为像素值，仍属计算值改变。
+    for (from, to) in [("auto", "max-content"), ("min-content", "max-content")] {
+        for axis in ["width", "height"] {
+            assert_eq!(
+                probe(
+                    &format!("c.innerHTML='<p style=\"width:50px;height:50px\"></p>';c.style.{axis}='{from}'"),
+                    &format!("c.style.{axis}='{to}';a.style.height='80px'"),
+                    ""
+                ),
+                "100/0 100/30 100/30",
+                "{axis}: {from} -> {to}"
+            );
+        }
+    }
     assert_eq!(
         probe("", "c.style.marginTop='20px';a.style.height='80px'", ""),
         "100/0 100/50 100/50"
