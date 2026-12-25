@@ -230,3 +230,38 @@ fn wbr_inside_first_line_and_ruby_does_not_shift_glyphs() {
         }
     }
 }
+
+#[test]
+fn unused_wbr_keeps_justification_opportunities() {
+    let Some(root) = super::conformance_fonts_dir() else {
+        return;
+    };
+    let widths = |lang: &str, font: &str, text: &str| {
+        let html = format!(
+            r#"<!doctype html><html lang="{lang}"><link rel="stylesheet" href="fonts.css">
+            <style>body{{margin:0;font:20px/1.6 var(--fl-font-{font})}}
+            p{{margin:0;width:300px;text-align:justify;text-align-last:justify}}</style>
+            <body><p>{text}</p>"#
+        );
+        let out = render_html(&html, &root, &base_options("spec/wbr-justify.html")).unwrap();
+        out.layout_dump.root.children[1].children[0]
+            .texts
+            .iter()
+            .flat_map(|t| &t.clusters)
+            .flat_map(|c| &c.rects)
+            .map(|r| (r.x, r.width))
+            .collect::<Vec<_>>()
+    };
+    for (lang, font, before, after) in [
+        ("th", "thai", "ภาษา", "ไทย"),
+        ("lo", "lao", "ພາສາ", "ລາວ"),
+        ("km", "khmer", "ភាសា", "ខ្មែរ"),
+        ("my", "myanmar", "မြန်မာ", "စာ"),
+        ("ja", "japanese", "東京12", "34物語"),
+    ] {
+        let plain = widths(lang, font, &format!("{before}{after}"));
+        let marked = widths(lang, font, &format!("{before}<wbr>{after}"));
+        assert!(!plain.is_empty(), "{lang}");
+        assert_eq!(marked, plain, "{lang}");
+    }
+}

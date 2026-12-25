@@ -2144,16 +2144,38 @@ impl<'a> LayoutContext<'a> {
 
     /// 行内语种可覆盖容器语种。普通与应急断点都不能割开日文连数字。
     pub(super) fn joins_japanese_digits(&self, items: &[InlineItem], at: usize) -> bool {
-        let left = &items[at - 1];
+        self.joins_digits(items, at - 1, at, |_| true)
+    }
+
+    /// 对齐时 `<wbr>` 未断开，数字串在它两侧连续。断行仍可使用这个机会。
+    pub(super) fn joins_justified_digits(
+        &self,
+        items: &[InlineItem],
+        left: usize,
+        right: usize,
+    ) -> bool {
+        self.joins_digits(items, left, right, |it| !it.is_word_break())
+    }
+
+    fn joins_digits(
+        &self,
+        items: &[InlineItem],
+        at: usize,
+        next: usize,
+        visible: impl Fn(&&InlineItem) -> bool,
+    ) -> bool {
+        let left = &items[at];
         if !left.is_plain_text()
-            || !items[at].is_plain_text()
+            || !items[next].is_plain_text()
             || !crate::text::numeric_boundary(
-                items[..at]
+                items[..=at]
                     .iter()
                     .rev()
+                    .filter(&visible)
                     .map_while(|it| it.shaped_text.chars().next_back()),
-                items[at..]
+                items[next..]
                     .iter()
+                    .filter(&visible)
                     .map_while(|it| it.shaped_text.chars().next()),
             )
         {

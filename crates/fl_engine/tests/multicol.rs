@@ -601,3 +601,36 @@ fn three_line_paragraph_moves_intact_when_a_class_a_break_exists() {
         }
     }
 }
+
+#[test]
+fn all_break_inside_nested_auto_height_columns_keeps_a_finite_height() {
+    // CSS Fragmentation 4 §3.1：all 穿过内层栏，在最外层换栏。外层栏高由平衡得出，
+    // 强制断点两侧各占一栏，栏高等于较高的一段。
+    for (inner, height) in [
+        ("", 20.),
+        // slice 的内边距只落在首尾两段，clone 则每段都有。
+        ("padding:5px 0", 25.),
+        ("padding:5px 0;box-decoration-break:clone", 30.),
+    ] {
+        for depth in 1..=3 {
+            let section = layout(
+                "columns:2;height:auto;column-fill:balance",
+                &format!(
+                    "{}<div style='height:20px'></div>\
+                     <div style='height:20px;break-before:all'></div>{}",
+                    format!("<article style='columns:2;{inner}'>").repeat(depth),
+                    "</article>".repeat(depth),
+                ),
+            );
+            // 每层内边距逐层累加。
+            let height = 20. + (height - 20.) * depth as f64;
+            assert_eq!(section.rect.height, height, "{inner}，{depth} 层");
+            let mut node = &section;
+            for _ in 0..depth {
+                node = &node.children[0];
+            }
+            assert_eq!(node.children[0].rect.x, 0., "{inner}，{depth} 层");
+            assert_eq!(node.children[1].rect.x, 168., "{inner}，{depth} 层");
+        }
+    }
+}

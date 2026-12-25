@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
     dom::NodeId,
+    fragments::TextNodeClusters,
     frame::{Clip, Command, FillRule, PathVerb},
 };
 use kurbo::{BezPath, Point, Shape};
@@ -247,7 +248,70 @@ pub struct CaretCandidate {
     pub after: bool,
 }
 
+/// 首字母拆分的一个片段在命中图里的记录，连同它的原始字素。
+#[derive(Default)]
+pub(crate) struct SplitText {
+    pub(crate) plane: Option<(Option<Projective>, TextNodeClusters)>,
+    pub(crate) directions: Vec<(usize, bool)>,
+    mask: Option<usize>,
+}
+
 impl HitMap {
+    /// 取出一个拆分片段的局部矩形、视觉方向和裁剪，供并回来源节点。方向按字节偏移给出。
+    pub(crate) fn take_split(
+        &mut self,
+        node: NodeId,
+        text: Option<&TextNodeClusters>,
+    ) -> SplitText {
+        let Some(text) = text else {
+            return SplitText::default();
+        };
+        let plane = self.text_planes.remove(&node).map(|mut plane| {
+            let rects = text
+                .slices
+                .iter()
+                .map(|s| plane.fragments.remove(&s.utf16_offset).unwrap_or_default())
+                .collect();
+            let slices = text.slices.clone();
+            (plane.inverse, TextNodeClusters { slices, rects })
+        });
+        let directions = if self.directions.is_empty() {
+            Vec::new()
+        } else {
+            text.slices
+                .iter()
+                .filter_map(|s| {
+                    let rtl = self.directions.remove(&(node, s.utf16_offset))?;
+                    Some((s.byte_start, rtl))
+                })
+                .collect()
+        };
+        SplitText {
+            plane,
+            directions,
+            mask: self.masks.nodes.get(&node).copied(),
+        }
+    }
+
+    /// 按来源节点的原文偏移登记合并结果。整段进入首字母的节点没有剩余片段，沿用首字母的平面和裁剪。
+    pub(crate) fn restore_split(
+        &mut self,
+        node: NodeId,
+        letter: &SplitText,
+        plane: Option<(Option<Projective>, TextNodeClusters)>,
+        directions: impl Iterator<Item = (u32, bool)>,
+    ) {
+        if let Some((inverse, text)) = plane {
+            self.insert_plane(node, inverse, &text);
+        }
+        for (offset, rtl) in directions {
+            self.directions.insert((node, offset), rtl);
+        }
+        if let Some(mask) = letter.mask {
+            self.masks.nodes.entry(node).or_insert(mask);
+        }
+    }
+
     pub(super) fn text_point(&self, node: NodeId, point: [f64; 2]) -> Option<[f64; 2]> {
         match self.text_planes.get(&node) {
             Some(plane) => unproject(plane.inverse.as_ref()?, point[0], point[1]),

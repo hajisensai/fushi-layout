@@ -638,3 +638,18 @@ fn adopted_layer_media_mode_and_container_inputs_are_not_interchangeable() {
     render(container, true, none, false, true);
     assert_eq!(TREE_CALLS.get(), 1);
 }
+
+#[test]
+fn continuous_column_links_do_not_leak_into_pagination() {
+    let html = book(
+        "<div style='float:left;width:200px'><div style='columns:2'><div style='columns:2'>\
+         <p>a</p><p style='break-before:all'>b</p></div></div></div>",
+    );
+    let opts = options();
+    let flow = ChapterFlow::default();
+    open(&flow, &html, &opts);
+    let warm = pages(&flow, &html, &opts, &PageOptions::default(), 1);
+    let cold = pages(&flow, &html, &opts, &PageOptions::default(), 0);
+    assert_eq!(warm.layout.layout_dump, cold.layout.layout_dump);
+    assert_eq!(warm.paint.pages(), cold.paint.pages());
+}

@@ -878,7 +878,10 @@ impl LayoutContext<'_> {
             for (idx, pair) in entries.windows(2).enumerate() {
                 let (left, lc, lm) = pair[0];
                 let (right, rc, rm) = pair[1];
-                if right >= items.len() || right != left + 1 {
+                // 行内未断开的 `<wbr>` 不隔开两侧文字，其余不参与对齐的项目仍隔断。
+                if right >= items.len()
+                    || !items[left + 1..right].iter().all(InlineItem::is_word_break)
+                {
                     continue;
                 }
                 let boundary = ends[idx];
@@ -891,7 +894,7 @@ impl LayoutContext<'_> {
                 let joined = matches!((&items[left].payload, &items[right].payload),
                     (InlinePayload::RubyColumn {ruby_elem: a, ..}, InlinePayload::RubyColumn {ruby_elem: b, ..}) if a == b);
                 if joined
-                    || self.joins_japanese_digits(items, right)
+                    || self.joins_justified_digits(items, left, right)
                     || matches!(
                         classes,
                         (Cl24Numeral, Cl24Numeral | Cl25Unit)

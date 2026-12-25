@@ -70,9 +70,15 @@ fn element_boundaries_do_not_split_a_word() {
             "<span>نسخ</span><span>كتب</span>",
             "<span>نسخ</span><span style='color:red'>كتب</span>",
             "<span style='display:contents'>نسخ</span><span>كتب</span>",
+            // 未断开的 <wbr> 不产生词界。
+            "نسخ<wbr>كتب",
         ] {
             assert_eq!(stretched(word, method), [1], "{method} {word}");
         }
+        // 首选接缝跨绘制段时，<wbr> 与 <span> 一样改用同一词的次选，仍只延展一处。
+        let span = stretched("<span>نس</span><span>خكتب</span>", method);
+        assert_eq!(span.len(), 1, "{method}");
+        assert_eq!(stretched("نس<wbr>خكتب", method), span, "{method}");
     }
 }
 

@@ -212,3 +212,48 @@ fn three_dimensional_functions_and_scenes_get_composited_layers() {
         [true, true]
     );
 }
+
+#[test]
+fn first_letter_keeps_source_offsets_on_the_transformed_plane() {
+    use fl_engine::transform3d::CaretFragment;
+    // 首字母规则只改颜色，字形位置不变。命中图须与没有拆分时逐字素一致。
+    let planes = |rule: &str, content: &str| {
+        let out = render(
+            &format!("p{{margin:0; transform:rotate(10deg)}} {rule}"),
+            &format!("<p>{content}</p>"),
+        );
+        // 源节点编号在前，两次解析一致。只取有局部平面的文本节点。
+        let nodes: Vec<_> = (0..64)
+            .filter(|&node| out.hit_map.needs_text_groups(node))
+            .collect();
+        (nodes, out)
+    };
+    for content in ["Hello", "“<span>Hello</span>", "<span>“</span>Hello"] {
+        let (nodes, plain) = planes("", content);
+        let (split_nodes, split) = planes("p::first-letter{color:red}", content);
+        assert!(!nodes.is_empty(), "{content}");
+        assert_eq!(split_nodes, nodes, "{content}");
+        for &node in &nodes {
+            for offset in 0..5 {
+                let at = |out: &LayoutOutput| {
+                    out.hit_map.text_rect(CaretFragment {
+                        node,
+                        offset,
+                        fragment: 0,
+                        viewport: fl_engine::fragments::Rect::default(),
+                        vertical: false,
+                        reversed: false,
+                    })
+                };
+                let (a, b) = (at(&plain), at(&split));
+                assert_eq!(a.is_some(), b.is_some(), "{content} {node} {offset}");
+                if let (Some(a), Some(b)) = (a, b) {
+                    let same = [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height]
+                        .iter()
+                        .all(|d| d.abs() <= 1. / 32.);
+                    assert!(same, "{content} {node} {offset}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
+}

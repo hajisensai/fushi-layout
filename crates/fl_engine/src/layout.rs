@@ -372,7 +372,13 @@ impl InlineItem {
     /// 会截断连写、改变字偶距，并在每段末尾分别取整。
     #[inline]
     fn is_shape_text(&self) -> bool {
-        self.is_plain_text() || matches!(self.payload, InlinePayload::WordBreakOpportunity { .. })
+        self.is_plain_text() || self.is_word_break()
+    }
+
+    /// `<wbr>` 只提供断行机会。未在此处断行时，两侧文字在连写与对齐中仍然相邻。
+    #[inline]
+    fn is_word_break(&self) -> bool {
+        matches!(self.payload, InlinePayload::WordBreakOpportunity { .. })
     }
 
     #[inline]
@@ -1297,7 +1303,11 @@ fn layout_run(
         principal_writing_mode: root_wm,
     };
     // 首字母拆出的片段并回源文本节点，导出仍按原文逐簇对应。
-    crate::style::first_letter::merge_clusters(&mut ctx.text_clusters, env.letter_splits);
+    crate::style::first_letter::merge_clusters(
+        &mut ctx.text_clusters,
+        &mut hit_map,
+        env.letter_splits,
+    );
     let cut = ctx.reflow.as_ref().is_some_and(|r| r.cut);
     Ok(Some(RunOutput {
         cut,

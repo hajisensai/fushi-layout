@@ -214,15 +214,13 @@ impl Endpoint {
         let doc = self.session.document.as_ref().ok_or(Error::Empty)?;
         let mut root = doc.root.clone();
         root.source = reads.root().clone();
-        let snapshot = crate::render(
-            &doc.parsed,
-            &root,
-            view,
-            next,
-            [0.; 2],
-            doc.snapshot.rasters.clone(),
-            None,
-        )?;
+        // 与普通重排一致：新视图逐段核对旧章的断点，内容或字体变了的段落照常重算。
+        let retained = crate::Retained {
+            rasters: doc.snapshot.rasters.clone(),
+            chapter_flow: doc.reflow_seed(),
+        };
+        let snapshot =
+            crate::render_retained(&doc.parsed, &root, view, next, [0.; 2], retained, None)?;
         let reply = Self::frame(&snapshot)?;
         let base = snapshot.scroll_base();
         let contents = reads

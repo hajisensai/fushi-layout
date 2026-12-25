@@ -188,7 +188,11 @@ macro_rules! flow_fields {
                 }
             }
             fn install(self, ctx: &mut LayoutContext<'_>) {
+                // 逐层换栏标记由连续媒体的预扫描写入，不是流内布局的结果。
+                // 沿用本次排版自己的值，避免把它带进原生分页。
+                let through = std::mem::take(&mut ctx.tracks.through);
                 $(ctx.$field = self.$field;)*
+                ctx.tracks.through = through;
                 ctx.overflow = self.overflow;
             }
         }

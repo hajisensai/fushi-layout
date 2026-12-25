@@ -1790,7 +1790,9 @@ impl LayoutContext<'_> {
             .box_rects
             .get(&id)
             .map_or(0., |&r| Flow::of(wm).size(r));
-        if self.is_monolithic(id, wm)
+        // 随外栏分片的内层多栏由其内容决定下限，单独平衡时的整排高度不是不可分尺寸。
+        let through = self.tracks.through.contains(&id);
+        if (self.is_monolithic(id, wm) && !through)
             || self.is_float(id)
             || self
                 .style(id)

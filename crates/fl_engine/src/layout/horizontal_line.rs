@@ -127,10 +127,8 @@ fn continues_fragment(
     if a.paint_owner() == b.paint_owner() {
         return tab(a) == tab(b);
     }
-    let opportunity =
-        |it: &InlineItem| matches!(it.payload, InlinePayload::WordBreakOpportunity { .. });
     a.owner_elem == b.owner_elem
-        && (opportunity(a) || opportunity(b))
+        && (a.is_word_break() || b.is_word_break())
         && !tab(a)
         && !tab(b)
         && left.edges[1] == 0.
@@ -483,6 +481,10 @@ impl<'a> LayoutContext<'a> {
         let mut places = Vec::new();
         for i in body_start..body_end {
             let item = &line_items[i];
+            if item.is_word_break() {
+                // 未在此处断行的 `<wbr>` 与行内标签一样不产生词界。
+                continue;
+            }
             if !item.is_plain_text() {
                 text.push('\u{fffc}');
                 continue;

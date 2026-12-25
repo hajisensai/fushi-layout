@@ -664,7 +664,13 @@ impl LayoutContext<'_> {
             let end = if i + 1 == bands.len() {
                 rows.start(row.outer) + row.used + g.after
             } else {
-                parent.end_at(row.outer)
+                // 平衡外层栏高的首次试排不限高，强制断点前的一段只占实际用到的高度。
+                let end = parent.end_at(row.outer);
+                if end.is_finite() {
+                    end
+                } else {
+                    rows.start(row.outer) + row.used + rows.foot
+                }
             };
             *pos = Offset {
                 column: row.outer,

@@ -508,6 +508,15 @@ impl HitMap {
         m: &Projective,
         text: &crate::fragments::TextNodeClusters,
     ) {
+        self.insert_plane(node, projective_inverse(m), text);
+    }
+
+    fn insert_plane(
+        &mut self,
+        node: crate::dom::NodeId,
+        inverse: Option<Projective>,
+        text: &crate::fragments::TextNodeClusters,
+    ) {
         let fragments = text
             .slices
             .iter()
@@ -515,13 +524,8 @@ impl HitMap {
             .filter(|(_, rs)| !rs.is_empty())
             .map(|(s, rs)| (s.utf16_offset, rs.clone()))
             .collect();
-        self.text_planes.insert(
-            node,
-            TextPlane {
-                inverse: projective_inverse(m),
-                fragments,
-            },
-        );
+        self.text_planes
+            .insert(node, TextPlane { inverse, fragments });
     }
 
     /// 给定源文本节点、UTF-16 字素起点和片段序号，在局部平面判断点击的是哪一半。

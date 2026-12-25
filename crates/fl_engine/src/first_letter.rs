@@ -833,12 +833,48 @@ pub(crate) fn split(
 
 /// 把首字母片段与各来源节点的剩余片段并回拆分前的文本节点。
 /// 生成文字的首字母参与朗读几何，源 DOM 导出仍只访问原有节点。
-pub(crate) fn merge_clusters(clusters: &mut BTreeMap<NodeId, TextNodeClusters>, splits: &[Split]) {
+/// 命中图在拆分后的节点上记录局部矩形和视觉方向，须与视口矩形一起换回原文偏移。
+pub(crate) fn merge_clusters(
+    clusters: &mut BTreeMap<NodeId, TextNodeClusters>,
+    hits: &mut crate::transform3d::HitMap,
+    splits: &[Split],
+) {
     for split in splits {
         let letter = clusters.remove(&split.letter);
+        let first = hits.take_split(split.letter, letter.as_ref());
         for source in &split.sources {
             let rest = clusters.remove(&source.id);
+            let tail = hits.take_split(source.id, rest.as_ref());
             let geometry = split.restore_source(source, letter.as_ref(), rest);
+            let directions: Vec<_> = first
+                .directions
+                .iter()
+                .filter_map(|&(at, rtl)| Some((at.checked_sub(source.start)?, rtl)))
+                .filter(|&(at, _)| at < source.len)
+                .chain(
+                    tail.directions
+                        .iter()
+                        .map(|&(at, rtl)| (source.len + at, rtl)),
+                )
+                .filter_map(|(at, rtl)| {
+                    let index = geometry.slices.partition_point(|s| s.byte_start <= at);
+                    Some((
+                        geometry.slices.get(index.checked_sub(1)?)?.utf16_offset,
+                        rtl,
+                    ))
+                })
+                .collect();
+            let plane = tail
+                .plane
+                .as_ref()
+                .or(first.plane.as_ref())
+                .map(|&(inverse, _)| inverse);
+            let plane = plane.map(|inverse| {
+                let letter = first.plane.as_ref().map(|(_, text)| text);
+                let rest = tail.plane.map(|(_, text)| text);
+                (inverse, split.restore_source(source, letter, rest))
+            });
+            hits.restore_split(source.id, &first, plane, directions.into_iter());
             clusters.insert(source.id, geometry);
         }
     }
