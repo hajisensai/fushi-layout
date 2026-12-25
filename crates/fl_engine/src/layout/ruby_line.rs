@@ -153,12 +153,12 @@ impl<'a> LayoutContext<'a> {
                 continue;
             }
             match &line_items[i].payload {
-                InlinePayload::Text { .. } => {
+                InlinePayload::Text { .. } | InlinePayload::WordBreakOpportunity { .. } => {
                     // 盒边改变相邻正文的起笔位置，必须在这一处推进，不能等到整段文字排完才合计。
                     let start = i;
                     i += 1;
                     while i < line_items.len()
-                        && line_items[i].is_plain_text()
+                        && line_items[i].is_shape_text()
                         && !tab_stops::is_preserved_tab(&line_items[i])
                         && line_items[i - 1].edge_width(1) == 0.
                         && line_items[i].edge_width(3) == 0.
