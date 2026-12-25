@@ -17,6 +17,7 @@
 //! `<meta name="fushi-layout-animations">`，排版引擎（`fl_engine::style::animation::external`）据此取样。
 
 mod change;
+mod styles;
 mod value;
 use value::can_start;
 
@@ -26,8 +27,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::dom::{NodeHandle, NodeId, ScriptDom};
-use crate::selector::MatchContext;
 use crate::transition::{transitions, TransitionSpec};
+use std::rc::Rc;
 
 /// 一次结算里「定时器 → 静止」最多重复的轮数（与参考端 `REST_MAX_ROUNDS` 一致）。
 pub const REST_MAX_ROUNDS: usize = 8;
@@ -39,15 +40,14 @@ pub(crate) const MARKER_NAME: &str = crate::node_state::ANIMATION_MARKER_NAME;
 #[derive(Debug, Default)]
 pub(crate) struct AnimState {
     /// 上一次样式变更事件时各元素的属性值（过渡的「变更前样式」）。
-    before: BTreeMap<NodeHandle, BTreeMap<String, String>>,
-    /// 上一次样式变更事件时整份文档的序列化摘要：文档没变时不必重新级联。
-    last_digest: Option<u64>,
+    before: BTreeMap<NodeHandle, Rc<BTreeMap<String, String>>>,
+    inputs: crate::dom::style_inputs::Inputs,
     active: change::Active,
 }
 
 impl AnimState {
     pub(crate) fn invalidate_conditions(&mut self) {
-        self.last_digest = None;
+        self.inputs.invalidate_conditions(!self.active.is_empty());
     }
 }
 
@@ -108,28 +108,15 @@ pub(crate) fn sync(
     provider: Option<&dyn crate::LayoutProvider>,
 ) -> SyncReport {
     let mut report = SyncReport::default();
-    let digest = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        dom.serialize_document().hash(&mut hasher);
-        // 相同的 CSSOM 序列化不代表长属性列表相同，替换为同标记的新节点也必须取消旧动画。
-        dom.walk_descendant_elements(dom.document, false, &mut |id| {
-            dom.handle_of(id).hash(&mut hasher);
-            dom.inline_groups(id).hash(&mut hasher);
-        });
-        hasher.finish()
-    };
-    if state.last_digest == Some(digest) {
+    let Some(rules) = state.inputs.changed(dom, provider) else {
         report.unchanged = true;
         return report;
-    }
-    state.last_digest = Some(digest);
+    };
     let mut changes = state.active.sample(times, provider);
     let sheets = style_texts(dom);
     // 即使本次没有过渡声明也要记录样式。下一次变更可能同时添加过渡和目标值。
     let keyframes = keyframes_names(&sheets);
-    let rules = dom.rules_for(provider);
-    let mut cx = MatchContext::new();
+    let mut styles = styles::Styles::new(dom, &rules, &keyframes);
     let mut hidden: HashSet<NodeId> = HashSet::new();
     let mut seen: HashSet<NodeHandle> = HashSet::new();
     let mut elements: Vec<NodeId> = Vec::new();
@@ -141,18 +128,10 @@ pub(crate) fn sync(
             .get(id)
             .and_then(|n| n.parent)
             .is_some_and(|p| hidden.contains(&p));
-        let map = if parent_hidden {
-            BTreeMap::new()
-        } else {
-            dom.computed_style_with(id, &rules, &mut cx, true)
-        };
-        let change = changes.element(handle, &map);
-        if parent_hidden
-            || (map
-                .get("display")
-                .is_some_and(|d| d.eq_ignore_ascii_case("none"))
-                && !change.exiting(state.before.get(&handle)))
-        {
+        let style = styles.element(id, parent_hidden);
+        let change = changes.element(handle, &style.plan);
+        let before = state.before.get(&handle).map(Rc::as_ref);
+        if parent_hidden || (style.hidden && !change.exiting(before)) {
             hidden.insert(id);
             if state.before.remove(&handle).is_some() {
                 report.hidden.push(handle);
@@ -160,20 +139,16 @@ pub(crate) fn sync(
             continue;
         }
         seen.insert(handle);
-        let anims: Vec<CssAnimation> = css_animations(&map)
-            .into_iter()
-            .filter(|a| keyframes.contains(&a.name))
-            .collect();
-        if !anims.is_empty() {
-            report.elements.push(ElementAnimations { h: handle, anims });
+        if !style.anims.is_empty() {
+            report.elements.push(ElementAnimations {
+                h: handle,
+                anims: style.anims.clone(),
+            });
         }
-        let mut values = map;
-        values.retain(|k, _| !is_timing_property(k));
-        crate::shorthand::resolve_current_color(&mut values);
-        if let Some(before) = state.before.get(&handle) {
-            change.update(before, &values, &mut state.active, &mut report);
+        if let Some(previous) = before {
+            change.update(previous, &style.values, &mut state.active, &mut report);
         }
-        state.before.insert(handle, values);
+        state.before.insert(handle, Rc::clone(&style.values));
     }
     // 移出文档的元素：丢掉变更前样式，其上的过渡取消。
     let gone: Vec<NodeHandle> = state
@@ -719,3 +694,6 @@ mod tests {
         assert!(names.contains("b"));
     }
 }
+
+#[cfg(test)]
+mod sharing_tests;
