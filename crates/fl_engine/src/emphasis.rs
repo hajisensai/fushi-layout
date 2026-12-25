@@ -1,12 +1,37 @@
 //! CSS Text Decoration 3 §3：着重号按字素簇单独整形。装饰不产生 DOM 文本或选择范围。
 
 use super::{
-    horizontal_rt_vertical_span, pick_font_for_cluster, shape_run, snap_layout_unit, DisplayItem,
-    InlineItem, LayoutContext, PositionedGlyph, Rect, ShapeOptions,
+    horizontal_rt_vertical_span, snap_layout_unit, DisplayItem, InlineItem, LayoutContext,
+    PositionedGlyph, Rect, ShapeOptions,
 };
 use crate::ruby::vertical_rl_rt_horizontal_span;
 
 impl LayoutContext<'_> {
+    /// 按整行连续文本计算音节起点，样式节点不能把同一音节变为两个圈点。
+    pub(super) fn emphasis_starts(&self, items: &[InlineItem]) -> Vec<bool> {
+        if !items
+            .iter()
+            .any(|it| self.style(it.owner_elem).text_emphasis.is_some())
+        {
+            return Vec::new();
+        }
+        let mut text = String::new();
+        let mut offsets = Vec::with_capacity(items.len());
+        for it in items {
+            offsets.push(text.len());
+            if it.is_plain_text() {
+                text.push_str(&it.shaped_text);
+            } else {
+                text.push('\u{fffc}');
+            }
+        }
+        let bounds = crate::akshara::akshara_boundaries(&text);
+        offsets
+            .into_iter()
+            .map(|i| bounds.binary_search(&i).is_ok())
+            .collect()
+    }
+
     pub(super) fn paint_emphasis(&mut self, item: &InlineItem, rect: Rect, vertical: bool) {
         self.paint_emphasis_with_offset(item, rect, vertical, 0.0);
     }
@@ -38,7 +63,7 @@ impl LayoutContext<'_> {
         {
             return;
         }
-        let Some(font) = pick_font_for_cluster(self.fonts, &style.font_family, mark) else {
+        let Some(font) = style.pick_cluster(self.fonts, mark, Some(&self.face_pool)) else {
             return;
         };
         // 遵循 W3C CSS Text Decoration 3 §3 与 JLREQ §3.3.8：着重号默认字号精确取基文字号的 0.5 倍，
@@ -48,7 +73,7 @@ impl LayoutContext<'_> {
             return;
         }
         let lang = self.dom.effective_lang(item.owner_elem);
-        let shaped = shape_run(
+        let shaped = style.font_emoji.shape(
             mark,
             font,
             ShapeOptions {

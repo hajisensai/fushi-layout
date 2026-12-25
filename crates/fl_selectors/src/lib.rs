@@ -21,5 +21,13 @@ pub use ast::{
     AttrCase, AttrOp, AttrSelector, Combinator, Complex, Compound, Dir, NthKind, PseudoClass,
     PseudoElement, Specificity,
 };
+pub use ident::{parse_name_list, CssName};
 pub use nth::Nth;
 pub use parse::{parse_selector_list, ParseError, ParseOptions};
+
+/// CSS Syntax §4.3.10–12。按选择器相同的规则解码完整标识符，拒绝尾随记号。
+pub fn parse_identifier(input: &str) -> Option<String> {
+    let mut cursor = ident::Cursor::new(input);
+    let name = cursor.try_ident()?;
+    cursor.at_end().then_some(name)
+}
