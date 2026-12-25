@@ -101,16 +101,17 @@ impl JustifyText {
     }
 
     /// 只合并完整的连续文字项。行内原子、换行和分词边界不能成为修饰符的基字。
+    /// 返回末项下标和首字符之后的字素文本。
     fn cluster(
         &self,
         items: &[InlineItem],
         entries: &[JustifyEntry],
         idx: usize,
         boundaries: &mut &[usize],
-    ) -> (usize, Option<char>) {
+    ) -> (usize, &str) {
         let first = entries[idx].0;
         let Some(item) = items.get(first).filter(|it| it.is_plain_text()) else {
-            return (idx, None);
+            return (idx, "");
         };
         let start = self.ends[idx] - item.shaped_text.len();
         let mut last = idx;
@@ -128,7 +129,9 @@ impl JustifyText {
             }
             last += 1;
         }
-        (last, self.text[start..self.ends[last]].chars().nth(1))
+        let mut chars = self.text[start..self.ends[last]].chars();
+        chars.next();
+        (last, chars.as_str())
     }
 }
 
@@ -853,20 +856,14 @@ impl LayoutContext<'_> {
         (after, before)
     }
 
-    fn justify_emoji(
-        &self,
-        item: Option<&InlineItem>,
-        ch: char,
-        next: Option<char>,
-        exact: bool,
-    ) -> bool {
+    fn justify_emoji(&self, item: Option<&InlineItem>, ch: char, rest: &str, exact: bool) -> bool {
         if exact {
             item.is_some_and(|item| {
                 item.is_plain_text()
                     && self
                         .style(item.owner_elem)
                         .font_emoji
-                        .presents_emoji(ch, next)
+                        .presents_emoji(ch, rest)
             })
         } else {
             // 归档后端保留单码位的机会判定。
@@ -893,7 +890,7 @@ impl LayoutContext<'_> {
         };
         let mut idx = 0;
         while let Some(&(unit, ch, method)) = entries.get(idx) {
-            let (last, next) = input.map_or((idx, None), |t| {
+            let (last, rest) = input.map_or((idx, ""), |t| {
                 t.cluster(items, entries, idx, &mut boundaries)
             });
             let phrase_space = phrase.get(idx) == Some(&true);
@@ -920,7 +917,7 @@ impl LayoutContext<'_> {
                 ch,
                 phrase_space,
                 method,
-                emoji: self.justify_emoji(items.get(unit), ch, next, exact),
+                emoji: self.justify_emoji(items.get(unit), ch, rest, exact),
             };
             let after = ctx.is_after_opportunity();
             let (before, _) = ctx.check(method, ch, current.emoji);

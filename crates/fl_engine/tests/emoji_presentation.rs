@@ -274,6 +274,11 @@ fn emoji_justification_uses_the_presented_unit_in_all_writing_modes() {
             ("✍🏿", "normal", true),
             ("🏳️‍🌈", "normal", true),
             ("❤️‍🔥", "normal", true),
+            ("✍🏿", "unicode", true),
+            ("✍🏿", "text", false),
+            ("🏳\u{200d}🌈", "unicode", true),
+            ("🏳\u{200d}🌈", "normal", true),
+            ("🏳\u{200d}A", "unicode", false),
             ("😀", "text", true),
             ("🇨🇳", "normal", true),
             ("*️⃣", "normal", true),
@@ -325,4 +330,84 @@ fn emoji_justification_does_not_lose_the_edge_after_a_split_sequence() {
             assert_eq!(actual, reference, "{mode} {whole} {split}");
         }
     }
+}
+
+/// UTS #51 ED-13：默认文本呈现的基字后接肤色修饰符时按表情呈现，不需要 VS16。ED-16：ZWJ 序列
+/// 整体是一个表情，省略 VS16 时仍是同一序列。`unicode` 取默认呈现，与完整写法同字形。
+#[test]
+fn unicode_keeps_modifier_and_joined_sequences_in_color() {
+    let glyph = |stack: &str, preference: &str, text: &str| -> Vec<(String, u16)> {
+        let css = format!("@font-face{{font-family:mono;src:url(../../../../conformance/fonts/files/NotoEmoji.ttf)}}@font-face{{font-family:color;src:url(../../../../conformance/fonts/files/NotoColorEmoji.ttf)}}body{{font-family:{stack};font-variant-emoji:{preference}}}");
+        let out = render(&css, text);
+        out.display_list
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::GlyphRun {
+                    font_family,
+                    glyphs,
+                    ..
+                } => Some(glyphs.iter().map(|g| (font_family.clone(), g.glyph_id))),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    if !root()
+        .join("../../../../conformance/fonts/files/NotoColorEmoji.ttf")
+        .exists()
+    {
+        return;
+    }
+    for stack in ["color,mono", "mono,color"] {
+        // 字形编号是锁定字体中整个序列的彩色连字。
+        for (text, qualified, id) in [
+            ("✍🏽", "✍🏽", 3700),
+            ("⛹🏻", "⛹🏻", 3656),
+            (
+                "👩\u{200d}❤\u{200d}👨",
+                "👩\u{200d}❤\u{fe0f}\u{200d}👨",
+                1304,
+            ),
+            ("🏳\u{200d}🌈", "🏳\u{fe0f}\u{200d}🌈", 452),
+            ("🕵🏽\u{200d}♂", "🕵🏽\u{200d}♂\u{fe0f}", 1807),
+        ] {
+            let color = [("color".to_owned(), id)];
+            assert_eq!(glyph(stack, "unicode", text), color, "{stack} {text}");
+            assert_eq!(glyph(stack, "emoji", qualified), color, "{stack} {text}");
+        }
+        // 单独的基字、键帽和作者写明 VS15 的序列仍按各自的默认或指定呈现。
+        for text in ["✍", "❤", "3\u{20e3}", "✍\u{fe0e}"] {
+            let families: Vec<_> = glyph(stack, "unicode", text)
+                .into_iter()
+                .map(|(family, _)| family)
+                .collect();
+            assert!(
+                !families.is_empty() && families.iter().all(|f| f == "mono"),
+                "{stack} {text} {families:?}"
+            );
+        }
+    }
+}
+
+/// CSS Text 3 §2.1 以排印字符单位为对象。键帽和 VS16 序列没有全角对应，保持原样。
+#[test]
+fn full_width_keeps_keycap_sequences_whole() {
+    let input = "1\u{fe0f}\u{20e3}#\u{20e3}1";
+    let ids = |css: &str| {
+        let css = format!("@font-face{{font-family:J;src:url(../../../../conformance/fonts/files/NotoSansJP.ttf)}}@font-face{{font-family:color;src:url(../../../../conformance/fonts/files/NotoColorEmoji.ttf)}}body{{font-family:J,color}}{css}");
+        glyphs(&render(&css, input))
+    };
+    if !root()
+        .join("../../../../conformance/fonts/files/NotoColorEmoji.ttf")
+        .exists()
+    {
+        return;
+    }
+    let plain = ids("");
+    let wide = ids("body{text-transform:full-width}");
+    // 1️⃣ 为 NotoColorEmoji 字形 20，末尾普通数字换成 NotoSansJP 的「１」15340。
+    assert_eq!(plain[0], 20);
+    assert_eq!(wide[..wide.len() - 1], plain[..plain.len() - 1]);
+    assert_eq!(wide.last(), Some(&15340));
 }

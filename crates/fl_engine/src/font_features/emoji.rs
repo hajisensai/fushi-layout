@@ -11,16 +11,60 @@ use unicode_segmentation::UnicodeSegmentation;
 #[path = "../../data/emoji/ranges.rs"]
 mod ranges;
 
-/// 已有 VS15 / VS16 时，原文优先。只检查紧邻基字的选择符，ZWJ 组合中每个基字独立决定。
+/// 已有 VS15 / VS16 时，原文优先。`text` 与 `emoji` 对 ZWJ 组合中每个基字独立决定。
+/// `unicode` 取 Unicode 的默认呈现，修饰序列和 ZWJ 序列中的基字以表情呈现。
+/// 归档后端保留逐码点的判定。
 fn requested(
     text: &str,
     preference: EmojiPreference,
 ) -> impl Iterator<Item = (usize, char, char)> + '_ {
+    let sequences = preference == EmojiPreference::Unicode
+        && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
     text.char_indices().filter_map(move |(offset, base)| {
         let selector = preference.selector(base)?;
-        let rest = &text[offset + base.len_utf8()..];
-        (!rest.starts_with(['\u{fe0e}', '\u{fe0f}'])).then_some((offset, base, selector))
+        let (before, rest) = (&text[..offset], &text[offset + base.len_utf8()..]);
+        if rest.starts_with([TEXT_SELECTOR, EMOJI_SELECTOR]) {
+            return None;
+        }
+        let selector = if sequences && in_emoji_sequence(before, base, rest) {
+            EMOJI_SELECTOR
+        } else {
+            selector
+        };
+        Some((offset, base, selector))
     })
+}
+
+const TEXT_SELECTOR: char = '\u{fe0e}';
+const EMOJI_SELECTOR: char = '\u{fe0f}';
+
+/// UTS #51 ED-13 与 ED-16。基字属于肤色修饰序列，或由 ZWJ 与相邻的表情字符相连。
+/// 省略 VS16 的序列仍是同一个表情。带 VS15 的字符是文本呈现，不构成 ZWJ 序列的成员。
+/// 相连的条件与 UAX #29 GB11 一致，判定不会越出字素簇。
+fn in_emoji_sequence(before: &str, base: char, rest: &str) -> bool {
+    let is_modifier = |ch| in_ranges(ch, ranges::MODIFIER);
+    if rest.starts_with(is_modifier) && in_ranges(base, ranges::MODIFIER_BASE) {
+        return true;
+    }
+    let pictographic = icu_properties::sets::extended_pictographic();
+    if !pictographic.contains(base) {
+        return false;
+    }
+    let qualifier = |ch| ch == EMOJI_SELECTOR || is_modifier(ch);
+    let joins_next = || {
+        let next = rest
+            .trim_start_matches(qualifier)
+            .strip_prefix('\u{200d}')?;
+        let mut chars = next.chars();
+        Some(pictographic.contains(chars.next()?) && chars.next() != Some(TEXT_SELECTOR))
+    };
+    let joins_previous = || {
+        let previous = before.strip_suffix('\u{200d}')?;
+        let ch = previous.trim_end_matches(qualifier).chars().next_back()?;
+        Some(pictographic.contains(ch))
+    };
+    !rest.starts_with(TEXT_SELECTOR)
+        && (joins_next() == Some(true) || joins_previous() == Some(true))
 }
 
 fn in_ranges(cp: char, data: &[(u32, u32)]) -> bool {
@@ -48,24 +92,25 @@ impl EmojiPreference {
     }
 
     /// CSS Fonts 4 §9.3 与 UTS #51。选择符只影响登记过的基字。
-    /// UAX #29 已划出整个字素，只需判断起首基字的实际呈现方式。
-    pub(crate) fn presents_emoji(self, base: char, next: Option<char>) -> bool {
+    /// UAX #29 已划出整个字素，只需判断起首基字的实际呈现方式。`rest` 是同一字素的其余部分。
+    pub(crate) fn presents_emoji(self, base: char, rest: &str) -> bool {
         if base.is_ascii_alphabetic() {
             return false;
         }
         if let Some(emoji) = variant_default(base) {
-            match next {
-                Some('\u{fe0e}') => return false,
-                Some('\u{fe0f}') => return true,
+            match rest.chars().next() {
+                Some(TEXT_SELECTOR) => return false,
+                Some(EMOJI_SELECTOR) => return true,
                 _ => {}
             }
-            if let Some(requested) = self.requested_emoji(emoji) {
-                return requested;
+            // `unicode` 与 `normal` 都取默认呈现，下面按序列判断。
+            if self != Self::Unicode {
+                if let Some(requested) = self.requested_emoji(emoji) {
+                    return requested;
+                }
             }
         }
-        in_ranges(base, ranges::DEFAULT_EMOJI)
-            || (next.is_some_and(|ch| in_ranges(ch, ranges::MODIFIER))
-                && in_ranges(base, ranges::MODIFIER_BASE))
+        in_ranges(base, ranges::DEFAULT_EMOJI) || in_emoji_sequence("", base, rest)
     }
 
     fn selector(self, base: char) -> Option<char> {
@@ -270,12 +315,12 @@ mod tests {
                 assert_eq!(EmojiPreference::Emoji.selector(base), Some('\u{fe0f}'));
                 let expected = if color { '\u{fe0f}' } else { '\u{fe0e}' };
                 assert_eq!(EmojiPreference::Unicode.selector(base), Some(expected));
-                assert_eq!(EmojiPreference::Normal.presents_emoji(base, None), color);
-                assert_eq!(EmojiPreference::Unicode.presents_emoji(base, None), color);
-                assert!(EmojiPreference::Emoji.presents_emoji(base, None));
-                assert!(!EmojiPreference::Text.presents_emoji(base, None));
-                assert!(EmojiPreference::Text.presents_emoji(base, Some('\u{fe0f}')));
-                assert!(!EmojiPreference::Emoji.presents_emoji(base, Some('\u{fe0e}')));
+                assert_eq!(EmojiPreference::Normal.presents_emoji(base, ""), color);
+                assert_eq!(EmojiPreference::Unicode.presents_emoji(base, ""), color);
+                assert!(EmojiPreference::Emoji.presents_emoji(base, ""));
+                assert!(!EmojiPreference::Text.presents_emoji(base, ""));
+                assert!(EmojiPreference::Text.presents_emoji(base, "\u{fe0f}"));
+                assert!(!EmojiPreference::Emoji.presents_emoji(base, "\u{fe0e}"));
             }
         }
         // 从两份锁定的 Unicode 文件分别统计文本和表情两组的数量及码点总和。
@@ -313,10 +358,10 @@ mod tests {
             assert_eq!(totals, expected);
         }
         let normal = EmojiPreference::Normal;
-        assert!(normal.presents_emoji('✍', Some('🏿')));
-        assert!(!normal.presents_emoji('✍', None));
-        assert!(!normal.presents_emoji('A', Some('🏿')));
-        assert!(normal.presents_emoji('😀', Some('\u{fe0e}')));
+        assert!(normal.presents_emoji('✍', "🏿"));
+        assert!(!normal.presents_emoji('✍', ""));
+        assert!(!normal.presents_emoji('A', "🏿"));
+        assert!(normal.presents_emoji('😀', "\u{fe0e}"));
     }
 
     #[test]
@@ -355,6 +400,40 @@ mod tests {
         assert!(Projection::new(src, EmojiPreference::Normal).is_none());
         assert!(Projection::new("漢\u{e0101}❤\u{fe0e}3\u{fe0f}", EmojiPreference::Emoji).is_none());
     }
+    /// `unicode` 只给处于表情序列中的文本默认基字补 VS16，其余补 VS15。
+    #[test]
+    fn unicode_follows_the_presentation_of_the_whole_sequence() {
+        for (raw, expected) in [
+            ("✍🏽", "✍\u{fe0f}🏽"),
+            ("✍", "✍\u{fe0e}"),
+            ("❤🏽", "❤\u{fe0e}🏽"),
+            ("👩\u{200d}❤\u{200d}👨", "👩\u{200d}❤\u{fe0f}\u{200d}👨"),
+            ("🏳\u{200d}🌈❤", "🏳\u{fe0f}\u{200d}🌈❤\u{fe0e}"),
+            ("🕵🏽\u{200d}♂", "🕵\u{fe0f}🏽\u{200d}♂\u{fe0f}"),
+            // 带 VS15 的字符不是 ZWJ 序列的成员，与它相连的基字各自取默认呈现。
+            ("❤\u{fe0e}\u{200d}♂", "❤\u{fe0e}\u{200d}♂\u{fe0e}"),
+            ("♂\u{200d}❤\u{fe0e}", "♂\u{fe0e}\u{200d}❤\u{fe0e}"),
+            // 不与表情相连的 ZWJ、键帽基字都不构成表情序列。
+            ("❤\u{200d}A", "❤\u{fe0e}\u{200d}A"),
+            ("3\u{20e3}", "3\u{fe0e}\u{20e3}"),
+            ("3\u{200d}❤", "3\u{fe0e}\u{200d}❤\u{fe0e}"),
+        ] {
+            let projected = Projection::new(raw, EmojiPreference::Unicode).unwrap();
+            assert_eq!(projected.text, expected, "{raw}");
+        }
+        assert_eq!(
+            Projection::new("✍🏽", EmojiPreference::Text).unwrap().text,
+            "✍\u{fe0e}🏽"
+        );
+        crate::glyph_metrics::with_backend(
+            crate::glyph_metrics::GlyphMetricsBackend::DirectWrite,
+            || {
+                let projected = Projection::new("✍🏽", EmojiPreference::Unicode).unwrap();
+                assert_eq!(projected.text, "✍\u{fe0e}🏽");
+            },
+        );
+    }
+
     #[test]
     fn implicit_selectors_are_attached_inside_extended_graphemes() {
         for (raw, expected) in [

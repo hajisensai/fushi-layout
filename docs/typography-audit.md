@@ -103,7 +103,7 @@
 [CSS Text 3 §6.4.1 至 §6.4.2](https://www.w3.org/TR/css-text-3/#expanding-text) 以排印字符为单位判断扩展机会，允许按符号的排印习惯分配空间。本引擎在自动对齐中允许在表情两侧扩展，保留原有的东亚文字和符号规则。词间对齐不增加表情机会。表情本身不拆开。这是自动对齐的排印选择，规范没有规定所有表情都与汉字同宽。
 
 - [UAX #29](https://www.unicode.org/reports/tr29/#Grapheme_Cluster_Boundaries) 和 [UTS #51](https://www.unicode.org/reports/tr51/#def_rgi_set) 用于识别字素和表情序列。整行先划出扩展字素，再与音节保护共用边界。跨行内元素的选择符、肤色、旗帜、键帽和零宽连接符序列依然是一个字素。其前置和后置间距分别归入首尾项。
-- [CSS Fonts 4 §9.3](https://www.w3.org/TR/css-fonts-4/#font-variant-emoji-prop) 的作者偏好与字体选择共用登记表和选择逻辑。显式选择符在登记的基字上优先。无选择时检查 Unicode 17 的默认表情属性及修饰序列，不能因为一个字符可以接肤色修饰符就把它一律按表情处理。
+- [CSS Fonts 4 §9.3](https://www.w3.org/TR/css-fonts-4/#font-variant-emoji-prop) 的作者偏好与字体选择共用登记表和选择逻辑。显式选择符在登记的基字上优先。无选择时检查 Unicode 17 的默认表情属性、修饰序列及 ZWJ 序列，不能因为一个字符可以接肤色修饰符就把它一律按表情处理。
 - 横排绘制把前置间距施加到整个字素，后置间距在最后一个字形后消费。前一片段已绘制整组连字时，后续无字形项的间距仍会计入笔位。[几何断言](../crates/fl_engine/tests/emoji_presentation.rs) 对照三种书写模式中每个字形的位置。归档度量继续使用原来的单码位判定和笔位规则。
 
 ### 两端对齐的连续词间空白

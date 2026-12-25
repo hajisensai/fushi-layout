@@ -1828,9 +1828,18 @@ fn record_script_edges(
     sub: &StyledFontSubrun,
     inherit_script: bool,
 ) {
+    let first = sub.item_indices[0];
+    // 整段没有强字符和字母时，任意截取都按同一语言推断文字系统。
+    // 前文只在同一文本节点内回溯，换节点后仍可能不同。
+    let evidence = |ch: char| ch.is_alphabetic() || strong_script(ch).is_some();
+    if !sub.text.chars().any(evidence) {
+        for &i in &sub.item_indices {
+            edges[i].reshape_start |= items[i].paint_owner() != items[first].paint_owner();
+        }
+        return;
+    }
     let mut node_strong = None;
     let mut has_strong = false;
-    let first = sub.item_indices[0];
     for &i in &sub.item_indices {
         let item = &items[i];
         if i != first {
@@ -1882,18 +1891,22 @@ fn han_end_depends_on_next(last: char, next: Option<char>) -> bool {
         )
 }
 
+/// 单向文字与符号可按前缀差求宽。字素内的 ZWJ 和标签字符属于表情序列，
+/// 其他格式字符与未分配码点仍重新整形。
 fn simple_width(text: &str) -> bool {
     use icu_properties::{maps, GeneralCategory, GeneralCategoryGroup as Group};
     if text.is_ascii() {
         return !text.bytes().any(|b| b.is_ascii_control());
     }
-    (crate::text::is_pure_ltr_text(text) || matches!(text, "\u{202f}" | "\u{2009}"))
+    crate::text::is_pure_ltr_text(text)
         && text.chars().all(|c| {
             let kind = maps::general_category().get(c);
             Group::Letter.contains(kind)
                 || Group::Mark.contains(kind)
                 || Group::Punctuation.contains(kind)
                 || Group::Number.contains(kind)
+                || Group::Symbol.contains(kind)
+                || matches!(c, '\u{200d}' | '\u{e0020}'..='\u{e007f}')
                 || kind == GeneralCategory::SpaceSeparator
         })
 }
