@@ -33,6 +33,7 @@ const MIN_CANDIDATES: usize = 3;
 /// 出版模式直接记录整段的候选。浏览器兼容模式旁路记录贪心断行经过的候选和溢出。
 #[derive(Default)]
 pub(super) struct BreakProbe {
+    pub(super) clones: super::inline_clone::CloneWidths,
     pub(super) shape: Option<super::breaking::ParagraphShapeData>,
     /// 全部软断行机会：键是断点之后第一项的下标，值是在此断开时插入连字符的样式元素
     /// （断字点，Blink `LineBreakCandidate::is_hyphenated`）。
@@ -179,23 +180,13 @@ impl LayoutContext<'_> {
                     .position(|it| it.buf_start < token.byte && token.byte < it.buf_end)
                 {
                     if let Some((left, right)) = super::optimal::resume_ruby(&items[i], offsets) {
-                        items.splice(i..=i, [left, right]);
+                        super::inline_items::publish_ruby_pair(items, i, [left, right], collapsed);
                         if let Some(source) = &mut self.lines.alternate {
                             let head = std::rc::Rc::make_mut(source);
                             if let Some((a, b)) =
                                 super::optimal::resume_ruby(&head.items[i], offsets)
                             {
                                 head.items.splice(i..=i, [a, b]);
-                            }
-                        }
-                        for mark in collapsed.iter_mut() {
-                            let (CollapsedMark::Space { after_item, .. }
-                            | CollapsedMark::EmptyInline { after_item, .. }
-                            | CollapsedMark::OutOfFlow { after_item, .. }) = mark;
-                            if let Some(after) = after_item {
-                                if *after >= i {
-                                    *after += 1;
-                                }
                             }
                         }
                     }
