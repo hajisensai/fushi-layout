@@ -220,6 +220,36 @@ fn syntax_err(e: String) -> boa_engine::JsError {
 
 type BoaFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 
+fn boa_get_attr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = a_node(args, 0, ctx)?;
+    let name = a_str(args, 1, ctx)?;
+    if name == "style" && args.get_or_undefined(2).to_boolean() {
+        return Ok(json_val(&engine_bench::declarations(
+            &st().borrow().dom,
+            id,
+        )));
+    }
+    Ok(st()
+        .borrow()
+        .dom
+        .attr(id, &name)
+        .map_or_else(JsValue::null, s_val))
+}
+
+fn boa_set_attr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = a_node(args, 0, ctx)?;
+    let (n, v) = (a_str(args, 1, ctx)?, a_str(args, 2, ctx)?);
+    let saved = if n == "style" && args.len() > 3 {
+        Some(a_str(args, 3, ctx)?)
+    } else {
+        None
+    };
+    let result =
+        engine_bench::set_attribute(&mut st().borrow_mut().dom, id, &n, &v, saved.as_deref())
+            .map_err(|_| JsNativeError::typ().with_message("无效的 CSSOM 声明"))?;
+    Ok(unit_or_err(result))
+}
+
 fn boa_bridge(ctx: &mut Context, sources: [&'static str; 2]) -> JsObject {
     let functions: &[(&str, BoaFn)] = &[
         ("getNodeInfoJson", |_, a, c| {
@@ -257,20 +287,8 @@ fn boa_bridge(ctx: &mut Context, sources: [&'static str; 2]) -> JsObject {
         ("createFragment", |_, _, _| {
             Ok(id_or_err(st().borrow_mut().dom.create_fragment()))
         }),
-        ("getAttr", |_, a, c| {
-            let id = a_node(a, 0, c)?;
-            let name = a_str(a, 1, c)?;
-            Ok(st()
-                .borrow()
-                .dom
-                .attr(id, &name)
-                .map_or_else(JsValue::null, s_val))
-        }),
-        ("setAttr", |_, a, c| {
-            let id = a_node(a, 0, c)?;
-            let (n, v) = (a_str(a, 1, c)?, a_str(a, 2, c)?);
-            Ok(unit_or_err(st().borrow_mut().dom.set_attr(id, &n, &v)))
-        }),
+        ("getAttr", boa_get_attr),
+        ("setAttr", boa_set_attr),
         ("removeAttr", |_, a, c| {
             let id = a_node(a, 0, c)?;
             let n = a_str(a, 1, c)?;
@@ -426,6 +444,22 @@ fn boa_bridge(ctx: &mut Context, sources: [&'static str; 2]) -> JsObject {
             engine_bench::console_message(&mut st().borrow_mut().console, &level, depth, elapsed);
             Ok(JsValue::undefined())
         }),
+        ("transitionParts", |_, a, c| {
+            Ok(json_val(&engine_bench::inline_parts(
+                &a_str(a, 0, c)?,
+                &a_str(a, 1, c)?,
+            )))
+        }),
+        ("transitionText", |_, a, c| {
+            let text = engine_bench::transition_text([
+                &a_str(a, 0, c)?,
+                &a_str(a, 1, c)?,
+                &a_str(a, 2, c)?,
+                &a_str(a, 3, c)?,
+                &a_str(a, 4, c)?,
+            ]);
+            Ok(s_val(text.as_deref().unwrap_or_default()))
+        }),
         ("getComputedStyleJson", |_, a, c| {
             let id = a_node(a, 0, c)?;
             let mut values = st().borrow().dom.computed_longhand_map(id);
@@ -509,12 +543,17 @@ fn boa_bridge(ctx: &mut Context, sources: [&'static str; 2]) -> JsObject {
                 &html,
             )))
         }),
-        ("animSyncJson", |_, _, _| {
+        ("animSyncJson", |_, a, c| {
+            let times = if a.is_empty() {
+                String::new()
+            } else {
+                a_str(a, 0, c)?
+            };
             let state = st();
             let BoaState {
                 dom, animations, ..
             } = &mut *state.borrow_mut();
-            Ok(json_val(&animations.sync(dom)))
+            Ok(json_val(&animations.sync(dom, &times)))
         }),
         ("getRectJson", |_, a, c| {
             let id = a_node(a, 0, c)?;
@@ -1089,6 +1128,18 @@ mod tests {
             console.group('outer');
             console.warn('message');
             console.groupEnd();
+
+            const style = button.style;
+            style.setProperty('transition', 'opacity 2s linear 1s');
+            check(style.getPropertyValue('transition-property') === 'opacity', 'property');
+            check(style.getPropertyValue('transition-delay') === '1s', 'delay');
+            check(style.getPropertyValue('transition').includes('linear'), 'transition');
+            style.setProperty('transition-property', 'opacity, color');
+            style.setProperty('color', 'red');
+            check(style.getPropertyValue('transition-property') === 'opacity, color', 'list');
+            check(style.getPropertyValue('transition-duration') === '2s', 'duration');
+            style.removeProperty('transition');
+            check(style.getPropertyValue('transition-property') === '', 'remove');
 
             return button.id;
         })()"#;

@@ -25,12 +25,36 @@ pub fn console_message(report: &mut ConsoleReport, level: &str, depth: usize, el
     super::record_console(report, level, depth, elapsed);
 }
 
+pub fn inline_parts(name: &str, raw: &str) -> Option<Vec<(&'static str, String)>> {
+    crate::transition::inline::parts(name, raw)
+}
+
+pub fn transition_text(values: [&str; 5]) -> Option<String> {
+    crate::transition::inline::shorthand(values)
+}
+
 /// 每个 Boa 会话有自己的同步状态，动画启动、取消及计时均由生产实现处理。
 #[derive(Default)]
 pub struct Animations(crate::anim::AnimState);
 
 impl Animations {
-    pub fn sync(&mut self, dom: &ScriptDom) -> impl serde::Serialize {
-        crate::anim::sync(dom, &mut self.0)
+    pub fn sync(&mut self, dom: &ScriptDom, times: &str) -> impl serde::Serialize {
+        crate::anim::sync(dom, &mut self.0, times, None)
     }
+}
+
+/// 行内简写的可见序列化不能完整还原长属性的实时列表。
+pub fn declarations(dom: &ScriptDom, id: NodeId) -> impl serde::Serialize + '_ {
+    dom.inline_transitions(id)
+}
+
+pub fn set_attribute(
+    dom: &mut ScriptDom,
+    id: NodeId,
+    name: &str,
+    value: &str,
+    saved: Option<&str>,
+) -> serde_json::Result<Result<(), crate::dom::DomError>> {
+    let entries = saved.map(serde_json::from_str).transpose()?;
+    Ok(dom.set_attribute_data(id, name, value, entries))
 }
