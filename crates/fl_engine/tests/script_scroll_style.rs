@@ -9,6 +9,13 @@ use fl_engine::script_layout::EngineLayout;
 use fl_engine::{style::MatrixInjection, RenderOptions};
 use fl_script::{LayoutProvider, LayoutSnapshot, ScriptConfig, ScriptSession};
 
+#[path = "script/anchoring.rs"]
+mod anchoring;
+#[path = "script/presentation.rs"]
+mod presentation;
+#[path = "script/scrollbar.rs"]
+mod scrollbar;
+
 fn options() -> RenderOptions {
     RenderOptions {
         case_id: "script-scroll".into(),

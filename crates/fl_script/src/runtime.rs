@@ -1849,6 +1849,8 @@ struct HostEntry {
     dispatch_script_event: Persistent<Function<'static>>,
     /// 投递一条 `message` 事件（`postMessage` 排队的任务到期）。
     deliver_message: Persistent<Function<'static>>,
+    /// 帧和任务边界的滚动锚定。
+    sync_anchors: Option<Persistent<Function<'static>>>,
     /// 样式变更事件（CSS 动画 / 过渡对账）。
     animations_sync: Persistent<Function<'static>>,
     /// 结算的静止阶段：有限动画 finish()（兑现 finished promise）。
@@ -2458,6 +2460,7 @@ impl Worker {
             Request::SyncLayout(provider, dpr) => {
                 let mut inner = self.shared.state.borrow_mut();
                 inner.config.layout_provider = Some(provider);
+                inner.anim.invalidate_conditions();
                 inner.viewport_valid = false;
                 inner.media_dirty = true;
                 inner.config.device_pixel_ratio = dpr;
@@ -2634,6 +2637,7 @@ impl Worker {
             }
         });
         self.run_jobs()?;
+        self.sync_anchors().map_err(ExecError::Fatal)?;
         outcome
     }
 
@@ -2728,7 +2732,21 @@ impl Worker {
     ) -> Result<(), String> {
         self.invoke_entry::<()>(func, args, strings)?;
         let sync = self.entry.animations_sync.clone();
-        self.invoke_entry::<()>(&sync, &[], &[]).map(drop)
+        self.invoke_entry::<()>(&sync, &[], &[])?;
+        self.sync_anchors()
+    }
+
+    /// 不强制未滚动的页面布局。原生入口与脚本读取几何共享任务配额和布局代。
+    fn sync_anchors(&mut self) -> Result<(), String> {
+        if self.shared.state.borrow().dom.scroll_offsets.is_empty()
+            && self.shared.layout_cache.borrow().anchored.is_empty()
+        {
+            return Ok(());
+        }
+        if let Some(sync) = self.entry.sync_anchors.clone() {
+            self.invoke_entry::<()>(&sync, &[], &[])?;
+        }
+        Ok(())
     }
 
     /// 调用一个无参宿主入口并取回字符串结果（不做样式变更事件）；脚本异常记错误后返回空串。
@@ -2798,6 +2816,7 @@ impl Worker {
 
     /// 导出 HTML，并把仍有效果的动画写进 `<head>` 末尾的快照标记（见 [`crate::anim::marker_json`]）。
     fn serialize_with_animations(&mut self) -> Result<crate::dom::SerializedDocument, String> {
+        self.sync_anchors()?;
         let func = self.entry.export_animations.clone();
         let exported = self.call_entry_text(&func)?;
         let inner = self.shared.state.borrow();
@@ -3864,7 +3883,22 @@ fn install_shim<'js>(
         inner.config.live_viewport || inner.config.layout_provider.is_some()
     };
     if enable_reveal {
-        source = std::borrow::Cow::Owned(scroll_api_shim(&source));
+        source = std::borrow::Cow::Owned(
+            scroll_api_shim(&source)
+                .replace("/* HOST_ANCHOR_HOOK */", "syncAnchors,")
+                .replace(
+                    "/* HOST_ANCHOR_EPOCH */",
+                    "if (layoutDirty) native.anchorEvents(); else if (scrollWritten) layoutDirty = true; scrollWritten = false;",
+                )
+                .replace(
+                    "/* HOST_ANCHOR_ENTRY */",
+                    "syncAnchors: webHooks.syncAnchors,",
+                )
+                .replace(
+                    "/* HOST_ANCHOR_FOCUS */",
+                    "native.anchorEvents(activeElement === null ? null : thisId(activeElement));",
+                ),
+        );
     }
     let init: Function = ctx.eval_with_options(&*source, shim_eval_options())?;
     drop(source);
@@ -3935,6 +3969,7 @@ fn install_shim<'js>(
         invoke_timer: get_fn("invokeTimer")?,
         dispatch_script_event: get_fn("dispatchScriptEvent")?,
         deliver_message: get_fn("deliverMessage")?,
+        sync_anchors: enable_reveal.then(|| get_fn("syncAnchors")).transpose()?,
         animations_sync: get_anim_fn("sync")?,
         animations_rest: get_anim_fn("rest")?,
         animations_flush: get_anim_fn("flush")?,
@@ -4111,6 +4146,12 @@ fn native_create_fragment<'js>(
 fn native_get_attr<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsResult<Value<'js>> {
     let h = arg_node(ctx, args, 0)?;
     let name = arg_str(ctx, args, 1)?;
+    if name == "style" && args.len() > 2 && arg_bool(ctx, args, 2)? {
+        let saved = read_node(ctx, sh, h, |dom, id| {
+            dom.inline_transitions(id).map(<[_]>::to_vec)
+        })?;
+        return json_value(ctx, &saved, "null");
+    }
     match read_node(ctx, sh, h, |dom, id| dom.attr(id, &name).map(str::to_owned))? {
         Some(v) => js_string(ctx, &v),
         None => Ok(Value::new_null(ctx.clone())),
@@ -4121,7 +4162,19 @@ fn native_set_attr<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsR
     let h = arg_node(ctx, args, 0)?;
     let name = arg_str(ctx, args, 1)?;
     let val = arg_str(ctx, args, 2)?;
-    let r = with_node(ctx, sh, h, |inner, id| inner.dom.set_attr(id, &name, &val))?;
+    // 垫片只在通过 CSSOM 更新行内过渡时附加长属性。与可见属性一次提交或全部失败。
+    let entries = if args.len() > 3 && name == "style" {
+        let json = arg_str(ctx, args, 3)?;
+        Some(
+            serde_json::from_str(&json)
+                .map_err(|_| Exception::throw_type(ctx, "无效的 CSSOM 声明"))?,
+        )
+    } else {
+        None
+    };
+    let r = with_node(ctx, sh, h, |inner, id| {
+        inner.dom.set_attribute_data(id, &name, &val, entries)
+    })?;
     unit_or_dom_error(ctx, r)
 }
 
@@ -4533,10 +4586,20 @@ fn native_get_computed_style_json<'js>(
 fn native_anim_sync_json<'js>(
     ctx: &Ctx<'js>,
     sh: &Shared,
-    _args: &[Value<'js>],
+    args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
+    let times = if args.is_empty() {
+        String::new()
+    } else {
+        arg_str(ctx, args, 0)?
+    };
     let report = with_inner(ctx, sh, |inner| {
-        crate::anim::sync(&inner.dom, &mut inner.anim)
+        crate::anim::sync(
+            &inner.dom,
+            &mut inner.anim,
+            &times,
+            inner.config.layout_provider.as_deref(),
+        )
     })?;
     json_value(ctx, &report, "{\"unchanged\":true}")
 }

@@ -24,6 +24,8 @@ pub(crate) mod clip_path;
 mod columns;
 #[path = "page_style.rs"]
 mod page_style;
+#[path = "presentation.rs"]
+pub(crate) mod presentation;
 pub(crate) use columns::{BoxDecorationBreak, BreakBetween, ColumnStride, FragmentationKind};
 #[path = "box_align.rs"]
 pub(crate) mod box_align;
@@ -69,6 +71,8 @@ mod quirks_sheet;
 pub(crate) mod quotes;
 #[path = "scroll_style.rs"]
 pub(crate) mod scroll_style;
+#[path = "scrollbar_style.rs"]
+mod scrollbar_style;
 #[path = "visibility.rs"]
 mod visibility;
 pub use visibility::{UserSelect, Visibility};
@@ -140,7 +144,7 @@ pub mod paint_color;
 mod pseudo_style;
 pub(crate) use pseudo_style::InitialLetter;
 #[path = "supports.rs"]
-mod supports;
+pub(crate) mod supports;
 #[path = "unsupported.rs"]
 pub mod unsupported;
 // 样式表结构与条件规则：嵌套、@media / @supports / @container / @layer / @import / @scope /
@@ -925,6 +929,9 @@ pub struct ComputedStyle {
     pub(crate) font_match: crate::fonts::font_match::FontMatchStyle,
     // 保留独立的计算值，子元素继承后再算出实际用于整形的字号、字重和断行策略。
     pub(crate) font_size_adjust: Option<FontSizeAdjust>,
+    pub(crate) appearance: &'static str,
+    pub(crate) text_size_adjust: presentation::SizeAdjustment,
+    direct_text: bool,
     /// 跨脚本回退字体自动视觉字号协调（`-fl-font-harmonize: none | auto`，继承）。
     pub font_harmonize: bool,
     weight_axis: Option<u16>,
@@ -1062,6 +1069,8 @@ pub struct ComputedStyle {
     pub(crate) transform3d: Option<Box<transform_style::Transform3d>>,
     /// 其余会建立层叠上下文的属性（非继承）。
     pub(crate) stacking: stacking_style::Triggers,
+    /// 继承的滑块色与轨道色；未指定时由宿主主题选择。
+    pub(crate) scrollbar_colors: Option<scrollbar_style::Colors>,
     /// 溢出、包含与旧式弹性盒等不继承的计算值（见 `overflow_style`）。
     pub(crate) overflow_ext: overflow_style::Extras,
     pub custom_props: std::sync::Arc<BTreeMap<String, String>>,
@@ -1119,6 +1128,9 @@ impl ComputedStyle {
             font_variant: crate::font_features::FontVariantStyle::NORMAL,
             font_match: Default::default(),
             font_size_adjust: None,
+            appearance: "none",
+            text_size_adjust: Default::default(),
+            direct_text: false,
             font_harmonize: false,
             font_monospace: false,
             font_size_origin: font_size::SizeOrigin::INITIAL,
@@ -1226,6 +1238,7 @@ impl ComputedStyle {
             rotated_surface: None,
             transform3d: None,
             stacking: stacking_style::Triggers::default(),
+            scrollbar_colors: None,
             overflow_ext: Default::default(),
             custom_props: std::sync::Arc::default(),
         }
@@ -1308,6 +1321,9 @@ impl ComputedStyle {
             font_variant: parent.font_variant.clone(),
             font_match: parent.font_match.clone(),
             font_size_adjust: parent.font_size_adjust,
+            appearance: "none",
+            text_size_adjust: parent.text_size_adjust,
+            direct_text: parent.direct_text,
             font_harmonize: parent.font_harmonize,
             weight_axis: parent.weight_axis,
             legacy_break_word: parent.legacy_break_word,
@@ -1413,6 +1429,7 @@ impl ComputedStyle {
             rotated_surface: None,
             transform3d: None,
             stacking: stacking_style::Triggers::default(),
+            scrollbar_colors: parent.scrollbar_colors.clone(),
             overflow_ext: Default::default(),
             custom_props: parent.custom_props.clone(),
         }
@@ -1518,6 +1535,7 @@ struct StyleRule {
 /// 一次级联计算里整棵树共用的输入（文档与求值 `vw` / `vh` 用的视口尺寸）。
 #[derive(Clone, Copy)]
 struct CascadeTree<'a> {
+    direct_text: bool,
     dom: &'a DomTree,
     viewport_w: f64,
     viewport_h: f64,
@@ -2107,6 +2125,9 @@ impl StyleEngine {
             root_style.dark_scheme = page_scheme.used_dark();
             let anim = animation::TreeState::from_dom(dom);
             let tree = CascadeTree {
+                // 对只提供非悬停粗指针的视口采用触屏排版。鼠标混合输入和无输入的
+                // 参考视口保留桌面尺寸。视口宽度和 DPR 都不能单独说明输入条件。
+                direct_text: env.pointer == "coarse" && !env.any_hover && !env.any_pointer_fine,
                 dom,
                 viewport_w,
                 viewport_h,
@@ -2349,6 +2370,7 @@ impl StyleEngine {
                 .unwrap_or_else(|| FontUnits::new(style, &self.fonts))
                 .used_size;
         }
+        style.apply_text_adjustment();
         if let Some(weight) = style.weight_axis {
             style.font_weight = weight;
         }
@@ -2547,6 +2569,7 @@ impl StyleEngine {
             }
         }
         unsupported::matched(&decl_stream);
+        presentation::prepare(&mut decl_stream);
         decl_stream.sort_by_key(|&(key, _, _)| key);
         // Blink `ValidPropertyFilter`：::first-line / ::first-letter / ::marker / ::selection
         // 规则只保留各自可用的属性子集（pseudo_style.rs）。
@@ -2661,6 +2684,14 @@ impl StyleEngine {
         } else {
             None
         };
+        let file_button = pseudo == Some(Pseudo::FileSelectorButton);
+        let button = file_button || (pseudo.is_none() && dom.tag_name(id) == Some("button"));
+        style.direct_text = tree.direct_text;
+        style.cascade_presentation(
+            parent_style,
+            presentation::native_control(control, button),
+            &decl_stream,
+        );
         if let Some(kind) = control {
             let disabled = button::disabled(dom, id);
             for (i, (important, key, value)) in
@@ -2714,7 +2745,6 @@ impl StyleEngine {
         // （html.css 的 input[type=button] 一组与 `::-webkit-file-upload-button`），再和按钮一样
         // 按作者声明决定原生主题是否让位。作者规则经 `::file-selector-button` /
         // `::-webkit-file-upload-button` 命中（rule.pseudo 与本次级联的 pseudo 相同）。
-        let file_button = pseudo == Some(Pseudo::FileSelectorButton);
         if file_button {
             let disabled = button::disabled(dom, id);
             for (i, (key, value)) in forms::file_button_declarations(style.dark_scheme, disabled)
@@ -2729,11 +2759,7 @@ impl StyleEngine {
             }
             decl_stream.sort_by_key(|&(key, _, _)| key);
         }
-        if file_button
-            || pseudo.is_none()
-                && (dom.tag_name(id) == Some("button")
-                    || matches!(control, Some(forms::Kind::InputButton | forms::Kind::Color)))
-        {
+        if button || matches!(control, Some(forms::Kind::InputButton | forms::Kind::Color)) {
             // color 输入是 kSquareButton 外观：与按钮共用 NativeThemeBase::PaintButton 与 ButtonFace 配色。
             button::Button::init(
                 &mut style,
@@ -3735,7 +3761,7 @@ fn apply_writing_and_font_declaration(
             if val.eq_ignore_ascii_case("inherit") {
                 style.line_height = parent.line_height;
             } else if let Some(lh) = parse_line_height(val, ctx) {
-                style.line_height = lh;
+                style.set_line_height(lh);
             }
         }
         _ => return false,

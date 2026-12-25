@@ -119,6 +119,8 @@ pub(crate) struct Extras {
     pub(crate) scrollbar_gutter_stable: bool,
     pub(crate) scrollbar_gutter_both: bool,
     pub(crate) scrollbar_width: ScrollbarWidth,
+    /// CSS Scroll Anchoring 1 §3。不继承；被排除的子树内仍可有独立的滚动口。
+    pub(crate) no_anchor: bool,
     pub(crate) scroll_smooth: bool,
     pub(crate) scroll_insets: Option<Box<super::scroll_style::Insets>>,
     pub(crate) clip_margin: Option<(ClipBox, f64)>,
@@ -444,6 +446,8 @@ pub(super) fn apply(
             | "-webkit-box-align"
             | "contain"
             | "content-visibility"
+            | "overflow-anchor"
+            | "scrollbar-color"
             | "scrollbar-gutter"
             | "scrollbar-width"
             | "overflow-clip-margin"
@@ -637,32 +641,16 @@ pub(super) fn apply(
                 x.contain_intrinsic[axis] = v;
             }
         }
-        "scrollbar-gutter" => {
-            let tokens: Vec<String> = split_top_level_ws(&lower)
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-            let t: Vec<&str> = tokens.iter().map(String::as_str).collect();
-            let parsed = match t.as_slice() {
-                ["auto"] | ["initial"] | ["unset"] => Some((false, false)),
-                ["inherit"] => Some((p.scrollbar_gutter_stable, p.scrollbar_gutter_both)),
-                ["stable"] => Some((true, false)),
-                ["stable", "both-edges"] | ["both-edges", "stable"] => Some((true, true)),
-                _ => None,
+        "overflow-anchor" => {
+            x.no_anchor = match lower.as_str() {
+                "inherit" => p.no_anchor,
+                "auto" | "unset" | "initial" => false,
+                "none" => true,
+                _ => x.no_anchor,
             };
-            if let Some((stable, both)) = parsed {
-                x.scrollbar_gutter_stable = stable;
-                x.scrollbar_gutter_both = both;
-            }
         }
-        "scrollbar-width" => {
-            x.scrollbar_width = match lower.as_str() {
-                "auto" | "initial" | "unset" => ScrollbarWidth::Auto,
-                "thin" => ScrollbarWidth::Thin,
-                "none" => ScrollbarWidth::None,
-                "inherit" => p.scrollbar_width,
-                _ => x.scrollbar_width,
-            };
+        "scrollbar-gutter" | "scrollbar-color" | "scrollbar-width" => {
+            super::scrollbar_style::apply(style, parent, key, &lower);
         }
         "overflow-clip-margin" => {
             if inherit {

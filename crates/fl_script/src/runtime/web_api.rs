@@ -34,6 +34,7 @@ pub(super) fn extend_bridge<'js>(
     bridge: &Object<'js>,
 ) -> JsResult<()> {
     let functions: &[(&str, WebFn)] = &[
+        ("anchorEvents", native_anchor_events),
         ("layoutGeometryJson", native_layout_geometry_json),
         ("elementsAtJson", native_elements_at_json),
         ("inlineStyleDisabled", native_inline_style_disabled),
@@ -50,12 +51,20 @@ pub(super) fn extend_bridge<'js>(
         ("viewportScrollJson", native_viewport_scroll_json),
         ("setViewportScroll", native_set_viewport_scroll),
         ("specifiedValue", native_specified_value),
+        ("transitionParts", native_transition_parts),
+        ("transitionText", native_transition_text),
         ("matchMedia", native_match_media),
         ("serializeMedia", native_serialize_media),
     ];
     for &(name, f) in functions {
         if name == "serializeMedia" && !shared.state.borrow().config.media_environment() {
             continue;
+        }
+        if name == "anchorEvents" {
+            let inner = shared.state.borrow();
+            if !inner.config.live_viewport && inner.config.layout_provider.is_none() {
+                continue;
+            }
         }
         if name == "pixelRatio" && !shared.state.borrow().config.live_viewport {
             continue;
@@ -180,11 +189,13 @@ fn with_layout<R>(
         guard.task.get(),
         max,
         provider.as_ref(),
-        &inner.dom,
+        &mut inner.dom,
     );
+    if outcome != Refresh::Reused {
+        guard.expired();
+    }
     match outcome {
         Refresh::Laid => {
-            guard.expired();
             if !had_error {
                 if let Some(err) = cache.last_error.clone() {
                     inner.push_error(format!("同步布局失败，几何退回近似值：{err}"));
@@ -300,6 +311,48 @@ fn native_inline_style_disabled<'js>(
     })
 }
 
+/// 私有桥无参标记内容变化，单参数更新焦点，双参数在当前抑制窗口结尾取出实际发生的滚动。
+fn native_anchor_events<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    if args.is_empty() {
+        cache.borrow_mut().content_changed = true;
+        return Ok(Value::new_undefined(ctx.clone()));
+    }
+    if let [focus] = args {
+        cache.borrow_mut().focus = if focus.is_null() {
+            None
+        } else {
+            Some(arg_node(ctx, args, 0)?)
+        };
+        return Ok(Value::new_undefined(ctx.clone()));
+    }
+    let epoch = arg_epoch(ctx, args, 0)?;
+    let animations = arg_animations(args, 1);
+    let handles = with_inner(ctx, sh, |inner| {
+        if !inner.dom.scroll_offsets.is_empty() && cache.borrow().needs_anchor(&animations) {
+            with_layout(inner, &sh.guard, cache, (epoch, &animations), |_, _| ());
+        }
+        let dom = &inner.dom;
+        cache
+            .borrow_mut()
+            .anchored
+            .drain(..)
+            .filter_map(|handle| {
+                let id = dom.resolve(handle).ok()?;
+                if id == dom.document {
+                    return Some(None);
+                }
+                dom.is_connected(id).then_some(Some(handle))
+            })
+            .collect::<Vec<_>>()
+    })?;
+    json_value(ctx, &handles, "[]")
+}
+
 /// CSSOM View §5。同步布局、命中与脚本视口滚动共用同一代，不进入子文档。
 fn native_elements_at_json<'js>(
     ctx: &Ctx<'js>,
@@ -381,14 +434,19 @@ fn native_computed_style_json<'js>(
     let epoch = arg_epoch(ctx, args, 1)?;
     let animations = arg_animations(args, 2);
     let map = with_node(ctx, sh, h, |inner, id| {
+        let limit = inner.config.memory_limit;
+        let provider = inner.config.layout_provider.clone();
         with_layout(
             inner,
             &sh.guard,
             cache,
             (epoch, &animations),
-            |snapshot, dom| computed_style_from_snapshot(snapshot, dom, id),
+            |snapshot, dom| {
+                computed_style_from_snapshot(snapshot, dom, id, limit, provider.as_deref())
+            },
         )
-    })?;
+    })?
+    .ok_or_else(|| rquickjs::Exception::throw_range(ctx, "计算样式超出脚本内存上限"))?;
     json_value(ctx, &map, "{\"values\":{},\"longhands\":[]}")
 }
 
@@ -484,17 +542,52 @@ fn native_parse_html_document<'js>(
     })
 }
 
-/// `specifiedValue(name, value)`：行内样式声明值按 CSSOM 的序列化（颜色写成 `rgb()` /
-/// `rgba()`，见 [`crate::shorthand::specified_value`]）。
-fn native_specified_value<'js>(
+/// 过渡简写先验证、后展开。无效时不覆盖原先的任何一个长属性。
+fn native_transition_parts<'js>(
     ctx: &Ctx<'js>,
     _sh: &Shared,
     _cache: &RefCell<LayoutCache>,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
     let name = arg_str(ctx, args, 0)?;
+    let raw = arg_str(ctx, args, 1)?;
+    let parts = crate::transition::inline::parts(&name, &raw);
+    json_value(ctx, &parts, "null")
+}
+
+fn native_transition_text<'js>(
+    ctx: &Ctx<'js>,
+    _sh: &Shared,
+    _cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let value = crate::transition::inline::shorthand([
+        &arg_str(ctx, args, 0)?,
+        &arg_str(ctx, args, 1)?,
+        &arg_str(ctx, args, 2)?,
+        &arg_str(ctx, args, 3)?,
+        &arg_str(ctx, args, 4)?,
+    ]);
+    js_string(ctx, value.as_deref().unwrap_or(""))
+}
+
+/// `specifiedValue(name, value)`：行内样式声明值按 CSSOM 的序列化（颜色写成 `rgb()` /
+/// `rgba()`，见 [`crate::shorthand::specified_value`]）。
+fn native_specified_value<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    _cache: &RefCell<LayoutCache>,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let name = arg_str(ctx, args, 0)?;
     let value = arg_str(ctx, args, 1)?;
-    js_string(ctx, &crate::shorthand::specified_value(&name, &value))
+    let provider = with_inner(ctx, sh, |inner| inner.config.layout_provider.clone())?;
+    let specified = match provider {
+        Some(layout) => layout.specified_style_value(&name, &value),
+        None => Some(crate::shorthand::specified_value(&name, &value)),
+    };
+    // 空值在调用前已按 removeProperty 处理；空串用来表示语法拒绝。
+    js_string(ctx, specified.as_deref().unwrap_or_default())
 }
 
 /// `templateContent(handle)`：`<template>` 的模板内容片段句柄（独立的 `DocumentFragment`，
@@ -524,7 +617,7 @@ fn native_template_content<'js>(
 fn native_set_scroll_offset<'js>(
     ctx: &Ctx<'js>,
     sh: &Shared,
-    _cache: &RefCell<LayoutCache>,
+    cache: &RefCell<LayoutCache>,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
     let h = arg_node(ctx, args, 0)?;
@@ -539,9 +632,13 @@ fn native_set_scroll_offset<'js>(
     let y = arg_num(ctx, args, 2)?;
     let ok = with_node(ctx, sh, h, |inner, id| {
         if args.len() == 4 {
-            return inner.dom.step_scroll(id, [x, y]);
+            if !inner.dom.step_scroll(id, [x, y]) {
+                return false;
+            }
+        } else {
+            inner.dom.set_scroll_offset(id, [x, y]);
         }
-        inner.dom.set_scroll_offset(id, [x, y]);
+        cache.borrow_mut().remember(&inner.dom);
         true
     })?;
     Ok(Value::new_bool(ctx.clone(), ok))
@@ -582,12 +679,15 @@ fn native_viewport_scroll_json<'js>(
 fn native_set_viewport_scroll<'js>(
     ctx: &Ctx<'js>,
     sh: &Shared,
-    _cache: &RefCell<LayoutCache>,
+    cache: &RefCell<LayoutCache>,
     args: &[Value<'js>],
 ) -> JsResult<Value<'js>> {
     let x = arg_num(ctx, args, 0)?;
     let y = arg_num(ctx, args, 1)?;
-    with_inner(ctx, sh, |inner| inner.dom.set_viewport_scroll([x, y]))?;
+    with_inner(ctx, sh, |inner| {
+        inner.dom.set_viewport_scroll([x, y]);
+        cache.borrow_mut().remember(&inner.dom);
+    })?;
     Ok(Value::new_undefined(ctx.clone()))
 }
 
