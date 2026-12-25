@@ -39,6 +39,8 @@ mod justification_ancestry;
 mod kerning;
 #[path = "typography_specs/sea_phrase.rs"]
 mod sea_phrase;
+#[path = "typography_specs/trailing_spaces.rs"]
+mod trailing_spaces;
 
 fn base_options(case_id: &str) -> RenderOptions {
     RenderOptions {

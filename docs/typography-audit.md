@@ -55,6 +55,16 @@
 
 [断言](../crates/fl_engine/tests/typography_specs/unexpandable.rs) 用 16 px 等宽字和 64 px 栏宽对照。双字母末行指定两端对齐时从 16 px 开始，自然折行而末行指定 `end` 时首行也应在行尾。另测双向文字、保留换行符、词间空白、禁用扩展、跨节点文字与阿拉伯连写。
 
+### 行尾空格分隔符
+
+[CSS Text 3 §4.1.3](https://www.w3.org/TR/css-text-3/#white-space-phase-2) 和 [§8.2](https://www.w3.org/TR/css-text-3/#hanging) 要求区分折叠、无条件悬挂和有条件悬挂。[行尾测量](../crates/fl_engine/src/layout/trailing_spaces.rs) 在规范度量路径按以下规则处理。
+
+- 普通可折叠空白先折叠。Unicode 类别 Zs 中除普通空格与不换行空格外的分隔符，在 normal、nowrap 和 pre-line 的行末悬挂。悬挂不删除字素和选区矩形。
+- pre-wrap 软换行末端的空白、分隔符和制表符悬挂。遇强制换行或段尾时，只悬挂超出可用行宽的部分。计算断点与最小内容宽度时不计有条件悬挂的空白，计算最大内容宽度时计入。仍留在行内的空白阻止前面的分隔符悬挂。
+- pre 和 break-spaces 保留字宽。非零行内轴边框与内边距会阻止跨越该边的悬挂。行内盒在断点处克隆的边也参与判断。计算断点和固有尺寸时，每条边只计一次。即使负外边距抵消了前进宽度，边框或内边距仍然阻止悬挂。
+
+[横竖排和双向用例](../crates/fl_engine/tests/typography_specs/trailing_spaces.rs) 同时检查折行、固有尺寸、行尾注音与制表位、行内样式切换和小数前进量。归档度量仍使用原来的对照规则。
+
 ### 断字限制与行内样式
 
 - [CSS Text 4 §6.3.5](https://www.w3.org/TR/css-text-4/#hyphenation-line-limits) 将连续断字和末行限制应用于块容器。原先行内 `span` 可以在段落禁止断字时恢复断字，也能反向禁用段落允许的断字。精确模式下，顺序断行、全段求解和分页记录都取块容器的限制。词典、断字位置与连字符字形仍按文字样式选择。
