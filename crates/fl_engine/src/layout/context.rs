@@ -205,6 +205,7 @@ impl<'a> LayoutContext<'a> {
             vertical_flow_base: 0.,
             reflow: None,
             lines: Default::default(),
+            paragraphs: None,
         }
     }
 
