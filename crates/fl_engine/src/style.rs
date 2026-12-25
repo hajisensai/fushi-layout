@@ -64,6 +64,8 @@ mod quirks;
 mod quirks_sheet;
 #[path = "quotes.rs"]
 pub(crate) mod quotes;
+#[path = "scroll_style.rs"]
+pub(crate) mod scroll_style;
 #[path = "visibility.rs"]
 mod visibility;
 pub use visibility::{UserSelect, Visibility};
@@ -133,7 +135,7 @@ pub mod paint_color;
 mod pseudo_style;
 pub(crate) use pseudo_style::InitialLetter;
 #[path = "supports.rs"]
-mod supports;
+pub(crate) mod supports;
 #[path = "unsupported.rs"]
 pub mod unsupported;
 // 样式表结构与条件规则：嵌套、@media / @supports / @container / @layer / @import / @scope /
@@ -3371,6 +3373,7 @@ fn apply_declaration(
         || position_style::apply(style, parent, key, val, ctx)
         || stacking_style::apply(style, parent, key, val)
         || overflow_style::apply(style, parent, key, val, ctx)
+        || scroll_style::apply(style, parent, key, val, ctx)
         || apply_sizing_declaration(style, key, val, ctx)
         || apply_margin_padding_declaration(style, parent, key, val, ctx)
         || apply_border_declaration(style, parent, key, val, ctx)
