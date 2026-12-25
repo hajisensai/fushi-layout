@@ -631,6 +631,7 @@ impl Runner<'_, '_, '_> {
                     .setup(&crate::paged::PageKey {
                         name: name.clone(),
                         first: false,
+                        blank: false,
                         left,
                     })
                     .area();

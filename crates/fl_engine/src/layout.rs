@@ -9,6 +9,8 @@
 //!   `text-align: start / end / left / right / center / justify`、`letter-spacing`、`word-spacing`；
 //! - 输出：同时产出平台无关 [`DisplayList`] 与符合公共契约的 L1 转储（`fl-tree/2`）。
 
+#[path = "column_rules.rs"]
+mod column_rules;
 #[path = "decoration_geometry.rs"]
 pub(crate) mod decoration_geometry;
 #[path = "decoration_paint.rs"]
@@ -22,6 +24,7 @@ mod text_stroke;
 #[path = "vertical_decoration.rs"]
 mod vertical_decoration;
 
+pub(crate) use column_layout::first_page_key;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "aspect_ratio.rs"]
@@ -84,6 +87,8 @@ use crate::ruby::{
 };
 #[path = "annotation_overflow.rs"]
 mod annotation_overflow;
+#[path = "column_span.rs"]
+mod column_span;
 #[path = "emphasis.rs"]
 mod emphasis;
 #[path = "flex_layout.rs"]
@@ -363,6 +368,8 @@ impl InlineItem {
 
 /// 排版上下文（贯穿整棵树的盒几何、文本字素簇矩形与显示列表收集）。
 struct LayoutContext<'a> {
+    /// HTML 根盒采用 body 传播来的使用值，避免反过来改变继承或污染样式缓存。
+    principal: Option<(NodeId, Box<ComputedStyle>)>,
     ink: decoration_paint::InkSource,
     dom: &'a DomTree,
     styles: &'a BTreeMap<NodeId, ComputedStyle>,
@@ -950,7 +957,11 @@ fn layout_scene_pass<'a>(
     // 匿名表格对象同样只进排版树（CSS 2.2 §17.2.1）。
     let anonymous = table_anon::expand(dom, styles);
     let (dom, styles) = anonymous.as_ref().map_or((dom, styles), |(d, s)| (d, s));
-    let mixed = page.and_then(|_| page_anon::expand(dom, styles));
+    let spanning = column_span::expand(dom, styles);
+    let (dom, styles) = spanning.as_ref().map_or((dom, styles), |(d, s)| (d, s));
+    let mixed = (page.is_some() || styles.values().any(|s| s.columns.active()))
+        .then(|| page_anon::expand(dom, styles, page.is_some()))
+        .flatten();
     let (dom, styles) = mixed.as_ref().map_or((dom, styles), |(d, s)| (d, s));
     let env = RunEnv {
         boxes: &context::BoxRelations::new(dom, styles),
@@ -1110,6 +1121,9 @@ fn layout_run(
         viewport,
         paged.is_some() || styles.values().any(|s| s.columns.active()),
     );
+    if ctx.tracks.enabled && paged.is_none() {
+        ctx.link_nested_columns();
+    }
     // 接续排版在上一段排版断开的行首处强制断行（Blink 从 InlineBreakToken 的文本偏移续排）。
     if let Some((_, Some(resume))) = paged {
         if let column_layout::ResumeAt::Line(id, offset) = resume.at {
@@ -1117,9 +1131,8 @@ fn layout_run(
         }
     }
 
-    // CSS Writing Modes §8：若 <html> 为默认 horizontal-tb 而 <body> 为竖排，则将 <body> 的
-    // 书写方向传播到初始包含块（<html>）。分页时根元素按同一个使用值参与碎片化。
-    let root_wm = column_layout::principal_writing_mode(dom, styles, root_id).0;
+    // CSS Writing Modes 4 §8。初始包含块、根盒和分页采用相同的主书写模式。
+    let root_wm = ctx.style(root_id).writing_mode;
     if let Some((shared, window)) = reflow {
         ctx.attach_reflow(shared, window, root_id, root_wm);
     }
@@ -1192,11 +1205,12 @@ fn layout_run(
     // 嵌套浏览上下文：内容盒确定后、视觉变换之前，子文档以内容盒为视口独立排版。
     ctx.subframes = ctx.layout_subframes(embed, env.resources.map(|r| r.frame_sizes))?;
     // 脚本的 offset* / client* 取变换前的布局盒（见 ScriptGeometry::layout_rects）。
+    let continued = ctx.column_layout_rects(env.source_len);
     let layout_rects: BTreeMap<NodeId, Rect> = ctx
         .box_rects
         .iter()
         .filter(|(id, _)| **id < env.source_len)
-        .map(|(id, r)| (*id, *r))
+        .map(|(id, r)| (*id, continued.get(id).copied().unwrap_or(*r)))
         .collect();
     ctx.apply_visual_transforms(root_id);
     // 被剔除的行内盒改用后代片段项，须在所有几何调整之后取最终矩形。

@@ -613,11 +613,11 @@ impl<'a> LayoutContext<'a> {
         let content_y = box_y + bt + pt + scrollbar[0];
 
         // CSS Multi-column Layout 1 §2：流内内容以列盒为包含块。竖排的列盒行内尺寸是物理高度，
-        // 各栏沿行内方向排开（向下；`direction: rtl` 时首栏贴内容区底边）。外边距不穿过列盒折叠。
+        // 首栏位于物理行内起点，sideways-lr 的行内方向反转。外边距不穿过列盒折叠。
         let multicol = style.columns.active();
         let (flow_y, flow_h) = if multicol {
             let column = style.columns.inline_size(avail_content_h, style.font_size);
-            let offset = if style.direction == Direction::Rtl {
+            let offset = if crate::writing_modes::inline_axis_direction(&style) == Direction::Rtl {
                 avail_content_h - column
             } else {
                 0.
@@ -627,8 +627,9 @@ impl<'a> LayoutContext<'a> {
             (content_y, avail_content_h)
         };
 
-        let has_right_barrier = is_bfc_root || multicol || pr > 0.0 || br > 0.0;
-        let has_left_barrier = is_bfc_root || multicol || pl > 0.0 || bl > 0.0;
+        let owns_vertical_space = is_bfc_root || self.independent_fc_in(id, parent_wm);
+        let has_right_barrier = owns_vertical_space || pr > 0.0 || br > 0.0;
+        let has_left_barrier = owns_vertical_space || pl > 0.0 || bl > 0.0;
 
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
         // 浮动不算块级子盒：只有浮动与行内内容时仍按行内列排版，浮动由断列逐列放置。
@@ -641,7 +642,6 @@ impl<'a> LayoutContext<'a> {
                 )
         });
         // 建立独立格式化上下文的竖排盒子使用自己的浮动排除区（vertical_floats.rs）。
-        let owns_vertical_space = is_bfc_root || self.establishes_independent_fc(id);
         let saved_vertical_space = self.enter_vertical_bfc(owns_vertical_space);
 
         let hp = bl + br + pl + pr;
@@ -1057,7 +1057,7 @@ impl<'a> LayoutContext<'a> {
                 );
                 // 独立格式化上下文同样不借用外部空白（同横排 `layout_block_children`）。
                 self.vertical_annotation_space =
-                    if balance || self.establishes_independent_fc(child) {
+                    if balance || self.independent_fc_in(child, writing_mode) {
                         AnnotationSpace::default()
                     } else if placed.is_empty() && placed_anon.is_empty() {
                         inherited_space
@@ -1068,6 +1068,12 @@ impl<'a> LayoutContext<'a> {
                         }
                     };
                 self.vertical_annotation_end = 0.0;
+            }
+            if self.style(child).columns.last_line() {
+                if let Some(size) = explicit_w {
+                    self.width_override
+                        .insert(child, (size - cursor_b - prev_end).max(0.));
+                }
             }
             let res = self.layout_vertical_block(
                 child,
@@ -1083,7 +1089,7 @@ impl<'a> LayoutContext<'a> {
                 self.vertical_annotation_end = saved_end;
                 continue;
             }
-            if self.establishes_independent_fc(child) {
+            if self.independent_fc_in(child, writing_mode) {
                 self.vertical_annotation_end = 0.0;
             }
             self.vertical_flow_base = base;

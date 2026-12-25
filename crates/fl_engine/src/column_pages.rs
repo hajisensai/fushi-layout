@@ -46,6 +46,10 @@ struct Bounds {
 }
 
 impl<'p> Columns<'p> {
+    pub(super) fn applicable(self, at: BreakBetween) -> BreakBetween {
+        at.applicable(self.kind, self.chain().is_some())
+    }
+
     /// 同一个栏目断点是否也是页尾。返回真实页号以便区分对页的两侧。
     pub(super) fn page_edge(self, index: usize) -> Option<usize> {
         if let Some(chain) = self.pages {
@@ -76,9 +80,33 @@ impl<'p> Columns<'p> {
 }
 
 impl Rows<'_> {
+    /// 定高盒的留白也要续到新页，不能把后继兄弟提前到最后一个有字的栏底。
+    fn extend_definite(&self, bands: &mut Vec<Row>) {
+        if !self.bounds.definite {
+            return;
+        }
+        while let Some(last) = bands.last_mut() {
+            if self.parent.in_preamble(last.outer) {
+                break;
+            }
+            last.used = self.space(last.outer);
+            if self.terminal.get().is_some() {
+                break;
+            }
+            let outer = last.outer + 1;
+            bands.push(Row {
+                outer,
+                rules: Vec::new(),
+                used: 0.,
+                sum: 0.,
+                at: None,
+            });
+        }
+    }
+
     pub(super) fn reset(&self) {
         if let Some(chain) = self.parent.chain() {
-            chain.frames.borrow_mut().truncate(self.seed);
+            chain.truncate(self.seed);
         }
         self.consumed.borrow_mut().clear();
         self.terminal.set(None);
@@ -109,12 +137,10 @@ impl Rows<'_> {
         }
     }
 
-    pub(super) fn force_page(&self, current: usize) {
+    pub(super) fn force_page(&self, current: usize, at: BreakBetween) {
         self.observations.forced.set(true);
         let outer = self.position(current).outer;
-        if let Some(parent) = self.parent.rows {
-            parent.force_page(outer);
-        }
+        self.parent.force_page(outer, at);
         self.breaks.borrow_mut().insert(current + 1, outer + 1);
     }
 
@@ -205,6 +231,7 @@ impl Rows<'_> {
             if rank == 0 {
                 rows.push(Row {
                     outer,
+                    rules: Vec::new(),
                     at: pass.starts.get(&index).copied().flatten(),
                     used: 0.,
                     sum: 0.,
@@ -212,6 +239,9 @@ impl Rows<'_> {
             }
             let extent = pass.probe.extents.get(index).copied().unwrap_or_default();
             let row = rows.last_mut().expect("首栏开启一排");
+            if rank > 0 && pass.separates(index) {
+                row.rules.push(rank);
+            }
             row.sum += extent;
             row.used = row.used.max(extent);
         }
@@ -222,6 +252,8 @@ impl Rows<'_> {
 #[derive(Clone)]
 struct Row {
     outer: usize,
+    /// 间隙后方一栏的逻辑序号。强制换页前未使用的栏不生成分隔线。
+    rules: Vec<usize>,
     at: Option<ResumeAt>,
     used: f64,
     sum: f64,
@@ -286,10 +318,8 @@ impl HeightSearch {
 impl LayoutContext<'_> {
     /// CSS Fragmentation 3 §3.1.1。栏级指令止于最近的栏容器，页级指令继续传播。
     pub(super) fn propagate_break(&self, id: NodeId, at: BreakBetween) -> BreakBetween {
-        if self.style(id).columns.active()
-            && matches!(at, BreakBetween::Column | BreakBetween::AvoidColumn)
-        {
-            BreakBetween::Auto
+        if self.style(id).columns.active() {
+            at.through_columns()
         } else {
             at
         }
@@ -302,15 +332,19 @@ impl LayoutContext<'_> {
         cols: Columns<'_>,
         at: BreakBetween,
     ) -> bool {
-        (cols.pages.is_some() || cols.rows.is_some())
-            && (at.forces(FragmentationKind::Page)
+        // all 还会穿过连续媒体中的嵌套栏。always 由最近一层的 forces 处理。
+        if at == BreakBetween::All && cols.rows.is_some() {
+            return true;
+        }
+        cols.chain().is_some()
+            && ((at != BreakBetween::Always && at.forces(FragmentationKind::Page))
                 || self.page_name_changes(a, b, FragmentationKind::Page))
     }
 
     pub(super) fn column_box(&self, id: NodeId, wm: WritingMode) -> bool {
         let s = self.style(id);
         s.columns.active()
-            && self.used_writing_mode(id) == wm
+            && s.writing_mode == wm
             && matches!(s.display, Display::Block | Display::ListItem)
             && !s.grid.active
             && !self.is_float(id)
@@ -342,7 +376,42 @@ impl LayoutContext<'_> {
     }
 
     pub(super) fn needs_page_columns(&self, id: NodeId, cols: Columns<'_>) -> bool {
-        (cols.rows.is_some() || cols.pages.is_some()) && self.column_box(id, cols.wm)
+        (cols.chain().is_some() || self.tracks.through.contains(&id))
+            && self.column_box(id, cols.wm)
+    }
+
+    /// CSS Fragmentation 4 §3.1。沿 all 所在的流向上寻找同轴多栏。只让确有外层
+    /// 栏容器的内层盒延迟到外层分片，正常的独立多栏仍由原路径处理。
+    pub(in crate::layout) fn link_nested_columns(&mut self) {
+        for (&id, style) in self.styles {
+            if style.columns.before != BreakBetween::All && style.columns.after != BreakBetween::All
+            {
+                continue;
+            }
+            if style.display == Display::None || style.position.out_of_flow() || self.is_float(id) {
+                continue;
+            }
+            let mut cursor = self.dom.node(id).parent;
+            let Some(wm) = cursor
+                .filter(|&n| n != self.dom.document)
+                .map(|n| self.style(n).writing_mode)
+            else {
+                continue;
+            };
+            let mut inner = None;
+            while let Some(parent) = cursor.filter(|&n| n != self.dom.document) {
+                if self.column_box(parent, wm) {
+                    if let Some(nested) = inner.replace(parent) {
+                        self.tracks.through.insert(nested);
+                    }
+                } else if self.style(parent).display != Display::Contents
+                    && self.is_monolithic(parent, wm)
+                {
+                    break;
+                }
+                cursor = self.dom.node(parent).parent;
+            }
+        }
     }
 
     pub(super) fn first_column_extent(&self, id: NodeId, wm: WritingMode) -> f64 {
@@ -374,7 +443,7 @@ impl LayoutContext<'_> {
     fn bounds(&self, group: &Group, flow: Flow) -> Bounds {
         let style = self.style(group.id);
         let edges = group.before + group.after;
-        let auto = flow.block_size_auto(style);
+        let auto = flow.block_size_auto(style) && !self.sized_column_line(group.id);
         let max = if auto {
             let limit = if flow == Flow::Down {
                 style.max_height
@@ -394,9 +463,8 @@ impl LayoutContext<'_> {
     fn group(&self, id: NodeId, parent: Columns<'_>, first: Offset, pass: &Pass) -> Group {
         let flow = parent.flow;
         let rect = self.box_rects[&id];
-        let style = self.style(id);
-        let pad = self.resolved_padding(id);
-        let edge = |i: usize| pad[i] + style.border_width[i];
+        let insets = self.column_insets(id);
+        let edge = |i: usize| insets[i];
         let available = if flow == Flow::Down {
             rect.width - edge(1) - edge(3)
         } else {
@@ -534,7 +602,11 @@ impl LayoutContext<'_> {
     ) -> Pass {
         let layout = rows.placed(&initial);
         let minimum = if layout.len() == 1 {
-            self.minimum_row(g.id, cols.wm)
+            self.minimum_row(g.id, cols.wm).max(self.line_edge_minimum(
+                g.id,
+                cols.wm,
+                g.content_start,
+            ))
         } else {
             0.
         };
@@ -582,25 +654,7 @@ impl LayoutContext<'_> {
         let flow = parent.flow;
         let rect = self.box_rects[&g.id];
         let mut pieces = Vec::new();
-        // 定高盒的留白也要续到新页，不能把后继兄弟提前到最后一个有字的栏底。
-        if rows.bounds.definite {
-            while let Some(last) = bands.last_mut() {
-                if parent.in_preamble(last.outer) {
-                    break;
-                }
-                last.used = rows.space(last.outer);
-                if rows.terminal.get().is_some() {
-                    break;
-                }
-                let outer = last.outer + 1;
-                bands.push(Row {
-                    outer,
-                    used: 0.,
-                    sum: 0.,
-                    at: None,
-                });
-            }
-        }
+        rows.extend_definite(&mut bands);
         for (i, row) in bands.iter().enumerate() {
             let top = if i == 0 {
                 flow.start(rect) + g.first.dy
@@ -623,11 +677,21 @@ impl LayoutContext<'_> {
             if !pass.dry {
                 let r = flow.with_range(rect, top, end.max(top));
                 let (x, y) = parent.origin(row.outer);
-                pieces.push(Rect {
+                let piece = Rect {
                     x: r.x + x,
                     y: r.y + y,
                     ..r
-                });
+                };
+                if !row.rules.is_empty() {
+                    let before = rows.start(row.outer) - top;
+                    let after = if i + 1 == bands.len() {
+                        g.after
+                    } else {
+                        rows.foot
+                    };
+                    self.record_rules(g.id, (i, piece), [before, after], row.rules.iter().copied());
+                }
+                pieces.push(piece);
             }
         }
         if let Some(bounding) = pieces.iter().copied().reduce(union_rect) {

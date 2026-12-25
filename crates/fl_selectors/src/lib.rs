@@ -14,6 +14,7 @@
 pub mod ast;
 mod ident;
 mod nth;
+pub mod page;
 pub mod parse;
 pub mod tree;
 
