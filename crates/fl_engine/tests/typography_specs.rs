@@ -4437,3 +4437,115 @@ fn first_line_inherits_empty_inline_edges_without_losing_the_source_at_a_float()
 
 #[path = "typography_specs/word_break_opportunity.rs"]
 mod word_break_opportunity;
+
+/// 逐行取可见字符的行位与内容，SHY 不计。
+fn optimal_rows(text: &str, css: &str) -> Vec<String> {
+    let p = optimal_paragraph(text, css);
+    let mut rows = std::collections::BTreeMap::<i64, String>::new();
+    for text in &p.texts {
+        for c in &text.clusters {
+            let Some(rect) = c.rects.last() else {
+                continue;
+            };
+            let y = (rect.y / 24.).floor() as i64;
+            rows.entry(y).or_default().push_str(&c.text);
+        }
+    }
+    rows.into_values()
+        .map(|row| row.replace('\u{ad}', "").trim().to_owned())
+        .collect()
+}
+
+#[test]
+fn emergency_breaks_never_split_a_word_that_fits_beside_a_float() {
+    // CSS Text 3 §5.5：首行可用 3em，2em 的短词及其后的空格放得下，不得切开。
+    // bbbb 必须断一次：次行 3em、第三行 7em，余白平方和 b|bbb 为 4+16，
+    // bb|bb 为 1+25，bbb|b 为 0+36。
+    let float = |w: u32| format!(r#"<span style="float:left;width:{w}px;height:48px"></span>"#);
+    let text = format!("{}aa bbbb ccccccc dddd e", float(64));
+    for (style, rows) in [
+        ("auto", ["aa", "b", "bbb", "ccccccc", "dddd e"]),
+        ("balance", ["aa", "b", "bbb", "ccccccc", "dddd e"]),
+        ("stable", ["aa", "bbb", "b", "ccccccc", "dddd e"]),
+    ] {
+        let css = format!("width:112px;overflow-wrap:anywhere;text-wrap-style:{style}");
+        assert_eq!(optimal_rows(&text, &css), rows, "{style}");
+    }
+    // 首行 5em 容得下 aaaa。balance 计入末行：b|bbbbbb 为 16+16，bb|bbbbb 为 9+25。
+    let text = format!("{}aaaa bbbbbbb", float(80));
+    let css = "width:160px;overflow-wrap:anywhere;text-wrap-style:balance";
+    assert_eq!(optimal_rows(&text, css), ["aaaa", "b", "bbbbbb"]);
+    let text = format!("{}aaaa bbbbbbbb", float(80));
+    assert_eq!(optimal_rows(&text, css)[0], "aaaa");
+}
+
+#[test]
+fn hyphen_forbidden_by_limit_last_is_not_an_acceptable_break() {
+    // 余词恰好一行放下，在软连字符处断开就违反末行限制。首行因此没有可接受断点，
+    // 可以应急断开。首行越满，非末行余白越小，结果与顺序断行一致。
+    let b = |n: usize| "b".repeat(n);
+    for (width, head, tail, rows) in [
+        (160, "aa", 10, vec![format!("aa{}", b(8)), b(2)]),
+        (160, "aaaaa", 10, vec![format!("aaaaa{}", b(5)), b(5)]),
+        (192, "aa", 12, vec![format!("aa{}", b(10)), b(2)]),
+        // 首行空格是可接受断点，次行起才轮到应急断点。
+        (
+            160,
+            "xx aaa",
+            10,
+            vec!["xx".into(), format!("aaa{}", b(7)), b(3)],
+        ),
+    ] {
+        let text = format!("{head}&shy;{}", b(tail));
+        for style in ["auto", "stable"] {
+            let css = format!(
+                "width:{width}px;overflow-wrap:anywhere;hyphenate-limit-last:always;text-wrap-style:{style}"
+            );
+            assert_eq!(optimal_rows(&text, &css), rows, "{style} {text}");
+        }
+    }
+    // 首行换用两倍字号时，余文仍按正文字号判断：首行 5em 只容 aa 与 3 个 b。
+    let html = format!(
+        r#"<!doctype html><style>
+        @font-face {{font-family: Probe; src:url("tests/corpus/assets/ahem.woff")}}
+        body,p {{margin:0}} p {{font:16px/24px Probe;width:160px;overflow-wrap:anywhere;hyphenate-limit-last:always}}
+        p::first-line {{font-size:32px}}</style><body><p>aa&shy;{}</p>"#,
+        b(10)
+    );
+    let dump = render_html(
+        &html,
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &base_options("spec/limit-last-first-line.html"),
+    )
+    .unwrap()
+    .layout_dump;
+    assert_eq!(
+        paragraph_line_widths(&dump.root.children[1].children[0]),
+        [160., 112.]
+    );
+}
+
+#[test]
+fn acceptable_hyphen_still_precludes_emergency_breaks() {
+    // 余文 15em 超过一行，软连字符后还要再断一次，末行前一行不带连字符。
+    // 它是可接受断点，首行不得在词内另行断开。
+    let text = format!("aa&shy;{}", "b".repeat(15));
+    for style in ["auto", "stable"] {
+        let css = format!(
+            "width:160px;overflow-wrap:anywhere;hyphenate-limit-last:always;text-wrap-style:{style}"
+        );
+        assert_eq!(
+            optimal_rows(&text, &css),
+            ["aa".to_owned(), "b".repeat(10), "b".repeat(5)],
+            "{style}"
+        );
+    }
+    // 软连字符后没有别的断点时，走它必然违反末行限制，不能因此排除应急断点。
+    // 超宽 aaaa+15em 为 9em，改在 aaa|a 断开只超 6em。
+    let text = format!(
+        r#"aaaa&shy;<span style="overflow-wrap:normal">{}</span>"#,
+        "b".repeat(15)
+    );
+    let css = "width:160px;overflow-wrap:anywhere;hyphenate-limit-last:always";
+    assert_eq!(optimal_rows(&text, css), ["aaa", "a"]);
+}

@@ -150,6 +150,14 @@ impl Graph {
         allowed.get(&at) == Some(&hyphen)
     }
 
+    pub(super) fn has_emergency(&self) -> bool {
+        !self.emergency.is_empty()
+            || self
+                .opening
+                .as_ref()
+                .is_some_and(|v| !v.emergency.is_empty())
+    }
+
     pub(super) fn emergency_at(&self, at: usize, first: bool) -> bool {
         self.opening
             .as_ref()
