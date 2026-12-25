@@ -93,6 +93,7 @@ impl Previous {
     fn restore(mut self: Box<Self>, session: &mut Session, next: Version) -> Result<Reply, Error> {
         self.snapshot.version = next;
         self.snapshot.layout_revision = next.revision;
+        self.snapshot.page_origin.renew();
         let reply = Reply {
             metadata: self.snapshot.retained_metadata(),
             png: self.contents.png.clone(),

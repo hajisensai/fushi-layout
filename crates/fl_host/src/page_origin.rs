@@ -9,22 +9,40 @@ use tiny_skia::{IntRect, Pixmap};
 const LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
-pub(super) struct Origin(OnceLock<Option<Pixmap>>);
+pub(super) struct Origin {
+    slot: OnceLock<Option<Pixmap>>,
+    // 位图已被取走，但同一版面以新代号重新发布。像素仍在版面留存的 PNG 里，
+    // 首次分页时才解码，不为备用版面常驻一张大位图。
+    encoded: bool,
+}
 
 impl Origin {
     pub(super) fn remember(&self, image: Pixmap) {
         if image.data().len() <= LIMIT {
             // 与快照同寿命。首个分页请求取走后保留空槽，再滚回原点也不重新积累。
-            let _ = self.0.set(Some(image));
+            let _ = self.slot.set(Some(image));
         }
     }
 
     pub(super) fn available(&self) -> bool {
-        self.0.get().is_some_and(Option::is_some)
+        self.encoded || self.slot.get().is_some_and(Option::is_some)
+    }
+
+    /// 沿用版面的重载或重排是一次新的发布。只恢复曾经有过的原点位图，超限的仍为空。
+    pub(super) fn renew(&mut self) {
+        self.encoded |= matches!(self.slot.get(), Some(None));
+    }
+
+    /// `png` 是当前版面留存的首帧。解码失败按没有原点位图处理。
+    pub(super) fn load(&mut self, png: &[u8]) {
+        if std::mem::take(&mut self.encoded) {
+            self.slot = OnceLock::from(Pixmap::decode_png(png).ok());
+        }
     }
 
     fn take(&mut self) -> Option<Pixmap> {
-        self.0.get_mut().and_then(Option::take)
+        self.encoded = false;
+        self.slot.get_mut().and_then(Option::take)
     }
 
     fn page(&mut self, held: bool, metadata: Value, page: Pixmap) -> Result<Reply, Error> {
@@ -73,7 +91,7 @@ impl crate::Snapshot {
     ) -> Result<Reply, Error> {
         let origin = base.filter(|b| held && b.layout.script_geometry.viewport_scroll == [0., 0.]);
         let patch = origin.and_then(|b| {
-            let saved = self.page_origin.0.get()?.as_ref()?;
+            let saved = self.page_origin.slot.get()?.as_ref()?;
             let size = b.frame.viewport.map(|v| (v * b.frame.dpr).round() as u32);
             if size != [saved.width(), saved.height()] {
                 return None;

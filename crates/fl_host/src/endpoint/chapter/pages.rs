@@ -129,7 +129,11 @@ impl Deck {
         self.text.nearest(&self.hits, b.into(), [x, y], true)
     }
 
-    fn build(doc: &Document, index: &Index) -> Result<Self, Error> {
+    fn build(
+        doc: &Document,
+        index: &Index,
+        flow: &Option<fl_engine::layout::ChapterFlow>,
+    ) -> Result<Self, Error> {
         let s = &doc.snapshot;
         let (opts, axes) = s.view.layout_options(s.version.document);
         let book = render_host_pages_with_frames(
@@ -137,7 +141,7 @@ impl Deck {
             &doc.root.dir,
             &opts,
             &axes,
-            crate::chapter_source(&doc.root.source, &s.chapter_flow),
+            crate::chapter_source(&doc.root.source, flow),
             s.view.pointers,
             &PageOptions::default(),
             doc.root.frames.as_deref(),
@@ -451,10 +455,23 @@ impl Endpoint {
         retained: Option<RetainedPages>,
     ) -> Result<Reply, Error> {
         self.session.current(version)?;
+        // 仍被留存的版面可能再次发布，只借出块流副本。其余版面分页后即释放。
+        let recorded = self
+            .session
+            .recorded
+            .as_ref()
+            .filter(|frame| frame.version() == version);
         let doc = self.session.document.as_mut().ok_or(Error::Empty)?;
         let index = doc.chapter.as_ref().ok_or(Error::InvalidRequest)?;
         if doc.pages.is_none() {
-            doc.pages = Some(Box::new(Deck::build(doc, index)?));
+            let flow = doc.snapshot.chapter_flow.as_ref().map(|flow| {
+                if recorded.is_some() {
+                    flow.fork()
+                } else {
+                    flow.clone()
+                }
+            });
+            doc.pages = Some(Box::new(Deck::build(doc, index, &flow)?));
         }
         let deck = doc.pages.as_mut().ok_or(Error::Empty)?;
         let (destination, selected, landing) = deck.resolve(index, &doc.parsed.dom, target)?;
@@ -512,12 +529,11 @@ impl Endpoint {
             });
         }
         let (frame, fonts) = deck.book.page_frame(n).map_err(Error::Render)?;
-        doc.snapshot.paint_page(
-            doc.base.as_ref(),
-            frame,
-            fonts,
-            held.is_some_and(|r| r.origin),
-            metadata,
-        )
+        let held = held.is_some_and(|r| r.origin);
+        if let Some(record) = recorded.filter(|_| held) {
+            doc.snapshot.page_origin.load(record.png());
+        }
+        doc.snapshot
+            .paint_page(doc.base.as_ref(), frame, fonts, held, metadata)
     }
 }

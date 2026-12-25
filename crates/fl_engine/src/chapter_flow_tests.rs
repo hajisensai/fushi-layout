@@ -115,6 +115,28 @@ fn exactly_one_use_after_the_same_cascade_and_geometry() {
     pages(&flow, &html, &opts, &PageOptions::default(), 0);
 }
 
+/// 仍被留存的版面借出副本分页，原槽可供下一次发布。副本与直接取走的页面相同。
+#[test]
+fn a_fork_paginates_without_emptying_the_published_slot() {
+    let flow = ChapterFlow::default();
+    let html = book(&"<p>abc de fgh ijk lmn opq rst uvw xyz</p>".repeat(8));
+    let opts = options();
+    open(&flow, &html, &opts);
+    let forks: Vec<_> = (0..2)
+        .map(|_| pages(&flow.fork(), &html, &opts, &PageOptions::default(), 1))
+        .collect();
+    assert!(flow.is_ready());
+    let direct = pages(&flow, &html, &opts, &PageOptions::default(), 1);
+    assert!(!flow.is_ready());
+    assert!(direct.paint.pages().len() > 1);
+    for fork in forks {
+        assert_eq!(fork.layout.layout_dump, direct.layout.layout_dump);
+        assert_eq!(fork.paint.pages(), direct.paint.pages());
+    }
+    // 空槽的副本仍为空，照常完整排版。
+    pages(&flow.fork(), &html, &opts, &PageOptions::default(), 0);
+}
+
 #[test]
 fn document_viewport_margin_and_metrics_are_inputs() {
     let flow = ChapterFlow::default();

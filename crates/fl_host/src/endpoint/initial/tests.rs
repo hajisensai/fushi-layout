@@ -930,3 +930,76 @@ fn reflow_restores_the_old_bitmap_with_the_new_geometry_revision() {
         assert!(legacy.metadata.get("reuse_view").is_none());
     }
 }
+
+fn first_page(host: &mut Endpoint, page: &Reply) -> Reply {
+    let v = version(page);
+    let flow = |host: &Endpoint| {
+        let doc = host.session.current(v).unwrap();
+        doc.snapshot.chapter_flow.as_ref().unwrap().is_ready()
+    };
+    assert!(flow(host), "首次分页前应有块流");
+    let reply = run(
+        host,
+        &json!({"op":"native_page","version":{"document":v.document,"revision":v.revision},
+            "target":{"kind":"page","index":0},
+            "retained":{"document":v.document,"generation":page.metadata["generation"],"pages":[],"origin":true}}),
+    )
+    .unwrap();
+    let doc = host.session.current(v).unwrap();
+    assert!(
+        !doc.snapshot.page_origin.available(),
+        "分页后不得常驻原点位图"
+    );
+    reply
+}
+
+/// #273：重载或换回旧字号是新的一次发布，首次分页必须与全新端点一样只发补片。
+#[test]
+fn republished_chapters_offer_the_first_page_patch_again() {
+    let book = Book::fixture();
+    let mut request = request(true);
+    request["html"] = json!(format!("{HTML}{}", "<p>AB CD EF</p>".repeat(16)));
+    request["units"] = json!(3 + 16 * 3);
+    let mut host = Endpoint::package(book.clone());
+    let first = run(&mut host, &request).unwrap();
+    assert_eq!(first.metadata["page_origin"], true);
+    assert_ne!(first.metadata["limits"][1], json!([0.0, 0.0]));
+    let page = first_page(&mut host, &first);
+    let patch = page.metadata["origin_patch"].as_array().unwrap();
+    assert_eq!(patch.len(), 4);
+    assert!(page.png.len() < first.png.len() / 2);
+
+    let check = |reply: &Reply, page: &Reply, width: u64| {
+        let mut other = request.clone();
+        other["view"]["width"] = json!(width);
+        let mut fresh = Endpoint::package(book.clone());
+        let origin = run(&mut fresh, &other).unwrap();
+        assert_eq!(origin.png, reply.png);
+        assert_eq!(origin.metadata["page_origin"], true);
+        assert_eq!(reply.metadata["page_origin"], true);
+        let direct = first_page(&mut fresh, &origin);
+        assert!(direct.metadata["origin_patch"].is_array());
+        assert_eq!(
+            page.metadata["origin_patch"],
+            direct.metadata["origin_patch"]
+        );
+        assert_eq!(page.png, direct.png);
+        assert_eq!(page.metadata["pages"], direct.metadata["pages"]);
+    };
+    // 同请求重载，连续两次都要成立。
+    let mut last = first;
+    for _ in 0..2 {
+        let again = run(&mut host, &request).unwrap();
+        assert_ne!(version(&again).document, version(&last).document);
+        let page = first_page(&mut host, &again);
+        check(&again, &page, 190);
+        last = again;
+    }
+    // 翻页后换宽度，再换回。
+    for width in [230, 190, 230, 190] {
+        let next = reflow(&mut host, &last, width).unwrap();
+        let page = first_page(&mut host, &next);
+        check(&next, &page, width);
+        last = next;
+    }
+}
