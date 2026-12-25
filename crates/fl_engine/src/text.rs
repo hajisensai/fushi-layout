@@ -295,6 +295,22 @@ fn to_full_size_kana_char(ch: char) -> char {
     }
 }
 
+/// CSS Text 3 §2.1 以排印字符单位为转换对象，没有全角形式的单位保持原样。
+/// UTS #51 的键帽序列（ED-14c，含省略 VS16 的写法）和带 VS16 的表情都没有全角对应。
+fn is_emoji_unit_without_full_width(cluster: &str) -> bool {
+    let mut chars = cluster.chars();
+    let Some(base) = chars.next() else {
+        return false;
+    };
+    let rest = chars.as_str();
+    (rest.starts_with('\u{FE0F}')
+        || rest
+            .strip_prefix('\u{FE0E}')
+            .unwrap_or(rest)
+            .starts_with('\u{20E3}'))
+        && sets::emoji().contains(base)
+}
+
 /// 按 CSS `text-transform` 与语言转换单个字素簇，含土耳其语/阿塞拜疆语、立陶宛语及日文全角/大字假名映射。
 pub fn apply_text_transform(text: &str, transform: TextTransform, lang: Option<&str>) -> String {
     let is_turkic = primary_lang_is(lang, "tr") || primary_lang_is(lang, "az");
@@ -328,7 +344,23 @@ pub fn apply_text_transform(text: &str, transform: TextTransform, lang: Option<&
             }
         }
         TextTransform::Capitalize => text.to_owned(),
-        TextTransform::FullWidth => text.chars().map(to_full_width_char).collect(),
+        TextTransform::FullWidth => {
+            let exact =
+                crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
+            if text.is_ascii() || !exact {
+                return text.chars().map(to_full_width_char).collect();
+            }
+            let mut out = String::with_capacity(text.len());
+            for pair in grapheme_boundaries(text).windows(2) {
+                let cluster = &text[pair[0]..pair[1]];
+                if is_emoji_unit_without_full_width(cluster) {
+                    out.push_str(cluster);
+                } else {
+                    out.extend(cluster.chars().map(to_full_width_char));
+                }
+            }
+            out
+        }
         TextTransform::FullSizeKana => text.chars().map(to_full_size_kana_char).collect(),
     }
 }
@@ -1745,6 +1777,56 @@ mod tests {
         );
     }
 
+    /// 快速判定放行的字符不得含任何能改变 UAX #9 层级的类别。
+    #[test]
+    fn pure_ltr_characters_never_change_the_embedding_level() {
+        use super::{bidi_visual_runs, is_pure_ltr_text};
+        use unicode_bidi::{bidi_class, BidiClass as B};
+        let mut buf = [0; 4];
+        for ch in '\0'..=char::MAX {
+            if is_pure_ltr_text(ch.encode_utf8(&mut buf)) {
+                let class = bidi_class(ch);
+                assert!(
+                    !matches!(
+                        class,
+                        B::R | B::AL
+                            | B::AN
+                            | B::B
+                            | B::LRE
+                            | B::LRO
+                            | B::RLE
+                            | B::RLO
+                            | B::PDF
+                            | B::LRI
+                            | B::RLI
+                            | B::FSI
+                            | B::PDI
+                    ),
+                    "U+{:04X} {class:?}",
+                    ch as u32
+                );
+            }
+        }
+        for text in ["★→−℃€", "👩\u{200D}🚒❤\u{FE0F}🇯🇵", "𠮷𝐀"] {
+            assert!(is_pure_ltr_text(text), "{text}");
+        }
+        for text in [
+            "א",
+            "ا",
+            "\u{202E}",
+            "\u{2067}",
+            "\u{200F}",
+            "\u{2029}",
+            "\u{1E900}",
+        ] {
+            assert!(!is_pure_ltr_text(text), "{text:?}");
+        }
+        assert_eq!(
+            bidi_visual_runs("😀א", crate::style::Direction::Ltr).len(),
+            2
+        );
+    }
+
     #[test]
     fn full_width_and_full_size_kana_transforms() {
         use super::apply_text_transform;
@@ -1774,6 +1856,25 @@ mod tests {
             apply_text_transform("漢字あア", TextTransform::FullWidth, None),
             "漢字あア"
         );
+
+        // 没有全角形式的排印字符单位（键帽与 VS16 表情序列）保持原样，其他簇仍换基字。
+        for (text, wide) in [
+            ("1\u{FE0F}\u{20E3}", "1\u{FE0F}\u{20E3}"),
+            ("#\u{20E3}", "#\u{20E3}"),
+            ("*\u{FE0E}\u{20E3}", "*\u{FE0E}\u{20E3}"),
+            ("3\u{FE0F}", "3\u{FE0F}"),
+            ("a1\u{20E3}2", "ａ1\u{20E3}２"),
+            ("e\u{301}", "ｅ\u{301}"),
+            ("A\u{20E3}", "Ａ\u{20E3}"),
+            ("0\u{FE00}", "０\u{FE00}"),
+            ("ｶﾞ", "カ\u{3099}"),
+        ] {
+            assert_eq!(
+                apply_text_transform(text, TextTransform::FullWidth, None),
+                wide,
+                "{text}"
+            );
+        }
 
         // 小书写平假名、小书写片假名、片假名语音扩展与半角小片假名。
         assert_eq!(
@@ -4901,10 +5002,18 @@ pub(crate) fn is_pure_ltr_text(s: &str) -> bool {
             '\t'
                 | '\u{0020}'..='\u{0084}'
                 | '\u{0086}'..='\u{058F}'
+                | '\u{2000}'..='\u{200D}'
                 | '\u{2010}'..='\u{2027}'
-                | '\u{3000}'..='\u{A4CF}'
+                | '\u{202F}'..='\u{2064}'
+                | '\u{206A}'..='\u{A4CF}'
                 | '\u{AC00}'..='\u{D7AF}'
+                | '\u{FE00}'..='\u{FE0F}'
                 | '\u{FF00}'..='\u{FFEF}'
+                // 数学字母与音乐符号，牌、表情和图形符号，汉字扩展，标签与变体选择符。
+                | '\u{1D000}'..='\u{1D7FF}'
+                | '\u{1F000}'..='\u{1FBFF}'
+                | '\u{20000}'..='\u{3FFFD}'
+                | '\u{E0000}'..='\u{E01EF}'
         )
     })
 }

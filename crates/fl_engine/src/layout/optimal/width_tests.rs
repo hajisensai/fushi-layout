@@ -14,13 +14,13 @@ pub(super) fn observe(quick: Option<f64>, direct: impl FnOnce() -> f64, start: u
     }
 }
 
-/// 使用真实字体和实际候选。不能把含西文标点的长段全部退回逐行整形。
-#[test]
-fn line_widths_reuse_interior_punctuation_without_rounding_drift() {
+/// 返回候选数与命中数。命中的区间已在 [`observe`] 中与直接整形逐一比较。
+/// 缺少锁定字体时返回 `None`。
+fn measure(lang: &str, style: &str, text: &str, fonts: &[&str]) -> Option<(usize, usize)> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let fonts = root.join("conformance/fonts");
-    if !fonts.join("files").exists() {
-        return;
+    let dir = root.join("conformance/fonts");
+    if !dir.join("files").exists() {
+        return None;
     }
     let options = crate::RenderOptions {
         case_id: "spec/paragraph-widths.html".to_owned(),
@@ -33,6 +33,24 @@ fn line_widths_reuse_interior_punctuation_without_rounding_drift() {
         hyphen_data_dir: None,
         resource_root: Some(root),
     };
+    let faces: String = fonts
+        .iter()
+        .map(|f| format!("@font-face{{font-family:{f};src:url(files/{f}.ttf)}}"))
+        .collect();
+    let stack = fonts.join(",");
+    let html = format!(
+        r#"<!doctype html><html lang="{lang}"><style>{faces}
+              p{{font:16px/1.5 {stack};width:360px;text-align:justify;text-wrap-style:pretty;{style}}}
+              </style><body><p>{text}</p></body>"#
+    );
+    CHECK_WIDTHS.set(Some((0, 0)));
+    crate::render_html(&html, &dir, &options).unwrap();
+    CHECK_WIDTHS.take()
+}
+
+/// 使用真实字体和实际候选。不能把含西文标点的长段全部退回逐行整形。
+#[test]
+fn line_widths_reuse_interior_punctuation_without_rounding_drift() {
     for (lang, style, passage, font, min_percent) in [
         (
             "en",
@@ -196,16 +214,95 @@ fn line_widths_reuse_interior_punctuation_without_rounding_drift() {
             55,
         ),
     ] {
-        let text = passage.repeat(4);
-        let html = format!(
-            r#"<!doctype html><html lang="{lang}"><style>
-              @font-face{{font-family:T;src:url(files/{font}.ttf)}}
-              p{{font:16px/1.5 T;width:360px;text-align:justify;text-wrap-style:pretty;{style}}}
-              </style><body><p>{text}</p></body>"#
-        );
-        CHECK_WIDTHS.set(Some((0, 0)));
-        crate::render_html(&html, &fonts, &options).unwrap();
-        let (count, hits) = CHECK_WIDTHS.take().unwrap();
+        let Some((count, hits)) = measure(lang, style, &passage.repeat(4), &[font]) else {
+            return;
+        };
         assert!(count > 40 && hits * 100 >= count * min_percent, "{lang} {hits}/{count}");
+    }
+}
+
+/// 符号和表情自成字素簇，整形边界与汉字同样明确。把同一段里的符号换成汉字，
+/// 作为复用比例的对照，不用墙钟时间。
+#[test]
+fn symbols_and_emoji_reuse_prefix_widths_like_ideographs() {
+    let hit_rate = |css: &str, symbol: &str| {
+        let passage = format!("漢字仮名交じり文{symbol}漢字仮名交、").repeat(6);
+        measure("ja", css, &passage, &["NotoSansJP", "NotoColorEmoji"])
+            .map(|(count, hits)| (count, hits, hits as f64 / count as f64))
+    };
+    for css in ["", "writing-mode:vertical-rl;height:300px"] {
+        let Some((count, _, reference)) = hit_rate(css, "漢") else {
+            return;
+        };
+        assert!(count > 40, "{css} {count}");
+        for symbol in [
+            "★",
+            "→",
+            "−",
+            "±",
+            "℃",
+            "①",
+            "㊗",
+            "€",
+            "😀",
+            "❤\u{fe0f}",
+            "👍🏽",
+            "👩\u{200d}🚒",
+            "🇯🇵",
+            "1\u{fe0f}\u{20e3}",
+            "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+        ] {
+            let (count, hits, rate) = hit_rate(css, symbol).unwrap();
+            assert!(
+                count > 40 && rate >= reference - 0.1,
+                "{css} {symbol} {hits}/{count} 汉字 {reference}"
+            );
+        }
+    }
+}
+
+/// 整个子段没有强字符也没有字母时，任意截取都推断出同一文字系统，全部候选均可复用。
+#[test]
+fn runs_without_any_script_evidence_reuse_every_candidate() {
+    for (symbol, font) in [
+        ("❤", "NotoEmoji"),
+        ("😀", "NotoColorEmoji"),
+        ("👩\u{200d}🚒", "NotoColorEmoji"),
+        ("★ ", "NotoSansJP"),
+        ("− → ", "NotoSansJP"),
+    ] {
+        let Some((count, hits)) = measure("ja", "", &symbol.repeat(120), &[font]) else {
+            return;
+        };
+        assert!(count > 40, "{symbol} {count}");
+        assert_eq!(hits, count, "{symbol}");
+    }
+}
+
+/// 后面出现强字符时，段首的符号从它取得文字系统。这类区间的宽度仍须与直接整形相等。
+#[test]
+fn leading_symbols_that_borrow_a_later_script_stay_exact() {
+    for (lang, text) in [
+        ("ja", format!("{}abc", "★ → ".repeat(40))),
+        (
+            "ko",
+            format!("{}ー{}漢", "★ ".repeat(30), "① → ".repeat(20)),
+        ),
+        (
+            "en",
+            format!("漢<span>{}</span>あ{}", "★ − ".repeat(20), "😀".repeat(30)),
+        ),
+    ] {
+        for css in [
+            "",
+            "font-variant:small-caps",
+            "writing-mode:vertical-rl;height:300px",
+        ] {
+            let Some((count, _)) = measure(lang, css, &text, &["NotoSansJP", "NotoColorEmoji"])
+            else {
+                return;
+            };
+            assert!(count > 40, "{lang} {css} {count}");
+        }
     }
 }
