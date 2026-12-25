@@ -131,6 +131,15 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 
 C ABI 回归由 Rust 侧 [`crates/fl_ffi/tests/c_abi.rs`](../crates/fl_ffi/tests/c_abi.rs) 与原生 C99 测试程序 [`crates/fl_ffi/tests/c_abi_test.c`](../crates/fl_ffi/tests/c_abi_test.c)（运行 `cargo build -p fl_ffi && node crates/fl_ffi/tests/run_c_test.mjs`）共同验证，覆盖协议 1 多语种排版视图配置（`default_lang`、`kihon_hanmen`、`hanging_punctuation`、`harmonize_fonts`、`punctuation_style`）经 `load`/`reflow` 的端到端透传、相同视图修订号保稳与切换配置递增、以及非法 `punctuation_style` 或含控制字符 `default_lang` 精确返回 `InvalidView`（`18`）且保留原有正常快照；移动端静态链接与 Flutter 真机 FFI 切换由 H6 / H11 接续完成。Rust 的 `Output` 和 `Part` 仍不直接作为 C 布局暴露。
 
+## 命中滚动口与边界反馈
+
+用户滚轮通过 `scroll_at` 提交当前 `version`、视口点 `x` / `y` 和物理轴增量 `dx` / `dy`，四者以 CSS 像素为单位。只接受视口内的有限坐标，拒绝过期版本、额外的选择器和子窗口标识。Flutter 的 `FlView.onScrollAt` 把祖先变换和查看器缩放同时应用于命中点和位移。提供此回调时不重复调用 `onScroll`。调用 `FlSession.scrollAt` 取得下一帧，程序定位继续使用 `scrollTo`。
+
+- [CSS Overscroll Behavior 1 §3–4](https://www.w3.org/TR/css-overscroll-1/) 规定滚动边界的处理。按已发布帧的绘制顺序、逆变换与裁剪命中。子窗口逐层核对当前导航与交互权限。沿包含块链处理内层、外层和视口，绝对定位与固定定位跳过不约束它们的滚动口。
+- 每个滚动口逐轴消耗能移动的部分。`auto` 传递余量，`contain` 截断传递并允许边缘反馈，`none` 同时禁止反馈。没有溢出距离的滚动容器也有边界。`hidden` 不由用户推动，`clip` 本身不建立滚动容器。HTML 正文的溢出规则可传播给视口，边界策略只取根元素。
+- 回复中 `overscroll.remaining` 是仍可传给宿主的两个有符号增量，`overscroll.affordance` 是两个方向能否显示边缘反馈。Flutter 通过 `FlRaster.overscroll` 读取。由宿主决定具体的边缘效果，不隐式触发导航或刷新。没有实际位移时也给出反馈并保留版本。
+- 只移动主视口时可以传 `retained`。脚本监听器执行后重新比对整份排版输入。改变元素偏移、子文档或内容时重新出帧。完全复用图像时仍返回实时时钟。静态页面在新帧生成成功后才替换原文档。
+
 ## 滚动请求的可选复用字段
 
 兼容原版仅传位置的请求。可复用的快照另给 generation，即最近一次真实重排的修订号。版本中的 revision 每次移动仍递增，过期请求仍拒绝。客户端在 scroll 中通过 retained 传回同一文档与 generation 的 offsets 数组，按最近使用顺序排列。回复中的 reuse.index 指向该次请求的数组，delta 为旧图在新视口中的设备像素位移，strip 给出新图补片的左、上、宽、高。完全重合时不再传 PNG。未提供 reuse 时必须按整图处理。客户端应校验索引、范围、版本和物理尺寸。参见 [Flutter 实现](../bindings/flutter/README.md)。
@@ -159,6 +168,7 @@ C ABI 回归由 Rust 侧 [`crates/fl_ffi/tests/c_abi.rs`](../crates/fl_ffi/tests
 
 - unknown_properties 和 unsupported_values 统计匹配到的不同作者属性和值组合。unknown_at_rules 和 rejected_selectors 分别统计解析时遇到的未知规则和拒绝的选择器列表。
 - resource_errors 统计读取、限额和解码等失败。包提供方返回空也计入这一项。permission_denied 记录引擎明确拦截的路径、远程请求与脚本媒体拒绝。按发生次数计，多次解析可重复计数。
+- 默认保留八项加载诊断。只有在 `scripts: true` 时可显式请求 `report_console: true`（Flutter 的 `reportConsole`），成功运行后增加 `console_errors`，汇总各活动窗口的 console.error 和失败断言次数。未请求或脚本回退时省略此项，Flutter 返回 null。零表示已采集且未报错。计数不触发静态回退，诊断不含消息正文。
 - script_errors 在静态加载时为 null，脚本准备失败至少计一次。外链脚本不可用可同时触发资源或权限计数和脚本错误。static_fallback 为 true 时宿主应停用脚本交互。
 
 Flutter 预览的练习卡和词条在右上角展示加载诊断。Fushi 主应用开发模式仍待 H6 接入验证。
@@ -171,23 +181,33 @@ Flutter 预览的练习卡和词条在右上角展示加载诊断。Fushi 主应
 
 ### 交互子文档
 
-仅在 load_interactive 或 scripts 为 true 的 load_resilient 上传入 `frame_document`（Flutter 的 `frameDocument`）来启用。值为当前顶层文档在资源包里的规范键，例如 `dict/entry.html`。顶层 HTML 仍由宿主提供。该键确定相对资源的基准目录和自引用检查的起点。不能传绝对路径、空路径段、点段、反斜杠、查询或片段。省略时维持原有的单脚本会话。load_realtime 不接受此参数。
+静态宿主可在同一帧通过 `HitRegion::embedded_view` 取回已经绘制的本地同源子文档。几何、子视口、命中区域和源 DOM 取自同一轮排版。子页的旧绘制条目已转入父帧。未授权的地址、未加载或不可见的框架、静态的空白页、srcdoc、数据地址和缺少同源权限的沙箱不提供这条路径。普通对照转储不保留静态子页快照。交互文档仍由脚本宿主逐层验证导航代号和访问授权，不能用静态入口为跨域消息或无障碍树放行。
 
-子文档可使用 srcdoc、空白页、HTML 数据地址和包内 HTML。包回调须按 frame 用途检查条目。每个子文档分别运行获准的内联脚本。子框架先于父窗口完成 load，再统一推进同源消息和计时器。脚本修改过的子文档参与首帧与后续事件绘制，重排沿用最近成功发布的快照。已移除的框架不占新画面的槽位。示例与上限见[脚本沙箱复核](script-sandbox.md)。
+在 load_interactive、load_realtime 或 scripts 为 true 的 load_resilient 中传入 `frame_document`（Flutter 的 `frameDocument`）来启用。值为当前顶层文档在资源包里的规范键，例如 `dict/entry.html`。顶层 HTML 仍由宿主提供。该键确定相对资源的基准目录和自引用检查的起点。不能传绝对路径、空路径段、点段、反斜杠、查询或片段。省略时维持原有的单脚本会话。
 
-主文档脚本同步布局和最终绘制在同一条宿主命令内按包内规范键缓存已读到的字体字节，最多 64 项且合计不超过 32 MiB。未缓存的字体仍走原有提供方。缓存随命令结束释放，换页、点击和重排重新读取。带子文档快照的重排也在该次绘制内共享字体。桌面桥每条命令的 128 MiB 传输上限不变。
+子文档可使用 srcdoc、空白页、HTML 数据地址和包内 HTML。包回调须按 frame 用途检查条目。获准执行脚本的同源子文档按自身目录解析包内声明的外链脚本。外链必须另获 script 用途授权。子框架先于父窗口完成 load，再统一推进同源消息和计时器。脚本修改过的子文档参与首帧与后续事件绘制，重排沿用最近成功发布的快照。已移除的框架不占新画面的槽位。示例与上限见[脚本沙箱复核](script-sandbox.md)。
 
-当前只向主文档派发宿主输入，只导出主文档的语义节点。尚未接入直接点选子窗口、变更已有 iframe 地址后的重新导航、子文档外链脚本或跨框架实时动画。
+主文档及同源子文档的脚本同步布局和最终绘制在同一条宿主命令内按包内规范键缓存已读到的字体字节，最多 64 项且合计不超过 32 MiB。未缓存的字体仍走原有提供方。缓存随命令结束释放，换页、点击和重排重新读取。带子文档快照的重排也在该次绘制内共享字体。桌面桥每条命令的 128 MiB 传输上限不变。
+
+包模式启用交互子文档后，activate 与 set_value 沿绘制时的变换和内容盒圆角进入嵌套子窗口，使用已发布快照的树序找到脚本上下文，再核对实际元素路径、标签、id 和 href。只允许同源且可执行脚本的子窗口接收输入。hit 只为可编辑控件返回 field，密码框不开放。子文档事件不授予主文档媒体或卡片动作权限。
+
+同源窗口的语义节点在宿主元素的位置进入朗读顺序。路径以框架元素路径加 `/::document/` 为前缀，嵌套时逐级追加。每个字素先裁到子视口，再沿实际绘制变换和祖先裁剪映射到上层。隐藏、未加载及不透明源窗口不导出内容。主文档的查找、选区和 UTF-16 书签不拼入子文档文字。宿主不可把这些带前缀的路径当作主文档链接或脚本选择器。
+
+脚本查询的子视口取视觉变换前的内容盒，按 CSS 像素对齐。四边的百分比内边距和外边距按包含块行内尺寸解析。弹性项目使用容器内容盒，网格项目使用所跨网格区域，绝对定位元素使用定位包含块。脚本、绘制、语义和点击沿用同一组使用值。读取几何前先更新各级父窗口的布局，同一任务内修改框架宽度后即可读取新尺寸。视口变化在结算或实时采样时派发 resize 和媒体查询变更。无布局盒时尺寸为零。
+
+有效 srcdoc 优先于 src。修改有效来源、移除后重新插入元素都会建立新的导航。旧窗口的计时器、消息、外链和加载事件不再执行，快照只发布仍然在树中的窗口。sandbox 的新限制在后续导航生效。
 
 成功点击后重新生成布局与 PNG，同一文档的 revision 加一，旧输入和旧位图失效。一次回复至多含一个 action，kind 是 sound、entry 或卡面专用的 pycmd，target 由宿主再次校验。失败换页保留旧文档。点击后的脚本或绘制失败会丢弃已变更的脚本会话，保留旧画面，需要重新加载才能继续交互。
 
 hit 对可编辑控件回复 field，取值为 text、multiline 或 select。set_value 按版本与 CSS 坐标重新命中控件，把 value 作为字符串提交，依次派发 input 和 change。输入、滚动都不取得点击权限。控件内部生成盒与伪元素的命中归属最近的源元素，保留原始裁剪与变换。宿主应在输入法提交时发送最终值，不发送预编辑状态。
 
-交互文档的 scroll 使用当前帧滚动范围夹取绝对坐标，未移动时不分发事件。移动时经页面脚本运行前保存的 scrollTo 入口进入 CSSOM 事件调度，结算后完整布局。横向右起排版允许负坐标。普通静态文档保留滚动补片。从宿主传入的滚动目标按已发布帧夹取。主文档脚本在事件内改变内容后，可以同步读取重新排版的滚动范围。
+交互文档的 scroll 使用当前帧滚动范围夹取绝对坐标，未移动时不分发事件。横向右起排版允许负坐标。移动时经页面脚本运行前保存的入口进入 CSSOM 事件调度。单窗口已有可平移的布局时直接使用已发布的范围和根元素的 scroll-behavior，页面读取或写入 CSSOM 仍按当前状态同步排版。
+
+所有事件、计时器和动作检查完成后，宿主比较本次快照和上次发布的文档。仅剔除序列化器记录的视口属性字节区间，保留样式、动画、内层滚动、文本节点边界及全部页面内容。字节完全相同且最终位置等于目标时，按静态页相同的像素相位和版本规则投影并生成补片。监听器修改样式或正文、脚本重定向滚动、启用子窗口或布局不能整体平移时，使用完整快照。
 
 ### 主文档脚本的同步排版
 
-交互加载、开启脚本的容错加载和实时时钟都使用 `EngineLayout::for_package`，并通过 `with_pointers`、`with_default_lang` 与 `with_host_matrix_css` 将当前视图的指针环境、文档级默认语种回退（`default_lang`）与零特指度宿主排版矩阵层（`kihon_hanmen`、`hanging_punctuation`、`harmonize_fonts`、`punctuation_style`）同步注入同步排版的 `DomTree`。`getComputedStyle` 已解析样式表同步序列化 `text-autospace`、`text-spacing-trim`、`ruby-overhang`、`line-snap`、`line-grid`、`hanging-punctuation`、`-fl-font-harmonize` 与 `-fl-punctuation-style`，确保主文档脚本读取元素矩形、计算样式、滚动几何和媒体查询时与最终渲染帧零漂移，且作者显式 CSS 仍按标准层叠优先覆盖。每条交互命令执行脚本前更新布局提供者并清空旧几何；重排使用目标视图，其余命令使用最近成功发布的视图。脚本任务内 DOM 和动画未变化时仍复用最近的布局。子窗口尚无独立的同步布局提供者。
+交互加载、开启脚本的容错加载和实时时钟都使用 `EngineLayout::for_package`，并通过 `with_pointers`、`with_default_lang` 与 `with_host_matrix_css` 将当前视图的指针环境、文档级默认语种回退（`default_lang`）与零特指度宿主排版矩阵层（`kihon_hanmen`、`hanging_punctuation`、`harmonize_fonts`、`punctuation_style`）同步注入同步排版的 `DomTree`。`getComputedStyle` 已解析样式表同步序列化 `text-autospace`、`text-spacing-trim`、`ruby-overhang`、`line-snap`、`line-grid`、`hanging-punctuation`、`-fl-font-harmonize` 与 `-fl-punctuation-style`，确保主文档脚本读取元素矩形、计算样式、滚动几何和媒体查询时与最终渲染帧零漂移，且作者显式 CSS 仍按标准层叠优先覆盖。每条交互命令执行脚本前更新布局提供者并清空旧几何；重排使用目标视图，其余命令使用最近成功发布的视图。脚本任务内 DOM 和动画未变化时仍复用最近的布局。同源交互子窗口通过 `EngineLayout::package_child` 建立独立的资源基址、视口和几何缓存。主文档的默认语种和宿主矩阵样式不会泄漏到子窗口。
 
 ### 脚本快照中的文本节点边界
 
@@ -195,13 +215,34 @@ hit 对可编辑控件回复 field，取值为 text、multiline 或 select。set
 
 命中和光标仍返回原文路径、`node_index` 和节点内 UTF-16 偏移。空文本没有可见矩形，但会影响后续文本的节点编号。快照是进程内的排版输入，不适合跨进程传递或长期存档。
 
+### 表单外观与触屏字号
+
+`appearance` 与 `-webkit-appearance` 共享级联顺序。[CSS UI 4](https://www.w3.org/TR/css-ui-4/#appearance-switching) 的 `none` 使原生主题让位给 CSS；控件类型、值和事件不变。普通元素初始为 `none`，可主题化的表单控件默认用 `auto`。兼容关键字按实际控件类型绘制，`textfield` 隐藏数字输入框的微调按钮，`menulist-button` 保留下拉箭头。自定义选择器弹层和 `base-select` 没有在此实现，仍会报告不支持。
+
+[CSS Mobile Text Size Adjustment §3](https://drafts.csswg.org/css-size-adjust-1/#adjustment-control) 未指定“小设备”的精确判据。宿主将仅有粗指针且所有设备都不支持悬停的视口视作直接触屏环境。鼠标、触屏与精细设备混用、未传指针列表时，只回读属性，不放大文字。更换输入设备后重排会重算此条件。
+
+- `text-size-adjust` 及别名 `-webkit-text-size-adjust` 继承，`none` 与 `100%` 等效。宿主按实际 CSS 视口宽度排版，不先排宽页面再缩放，所以 `auto` 保留原字号。
+- 触屏环境中的显式百分比作用于每个元素排版所用的字号。百分比字号和 `em`、`rem` 布局长度仍按调整前的基准计算。固定长度行高在声明处调整一次，单位为数字的行高按各自字号求值。无效字面值不参加级联，变量代入后才失效的声明按 `unset` 处理。
+
 ### 输入设备与媒体查询
 
 协议 1 的 view 新增可选数组 `pointers`。值按主设备优先排序，允许 `fine`、`fine_hover`、`coarse`、`coarse_hover`。前半部分表示精度，带 hover 后缀表示支持悬停。只提交能力，不传设备标识、位置或按键。Rust 端可用 `Pointers::new(&[Pointer::Coarse, Pointer::FineHover])` 表示以触控为主、另接鼠标。此时 pointer 为 coarse，hover 为 none，any-pointer 同时匹配 coarse 与 fine，any-hover 为 hover。
 
 省略或传空数组沿用锁定的无指针对照环境。每次 load 和 reflow 都传完整视图，重排时省略该字段会清除之前的设备能力。主指针或汇总能力变化会触发重新排版，已创建的媒体查询仅在匹配结果改变时收到 change。单独切换设备不派发窗口 resize，也不授予用户激活。未知枚举值或非数组输入拒绝执行。
 
-主文档的 CSS、脚本同步布局、matchMedia、容器查询复算、子文档 CSS 和 picture / sizes 选图共用相同设置。设备能力不包含当前位置，不能据此判断元素是否正被悬停。子文档脚本仍缺少独立的布局提供者。
+主文档的 CSS、脚本同步布局、matchMedia、容器查询复算、子文档 CSS 和 picture / sizes 选图共用相同设置。设备能力不包含当前位置，不能据此判断元素是否正被悬停。每个获准执行脚本的同源子文档使用本窗口的布局提供者，沿用设备能力，按自己的内容盒求视口。宿主的语种回退和矩阵样式只注入主文档。
+
+### 指针命中、平移和触摸反馈
+
+`Snapshot::metadata` 的可选 `pointer` 字段和位图属于同一文档及布局版本。无指针样式、链接或其他可反馈目标时可省略。旧帧和没有该字段的帧沿用平台默认行为。坐标使用 CSS 视口像素，不能把设备像素或未扣除视图缩放的点直接传给 `FlRaster.pointerAt`。
+
+- `areas` 按绘制顺序记录局部矩形、逆投影及裁剪。后画的普通盒可以挡住下层的链接。多片段行内盒不合并成大矩形。可选 `masks` 复用选区的圆角、路径与投影命令。命中和按压着色使用同一条裁剪链。
+- `axes` 记录元素局部坐标中的 `touch-action` 及其父级索引。平移取从目标到最近滚动容器的交集，缩放另查到文档根。只有可访问子文档附带子层。进入子视口后在子文档内重新判断，边框与圆角外仍属于父窗口。元数据不携带链接目标、资源地址或内部节点号。
+- 自绘宿主调用 `FlPointerHit.beginPan(起点, 初始位移)`，保留返回的 `FlPan`，后续位移及惯性用 `constrain` 投影。旋转、非等比缩放和镜像都会影响起始方向。`pan-left` 允许手指向局部右方起步，同一次手势可以反向。换帧后新手势重新命中，旧帧的点击、长按和拖放不能转交新帧。
+- `FlView` 将标准 `cursor` 关键字映射到系统光标。图像光标仍报不支持。`-webkit-tap-highlight-color` 控制按压颜色，透明色保留命中。`-webkit-touch-callout:none` 只抑制触摸触发的默认长按菜单。`-webkit-user-drag` 和兼容别名 `user-drag` 与 HTML 的 `draggable` 一起决定是否通知 `onDrag`。拖放载荷、目标授权与跨程序传输由宿主处理。
+- 双指缩放检查两个起点，触摸限制不改变文本选择、普通点击、无障碍激活和外部控制器设置。传入 `onScroll` 时，滚轮位移先换到局部视图，再换成 CSS 位移。
+
+依据见 [Pointer Events 3 第 8 节](https://www.w3.org/TR/pointerevents3/#determining-supported-direct-manipulation-behavior)、[CSS UI 4 光标](https://www.w3.org/TR/css-ui-4/#cursor)、[Apple CSS 扩展](https://developer.apple.com/library/archive/documentation/AppleApplications/Reference/SafariCSSRef/Articles/StandardCSSProperties.html) 和 [MDN 触摸高亮](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/-webkit-tap-highlight-color)。回归覆盖 `fl_host/tests/pointer.rs`、脚本侧 `script/pointer.rs` 和 Flutter 的 `test/pointer_test.dart`、`example/tool/pointer_test.dart`。
 
 ### 文档级默认语种（`default_lang`）
 
@@ -228,7 +269,11 @@ Rust 端 `View`、协议 1 JSON `view`、Flutter `FlSettings` 与命令行 `fl-e
 
 ### 视口变化
 
-`reflow` 校验版本和视图。相同设置返回原帧，不增加修订号。主文档启用交互脚本时，CSS 宽高改变会先派发窗口 resize。脚本能立即读取新布局。再按创建顺序派发匹配状态已改变的 MediaQueryList 的 change。支持 onchange、addListener、removeListener 和事件监听器。只改变 DPR 时不派发 resize，分辨率查询跨过阈值时仍派发 change。查询字符串沿用传入的值，尚未按浏览器方式规范化。
+`reflow` 校验版本和视图。相同设置返回原帧，不增加修订号。主文档启用交互脚本时，CSS 宽高改变会先派发窗口 resize。脚本能立即读取新布局。再按创建顺序派发匹配状态已改变的 MediaQueryList 的 change。支持 onchange、addListener、removeListener 和事件监听器。只改变 DPR 时不派发 resize，分辨率查询跨过阈值时仍派发 change。`MediaQueryList.media` 和事件的 `media` 返回同一份 [CSSOM 序列化](https://drafts.csswg.org/cssom/#serialize-a-media-query-list)。原始查询单独保留，不能用已舍入的字符串重新判断阈值。
+
+媒体查询与样式级联共用 [Media Queries 4 条件语法](https://www.w3.org/TR/mediaqueries-4/#mq-syntax)。非法项逐项输出 `not all`，未知条件保留原文并按三值逻辑求值。比较视口尺寸和宽高比时，开区间直接比较，闭区间与等值采用参考端的一个 LayoutUnit 边界。宽高比按交叉乘积判断，数学函数作为第一个无量纲值时先按整数上下文处理，分母按非负数处理。这与参考端[解析顺序](https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/core/css/media_query_exp.cc)和[媒体特性比较](https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/core/css/media_query_evaluator.cc)一致，正文度量和容器查询不使用这条边界规则。
+
+设置 `FL_CHROME` 后运行 `cargo test --release --locked -p fl_host --test viewport -- --include-ignored`。对照脚本读取当前浏览器的指针能力，逐项检查 [原始查询](../crates/fl_host/tests/media_queries.json) 的序列化和匹配结果。另测修改对象属性、监听器回收、跨阈值重排及事件顺序。
 
 事件期间不授予用户激活。回调改写的内容与新视图一起发布，成功后同一文档修订号增加一次。监听器报错时保留上一帧和旧版本，停用已变更的脚本会话。实时模式沿用已推进的时间，返回新的下一次采样期限。改变书写方向时重置视口滚动，其他重排保留偏移并按新范围夹取。静态文档仍复用解析结果。
 
@@ -242,7 +287,7 @@ Rust 端 `View`、协议 1 JSON `view`、Flutter `FlSettings` 与命令行 `fl-e
 
 交互端点接受 load_realtime。首帧的 timeline.elapsed_ms 为 0。后续 tick 携带当前文档与修订号、从首帧起算的绝对 elapsed_ms。用单调时钟，扣除主动暂停时间。回退时间、过期版本或普通静态会话上的 tick 会失败。重复同一毫秒只返回原帧，时间前进才发布下一修订。按最近一次采样时间处理交互，长时间空闲后如需精确的事件时刻，先推进时钟再按新帧命中。
 
-timeline.next_ms 是下一次采样的最早时间。动画运行时可在下一个显示节拍采样；仅剩定时器时可等到它到期；null 表示空闲。事件处理器、结束微任务可能启动新动画，因此终点后允许再采样一帧。tick 不授予点击权限。实现仍完整重排和绘制每个采样帧，未处理共享时钟的多框架文档。
+timeline.next_ms 是下一次采样的最早时间。动画运行时可在下一个显示节拍采样；仅剩定时器时可等到它到期；null 表示空闲。事件处理器、结束微任务可能启动新动画，因此终点后允许再采样一帧。tick 不授予点击权限。实现仍完整重排和绘制每个采样帧。传入 frame_document 时，同源窗口共用一条时间线和每帧任务上限。到期任务按绝对时刻和全局排队次序执行，随后各窗口在同一时刻采样动画。performance.now() 相对每个文档的建立时刻计时。不透明源沿用独立时钟，不参与页面唤醒。
 
 ## 文档内图片栅格复用
 

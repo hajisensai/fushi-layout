@@ -21,6 +21,16 @@ pub struct LayoutOutput {
     pub script_geometry: ScriptGeometry,
 }
 
+/// 已绘制子文档的宿主快照。保留一份已有的导出结果，不在坐标变换模块生成对照树。
+#[derive(Clone, Debug)]
+pub struct EmbeddedDocument {
+    pub ordinal: usize,
+    pub dom: crate::dom::DomTree,
+    /// 变换、裁剪和滚动范围均来自同一帧。旧绘制条目已移入父文档，避免重复持有。
+    pub layout: LayoutOutput,
+    pub styles: std::collections::BTreeMap<crate::dom::NodeId, crate::style::ComputedStyle>,
+}
+
 /// 脚本几何补充，键为源 DOM 节点（排版前的文档节点，生成内容不在其中）。
 #[derive(Debug, Clone, Default)]
 pub struct ScriptGeometry {
@@ -154,6 +164,7 @@ fn build_box_node(tree: &mut FragmentTree<'_>, id: NodeId, path: String) -> BoxN
 /// 静态页的视口平移方案。仅保留可整体移动的图元，其他页面继续走完整排版。
 #[derive(Debug, Clone)]
 pub struct ScrollPlan {
+    smooth: bool,
     canvas: usize,
     // 未生成盒的节点（例如 head）必须保留原来的零矩形。
     stationary: std::collections::HashSet<String>,
@@ -161,6 +172,11 @@ pub struct ScrollPlan {
 }
 
 impl ScrollPlan {
+    /// 根元素控制视口 scroll-behavior。脚本滚动和 CSSOM 共享同一轮级联结果。
+    pub fn smooth(&self) -> bool {
+        self.smooth
+    }
+
     pub(crate) fn build(
         dom: &crate::dom::DomTree,
         styles: &std::collections::BTreeMap<NodeId, crate::style::ComputedStyle>,
@@ -205,6 +221,10 @@ impl ScrollPlan {
             })
             .collect();
         Some(Self {
+            smooth: dom
+                .document_element()
+                .and_then(|id| styles.get(&id))
+                .is_some_and(|style| style.overflow_ext.scroll_smooth),
             canvas,
             stationary,
             fixed_ids,
