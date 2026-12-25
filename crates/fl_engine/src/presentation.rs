@@ -245,18 +245,37 @@ impl crate::css_math::MathValue for Term {
 
 // CSS Values 4 §10.12。字面值在解析期拒绝负数，计算式在求值后才钳制。
 fn nonnegative_percentage(value: &str) -> Option<f64> {
-    use crate::css_math::number_end;
     if let Some(number) = value.strip_suffix('%') {
-        if number_end(number)? != number.len() {
-            return None;
-        }
-        let n = number.parse::<f64>().ok()?;
-        return (n >= 0. && n.is_finite()).then_some(n);
+        return literal_number(number).filter(|n| *n >= 0.);
     }
     calculated_percentage(value).map(|v| v.max(0.))
 }
 
+/// CSS Syntax 3 §4.3.12 的数字字面值，前后不能有空白或单位。
+pub(super) fn literal_number(value: &str) -> Option<f64> {
+    if crate::css_math::number_end(value)? != value.len() {
+        return None;
+    }
+    value.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
 fn calculated_percentage(value: &str) -> Option<f64> {
+    calculated(value, 1)
+}
+
+pub(super) fn calculated_number(value: &str) -> Option<f64> {
+    calculated(value, 0)
+}
+
+/// `<number> | <percentage>`，字面值或数学函数。
+pub(super) fn is_number_or_percentage(value: &str) -> bool {
+    literal_number(value.strip_suffix('%').unwrap_or(value)).is_some()
+        || calculated_number(value).is_some()
+        || calculated_percentage(value).is_some()
+}
+
+/// 求值数学函数，`power` 为结果应有的百分比次数。
+fn calculated(value: &str, power: i32) -> Option<f64> {
     use crate::css_math::{parse_math, LengthContext};
     let v = parse_math::<Term>(
         value,
@@ -268,7 +287,7 @@ fn calculated_percentage(value: &str) -> Option<f64> {
             percent_base: None,
         },
     )?;
-    (v.power == 1).then_some(v.value)
+    (v.power == power).then_some(v.value)
 }
 
 #[cfg(test)]
