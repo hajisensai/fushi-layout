@@ -31,6 +31,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "typography_specs/arabic.rs"]
 mod arabic;
+#[path = "typography_specs/justification_ancestry.rs"]
+mod justification_ancestry;
 
 fn base_options(case_id: &str) -> RenderOptions {
     RenderOptions {
