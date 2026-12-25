@@ -29,6 +29,26 @@ struct PlacedVisualPiece {
     total_advance: f64,
 }
 
+/// 同一绘制段内经过连接性和行内样式双重筛选的接缝。
+#[derive(Clone, Copy)]
+struct KashidaTarget {
+    unit: usize,
+    /// 自动延展受该处字号限制。显式请求在分配时使用本行剩余宽度。
+    auto_limit: Option<f64>,
+}
+
+impl KashidaTarget {
+    fn at(unit: usize, style: &ComputedStyle) -> Option<Self> {
+        use crate::style::TextJustify;
+        let auto_limit = match style.text_justify {
+            TextJustify::Auto => Some(0.75 * style.font_size),
+            TextJustify::Kashida => None,
+            _ => return None,
+        };
+        Some(Self { unit, auto_limit })
+    }
+}
+
 type VisualPiece = (bool, bool, PlacedVisualPiece);
 
 struct PreparedLine {
@@ -354,121 +374,123 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// 只允许在同一绘制段内延展两个独立字形簇的连接。RTL 的相邻字母
+    /// 在从左到右的字形数组里按逻辑下标倒序出现。每行只遍历一次字形。
+    fn kashida_joins(pieces: &[VisualPiece], count: usize) -> Vec<bool> {
+        let mut joins = vec![false; count];
+        for (_, _, p) in pieces {
+            let PieceKind::Text {
+                glyph_items,
+                clusters,
+                ..
+            } = &p.kind
+            else {
+                continue;
+            };
+            for (pair, ids) in glyph_items.windows(2).zip(clusters.windows(2)) {
+                if pair[0] == pair[1] + 1 && ids[0] != ids[1] {
+                    joins[pair[0]] = true;
+                }
+            }
+        }
+        joins
+    }
+
     fn kashida_targets(
         &self,
         line_items: &[InlineItem],
         pieces: &[VisualPiece],
         body_start: usize,
         body_end: usize,
-    ) -> Vec<(usize, f64)> {
-        // 确认在视觉从左到右字形流中 `after_li` 紧贴于 `target_li` 左侧（RTL 连写接缝），
-        // 避开跨字体/样式边界与合字内部。
-        let has_rtl_seam = |after_li: usize, target_li: usize| -> bool {
-            pieces.iter().any(|(_, _, p)| match &p.kind {
-                PieceKind::Text { glyph_items, .. } => glyph_items
-                    .windows(2)
-                    .any(|w| w[0] == after_li && w[1] == target_li),
-                _ => false,
-            })
-        };
-        let is_word_item = |it: &InlineItem| {
-            it.is_plain_text()
-                && !it.is_space()
-                && !it.shaped_text.is_empty()
-                && !it
-                    .shaped_text
-                    .chars()
-                    .any(|c| c.is_whitespace() || c == '\u{00A0}')
-        };
-        let mut kashida_targets: Vec<(usize, f64)> = Vec::new();
-        let mut idx = body_start;
-        while idx < body_end {
-            if !is_word_item(&line_items[idx]) {
-                idx += 1;
+    ) -> Vec<KashidaTarget> {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        // 采用 ALREQ §7.2.5 所述的每词至多一处偏好。行内标签不产生词界；按 UAX #29
+        // 对逻辑文本分词，保留标点、不可见连接控制及字母上的附标。
+        let joins = Self::kashida_joins(pieces, line_items.len());
+        let mut text = String::new();
+        let mut places = Vec::new();
+        for i in body_start..body_end {
+            let item = &line_items[i];
+            if !item.is_plain_text() {
+                text.push('\u{fffc}');
                 continue;
             }
-            let owner = line_items[idx].owner_elem;
-            let w_start = idx;
-            let mut word_str = String::new();
-            let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
-            while idx < body_end
-                && line_items[idx].owner_elem == owner
-                && is_word_item(&line_items[idx])
-            {
-                let bs = word_str.len();
-                word_str.push_str(&line_items[idx].shaped_text);
-                let be = word_str.len();
-                ranges.push((idx, bs, be));
-                idx += 1;
+            if i > body_start && joins[i] && !item.shaped_text.is_empty() {
+                // 真实连接必在同一文字绘制段内，依据这段的样式先排除不允许延展的接缝。
+                // 被排除的文字仍参与整词分割、连接判定和附标定位。
+                let style = self.style(line_items[i - 1].owner_elem);
+                if let Some(target) = KashidaTarget::at(i - 1, style) {
+                    places.push((text.len(), target));
+                }
             }
-            if idx - w_start < 2
-                || !word_str
-                    .chars()
-                    .any(|ch| ('\u{0600}'..='\u{06FF}').contains(&ch))
-            {
-                continue;
-            }
-            let Some(opp) = crate::akshara::find_arabic_kashida_opportunity(&word_str) else {
-                continue;
-            };
-            let Some(pair) = ranges.windows(2).find(|pair| pair[1].1 == opp.byte_offset) else {
-                continue;
-            };
-            if has_rtl_seam(pair[1].0, pair[0].0) {
-                kashida_targets.push((pair[0].0, self.style(owner).font_size));
-            }
+            text.push_str(&item.shaped_text);
         }
-        kashida_targets
+        if places.is_empty() {
+            return Vec::new();
+        }
+        let at = |byte: usize| {
+            places
+                .binary_search_by_key(&byte, |&(offset, _)| offset)
+                .ok()
+                .map(|j| places[j].1)
+        };
+        text.unicode_word_indices()
+            .filter(|(_, word)| word.chars().any(crate::akshara::is_arabic_letter))
+            .filter_map(|(start, word)| {
+                let chosen =
+                    crate::akshara::arabic_kashida_where(word, |byte| at(start + byte).is_some())?;
+                at(start + chosen.byte_offset)
+            })
+            .collect()
     }
+
     fn spread_kashida(
-        kashida_targets: &[(usize, f64)],
-        container_style: &ComputedStyle,
+        targets: &[KashidaTarget],
         has_slots: bool,
         total_extra: f64,
         kashida_before: &mut [f64],
     ) -> f64 {
-        let mut kashida_total = 0.;
-        if !kashida_targets.is_empty() {
-            let n = kashida_targets.len();
-            if container_style.text_justify == crate::style::TextJustify::Kashida {
-                let budget = if has_slots {
-                    total_extra * 0.85
-                } else {
-                    total_extra
-                };
-                let mut prev = 0.0_f64;
-                for (i, &(target_li, _)) in kashida_targets.iter().enumerate() {
-                    let next = if i + 1 == n {
-                        budget
-                    } else {
-                        budget * ((i + 1) as f64 / n as f64)
-                    };
-                    let w = (next - prev)
-                        .max(0.0)
-                        .min((total_extra - kashida_total).max(0.0));
-                    prev = next;
-                    if w > 0.0 {
-                        kashida_before[target_li] += w;
-                        kashida_total += w;
-                    }
-                }
+        if targets.is_empty() {
+            return 0.;
+        }
+        // 先给自动候选分配原有的按词份额，逐个服从本地字号限制。
+        let share = total_extra * 0.6 / targets.len() as f64;
+        let mut used: f64 = 0.;
+        let mut requested = 0;
+        for target in targets {
+            if let Some(limit) = target.auto_limit {
+                let width = share.min(limit).max(0.).min((total_extra - used).max(0.));
+                kashida_before[target.unit] += width;
+                used += width;
             } else {
-                let budget = total_extra * 0.6;
-                let share = budget / n as f64;
-                for &(target_li, font_size) in kashida_targets {
-                    let cap = 0.75 * font_size;
-                    let w = share
-                        .min(cap)
-                        .max(0.0)
-                        .min((total_extra - kashida_total).max(0.0));
-                    if w > 0.0 {
-                        kashida_before[target_li] += w;
-                        kashida_total += w;
-                    }
-                }
+                requested += 1;
             }
         }
-        kashida_total
+        // 有其他扩展机会时为它们预留 15%。显式延展平分扣除自动延展后的预算。
+        let budget = if has_slots {
+            total_extra * 0.85
+        } else {
+            total_extra
+        };
+        let remaining = (budget - used).max(0.);
+        let mut previous = 0.;
+        for (i, target) in targets
+            .iter()
+            .filter(|t| t.auto_limit.is_none())
+            .enumerate()
+        {
+            let next = if i + 1 == requested {
+                remaining
+            } else {
+                remaining * ((i + 1) as f64 / requested as f64)
+            };
+            let width = (next - previous).max(0.).min((total_extra - used).max(0.));
+            kashida_before[target.unit] += width;
+            used += width;
+            previous = next;
+        }
+        used
     }
 
     fn visual_spacing(
@@ -751,20 +773,13 @@ impl<'a> LayoutContext<'a> {
             let has_arabic_rtl = has_rtl
                 && line_items[body_start..body_end].iter().any(|it| {
                     it.is_plain_text()
-                        && it
-                            .shaped_text
-                            .chars()
-                            .any(|ch| ('\u{0600}'..='\u{06FF}').contains(&ch))
+                        && it.shaped_text.chars().any(crate::akshara::is_arabic_letter)
                 });
-            let enable_kashida = container_style.text_justify == crate::style::TextJustify::Kashida
-                || (container_style.text_justify == crate::style::TextJustify::Auto
-                    && has_arabic_rtl);
-            if enable_kashida {
+            if has_arabic_rtl {
                 let kashida_targets =
                     self.kashida_targets(line_items, &pieces, body_start, body_end);
                 kashida_total = Self::spread_kashida(
                     &kashida_targets,
-                    container_style,
                     !justify_slots.is_empty(),
                     total_extra,
                     &mut kashida_before,
@@ -932,6 +947,9 @@ impl<'a> LayoutContext<'a> {
             hyphen_owner,
         );
         self.last_line_hung_inline = hung;
+        // 仅有实际延展时才分配。按行内下标记录已移位的簇，避免每次插入都
+        // 重新扫描本片段内已经绘制的全部连接。
+        let mut shifted_joins = None;
         let line_items = relocated.as_deref().unwrap_or(line_items);
         // CLREQ §2.2.3 专名号 / 书名号防粘连断口预扫描（仅 `Exact` 模式生效）：
         // 记录同行视觉顺序上各文本片段的盒边、首尾空白与装饰层，避免相邻同级行内装饰线粘连。
@@ -1210,8 +1228,8 @@ impl<'a> LayoutContext<'a> {
                 });
             // 行内截断以 HarfBuzz 簇为单位：记录每个字形的笔位、前进量与所属簇。
             let mut unit_pens: Vec<(f64, f64, usize)> = Vec::with_capacity(glyphs.len());
-            // 本片段中需补绘的阿拉伯语 Kashida 接缝 `(target_li, seam_x, kashida_w)`。
-            let mut kashida_seams: Vec<(usize, f64, f64)> = Vec::new();
+            // 本片段中需补绘的阿拉伯语 Kashida 接缝 `(seam_x, kashida_w)`。
+            let mut kashida_seams: Vec<(f64, f64)> = Vec::new();
             for (k, ((glyph, ch), &cluster)) in glyphs.iter().zip(&clusters).enumerate() {
                 let mut g = glyph.clone();
                 let space = *ch == ' ';
@@ -1226,12 +1244,18 @@ impl<'a> LayoutContext<'a> {
                 // RTL 视觉从左到右扫描时，在首次进入目标右侧字母字素簇之前插入 Kashida 接缝，
                 // 使该簇的全部基字形与附标整体右移 `kashida_w`、左侧后继字母留在原位。
                 if kashida_before[li] > 0.0
-                    && (k == 0 || glyph_items[k - 1] != li)
-                    && !kashida_seams.iter().any(|&(used_li, _, _)| used_li == li)
+                    && k > 0
+                    && glyph_items[k - 1] == li + 1
+                    && clusters[k - 1] != cluster
                 {
-                    let kw = kashida_before[li];
-                    kashida_seams.push((li, gx, kw));
-                    gx += kw;
+                    let shifted =
+                        shifted_joins.get_or_insert_with(|| vec![false; line_items.len()]);
+                    if !shifted[li] {
+                        shifted[li] = true;
+                        let kw = kashida_before[li];
+                        kashida_seams.push((gx, kw));
+                        gx += kw;
+                    }
                 }
                 if glyph_items.get(k + 1) != Some(&li) {
                     let (before, after) = justify_space[li];
@@ -1725,7 +1749,7 @@ impl<'a> LayoutContext<'a> {
         font_weight: u16,
         color: [u8; 4],
         baseline_y: f64,
-        seams: &[(usize, f64, f64)],
+        seams: &[(f64, f64)],
     ) {
         if seams.is_empty() || font_size <= 0.0 {
             return;
@@ -1804,7 +1828,7 @@ impl<'a> LayoutContext<'a> {
         } else {
             0.0
         };
-        for &(_, seam_x, kashida_w) in seams {
+        for &(seam_x, kashida_w) in seams {
             if !kashida_w.is_finite() || kashida_w <= 0.0 {
                 continue;
             }
