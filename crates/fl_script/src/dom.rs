@@ -325,6 +325,17 @@ pub(crate) fn kind_cost(kind: &NodeKind) -> (usize, usize) {
     }
 }
 
+/// iframe 元素的一次插入对应一个可导航对象，移出文档即销毁。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrameNavigation {
+    /// 最近一次请求的导航。
+    pub(crate) requested: u64,
+    /// 已提交、当前活动的文档。提交前沿用上一份，加载失败后为空。
+    pub(crate) committed: Option<u64>,
+    /// 页面登记表里的可导航对象编号，首次提交时分配。
+    pub(crate) navigable: Option<usize>,
+}
+
 /// 可变 HTML5 DOM 树。
 #[derive(Debug, Clone)]
 pub struct ScriptDom {
@@ -360,7 +371,7 @@ pub struct ScriptDom {
     /// 禁用状态从属于当前样式表。样式块重建或节点被摘除后清除。
     pub(crate) disabled_styles: BTreeSet<NodeId>,
     /// 仅登记已由宿主发现的 iframe。元素句柄在再次插入后不变，文档身份必须变化。
-    pub(crate) frame_revisions: BTreeMap<NodeId, u64>,
+    pub(crate) frames: BTreeMap<NodeId, FrameNavigation>,
     next_frame_revision: u64,
     /// 页面级共用的配额记账（[`ScriptDom::join_pool`]）；不在记账里时只按本文档计。
     pool: PoolLink,
@@ -959,17 +970,42 @@ impl ScriptDom {
     }
 
     pub(crate) fn frame_revision(&mut self, id: NodeId) -> u64 {
-        *self.frame_revisions.entry(id).or_insert_with(|| {
-            self.next_frame_revision += 1;
-            self.next_frame_revision
-        })
+        let next = &mut self.next_frame_revision;
+        self.frames
+            .entry(id)
+            .or_insert_with(|| {
+                *next += 1;
+                FrameNavigation {
+                    requested: *next,
+                    committed: None,
+                    navigable: None,
+                }
+            })
+            .requested
+    }
+
+    /// `revision` 是否为 `id` 当前活动的文档。
+    pub(crate) fn frame_is_active(&self, id: NodeId, revision: u64) -> bool {
+        self.frames
+            .get(&id)
+            .is_some_and(|f| f.committed == Some(revision))
+    }
+
+    /// `revision` 是否仍是 `id` 最近一次请求的导航。
+    pub(crate) fn frame_is_latest(&self, id: NodeId, revision: u64) -> bool {
+        self.frames
+            .get(&id)
+            .is_some_and(|f| f.requested == revision)
     }
 
     /// HTML iframe attribute change steps：srcdoc 遮蔽 src，sandbox 由下次导航读取。
-    /// 同值重写也会重新处理属性。失效的旧文档不能在下一轮任务中复活。
+    /// 同值重写也会重新处理属性。这里只登记请求，宿主提交前旧文档仍是活动文档。
     fn frame_attribute_changed(&mut self, id: NodeId, key: &str) {
         if key == "srcdoc" || (key == "src" && !self.has_attr(id, "srcdoc")) {
-            self.frame_revisions.remove(&id);
+            if let Some(frame) = self.frames.get_mut(&id) {
+                self.next_frame_revision += 1;
+                frame.requested = self.next_frame_revision;
+            }
         }
     }
 
@@ -2609,7 +2645,7 @@ impl TreeSink for ArenaSink {
             template_contents: self.template_contents.into_inner(),
             scroll_offsets: BTreeMap::new(),
             disabled_styles: BTreeSet::new(),
-            frame_revisions: BTreeMap::new(),
+            frames: BTreeMap::new(),
             next_frame_revision: 0,
             pool: PoolLink::default(),
         };

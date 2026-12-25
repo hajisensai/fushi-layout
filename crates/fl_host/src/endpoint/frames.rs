@@ -274,6 +274,8 @@ impl Page {
                 self.contexts[i]
                     .js
                     .dispatch_frame_load(element.handle, revision)?;
+            } else {
+                self.contexts[i].js.commit_empty_frame(element.handle)?;
             }
         }
     }

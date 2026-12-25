@@ -42,7 +42,7 @@ function observeQuery(target, source, media) {
 }
 
 function fireViewport(resized) {
-  if (resized) reflectApply(originalDispatch, windowEvents, [new UIEvent('resize', { __proto__: null, view: global })]);
+  if (resized) reflectApply(originalDispatch, windowEvents, [new UIEvent('resize', { __proto__: null, view: currentWindow() })]);
   // 先记下这一轮的所有变化。监听器里创建的查询从新视口开始，不在本轮递归触发。
   const live = list(), changed = list();
   for (let i = 0; i < viewportQueries.length; i++) {

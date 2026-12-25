@@ -388,7 +388,7 @@ fn only_effective_source_changes_navigate_and_use_the_new_sandbox() {
             setTimeout(()=>{
               add(old===f.contentWindow?'A':'wrong');
               f.srcdoc=f.srcdoc;
-              setTimeout(()=>add(old!==f.contentWindow?'B':'wrong'),1);
+              setTimeout(()=>add(old===f.contentWindow?'B':'wrong'),1);
             },1);
           }
         </script>
@@ -398,6 +398,64 @@ fn only_effective_source_changes_navigate_and_use_the_new_sandbox() {
     )
     .unwrap();
     assert_eq!(page.metadata["semantics"][0]["label"], "LAB");
+}
+
+/// #241：导航提交前仍是旧窗口，代理对象前后不变。旧文档的消息与定时器不得进入新文档。
+#[test]
+fn the_window_proxy_survives_navigation_without_leaking_old_tasks() {
+    let mut host = Endpoint::interactive(Arc::new(Package::default()));
+    let body = r#"<div id=log></div><script>
+        const log=[];
+        function note(s){log.push(s);document.getElementById('log').textContent=log.join(' ')}
+        function listener(name){
+          return "<body id="+name+"><script>window.name='"+name+"';addEventListener('message',e=>parent.note('"+name+":'+e.data));"+
+            "parent.note('"+name+":'+[frameElement.contentWindow===window,parent.frames[0]===window,self===window,document.defaultView===window]);"+
+            (name==='old'?"setTimeout(()=>parent.note('stale'),40)":"")+"<\/script>";
+        }
+        function change(){
+          const f=document.getElementById('f'), w=f.contentWindow;
+          w.postMessage('queued','*');
+          f.srcdoc=listener('new');
+          note('same:'+[f.contentWindow===w,frames[0]===w,frames.length,w.document.body.id]);
+          f.contentWindow.postMessage('late','*');
+          setTimeout(()=>{
+            note('after:'+[f.contentWindow===w,frames[0]===w,w.document.body.id,w.name,w.document===f.contentDocument]);
+            w.postMessage('hello','*');
+          },1);
+        }</script>
+        <iframe id=f></iframe><script>document.getElementById('f').srcdoc=listener('old');setTimeout(change,5)</script>"#;
+    let page = call(&mut host, request(body)).unwrap();
+    assert_eq!(
+        page.metadata["semantics"][0]["label"],
+        "old:true,true,true,true same:true,true,1,old new:true,true,true,true \
+         after:true,true,new,new,true new:hello"
+    );
+}
+
+/// 代理跟随导航换源：转到不透明源后只剩跨源属性，转回同源后恢复，对象始终是同一个。
+#[test]
+fn a_stable_proxy_rechecks_the_origin_of_the_committed_document() {
+    let mut host = Endpoint::interactive(Arc::new(Package::default()));
+    let body = r#"<div id=log></div><script>
+        const log=[];
+        function note(s){log.push(s);document.getElementById('log').textContent=log.join(' ')}
+        function probe(w){try{return w.document.body.id}catch(e){return e.name}}
+        const f=()=>document.getElementById('f');
+        let w=null, reply=null;
+        addEventListener('message',e=>{reply=e;note(e.data+':'+[e.source===w,e.origin])});
+        function step(n){
+          if(n===0){w=f().contentWindow;note(probe(w));f().setAttribute('sandbox','allow-scripts');
+            f().srcdoc="<body id=opaque><script>parent.postMessage([self===window,window.document===document,(()=>{try{return top.document&&'open'}catch(e){return e.name}})()].join('/'),'*')<\/script>";}
+          if(n===1){note([f().contentWindow===w,probe(w),f().contentDocument]);f().removeAttribute('sandbox');f().srcdoc='<body id=back>';}
+          if(n===2){note([f().contentWindow===w,probe(w)]);return}
+          setTimeout(()=>step(n+1),5);
+        }</script>
+        <iframe id=f srcdoc="<body id=first>"></iframe><script>setTimeout(()=>step(0),1)</script>"#;
+    let page = call(&mut host, request(body)).unwrap();
+    assert_eq!(
+        page.metadata["semantics"][0]["label"],
+        "first true/true/SecurityError:true,null true,SecurityError, true,back"
+    );
 }
 
 #[test]

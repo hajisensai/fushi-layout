@@ -24,7 +24,7 @@ function installWebApis(api) {
     global, native, wrapNode, wrapNullable, wrapIdList, idOf, thisId, tokenListId, domResult,
     listenerMap, removeListener, newList, listPush, splitTokens, DOMException, Event, CustomEvent,
     EventTarget, Node, Element, HTMLElement, Document, DocumentFragment, Text, Comment,
-    DOMTokenList, documentNode, windowEvents, reportError, scheduleCallback, setOpen, nowMs,
+    DOMTokenList, documentNode, windowEvents, reportError, scheduleCallback, setOpen, nowMs, currentWindow,
     // ErrorEvent 只有 dom_shim.js 一份：window.onerror 的五参数调用按它做 instanceof 判定。
     ErrorEvent,
     devicePixelRatio,
@@ -3120,7 +3120,7 @@ function installWebApis(api) {
     weakMapSet(clicking, el, true);
     try {
       const ev = new PointerEvent('click', {
-        bubbles: true, cancelable: true, composed: true, view: global, pointerId: -1,
+        bubbles: true, cancelable: true, composed: true, view: currentWindow(), pointerId: -1,
       });
       reflectApply(originalDispatch, el, [ev]);
     } finally {
