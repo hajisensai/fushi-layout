@@ -1227,7 +1227,7 @@ fn p14_gc_timing_is_deterministic() {
               cleared(function (i) { return function () { return i; }; })].join(',')",
         )
         .unwrap();
-    assert_eq!(out, "2590,5311,10529,11252,22870");
+    assert_eq!(out, "2877,5616,11269,11992,24350");
     // FinalizationRegistry 的清理回调在同一时刻入队，随后的任务里执行。
     let out = sess
         .eval_script(
@@ -1238,7 +1238,7 @@ fn p14_gc_timing_is_deterministic() {
              keep2 = null; n + ':' + fired.length",
         )
         .unwrap();
-    assert_eq!(out, "69676:0");
+    assert_eq!(out, "74302:0");
     assert_eq!(sess.eval_script("fired.join(',')").unwrap(), "a");
 }
 
@@ -1270,17 +1270,17 @@ fn p14_memory_limit_trip_point_is_deterministic() {
         count("function () { return i; }"),
         count("new Uint8Array(1000)"),
     ];
-    // 前五种每步分配都很小，触顶时连 InternalError 对象也分配不出来，QuickJS 抛出 null（上游行为）；
-    // 最后一种每步分配约 1 KiB，触顶时还能分配出错误对象。
+    // 扩展行内声明的别名和语法检查会改变常驻字节码。触顶时只有第二种探针还能分配 InternalError，其余抛出 null。
+    // 同时锁定首次触顶的位置和异常类型，防止跨平台分配序列分岔。
     assert_eq!(
         got,
         [
-            "49916:null",
+            "49544:null",
             "92171:out of memory",
-            "8088:null",
-            "20768:null",
-            "49915:null",
-            "7911:out of memory"
+            "8032:null",
+            "20619:null",
+            "49543:null",
+            "7856:null"
         ]
     );
 }

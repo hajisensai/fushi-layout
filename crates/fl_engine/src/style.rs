@@ -24,6 +24,8 @@ pub(crate) mod clip_path;
 mod columns;
 #[path = "page_style.rs"]
 mod page_style;
+#[path = "presentation.rs"]
+pub(crate) mod presentation;
 pub(crate) use columns::{BoxDecorationBreak, BreakBetween, ColumnStride, FragmentationKind};
 #[path = "box_align.rs"]
 pub(crate) mod box_align;
@@ -56,6 +58,8 @@ mod list_ordinal;
 pub(crate) mod media;
 #[path = "overflow_style.rs"]
 pub(crate) mod overflow_style;
+#[path = "pointer_input.rs"]
+pub(crate) mod pointer_input;
 #[path = "position_style.rs"]
 mod position_style;
 #[path = "quirks.rs"]
@@ -64,8 +68,11 @@ mod quirks;
 mod quirks_sheet;
 #[path = "quotes.rs"]
 pub(crate) mod quotes;
+#[path = "scroll_style.rs"]
+pub(crate) mod scroll_style;
 #[path = "visibility.rs"]
 mod visibility;
+pub(crate) use visibility::{PointerEvents, PointerMode};
 pub use visibility::{UserSelect, Visibility};
 #[path = "selector_match.rs"]
 mod selector_match;
@@ -133,7 +140,7 @@ pub mod paint_color;
 mod pseudo_style;
 pub(crate) use pseudo_style::InitialLetter;
 #[path = "supports.rs"]
-mod supports;
+pub(crate) mod supports;
 #[path = "unsupported.rs"]
 pub mod unsupported;
 // 样式表结构与条件规则：嵌套、@media / @supports / @container / @layer / @import / @scope /
@@ -861,8 +868,9 @@ pub struct ComputedStyle {
     /// `visibility`（继承），见 visibility.rs。
     pub visibility: Visibility,
     pub user_select: UserSelect,
-    /// HTML 盒的 pointer-events，继承后仍允许后代显式恢复 auto。
-    pub(crate) pointer_events: bool,
+    pointer_input: Option<std::sync::Arc<pointer_input::Input>>,
+    /// 继承的指针策略保留 SVG 的几何语义。
+    pub(crate) pointer_events: PointerEvents,
     pub box_sizing: BoxSizing,
     pub list_style_type: ListStyleType,
     pub list_style_position: ListStylePosition,
@@ -918,6 +926,9 @@ pub struct ComputedStyle {
     pub(crate) font_match: crate::fonts::font_match::FontMatchStyle,
     // 保留独立的计算值，子元素继承后再算出实际用于整形的字号、字重和断行策略。
     pub(crate) font_size_adjust: Option<FontSizeAdjust>,
+    pub(crate) appearance: &'static str,
+    pub(crate) text_size_adjust: presentation::SizeAdjustment,
+    direct_text: bool,
     /// 跨脚本回退字体自动视觉字号协调（`-fl-font-harmonize: none | auto`，继承）。
     pub font_harmonize: bool,
     weight_axis: Option<u16>,
@@ -1070,7 +1081,8 @@ impl ComputedStyle {
             table: TableStyle::default(),
             visibility: Visibility::Visible,
             user_select: UserSelect::Auto,
-            pointer_events: true,
+            pointer_input: None,
+            pointer_events: PointerEvents::default(),
             box_sizing: BoxSizing::ContentBox,
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
@@ -1107,6 +1119,9 @@ impl ComputedStyle {
             font_variant: crate::font_features::FontVariantStyle::NORMAL,
             font_match: Default::default(),
             font_size_adjust: None,
+            appearance: "none",
+            text_size_adjust: Default::default(),
+            direct_text: false,
             font_harmonize: false,
             font_monospace: false,
             font_size_origin: font_size::SizeOrigin::INITIAL,
@@ -1254,7 +1269,8 @@ impl ComputedStyle {
             table: parent.table.inherited(),
             visibility: parent.visibility,
             user_select: parent.user_select,
-            pointer_events: parent.pointer_events,
+            pointer_input: pointer_input::inherited(parent),
+            pointer_events: parent.pointer_events.inherited(),
             box_sizing: BoxSizing::ContentBox,
             list_style_type: parent.list_style_type.clone(),
             list_style_position: parent.list_style_position,
@@ -1293,6 +1309,9 @@ impl ComputedStyle {
             font_variant: parent.font_variant.clone(),
             font_match: parent.font_match.clone(),
             font_size_adjust: parent.font_size_adjust,
+            appearance: "none",
+            text_size_adjust: parent.text_size_adjust,
+            direct_text: parent.direct_text,
             font_harmonize: parent.font_harmonize,
             weight_axis: parent.weight_axis,
             legacy_break_word: parent.legacy_break_word,
@@ -1501,6 +1520,7 @@ struct StyleRule {
 /// 一次级联计算里整棵树共用的输入（文档与求值 `vw` / `vh` 用的视口尺寸）。
 #[derive(Clone, Copy)]
 struct CascadeTree<'a> {
+    direct_text: bool,
     dom: &'a DomTree,
     viewport_w: f64,
     viewport_h: f64,
@@ -2040,6 +2060,9 @@ impl StyleEngine {
             root_style.dark_scheme = page_scheme.used_dark();
             let anim = animation::TreeState::from_dom(dom);
             let tree = CascadeTree {
+                // 对只提供非悬停粗指针的视口采用触屏排版。鼠标混合输入和无输入的
+                // 参考视口保留桌面尺寸。视口宽度和 DPR 都不能单独说明输入条件。
+                direct_text: env.pointer == "coarse" && !env.any_hover && !env.any_pointer_fine,
                 dom,
                 viewport_w,
                 viewport_h,
@@ -2282,6 +2305,7 @@ impl StyleEngine {
                 .unwrap_or_else(|| FontUnits::new(style, &self.fonts))
                 .used_size;
         }
+        style.apply_text_adjustment();
         if let Some(weight) = style.weight_axis {
             style.font_weight = weight;
         }
@@ -2466,6 +2490,7 @@ impl StyleEngine {
             }
         }
         unsupported::matched(&decl_stream);
+        presentation::prepare(&mut decl_stream);
         decl_stream.sort_by_key(|&(key, _, _)| key);
         // Blink `ValidPropertyFilter`：::first-line / ::first-letter / ::marker / ::selection
         // 规则只保留各自可用的属性子集（pseudo_style.rs）。
@@ -2580,6 +2605,14 @@ impl StyleEngine {
         } else {
             None
         };
+        let file_button = pseudo == Some(Pseudo::FileSelectorButton);
+        let button = file_button || (pseudo.is_none() && dom.tag_name(id) == Some("button"));
+        style.direct_text = tree.direct_text;
+        style.cascade_presentation(
+            parent_style,
+            presentation::native_control(control, button),
+            &decl_stream,
+        );
         if let Some(kind) = control {
             let disabled = button::disabled(dom, id);
             for (i, (important, key, value)) in
@@ -2633,7 +2666,6 @@ impl StyleEngine {
         // （html.css 的 input[type=button] 一组与 `::-webkit-file-upload-button`），再和按钮一样
         // 按作者声明决定原生主题是否让位。作者规则经 `::file-selector-button` /
         // `::-webkit-file-upload-button` 命中（rule.pseudo 与本次级联的 pseudo 相同）。
-        let file_button = pseudo == Some(Pseudo::FileSelectorButton);
         if file_button {
             let disabled = button::disabled(dom, id);
             for (i, (key, value)) in forms::file_button_declarations(style.dark_scheme, disabled)
@@ -2648,11 +2680,7 @@ impl StyleEngine {
             }
             decl_stream.sort_by_key(|&(key, _, _)| key);
         }
-        if file_button
-            || pseudo.is_none()
-                && (dom.tag_name(id) == Some("button")
-                    || matches!(control, Some(forms::Kind::InputButton | forms::Kind::Color)))
-        {
+        if button || matches!(control, Some(forms::Kind::InputButton | forms::Kind::Color)) {
             // color 输入是 kSquareButton 外观：与按钮共用 NativeThemeBase::PaintButton 与 ButtonFace 配色。
             button::Button::init(
                 &mut style,
@@ -3361,6 +3389,7 @@ fn apply_declaration(
     // 图片属性先于 display 类：object-fit 的完整取值在这里解析。
     image_style::apply(style, parent, key, val, ctx)
         || table_style::apply(style, parent, key, val, ctx)
+        || pointer_input::apply(style, parent, key, val)
         || visibility::apply(style, parent, key, val)
         || apply_display_declaration(style, parent, key, val)
         || crate::font_features::apply(&mut style.font_variant, &parent.font_variant, key, val)
@@ -3371,6 +3400,7 @@ fn apply_declaration(
         || position_style::apply(style, parent, key, val, ctx)
         || stacking_style::apply(style, parent, key, val)
         || overflow_style::apply(style, parent, key, val, ctx)
+        || scroll_style::apply(style, parent, key, val, ctx)
         || apply_sizing_declaration(style, key, val, ctx)
         || apply_margin_padding_declaration(style, parent, key, val, ctx)
         || apply_border_declaration(style, parent, key, val, ctx)
@@ -3714,7 +3744,7 @@ fn apply_writing_and_font_declaration(
             if val.eq_ignore_ascii_case("inherit") {
                 style.line_height = parent.line_height;
             } else if let Some(lh) = parse_line_height(val, ctx) {
-                style.line_height = lh;
+                style.set_line_height(lh);
             }
         }
         _ => return false,

@@ -24,7 +24,19 @@ const BORDER_STYLES: [&str; 10] = [
 const CURRENT_COLOR: &str = "currentcolor";
 
 /// 本模块能序列化的简写名（Blink `shorthands` 里词典脚本常读的那些）。
-const SHORTHANDS: [&str; 23] = [
+const SCROLL_AXES: [&str; 4] = [
+    "scroll-padding-block",
+    "scroll-padding-inline",
+    "scroll-margin-block",
+    "scroll-margin-inline",
+];
+const SHORTHANDS: [&str; 29] = [
+    "scroll-margin",
+    "scroll-padding",
+    SCROLL_AXES[0],
+    SCROLL_AXES[1],
+    SCROLL_AXES[2],
+    SCROLL_AXES[3],
     "margin",
     "padding",
     "inset",
@@ -52,11 +64,16 @@ const SHORTHANDS: [&str; 23] = [
 
 /// `name` 是否是简写（不参与计算样式的枚举）。
 pub fn is_shorthand(name: &str) -> bool {
-    SHORTHANDS.contains(&name)
+    name == "transition" || SHORTHANDS.contains(&name)
 }
 
 /// 按层叠顺序落一条声明：简写展开为长属性，其余原样写入。
 pub fn apply_declaration(map: &mut BTreeMap<String, String>, name: &str, value: &str) {
+    let name = match name {
+        "-webkit-appearance" => "appearance",
+        "-webkit-text-size-adjust" => "text-size-adjust",
+        other => other,
+    };
     let value = value.trim();
     let lower = value.to_ascii_lowercase();
     // CSS 全局关键字：`initial` / `unset` / `revert` 把整组长属性复位到初始值；`inherit`
@@ -85,7 +102,13 @@ pub fn apply_declaration(map: &mut BTreeMap<String, String>, name: &str, value: 
         return;
     }
     let expanded = match name {
-        "margin" | "padding" => expand_quad(value, |i| format!("{name}-{}", SIDES[i]), length),
+        "margin" | "padding" | "scroll-margin" | "scroll-padding" => {
+            expand_quad(value, |i| format!("{name}-{}", SIDES[i]), length)
+        }
+        key if SCROLL_AXES.contains(&key) => {
+            expand_pair(value, &format!("{key}-start"), &format!("{key}-end"))
+                .map(|pairs| pairs.into_iter().map(|(k, v)| (k, length(&v))).collect())
+        }
         "inset" => expand_quad(value, |i| SIDES[i].to_owned(), length),
         "border-width" => expand_quad(
             value,
@@ -138,6 +161,8 @@ pub fn apply_declaration(map: &mut BTreeMap<String, String>, name: &str, value: 
 
 /// 补齐简写涉及的长属性的初始值（已有值的不动）。边框样式为 `none` / `hidden` 时宽度计算为 0。
 pub fn add_initial_longhands(map: &mut BTreeMap<String, String>) {
+    map.entry("scroll-behavior".into())
+        .or_insert_with(|| "auto".into());
     for short in SHORTHANDS {
         let Some(longs) = longhands_of(short) else {
             continue;
@@ -160,6 +185,7 @@ pub fn add_initial_longhands(map: &mut BTreeMap<String, String>) {
             map.insert(format!("border-{side}-width"), "0px".to_owned());
         }
     }
+    crate::transition::defaults(map);
     // outline-width 不随 outline-style: none 归零：CfT 158 实测 `outline: thick solid red;
     // outline-style: none` 读回 `outline-width: 5px`，未设 outline 的元素读回 `3px`（medium）。
 }
@@ -180,6 +206,11 @@ pub fn resolve_current_color(map: &mut BTreeMap<String, String>) {
 /// 由长属性序列化各简写并写回表里（Blink `ComputedStyleUtils` 的规则）。拼不出来的简写
 /// （例如四边不同的 `border`）按 Chromium 写成空串。
 pub fn serialize_shorthands(map: &mut BTreeMap<String, String>) {
+    let _ = serialize_for_script(map, usize::MAX);
+}
+
+pub(crate) fn serialize_for_script(map: &mut BTreeMap<String, String>, limit: usize) -> Option<()> {
+    crate::transition::serialize_shorthand(map, limit)?;
     let mut out: Vec<(&str, String)> = Vec::new();
     {
         let get = |k: &str| map.get(k).map(String::as_str);
@@ -195,11 +226,22 @@ pub fn serialize_shorthands(map: &mut BTreeMap<String, String>) {
                 get(&format!("border-{s}-color"))?
             ))
         };
-        if let Some(v) = quad(&|i| format!("margin-{}", SIDES[i])) {
-            out.push(("margin", v));
+        for key in ["margin", "padding", "scroll-margin", "scroll-padding"] {
+            if let Some(v) = quad(&|i| format!("{key}-{}", SIDES[i])) {
+                out.push((key, v));
+            }
         }
-        if let Some(v) = quad(&|i| format!("padding-{}", SIDES[i])) {
-            out.push(("padding", v));
+        for key in SCROLL_AXES {
+            if let (Some(a), Some(b)) = (get(&format!("{key}-start")), get(&format!("{key}-end"))) {
+                out.push((
+                    key,
+                    if a == b {
+                        a.to_owned()
+                    } else {
+                        format!("{a} {b}")
+                    },
+                ));
+            }
         }
         if let Some(v) = quad(&|i| SIDES[i].to_owned()) {
             out.push(("inset", v));
@@ -233,70 +275,83 @@ pub fn serialize_shorthands(map: &mut BTreeMap<String, String>) {
         if let Some(v) = serialize_radius(&get) {
             out.push(("border-radius", v));
         }
-        if let (Some(x), Some(y)) = (get("overflow-x"), get("overflow-y")) {
-            out.push((
-                "overflow",
-                if x == y {
-                    x.to_owned()
-                } else {
-                    format!("{x} {y}")
-                },
-            ));
-        }
-        if let (Some(r), Some(c)) = (get("row-gap"), get("column-gap")) {
-            let v = if r == c {
-                r.to_owned()
-            } else {
-                format!("{r} {c}")
-            };
-            out.push(("gap", v.clone()));
-            out.push(("grid-gap", v));
-        }
-        if let (Some(g), Some(s), Some(b)) =
-            (get("flex-grow"), get("flex-shrink"), get("flex-basis"))
-        {
-            out.push(("flex", format!("{g} {s} {b}")));
-        }
-        if let (Some(d), Some(w)) = (get("flex-direction"), get("flex-wrap")) {
-            out.push(("flex-flow", format!("{d} {w}")));
-        }
-        out.push(("font", serialize_font(&get).unwrap_or_default()));
-        if let Some(v) = serialize_background_position(&get) {
-            out.push(("background-position", v));
-        }
-        if let Some(v) = serialize_background(&get) {
-            out.push(("background", v));
-        }
-        // Blink `outlineShorthand` 的长属性顺序：颜色、样式、宽度。
-        if let (Some(c), Some(s), Some(w)) = (
-            get("outline-color"),
-            get("outline-style"),
-            get("outline-width"),
-        ) {
-            out.push(("outline", format!("{c} {s} {w}")));
-        }
-        if let (Some(p), Some(i), Some(t)) = (
-            get("list-style-position"),
-            get("list-style-image"),
-            get("list-style-type"),
-        ) {
-            out.push(("list-style", format!("{p} {i} {t}")));
-        }
-        if let (Some(l), Some(s), Some(c)) = (
-            get("text-decoration-line"),
-            get("text-decoration-style"),
-            get("text-decoration-color"),
-        ) {
-            let thickness = get("text-decoration-thickness").filter(|t| *t != "auto");
-            let v = match thickness {
-                Some(t) => format!("{l} {t} {s} {c}"),
-                None => format!("{l} {s} {c}"),
-            };
-            out.push(("text-decoration", v));
-        }
+        serialize_layout_pairs(&get, &mut out);
+        serialize_paint_and_text(&get, &mut out);
     }
     for (k, v) in out {
         map.insert(k.to_owned(), v);
+    }
+    Some(())
+}
+
+fn serialize_layout_pairs<'a>(
+    get: &dyn Fn(&str) -> Option<&'a str>,
+    out: &mut Vec<(&'static str, String)>,
+) {
+    if let (Some(x), Some(y)) = (get("overflow-x"), get("overflow-y")) {
+        out.push((
+            "overflow",
+            if x == y {
+                x.to_owned()
+            } else {
+                format!("{x} {y}")
+            },
+        ));
+    }
+    if let (Some(r), Some(c)) = (get("row-gap"), get("column-gap")) {
+        let v = if r == c {
+            r.to_owned()
+        } else {
+            format!("{r} {c}")
+        };
+        out.push(("gap", v.clone()));
+        out.push(("grid-gap", v));
+    }
+    if let (Some(g), Some(s), Some(b)) = (get("flex-grow"), get("flex-shrink"), get("flex-basis")) {
+        out.push(("flex", format!("{g} {s} {b}")));
+    }
+    if let (Some(d), Some(w)) = (get("flex-direction"), get("flex-wrap")) {
+        out.push(("flex-flow", format!("{d} {w}")));
+    }
+}
+
+fn serialize_paint_and_text<'a>(
+    get: &dyn Fn(&str) -> Option<&'a str>,
+    out: &mut Vec<(&'static str, String)>,
+) {
+    out.push(("font", serialize_font(get).unwrap_or_default()));
+    if let Some(v) = serialize_background_position(get) {
+        out.push(("background-position", v));
+    }
+    if let Some(v) = serialize_background(get) {
+        out.push(("background", v));
+    }
+    // Blink `outlineShorthand` 的长属性顺序：颜色、样式、宽度。
+    if let (Some(c), Some(s), Some(w)) = (
+        get("outline-color"),
+        get("outline-style"),
+        get("outline-width"),
+    ) {
+        out.push(("outline", format!("{c} {s} {w}")));
+    }
+    if let (Some(p), Some(i), Some(t)) = (
+        get("list-style-position"),
+        get("list-style-image"),
+        get("list-style-type"),
+    ) {
+        out.push(("list-style", format!("{p} {i} {t}")));
+    }
+    if let (Some(l), Some(s), Some(c)) = (
+        get("text-decoration-line"),
+        get("text-decoration-style"),
+        get("text-decoration-color"),
+    ) {
+        let thickness = get("text-decoration-thickness").filter(|t| *t != "auto");
+        let v = match thickness {
+            Some(t) => format!("{l} {t} {s} {c}"),
+            None => format!("{l} {s} {c}"),
+        };
+        out.push(("text-decoration", v));
     }
 }
 
@@ -468,11 +523,14 @@ fn stretch_keyword(v: &str) -> Option<&'static str> {
 }
 
 /// 简写包含的长属性（序列化与复位用）。
-fn longhands_of(name: &str) -> Option<Vec<String>> {
+pub(crate) fn longhands_of(name: &str) -> Option<Vec<String>> {
     let sides =
         |f: &dyn Fn(&str) -> String| -> Vec<String> { SIDES.iter().map(|s| f(s)).collect() };
     Some(match name {
-        "margin" | "padding" => sides(&|s| format!("{name}-{s}")),
+        "margin" | "padding" | "scroll-margin" | "scroll-padding" => {
+            sides(&|s| format!("{name}-{s}"))
+        }
+        key if SCROLL_AXES.contains(&key) => vec![format!("{key}-start"), format!("{key}-end")],
         "inset" => sides(&|s| s.to_owned()),
         "border-width" => sides(&|s| format!("border-{s}-width")),
         "border-style" => sides(&|s| format!("border-{s}-style")),
@@ -537,9 +595,40 @@ fn longhands_of(name: &str) -> Option<Vec<String>> {
     })
 }
 
+/// 未显式声明的过渡端点。只为需要比较的长属性求值，复用简写的初始值表。
+pub(crate) fn transition_initial(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "transform" | "translate" | "rotate" | "scale" | "filter" | "backdrop-filter"
+        | "box-shadow" | "text-shadow" | "perspective" | "clip-path" => "none",
+        "color" => "rgb(0, 0, 0)",
+        "letter-spacing" | "word-spacing" => "0px",
+        "order" => "0",
+        "transform-origin" | "perspective-origin" => "50% 50%",
+        "width" | "height" | "min-width" | "min-height" | "inline-size" | "block-size"
+        | "z-index" | "pointer-events" => "auto",
+        "max-width" | "max-height" | "max-inline-size" | "max-block-size" | "float" | "clear" => {
+            "none"
+        }
+        "text-align" => "start",
+        "text-align-last" => "auto",
+        "box-sizing" => "content-box",
+        "white-space" | "word-break" => "normal",
+        "line-break" => "auto",
+        "object-fit" => "fill",
+        _ => initial_value(name)?,
+    })
+}
+
 /// 长属性的初始计算值（`font-family` 由引擎给出，这里不猜）。
 fn initial_value(name: &str) -> Option<&'static str> {
-    if name.starts_with("margin-") || name.starts_with("padding-") || name.ends_with("-radius") {
+    if name.starts_with("scroll-padding-") || name == "scroll-behavior" {
+        return Some("auto");
+    }
+    if name.starts_with("scroll-margin-")
+        || name.starts_with("margin-")
+        || name.starts_with("padding-")
+        || name.ends_with("-radius")
+    {
         return Some("0px");
     }
     if SIDES.contains(&name) {
@@ -1439,7 +1528,12 @@ fn normalize_longhand(name: &str, value: &str) -> String {
             .collect();
         return layers.join(", ");
     }
-    if name.starts_with("margin-") || name.starts_with("padding-") || name.ends_with("-radius") {
+    if name.starts_with("scroll-margin-")
+        || name.starts_with("scroll-padding-")
+        || name.starts_with("margin-")
+        || name.starts_with("padding-")
+        || name.ends_with("-radius")
+    {
         return length(value);
     }
     if name == "background-image" || name == "list-style-image" || name == "border-image-source" {
