@@ -171,15 +171,18 @@ struct Scan {
     leading_shy: bool,
     seen_word: bool,
     found_fit: bool,
+    /// 本行内已有能放下的常规断点，此后不得再用应急断点。
+    regular_fit: bool,
 }
 
 impl Scan {
-    fn record(&mut self, result: Split, word: bool) -> bool {
+    fn record(&mut self, result: Split, word: bool, regular: bool) -> bool {
         match result {
             Split::Stop => return true,
             Split::Skip => {}
             Split::Cost(v) => {
                 self.found_fit |= v == 0.;
+                self.regular_fit |= regular && v == 0.;
                 self.seen_word |= word;
             }
         }
@@ -1415,6 +1418,11 @@ impl LayoutContext<'_> {
                 continue;
             }
             let to = boundary + usize::from(until.is_some());
+            // CSS Text 3 §5.5：只有本行没有其他可接受的断点时，才能在词内任意处断开。
+            // 仅按全段最少次数择优，会把长词接在短词后面切开。
+            if scan.regular_fit && graph.emergency_at(to, i == 0) {
+                continue;
+            }
             let mut row = Row {
                 node: origin_node,
                 k,
@@ -1472,6 +1480,7 @@ impl LayoutContext<'_> {
             until,
         };
         let word = graph.points[row.j].1.is_none() || !row.node.protect_last;
+        let regular = !graph.emergency_at(to, row.node.i == 0);
         if !graph.planner.contains(edge.start, edge.from)
             && !graph.planner.contains(edge.boundary, edge.until)
         {
@@ -1480,7 +1489,7 @@ impl LayoutContext<'_> {
                 |track| track.transition(self, para, edge),
             );
             let result = self.try_edge(para, graph, search, row, step, cache);
-            return scan.record(result, word);
+            return scan.record(result, word, regular);
         }
         let limits = search.limits(row, para.width);
         let variants = graph.planner.variants(
@@ -1495,7 +1504,7 @@ impl LayoutContext<'_> {
             row.seen_word = scan.seen_word;
             let result = self.try_edge(para, graph, search, row, candidate, cache);
             // 某个读音分片过宽，不能据此排除同一基文的其他分片。
-            scan.record(result, word);
+            scan.record(result, word, regular);
         }
         false
     }

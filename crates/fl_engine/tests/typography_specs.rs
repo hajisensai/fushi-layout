@@ -2992,11 +2992,12 @@ fn body_punctuation_defaults_follow_language_and_inherited_opt_out() {
 
 #[test]
 fn emergency_breaks_are_optimized_without_splitting_short_words() {
-    // 20 字母的词必须断一次。前面已有 6 字母短词，后面有两个短词。
-    // 可通过在长词中部断一次同时排满前两行，不应只考虑贪心预排给出的第 17 字断点。
+    // 20 字母的词必须断一次。CSS Text 3 §5.5 只在本行没有其他可接受断点时允许词内断开，
+    // 首行的短词后已有空格断点，长词必须从新行起排。它在哪一处断开仍由全段择优，
+    // 余下部分与 6 字母短词同行，不应只考虑贪心预排给出的第 17 字断点。
     let text = "aaaaaa bbbbbbbbbbbbbbbbbbbb cccccc dddddddddddd";
     for css in ["overflow-wrap:anywhere", "overflow-wrap:break-word"] {
-        assert_eq!(optimal_probe(text, css), [272., 272., 192.], "{css}");
+        assert_eq!(optimal_probe(text, css), [96., 208., 224., 192.], "{css}");
     }
 }
 
