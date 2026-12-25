@@ -790,6 +790,33 @@ struct LineInfo {
     hyphen_owner: Option<NodeId>,
 }
 
+/// 竖排盒行内轴（物理高度）的约束。三个量各有来源，不能互相推算：父级给定的内容尺寸
+/// 既不是 `fit-content` 的可用空间，也不是百分比的基准。
+#[derive(Clone, Copy)]
+struct VerticalInlineSpace {
+    /// 外边距盒的可用空间，`auto` 填充与 `fit-content` 都据此求值。
+    available: f64,
+    /// 高度百分比的基准，包含块高度不确定时为 `None`。
+    percent_base: Option<f64>,
+    /// 父级已施加 min/max 的内容区高度。
+    fixed: Option<f64>,
+}
+
+impl VerticalInlineSpace {
+    /// 包含块的行内尺寸确定，同时作可用空间和百分比基准。
+    fn definite(containing: f64) -> Self {
+        Self {
+            available: containing,
+            percent_base: Some(containing),
+            fixed: None,
+        }
+    }
+
+    fn with_fixed(self, fixed: Option<f64>) -> Self {
+        Self { fixed, ..self }
+    }
+}
+
 /// 单个竖排（`vertical-rl`）块盒排版后的水平外边距折叠摘要。
 struct VerticalBlockResult {
     /// 不含本盒外边距的 border-box 宽度。
@@ -1430,8 +1457,8 @@ fn layout_flow(
     ctx.init_text_clusters(root_id, false);
 
     if root_wm.is_vertical() {
-        let res =
-            ctx.layout_vertical_block(root_id, 0.0, 0.0, viewport[1], true, true, None, root_wm);
+        let space = VerticalInlineSpace::definite(viewport[1]);
+        let res = ctx.layout_vertical_block(root_id, 0.0, 0.0, space, true, true, root_wm);
         if root_wm == WritingMode::VerticalRl {
             let dx = viewport[0] - res.border_width;
             if dx.abs() > 1e-6 {

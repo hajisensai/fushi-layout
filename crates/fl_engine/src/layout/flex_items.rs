@@ -104,6 +104,7 @@ impl<'a> LayoutContext<'a> {
     ) -> BlockResult {
         let mut style = self.style(id).clone();
         style.resolve_box_percentages(containing_width);
+        self.resolve_inline_keywords(id, &mut style, Some(containing_width));
         self.aspect_resolve_block_width(id, &mut style, containing_width);
         let [mt, _, mb, _] = style.margin;
         let [pt, pr, pb, pl] = style.padding;

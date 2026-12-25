@@ -16,7 +16,9 @@ use super::floats::{
     anchor_on_line, first_segment_end, line_capacity, ExclusionSpace, LineSlot, SlotRounds,
 };
 use super::{line_indent, rejoin_cluster_fragments, trim_trailing_spaces};
-use super::{ComputedStyle, InlineItem, LayoutContext, LengthOrAuto, LineInfo};
+use super::{
+    ComputedStyle, InlineItem, LayoutContext, LengthOrAuto, LineInfo, VerticalInlineSpace,
+};
 use crate::dom::NodeId;
 use crate::style::{FloatSide, WritingMode};
 
@@ -59,8 +61,8 @@ impl LayoutContext<'_> {
     /// `min(max-content, max(min-content, 可用空间))`（CSS 2.1 §10.3.5 的逻辑对应）。
     fn vertical_float_sizes(&mut self, id: NodeId, inline_size: f64) -> (f64, f64) {
         let mut s = self.style(id).clone();
+        s.resolve_box_percentages(inline_size);
         if s.writing_mode.is_vertical() {
-            s.resolve_box_percentages(inline_size);
             self.resolve_inline_keywords(id, &mut s, Some(inline_size));
         }
         let [mt, _, mb, _] = s.margin;
@@ -89,7 +91,8 @@ impl LayoutContext<'_> {
         inline_size: f64,
         writing_mode: WritingMode,
     ) -> (f64, f64) {
-        let s = self.style(id).clone();
+        let mut s = self.style(id).clone();
+        s.resolve_box_percentages(inline_size);
         let is_lr = writing_mode == WritingMode::VerticalLr;
         // 块向起止外边距：rl 的块起始在右，lr 在左。
         let (ms, me) = if is_lr {
@@ -97,7 +100,12 @@ impl LayoutContext<'_> {
         } else {
             (s.margin[1], s.margin[3])
         };
-        let mt = s.margin[0];
+        // 正交横排浮动的上外边距由 `layout_orthogonal_horizontal_block` 加上。
+        let mt = if s.writing_mode.is_vertical() {
+            s.margin[0]
+        } else {
+            0.
+        };
         let (content_h, outer_inline) = self.vertical_float_sizes(id, inline_size);
         let mut top = block_start;
         if let Some(t) = self.vertical_exclusions.last_float_top() {
@@ -119,10 +127,9 @@ impl LayoutContext<'_> {
             id,
             0.,
             content_y + inline_start + mt,
-            inline_size,
+            VerticalInlineSpace::definite(inline_size).with_fixed(height_override),
             true,
             false,
-            height_override,
             writing_mode,
         );
         let outer_block = (ms + res.border_width + me).max(0.);

@@ -589,12 +589,13 @@ impl LayoutContext<'_> {
     }
 
     /// 表格的行内尺寸（`ComputeTableInlineSize`）：指定尺寸不小于网格最小尺寸；
-    /// auto 时在 min 与 max 之间取可用空间。`overridden` 是父级指定的内容尺寸。
+    /// auto 时在 min 与 max 之间取可用空间。`percent_base` 为 `None` 时百分比按 auto 处理。
+    /// `overridden` 是父级已施加 min/max 的内容尺寸，只再受网格与标题的最小尺寸约束。
     pub(super) fn table_inline_size(
         &self,
         plan: &Plan,
         style: &ComputedStyle,
-        available: f64,
+        (available, percent_base): (f64, Option<f64>),
         overridden: Option<f64>,
         caption_min: f64,
     ) -> f64 {
@@ -608,6 +609,9 @@ impl LayoutContext<'_> {
         };
         // 表格的固有尺寸已经含两侧边框。标题和网格的最小尺寸是强制下限。
         let min = plan.min.max(caption_min);
+        if let Some(content) = overridden {
+            return (content + edges).max(min);
+        }
         let max = plan.max.max(min);
         let fit = (available - margins).clamp(min, max);
         let sizes = Some(((min - edges).max(0.), (max - edges).max(0.)));
@@ -616,7 +620,7 @@ impl LayoutContext<'_> {
             Some(crate::style::IntrinsicSize::MaxContent) => max,
             Some(crate::style::IntrinsicSize::FitContent) => fit,
             None => self
-                .resolve_length_raw(length, Some(available))
+                .resolve_length_raw(length, percent_base)
                 .map_or(fit, |v| {
                     Self::to_content_size(v, edges, style.box_sizing) + edges
                 }),
@@ -624,11 +628,11 @@ impl LayoutContext<'_> {
         let lower = self
             .resolve_min_size_content(
                 min_length,
-                Some(if min_length == MinSize::FitContent {
-                    available - margins
+                if min_length == MinSize::FitContent {
+                    Some(available - margins)
                 } else {
-                    available
-                }),
+                    percent_base
+                },
                 edges,
                 style.box_sizing,
                 sizes,
@@ -637,18 +641,17 @@ impl LayoutContext<'_> {
         let upper = self
             .resolve_max_size_content(
                 max_length,
-                Some(if max_length == MaxSize::FitContent {
-                    available - margins
+                if max_length == MaxSize::FitContent {
+                    Some(available - margins)
                 } else {
-                    available
-                }),
+                    percent_base
+                },
                 edges,
                 style.box_sizing,
                 sizes,
             )
             .unwrap_or(f64::INFINITY);
-        let content = overridden.unwrap_or(preferred - edges);
-        (content.min(upper).max(lower) + edges).max(min)
+        ((preferred - edges).min(upper).max(lower) + edges).max(min)
     }
 
     /// 行高：行的指定高度、单行单元格、基线对齐，再按跨度从小到大分配跨行单元格
@@ -872,7 +875,13 @@ impl LayoutContext<'_> {
         let plan = self.table_plan(id);
         let caption_min = self.caption_min(&plan);
         let overridden = self.width_override.get(&id).copied();
-        let assigned = self.table_inline_size(&plan, &style, available, overridden, caption_min);
+        let assigned = self.table_inline_size(
+            &plan,
+            &style,
+            (available, Some(available)),
+            overridden,
+            caption_min,
+        );
         let widths = plan.column_widths(assigned);
         // 求行高用折叠前的列位置；有折叠列时单元格最终按折叠后的列位置排版（table_collapse.rs）。
         let measure_offsets = plan.column_offsets(&widths);

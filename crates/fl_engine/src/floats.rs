@@ -564,7 +564,8 @@ impl LayoutContext<'_> {
             // 正交竖排浮动（Blink `ComputeMinMaxSizes` 对正交子盒先排版取块尺寸）：
             // 收缩适应宽度就是它按自身书写模式排版后的块尺寸。
             None if self.is_orthogonal_vertical_auto_width(id) => {
-                (self.measure_orthogonal_block(id).width - hp).max(0.0)
+                let rect = self.with_resolved_box(id, &s, |ctx| ctx.measure_orthogonal_block(id));
+                (rect.width - hp).max(0.0)
             }
             // aspect-ratio 由确定的块尺寸换算出行内尺寸，在收缩适应的可用空间里求值。
             None => match self.aspect_auto_width(id, &s, InlineSpace::fit_content(cb_width)) {
