@@ -11,14 +11,23 @@ use std::path::Path;
 
 /// 每组（父盒样式, 子盒样式）的子盒边框盒，`[x, y, 宽, 高]`，坐标相对父盒边框盒。
 fn boxes(cases: &[(&str, &str)]) -> Vec<[f64; 4]> {
+    let sections: Vec<_> = cases
+        .iter()
+        .map(|(parent, child)| (*parent, format!("<div style='{child}'>aa b c</div>")))
+        .collect();
+    children(&sections).into_iter().map(|c| c[0]).collect()
+}
+
+/// 每组（父盒样式, 内容）中各子元素的边框盒。
+fn children(cases: &[(&str, String)]) -> Vec<Vec<[f64; 4]>> {
     let mut html = String::from(
         r#"<!doctype html><style>
         @font-face {font-family:Ahem;src:url(tests/corpus/assets/ahem.woff)}
         body {margin:0} section {font:16px/24px Ahem}
         </style><body>"#,
     );
-    for (parent, child) in cases {
-        html += &format!("<section style='{parent}'><div style='{child}'>aa b c</div></section>");
+    for (parent, content) in cases {
+        html += &format!("<section style='{parent}'>{content}</section>");
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let options = RenderOptions {
@@ -40,8 +49,11 @@ fn boxes(cases: &[(&str, &str)]) -> Vec<[f64; 4]> {
     sections
         .iter()
         .map(|s| {
-            let r = s.children[0].rect;
-            [r.x - s.rect.x, r.y - s.rect.y, r.width, r.height]
+            s.children
+                .iter()
+                .map(|c| c.rect)
+                .map(|r| [r.x - s.rect.x, r.y - s.rect.y, r.width, r.height])
+                .collect()
         })
         .collect()
 }
@@ -200,4 +212,170 @@ fn orthogonal_column_flex_items_shrink_to_their_min_content_width() {
         ),
         (narrow, "writing-mode:horizontal-tb;width:96px", [32., 120.]),
     ]);
+}
+
+#[test]
+fn in_flow_flex_and_grid_containers_resolve_inline_keywords() {
+    let parent = "width:64px;height:240px";
+    let mut cases = Vec::new();
+    for display in ["flex", "grid"] {
+        cases.push((
+            format!("display:{display};width:min-content"),
+            [0., 32., 72.],
+        ));
+        cases.push((
+            format!("display:{display};width:max-content"),
+            [0., 96., 24.],
+        ));
+        cases.push((
+            format!("display:{display};width:fit-content"),
+            [0., 64., 48.],
+        ));
+        cases.push((
+            format!("display:{display};width:12px;min-width:min-content"),
+            [0., 32., 72.],
+        ));
+        cases.push((
+            format!("display:{display};max-width:min-content"),
+            [0., 32., 72.],
+        ));
+        // 剩余 32px 由两侧 auto 外边距均分。
+        cases.push((
+            format!("display:{display};margin:0 auto;width:min-content"),
+            [16., 32., 72.],
+        ));
+    }
+    let inputs: Vec<_> = cases.iter().map(|c| (parent, c.0.as_str())).collect();
+    for (r, (child, expected)) in boxes(&inputs).iter().zip(&cases) {
+        assert_eq!([r[0], r[2], r[3]], *expected, "{child}");
+    }
+}
+
+#[test]
+fn percentage_padding_of_orthogonal_boxes_uses_the_containing_inline_size_once() {
+    // CSS Box 3 §4：四边都以包含块行内尺寸为基准。
+    let horizontal = "width:80px;height:80px";
+    let vertical = "writing-mode:vertical-lr;width:240px;height:200px";
+    check_sizes(&[
+        // 内边距 8，可用高 64，两列。
+        (
+            horizontal,
+            "writing-mode:vertical-lr;padding:10%",
+            [64., 80.],
+        ),
+        (
+            horizontal,
+            "writing-mode:vertical-lr;padding:10%;float:left",
+            [64., 80.],
+        ),
+        (
+            horizontal,
+            "writing-mode:vertical-lr;padding:10%;display:inline-block",
+            [64., 80.],
+        ),
+        (
+            horizontal,
+            "writing-mode:vertical-lr;padding:10%;display:table",
+            [64., 80.],
+        ),
+        (
+            "width:240px;height:64px",
+            "display:flex;padding:10%;writing-mode:vertical-rl;height:min-content",
+            [120., 80.],
+        ),
+        // 竖排父盒的行内尺寸是高度：内边距 20。
+        (
+            vertical,
+            "writing-mode:vertical-lr;padding:10%;display:inline-block",
+            [64., 136.],
+        ),
+        (
+            vertical,
+            "writing-mode:horizontal-tb;padding:10%",
+            [136., 64.],
+        ),
+        (
+            vertical,
+            "writing-mode:horizontal-tb;padding:10%;display:inline-block",
+            [136., 64.],
+        ),
+    ]);
+}
+
+#[test]
+fn vertical_auto_height_of_positioned_boxes_excludes_insets() {
+    let parent = "writing-mode:vertical-rl;width:80px;height:80px;position:relative";
+    let child = "position:absolute;left:6px;writing-mode:vertical-rl;";
+    let cases = [
+        ("top:10px", [6., 10., 48., 70.]),
+        ("top:10px;height:fit-content", [6., 10., 48., 70.]),
+        ("bottom:10px", [6., 0., 48., 70.]),
+        // 80 − 10 − 2×4 = 62，仍容得下 "aa" 与 "b c" 两列。
+        ("top:10px;margin:4px 8px", [14., 14., 48., 62.]),
+        ("top:10px;display:table", [6., 10., 48., 70.]),
+        // 可用 20 小于最小内容 32。
+        ("top:60px", [6., 60., 72., 32.]),
+    ]
+    .map(|(rule, r)| (format!("{child}{rule}"), r));
+    let inputs: Vec<_> = cases.iter().map(|c| (parent, c.0.as_str())).collect();
+    for (r, (rule, expected)) in boxes(&inputs).iter().zip(&cases) {
+        assert_eq!(r, expected, "{rule}");
+    }
+}
+
+#[test]
+fn vertical_floats_apply_each_margin_once() {
+    let percent = "writing-mode:vertical-lr;width:64px;height:120px";
+    let rl = "writing-mode:vertical-rl;width:64px;height:120px";
+    let fixed = "writing-mode:vertical-lr;width:150px;height:64px";
+    let cases = [
+        // 120 的 10% 为 12；可用高 96 恰好一列。
+        (
+            percent,
+            "float:left;writing-mode:vertical-lr;margin:10%;max-height:max-content",
+            [12., 12., 24., 96.],
+        ),
+        (
+            percent,
+            "float:left;writing-mode:vertical-lr;margin:10%",
+            [12., 12., 24., 96.],
+        ),
+        // 块起始在右：64 − 12 − 24 = 28。
+        (
+            rl,
+            "float:left;writing-mode:vertical-rl;margin:10%",
+            [28., 12., 24., 96.],
+        ),
+        (
+            fixed,
+            "float:left;writing-mode:horizontal-tb;margin:4px 8px;width:min-content",
+            [8., 4., 32., 72.],
+        ),
+        (
+            fixed,
+            "float:left;writing-mode:horizontal-tb;margin:4px 8px;width:32px",
+            [8., 4., 32., 72.],
+        ),
+        (
+            percent,
+            "float:left;writing-mode:horizontal-tb;margin:10%;width:32px",
+            [12., 12., 32., 72.],
+        ),
+    ];
+    let inputs: Vec<_> = cases.iter().map(|c| (c.0, c.1)).collect();
+    for (r, (_, rule, expected)) in boxes(&inputs).iter().zip(&cases) {
+        assert_eq!(r, expected, "{rule}");
+    }
+}
+
+#[test]
+fn percentage_margins_of_vertical_floats_push_the_following_float() {
+    // 第一个浮动的外边距盒为 48×120，占满列高；第二个浮动只能从其后开始。
+    let html = "<div style='float:left;margin:10%;height:96px;width:24px'></div>\
+                <div style='float:left;height:40px;width:24px'></div>";
+    let parent = "writing-mode:vertical-lr;width:150px;height:120px";
+    assert_eq!(
+        children(&[(parent, html.to_owned())])[0],
+        [[12., 12., 24., 96.], [48., 0., 24., 40.]]
+    );
 }

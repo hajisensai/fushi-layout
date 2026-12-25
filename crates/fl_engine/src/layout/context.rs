@@ -229,12 +229,7 @@ impl<'a> LayoutContext<'a> {
     /// 解析，避免块流把分配的外尺寸再次当成基准。试排后重排总从原始百分比开始。
     pub(super) fn resolve_item_box(&mut self, id: NodeId, inline: f64) {
         let style = &self.styles[&id];
-        if style
-            .padding_pct
-            .iter()
-            .chain(&style.margin_pct)
-            .all(Option::is_none)
-        {
+        if !style.has_box_percentages() {
             return;
         }
         let mut used = Box::new(style.clone());
@@ -243,6 +238,29 @@ impl<'a> LayoutContext<'a> {
         used.margin_pct = Default::default();
         self.record_resolved_insets(id, &used);
         self.item_styles.insert(id, used);
+    }
+
+    /// 正交流以盒自身的尺寸继续排版，重取原样式会把它当成百分比基准。`style` 的四边已按
+    /// 包含块行内尺寸解析，`f` 期间以它作为该盒的使用样式，结束后恢复，重排仍从原始百分比开始。
+    pub(super) fn with_resolved_box<R>(
+        &mut self,
+        id: NodeId,
+        style: &ComputedStyle,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if !style.has_box_percentages() {
+            return f(self);
+        }
+        let mut used = Box::new(style.clone());
+        used.padding_pct = Default::default();
+        used.margin_pct = Default::default();
+        let saved = self.item_styles.insert(id, used);
+        let result = f(self);
+        match saved {
+            Some(prev) => self.item_styles.insert(id, prev),
+            None => self.item_styles.remove(&id),
+        };
+        result
     }
 
     /// 记录盒在流式排版中已按包含块行内尺寸解析出的物理内边距与外边距（供分页与滚动阶段读取）。

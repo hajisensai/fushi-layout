@@ -108,7 +108,20 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 竖排容器内的 `writing-mode: horizontal-tb` 正交块盒（建立独立横排 BFC）。
+    /// `style` 的四边百分比须已按包含块行内尺寸解析。
     pub(super) fn layout_orthogonal_horizontal_block(
+        &mut self,
+        id: NodeId,
+        origin_x: f64,
+        avail_y: f64,
+        style: &ComputedStyle,
+    ) -> VerticalBlockResult {
+        self.with_resolved_box(id, style, |ctx| {
+            ctx.layout_orthogonal_horizontal_resolved(id, origin_x, avail_y, style)
+        })
+    }
+
+    fn layout_orthogonal_horizontal_resolved(
         &mut self,
         id: NodeId,
         origin_x: f64,
@@ -357,7 +370,21 @@ impl<'a> LayoutContext<'a> {
     /// （行内尺寸）为 `auto` 时，先求内容区 `(min-content, max-content)`，再以包含块确定高度
     /// （未定时回退到视口高度）减去自身行内方向 margin / border / padding 得到可用空间，
     /// 取 `min(max-content, max(min-content, 可用空间))` 作为确定的内容区高度排版子元素。
+    /// `style` 的四边百分比须已按包含块行内尺寸解析。
     pub(super) fn layout_orthogonal_vertical_block(
+        &mut self,
+        id: NodeId,
+        avail_x: f64,
+        avail_y: f64,
+        style: &ComputedStyle,
+        is_bfc_root: bool,
+    ) -> BlockResult {
+        self.with_resolved_box(id, style, |ctx| {
+            ctx.layout_orthogonal_vertical_resolved(id, avail_x, avail_y, style, is_bfc_root)
+        })
+    }
+
+    fn layout_orthogonal_vertical_resolved(
         &mut self,
         id: NodeId,
         avail_x: f64,

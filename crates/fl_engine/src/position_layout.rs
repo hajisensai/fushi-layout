@@ -375,12 +375,13 @@ impl LayoutContext<'_> {
                 if !table && both_inline {
                     return Some(avail);
                 }
-                // 竖排的 fit-content 行内尺寸由竖排排版自行求取。
-                if vertical {
-                    return None;
-                }
-                let (mn, mx) = self.intrinsic_widths(id);
-                Some(mx.min(mn.max(avail)))
+                // 竖排同样在这里求值：竖排排版只知道整个包含块，不知道偏移。
+                let sizes = if vertical {
+                    self.vertical_intrinsic_heights(id)
+                } else {
+                    self.intrinsic_widths(id)
+                };
+                Some(Self::fit_inline_size(sizes, Some(avail)))
             });
         let block = self
             .resolve_length_raw(b_len, Some(b_cb))

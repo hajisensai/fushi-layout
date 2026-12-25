@@ -4442,6 +4442,13 @@ impl ComputedStyle {
         self.padding[side]
     }
 
+    pub(crate) fn has_box_percentages(&self) -> bool {
+        self.padding_pct
+            .iter()
+            .chain(&self.margin_pct)
+            .any(Option::is_some)
+    }
+
     /// 布局阶段按包含块行内尺寸解析四边百分比 `padding` 与 `margin`（CSS Box Model 3 §4/§5）。
     pub(crate) fn resolve_box_percentages(&mut self, containing_inline: f64) {
         if !containing_inline.is_finite() {
