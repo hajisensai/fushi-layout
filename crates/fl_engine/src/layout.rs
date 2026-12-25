@@ -1148,7 +1148,7 @@ fn layout_run(
     let mut containers = crate::style::ContainerSizes::new();
     ctx.measure_missing_containers(env.containers, &mut containers);
     ctx.seal_reflow();
-    ctx.fragment_columns();
+    ctx.fragment_columns(paged.map(|_| root_wm));
     let fragments = match paged {
         Some((model, resume)) => match ctx.fragment_pages(root_id, model, resume) {
             Some(f) => Some(f),
