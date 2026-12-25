@@ -608,13 +608,31 @@ pub fn render_host_pages(
     pointers: crate::style::Pointers,
     page: &PageOptions,
 ) -> Result<HostPages, String> {
+    render_host_pages_with_frames(document, base_dir, opts, axes, root, pointers, page, None)
+}
+
+/// 章节来自交互文档时，子框架和正文同时冻结。已拒绝的框架不能在分页时改按静态地址重新加载。
+#[allow(clippy::too_many_arguments)]
+pub fn render_host_pages_with_frames(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    root: crate::local_resource::ResourceRoot,
+    pointers: crate::style::Pointers,
+    page: &PageOptions,
+    subframes: Option<&[Option<crate::subframe::SubframeDoc>]>,
+) -> Result<HostPages, String> {
     check_matrix(opts, axes)?;
     let mut env = FrameEnv::with_root(axes, RasterMode::Portable, opts, root)?;
     env.keep_local_frames = true;
     env.pointers = pointers;
-    let frames = Frames::Static {
-        ancestors: Vec::new(),
-        sandbox: crate::subframe::Sandbox::NONE,
+    let frames = match subframes {
+        Some(list) => Frames::Given(list),
+        None => Frames::Static {
+            ancestors: Vec::new(),
+            sandbox: crate::subframe::Sandbox::NONE,
+        },
     };
     let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), Some(page))?;
     let (layout, scene, pages) = env.layout_styled(&mut styled, base_dir, opts, &frames)?;
