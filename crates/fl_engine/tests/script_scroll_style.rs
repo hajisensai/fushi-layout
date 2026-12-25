@@ -545,3 +545,6 @@ mod sheet;
 
 #[path = "script/pointer.rs"]
 mod pointer;
+
+#[path = "script/boundary.rs"]
+mod boundary;

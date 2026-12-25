@@ -1241,7 +1241,7 @@ fn layout_run(
     let mut scene = ctx.finish_paint(root_id, doc_width, doc_height, env.dpr, env.mode);
     ctx.paint_viewport_bars(&mut scene);
     // 一般变换的 L1 几何在绘制之后才映射：绘制始终使用变换前的局部坐标。
-    let hit_map = ctx.map_general_geometry(
+    let mut hit_map = ctx.map_general_geometry(
         root_id,
         &std::mem::take(&mut scene.paint_order),
         env.source_len,
@@ -1250,6 +1250,7 @@ fn layout_run(
     // 生成内容节点接在源 DOM 之后编号，脚本几何只保留源 DOM 的节点。逐片段矩形与 fl-tree/2 的
     // `fragments` 是同一份（client_rects.rs，已经过一般变换映射），这里只复制一份给脚本按节点查。
     let source_len = env.source_len;
+    hit_map.ports = scroll.ports;
     let script_geometry = export::ScriptGeometry {
         fragments: ctx
             .tracks

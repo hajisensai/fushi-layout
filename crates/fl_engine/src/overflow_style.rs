@@ -122,6 +122,8 @@ pub(crate) struct Extras {
     /// CSS Scroll Anchoring 1 §3。不继承；被排除的子树内仍可有独立的滚动口。
     pub(crate) no_anchor: bool,
     pub(crate) scroll_smooth: bool,
+    /// CSS Overscroll Behavior 1 §4。物理轴的边界默认动作，不继承。
+    pub(crate) boundary: [fl_script::scroll_view::boundary::Behavior; 2],
     pub(crate) scroll_insets: Option<Box<super::scroll_style::Insets>>,
     pub(crate) clip_margin: Option<(ClipBox, f64)>,
     /// `filter` 取非初始值（含颜色矩阵以外的 blur / drop-shadow 等）。

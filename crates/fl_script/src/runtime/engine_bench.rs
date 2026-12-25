@@ -26,11 +26,18 @@ pub fn console_message(report: &mut ConsoleReport, level: &str, depth: usize, el
 }
 
 pub fn inline_parts(name: &str, raw: &str) -> Option<Vec<(&'static str, String)>> {
+    if crate::scroll_view::boundary::axes(name, false).is_some() {
+        return crate::scroll_view::boundary::parts(name, raw);
+    }
     crate::transition::inline::parts(name, raw)
 }
 
 pub fn transition_text(values: [&str; 5]) -> Option<String> {
     crate::transition::inline::shorthand(values)
+}
+
+pub fn boundary_text(x: &str, y: &str) -> Option<String> {
+    crate::scroll_view::boundary::shorthand(x, y)
 }
 
 /// 每个 Boa 会话有自己的同步状态，动画启动、取消及计时均由生产实现处理。
@@ -45,7 +52,7 @@ impl Animations {
 
 /// 行内简写的可见序列化不能完整还原长属性的实时列表。
 pub fn declarations(dom: &ScriptDom, id: NodeId) -> impl serde::Serialize + '_ {
-    dom.inline_transitions(id)
+    dom.inline_groups(id)
 }
 
 pub fn set_attribute(

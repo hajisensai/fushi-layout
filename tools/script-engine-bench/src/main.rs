@@ -444,13 +444,17 @@ fn boa_bridge(ctx: &mut Context, sources: [&'static str; 2]) -> JsObject {
             engine_bench::console_message(&mut st().borrow_mut().console, &level, depth, elapsed);
             Ok(JsValue::undefined())
         }),
-        ("transitionParts", |_, a, c| {
+        ("inlineParts", |_, a, c| {
             Ok(json_val(&engine_bench::inline_parts(
                 &a_str(a, 0, c)?,
                 &a_str(a, 1, c)?,
             )))
         }),
-        ("transitionText", |_, a, c| {
+        ("inlineText", |_, a, c| {
+            if a.len() == 2 {
+                let text = engine_bench::boundary_text(&a_str(a, 0, c)?, &a_str(a, 1, c)?);
+                return Ok(s_val(text.as_deref().unwrap_or_default()));
+            }
             let text = engine_bench::transition_text([
                 &a_str(a, 0, c)?,
                 &a_str(a, 1, c)?,
@@ -1140,6 +1144,11 @@ mod tests {
             check(style.getPropertyValue('transition-duration') === '2s', 'duration');
             style.removeProperty('transition');
             check(style.getPropertyValue('transition-property') === '', 'remove');
+
+            style.setProperty('overscroll-behavior', 'contain none');
+            check(style.getPropertyValue('overscroll-behavior-x') === 'contain', 'x');
+            check(style.getPropertyValue('overscroll-behavior-y') === 'none', 'y');
+            check(style.getPropertyValue('overscroll-behavior') === 'contain none', 'boundary');
 
             return button.id;
         })()"#;

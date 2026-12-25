@@ -16,6 +16,8 @@ use interactive::Scripts;
 
 pub const PROTOCOL: u32 = 1;
 
+mod wheel;
+
 fn package_parent(name: &str) -> Result<std::path::PathBuf, Error> {
     if name.contains(['\\', ':', '\0', '?', '#'])
         || name.split('/').any(|s| matches!(s, "" | "." | ".."))
@@ -236,6 +238,14 @@ enum Request {
         version: Version,
         x: f64,
         y: f64,
+    },
+    ScrollAt {
+        version: Version,
+        retained: Option<Retained>,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
     },
     SetValue {
         version: Version,
@@ -556,6 +566,14 @@ impl Endpoint {
             }
             Request::PreviewScroll { version, x, y } => self.preview_scroll(version, [x, y]),
             Request::Frame { version } => Self::frame(self.session.snapshot(version)?),
+            Request::ScrollAt {
+                version,
+                retained,
+                x,
+                y,
+                dx,
+                dy,
+            } => self.scroll_at(version, [x, y], [dx, dy], retained.as_ref()),
             Request::Hit { version, x, y } => {
                 let hit = self.session.hit(version, x, y)?;
                 let s = self.session.snapshot(version)?;
@@ -622,7 +640,7 @@ impl Endpoint {
                 })
             }
         }?;
-        if !reply.png.is_empty() {
+        if !reply.png.is_empty() || reply.metadata.get("reuse").is_some() {
             self.scripts.annotate(&mut reply);
         }
         // 缓存生命周期跟随成功发布的版本。零字节的整图复用和只含补片的回复同样要核对。
