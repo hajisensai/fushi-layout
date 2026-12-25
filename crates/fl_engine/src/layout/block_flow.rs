@@ -320,6 +320,8 @@ impl<'a> LayoutContext<'a> {
             let inner = (snap_layout_unit(border_width)
                 - floor_layout_unit(pl)
                 - floor_layout_unit(pr)
+                - scrollbar[1]
+                - scrollbar[3]
                 - bl
                 - br)
                 .max(0.);
@@ -331,7 +333,7 @@ impl<'a> LayoutContext<'a> {
                 0.
             };
             (
-                snap_layout_unit(box_x) + bl + floor_layout_unit(pl) + offset,
+                snap_layout_unit(box_x) + bl + floor_layout_unit(pl) + scrollbar[3] + offset,
                 width,
             )
         } else {
@@ -403,7 +405,7 @@ impl<'a> LayoutContext<'a> {
             // 顺序填充、定高的分栏：交给块流 / 行内排版当前栏的高度（不可拆分浮动断在栏前）。
             let column_height = (style.columns.sequential()
                 && style.writing_mode == WritingMode::HorizontalTb
-                && !matches!(style.height, LengthOrAuto::Auto))
+                && (!matches!(style.height, LengthOrAuto::Auto) || self.sized_column_line(id)))
             .then_some(explicit_height)
             .flatten()
             .filter(|h| *h > 0.);

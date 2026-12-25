@@ -307,9 +307,11 @@ fn by_unit(n: usize, cp: u32) -> Value {
 #[test]
 fn native_forced_break_blank_page_and_byte_exact_repeated_paint() {
     let mut host = Endpoint::package(Arc::new(Pack));
-    let page=call(&mut host,chapter("<style>body{background:#efefef}p{background:green}</style><p>one</p><div style='break-before:right;height:2px'></div><p style='break-before:page'>one</p>",2)).unwrap();
+    let start = "<style>body{background:#efefef}p{background:green}</style><p>one</p>";
+    let body = format!("{start}<p style='break-before:right'>one</p>");
+    let page = call(&mut host, chapter(&body, 2)).unwrap();
     let first = native(&mut host, &page, by_page(0)).unwrap();
-    // 仓库按 Blink 的断页规则，right 只换页。中间页由空块显式占用。
+    // 两个右页之间由强制断点产生的空白页没有阅读单元，但能独立寻址、栅格化。
     assert_eq!(first.metadata["pages"], 3);
     assert_eq!(first.metadata["count"], 1);
     assert_eq!(first.metadata["side"], "right");
@@ -332,6 +334,14 @@ fn native_forced_break_blank_page_and_byte_exact_repeated_paint() {
         Err(Error::InvalidRange)
     ));
     assert_eq!(window(&mut host, &page).unwrap()["point"]["unit"], 0);
+    // 用两次普通强制断页和一个空块独立构造同一版面，逐页比较完整 PNG。
+    let reference=format!("{start}<div style='break-before:page;height:2px'></div><p style='break-before:page'>one</p>");
+    let control = call(&mut host, chapter(&reference, 2)).unwrap();
+    for (n, actual) in [first, blank, last].into_iter().enumerate() {
+        let expected = native(&mut host, &control, by_page(n)).unwrap();
+        assert_eq!(actual.metadata["count"], expected.metadata["count"]);
+        assert!(actual.png == expected.png, "第 {} 页的像素不同", n + 1);
+    }
 }
 
 #[test]
@@ -470,6 +480,67 @@ fn pick(
         host,
         json!({"op":"page_pick","version":version(p),"page":n,"origin":origin,"focus":focus}),
     )
+}
+
+#[test]
+fn split_syllable_reports_both_dom_boundaries_in_continuous_and_paged_hits() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let html = r#"<!doctype html><html data-fl-flow="neutral"><link rel="stylesheet" href="fonts.css"><style>body{font-family:var(--fl-font-devanagari);margin:0}p{margin:0;line-height:2}</style><p>क्<span>ष</span></p>"#;
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let mut host = Endpoint::new(&root).unwrap();
+        let page=call(&mut host,json!({"op":"load_chapter","chapter":"test","units":2,"html":html,"view":settings(mode,32)})).unwrap();
+        let first = locate(&mut host, &page, 0);
+        let sheet = native(&mut host, &page, by_page(0)).unwrap();
+        for paged in [false, true] {
+            let rect = if paged {
+                &sheet.metadata["first"]["rect"]
+            } else {
+                &first["rect"]
+            };
+            for edge in [0.25, 0.75] {
+                let (u, w) = if mode == "horizontal-tb" {
+                    (edge, 0.5)
+                } else {
+                    (0.5, edge)
+                };
+                let x = rect["x"].as_f64().unwrap() + rect["width"].as_f64().unwrap() * u;
+                let y = rect["y"].as_f64().unwrap() + rect["height"].as_f64().unwrap() * w;
+                let result = if paged {
+                    pick(&mut host, &page, 0, &json!({"page":0,"x":x,"y":y}), None)
+                } else {
+                    call(
+                        &mut host,
+                        json!({"op":"hit","version":version(&page),"x":x,"y":y}),
+                    )
+                }
+                .unwrap();
+                let hit = &result.metadata;
+                assert_eq!(
+                    hit["position"],
+                    json!({"path":"1/0","node_index":0,"offset":0}),
+                    "{mode} {paged} {hit}"
+                );
+                assert_eq!(
+                    hit["cluster_end"],
+                    json!({"path":"1/0/0","node_index":0,"offset":1})
+                );
+                assert_eq!(
+                    hit["caret"],
+                    hit[if edge < 0.5 {
+                        "position"
+                    } else {
+                        "cluster_end"
+                    }]
+                );
+                assert_eq!(hit["anchor"]["unit"], 0);
+                if paged {
+                    assert_eq!(hit["selection"]["text"], "क्ष");
+                } else {
+                    assert_eq!(hit["matches"], 1);
+                }
+            }
+        }
+    }
 }
 
 #[test]

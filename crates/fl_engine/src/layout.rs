@@ -9,6 +9,8 @@
 //!   `text-align: start / end / left / right / center / justify`、`letter-spacing`、`word-spacing`；
 //! - 输出：同时产出平台无关 [`DisplayList`] 与符合公共契约的 L1 转储（`fl-tree/2`）。
 
+#[path = "column_rules.rs"]
+mod column_rules;
 #[path = "decoration_geometry.rs"]
 pub(crate) mod decoration_geometry;
 #[path = "decoration_paint.rs"]
@@ -22,6 +24,7 @@ mod text_stroke;
 #[path = "vertical_decoration.rs"]
 mod vertical_decoration;
 
+pub(crate) use column_layout::first_page_key;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "aspect_ratio.rs"]
@@ -31,6 +34,7 @@ use aspect_ratio::InlineSpace;
 mod cjk_spacing_layout;
 #[path = "column_layout.rs"]
 mod column_layout;
+pub(crate) use column_layout::principal_writing_mode;
 #[path = "inline_clone.rs"]
 mod inline_clone;
 #[path = "page_margin_layout.rs"]
@@ -81,6 +85,8 @@ use crate::ruby::{
 };
 #[path = "annotation_overflow.rs"]
 mod annotation_overflow;
+#[path = "column_span.rs"]
+mod column_span;
 #[path = "emphasis.rs"]
 mod emphasis;
 #[path = "flex_layout.rs"]
@@ -172,7 +178,7 @@ pub struct LayoutConfig {
 }
 
 /// 逻辑行内格式化流里的单个项的载体。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum InlinePayload {
     /// 普通 DOM 文本字素簇。
     Text {
@@ -217,7 +223,7 @@ enum InlinePayload {
 }
 
 /// 逻辑行内格式化流里的单个可见项（字素簇、Ruby 列或纵中横单元）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct InlineItem {
     /// 附着在首尾可见项上的水平盒边。断成多行后只在元素的真正首尾占宽。
     edges: Vec<InlineEdge>,
@@ -278,7 +284,7 @@ fn rejoin_cluster_fragments(items: &[InlineItem]) -> std::borrow::Cow<'_, [Inlin
     std::borrow::Cow::Owned(out)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct InlineEdge {
     elem: NodeId,
     side: usize,
@@ -343,9 +349,12 @@ impl InlineItem {
 
 /// 排版上下文（贯穿整棵树的盒几何、文本字素簇矩形与显示列表收集）。
 struct LayoutContext<'a> {
+    /// HTML 根盒采用 body 传播来的使用值，避免反过来改变继承或污染样式缓存。
+    principal: Option<(NodeId, Box<ComputedStyle>)>,
     ink: decoration_paint::InkSource,
     dom: &'a DomTree,
     styles: &'a BTreeMap<NodeId, ComputedStyle>,
+    boxes: &'a context::BoxRelations,
     fonts: &'a FontRegistry,
     face_pool: crate::text::FacePool<'a>,
     hyphenation: &'a HyphenationRegistry,
@@ -900,9 +909,14 @@ fn layout_scene_pass(
     // 匿名表格对象同样只进排版树（CSS 2.2 §17.2.1）。
     let anonymous = table_anon::expand(dom, styles);
     let (dom, styles) = anonymous.as_ref().map_or((dom, styles), |(d, s)| (d, s));
-    let mixed = page.and_then(|_| page_anon::expand(dom, styles));
+    let spanning = column_span::expand(dom, styles);
+    let (dom, styles) = spanning.as_ref().map_or((dom, styles), |(d, s)| (d, s));
+    let mixed = (page.is_some() || styles.values().any(|s| s.columns.active()))
+        .then(|| page_anon::expand(dom, styles, page.is_some()))
+        .flatten();
     let (dom, styles) = mixed.as_ref().map_or((dom, styles), |(d, s)| (d, s));
     let env = RunEnv {
+        boxes: &context::BoxRelations::new(dom, styles),
         resources,
         dom,
         styles,
@@ -966,6 +980,7 @@ pub(super) struct RunEnv<'e> {
     resources: Option<ImageResources<'e>>,
     dom: &'e DomTree,
     styles: &'e BTreeMap<NodeId, ComputedStyle>,
+    boxes: &'e context::BoxRelations,
     fonts: &'e FontRegistry,
     hyphenation: &'e HyphenationRegistry,
     cfg: &'e LayoutConfig,
@@ -1016,6 +1031,9 @@ fn layout_run(
         viewport,
         paged.is_some() || styles.values().any(|s| s.columns.active()),
     );
+    if ctx.tracks.enabled && paged.is_none() {
+        ctx.link_nested_columns();
+    }
     // 接续排版在上一段排版断开的行首处强制断行（Blink 从 InlineBreakToken 的文本偏移续排）。
     if let Some((_, Some(resume))) = paged {
         if let column_layout::ResumeAt::Line(id, offset) = resume.at {
@@ -1023,9 +1041,8 @@ fn layout_run(
         }
     }
 
-    // CSS Writing Modes §8：若 <html> 为默认 horizontal-tb 而 <body> 为竖排，则将 <body> 的
-    // 书写方向传播到初始包含块（<html>）。分页时根元素按同一个使用值参与碎片化。
-    let root_wm = column_layout::principal_writing_mode(dom, styles, root_id).0;
+    // CSS Writing Modes 4 §8。初始包含块、根盒和分页采用相同的主书写模式。
+    let root_wm = ctx.style(root_id).writing_mode;
     if let Some((shared, window)) = reflow {
         ctx.attach_reflow(shared, window, root_id, root_wm);
     }
@@ -1051,7 +1068,7 @@ fn layout_run(
 
     // CSS Transforms 1：transform 仅改变视觉与 getBoundingClientRect 坐标，不参与流内布局。
     ctx.seal_reflow();
-    ctx.fragment_columns();
+    ctx.fragment_columns(paged.map(|_| root_wm));
     let fragments = match paged {
         Some((model, resume)) => match ctx.fragment_pages(root_id, model, resume) {
             Some(f) => Some(f),
@@ -1085,11 +1102,12 @@ fn layout_run(
     // 嵌套浏览上下文：内容盒确定后、视觉变换之前，子文档以内容盒为视口独立排版。
     ctx.subframes = ctx.layout_subframes(embed)?;
     // 脚本的 offset* / client* 取变换前的布局盒（见 ScriptGeometry::layout_rects）。
+    let continued = ctx.column_layout_rects(env.source_len);
     let layout_rects: BTreeMap<NodeId, Rect> = ctx
         .box_rects
         .iter()
         .filter(|(id, _)| **id < env.source_len)
-        .map(|(id, r)| (*id, *r))
+        .map(|(id, r)| (*id, continued.get(id).copied().unwrap_or(*r)))
         .collect();
     ctx.apply_visual_transforms(root_id);
     // 被剔除的行内盒改用后代片段项，须在所有几何调整之后取最终矩形。
@@ -1183,6 +1201,8 @@ mod horizontal_line;
 mod inline_flow;
 mod inline_items;
 mod intrinsic;
+mod korean;
+mod optimal;
 mod orthogonal_flow;
 mod paint;
 mod ruby_line;
@@ -1364,8 +1384,7 @@ impl RubyRun {
                 ruby_expansion_gap(&pair[0].shaped_text, &pair[1].shaped_text).then_some(i)
             })
             .collect();
-        // Blink 的 ApplyJustificationInternal 先按 LayoutUnit 整除得到首尾的合计
-        // 内缩，再分给两侧。奇数余量不能转移给末字，否则会把后续整行向后推。
+        // 先按 LayoutUnit 整除得到首尾的合计内缩，再分给两侧。
         let outer = if gaps.is_empty() || align == RubyAlign::Center {
             extra
         } else if align == RubyAlign::SpaceBetween {
@@ -1376,7 +1395,17 @@ impl RubyRun {
         };
         self.inset = floor_layout_unit(outer / 2.0);
         self.advances[0] += self.inset;
-        self.advances[items.len() - 1] += self.inset;
+        // Exact 按三轨最大宽度占位，末端补足奇数个布局单位的余量，
+        // 保持选择范围、占用框和后文的起点一致。首字笔尖和字间距不变。
+        // 平台对照模式沿用 Blink 两端分别向下取整的行为。
+        let trailing = if crate::glyph_metrics::backend()
+            == crate::glyph_metrics::GlyphMetricsBackend::Exact
+        {
+            outer - self.inset
+        } else {
+            self.inset
+        };
+        self.advances[items.len() - 1] += trailing;
         if !gaps.is_empty() {
             let step = (extra - outer) / gaps.len() as f64;
             for i in gaps {
@@ -1395,6 +1424,7 @@ struct RubySubLine {
     /// `breaks[j]`：第 `lead + j` 项之后是否为合法断点。
     breaks: Vec<bool>,
     glyphs: usize,
+    independent: bool,
 }
 
 impl RubySubLine {
@@ -1782,9 +1812,12 @@ fn distribute_glyph_advances(
 }
 
 fn find_sub_item_for_byte(ranges: &[(usize, usize)], byte: usize) -> Option<usize> {
+    // 子段按逻辑次序追加，空项与上一项共用末端。按上界找首个覆盖字节的项。
+    let index = ranges.partition_point(|&(_, end)| end <= byte);
     ranges
-        .iter()
-        .position(|&(s, e)| s < e && byte >= s && byte < e)
+        .get(index)
+        .filter(|&&(start, _)| start <= byte)
+        .map(|_| index)
         .or_else(|| ranges.iter().rposition(|&(s, e)| s < e))
 }
 
