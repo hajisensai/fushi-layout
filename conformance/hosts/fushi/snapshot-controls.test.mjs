@@ -1,34 +1,16 @@
 import assert from 'node:assert/strict';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { test } from 'node:test';
-import { Cdp, EXTRACT_JS, createPageTarget, evaluateString, launch } from '../../reference/extract.mjs';
-import { freezeDocument } from './snapshot.mjs';
+import { EXTRACT_JS } from '../../reference/extract.mjs';
+import { openSnapshotTestPage } from './snapshot-test-page.mjs';
 
 const chrome = process.env.CHROME ?? '';
-
-/** @param {import('node:test').TestContext} t */
-async function browserPage(t) {
-  const { transport, proc, profile } = await launch(chrome, 30000);
-  const cdp = await Cdp.connect(transport, 30000);
-  t.after(async () => {
-    cdp.ws.close();
-    proc.kill();
-    if (proc.exitCode === null && proc.signalCode === null) await new Promise((ok) => proc.once('exit', ok));
-    try { rmSync(profile, { recursive: true, force: true }); } catch { /* Windows 子进程可能尚未释放目录。 */ }
-  });
-  const targetId = await createPageTarget(cdp);
-  const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-  const ev = (/** @type {string} */ js) => evaluateString(cdp, sid, js);
-  const mount = (/** @type {string} */ html) => ev('document.open(); document.write(' + JSON.stringify(html) + '); document.close(); "ok"');
-  const freeze = () => ev('(' + freezeDocument.toString() + ')({}, "", [], false, "data-fl-matrix-layer-order")');
-  const lost = () => ev('String(window.__flFreezeStats.formStateLost)');
-  return { ev, mount, freeze, lost };
-}
 
 test('快照保留选项实际状态和文本区默认正文，不保存实时输入', {
   skip: !existsSync(chrome) && '需要 CHROME',
 }, async (t) => {
-  const { ev, mount, freeze, lost } = await browserPage(t);
+  const { ev, mount, freeze } = await openSnapshotTestPage(t, chrome);
+  const lost = () => ev('String(window.__flFreezeStats.formStateLost)');
   const state = () => ev('JSON.stringify([...document.querySelectorAll("select")].map(s => ' +
     '[...s.selectedOptions].map(o => o.index)))');
   const implicit = '<select><optgroup disabled=""><option>A</option></optgroup><option>B</option></select>';
@@ -72,7 +54,8 @@ test('快照保留选项实际状态和文本区默认正文，不保存实时�
 test('快照保留复选框与各表单内的单选互斥，半选标记为失真', {
   skip: !existsSync(chrome) && '需要 CHROME',
 }, async (t) => {
-  const { ev, mount, freeze, lost } = await browserPage(t);
+  const { ev, mount, freeze } = await openSnapshotTestPage(t, chrome);
+  const lost = () => ev('String(window.__flFreezeStats.formStateLost)');
   const states = () => ev('JSON.stringify([...document.querySelectorAll("input[type=checkbox],input[type=radio]")].map(el => el.checked))');
   await mount('<!doctype html><style>i{display:block;width:11px}input:checked+i{width:83px}</style>' +
     '<input type="checkbox"><i></i><input type="checkbox" checked><i></i>' +
