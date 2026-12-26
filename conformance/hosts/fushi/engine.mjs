@@ -184,6 +184,17 @@ export function isRowGroupOnly(mismatches, hoisted, maxDelta = ROWGROUP_MAX_DELT
 }
 
 /**
+ * L1 不含画布位图。即使几何相同或仅有表格行组差异，静态标签仍无法保证画布保真。
+ * @param {Pick<CaseResult, 'fidelity' | 'fidelityKinds'>} result
+ * @param {boolean} [canvasUsed]
+ */
+export function accountForCanvas(result, canvasUsed) {
+  if (!canvasUsed) return;
+  result.fidelity = 'mismatch';
+  result.fidelityKinds.canvas_context = 1;
+}
+
+/**
  * engine 步骤：用本仓库的 fl_engine / fl_conformance。
  * @param {{ work: string, only: string[], chrome: string, concurrency: number, pixels?: boolean, painter?: string, offline?: boolean, glyphMetrics?: string | null }} opt
  * @returns {Promise<number>} 工具级失败数（参考端进程崩溃、diff 出错）；引擎渲染失败属于基线结果，不计入
@@ -326,6 +337,7 @@ export async function runEngine(opt) {
           );
         }
       }
+      accountForCanvas(res, stable.canvasUsed);
       const caseId = JSON.parse(readFileSync(ref, 'utf8')).meta.case_id;
       const act = join(opt.work, 'engine', hostKey, `${j.id}.json`);
       mkdirSync(dirname(act), { recursive: true });

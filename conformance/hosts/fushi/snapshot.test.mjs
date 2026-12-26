@@ -5,10 +5,10 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Cdp, EXTRACT_JS, createPageTarget, evaluateString, launch } from '../../reference/extract.mjs';
+import { Cdp, EXTRACT_JS, createPageTarget, evaluateString, launch, navigateAndWaitLoad } from '../../reference/extract.mjs';
 import { dictionaryPaths } from './run.mjs';
 import { restoreExpression, validateGroups } from './offline.mjs';
-import { buildHostHtml, freezeDocument, isOfflineSnapshot, loadJobs, parserNormalize } from './snapshot.mjs';
+import { buildHostHtml, freezeDocument, isOfflineSnapshot, loadJobs, monitorCanvas, parserNormalize } from './snapshot.mjs';
 
 test('正式版与测试版数据库、词典目录必须成对识别，禁止跨目录混搭', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'fl-data-'));
@@ -52,9 +52,9 @@ test('离线行组清单只允许唯一的数字路径，不接受表达式、�
 });
 
 const chrome = process.env.CHROME ?? '';
-test('三层动态锚点回放保持原路径、样式与字素几何，不重放宿主脚本', {
-  skip: !existsSync(chrome) && '需要 CHROME',
-}, async (t) => {
+
+/** @param {import('node:test').TestContext} t */
+async function browserPage(t) {
   const { transport, proc, profile } = await launch(chrome, 30000);
   const cdp = await Cdp.connect(transport, 30000);
   t.after(async () => {
@@ -67,6 +67,42 @@ test('三层动态锚点回放保持原路径、样式与字素几何，不重�
   const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const ev = (/** @type {string} */ js) => evaluateString(cdp, sid, js);
   const mount = (/** @type {string} */ html) => ev('document.open(); document.write(' + JSON.stringify(html) + '); document.close(); "ok"');
+  return { cdp, sid, ev, mount };
+}
+
+test('只记录宿主和子帧主动使用的画布，不锁定空画布模式或保留脱离页面的画布', {
+  skip: !existsSync(chrome) && '需要 CHROME',
+}, async (t) => {
+  const { cdp, sid, ev } = await browserPage(t);
+  const monitor = await monitorCanvas(cdp, sid);
+  t.after(monitor.stop);
+  await cdp.send('Runtime.enable', {}, sid);
+  await cdp.send('Page.enable', {}, sid);
+  const html = '<!doctype html><canvas></canvas><iframe sandbox="allow-scripts" srcdoc="<canvas></canvas>' +
+    '<script>document.querySelector(\'canvas\').getContext(\'2d\').fillRect(0,0,8,8)</script>"></iframe>';
+  await navigateAndWaitLoad(cdp, sid, 'data:text/html,' + encodeURIComponent(html));
+  const { frameTree } = await cdp.send('Page.getFrameTree', {}, sid);
+  const used = () => monitor.used(frameTree.frame.id);
+  await assert.rejects(monitor.used('unknown'), /缺少画布所在/);
+  assert.equal(await monitor.used(frameTree.childFrames[0].frame.id), true);
+  assert.equal(await used(), false);
+  assert.equal(await ev('const c=document.querySelector("canvas"); String(c.getContext("unknown"))'), 'null');
+  assert.equal(await used(), false);
+  const live = await ev(EXTRACT_JS);
+  await ev('const x=c.getContext("2d"); x.fillRect(0,0,8,8); "ok"');
+  assert.equal(await ev('String(c.getContext("2d") === x)'), 'true');
+  assert.equal(await ev(EXTRACT_JS), live);
+  assert.equal(await used(), true);
+  await ev('c.remove(); "ok"');
+  assert.equal(await used(), false);
+  await ev('const next=document.createElement("canvas"); document.body.append(next); next.transferControlToOffscreen(); "ok"');
+  assert.equal(await used(), true);
+});
+
+test('三层动态锚点回放保持原路径、样式与字素几何，不重放宿主脚本', {
+  skip: !existsSync(chrome) && '需要 CHROME',
+}, async (t) => {
+  const { ev, mount } = await browserPage(t);
   await mount('<!doctype html><head><style>a a {display:inline-block; padding:4px} a a a {font-size:28px}</style>' +
     '<script data-fl-host-shim>window.__ran = true</script></head><body><a href="#outer">L<span>text</span>R</a></body>');
   await ev('const span = document.querySelector("span"); const inner = document.createElement("a");' +

@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { ancestorsOf, attribute, contentDiff, contentRoots, findCause } from './classify.mjs';
-import { assertReferencesFound, hasNestedAnchorSplit, isRowGroupOnly, slimMismatch, unwrapPaths } from './engine.mjs';
+import { accountForCanvas, assertReferencesFound, hasNestedAnchorSplit, isRowGroupOnly, slimMismatch, unwrapPaths } from './engine.mjs';
 import { safeToken, scCssToken, writeReport } from './report.mjs';
 import { trackedLocation } from './run.mjs';
 import { variantOf } from './snapshot.mjs';
@@ -192,6 +192,18 @@ test('scCssToken 白名单：丢弃 --* 自定义属性名与自定义计数样�
   assert.equal(scCssToken('pseudo::before'), 'pseudo::before');
   assert.equal(scCssToken('unknown:font-size'), null);
   assert.equal(scCssToken('display:词'), null);
+});
+
+test('画布状态不能被 L1 相同或行组允许误差掩盖，旧快照保持原判定', () => {
+  for (const fidelity of /** @type {const} */ (['exact', 'table-rowgroup', 'mismatch'])) {
+    const result = { fidelity, fidelityKinds: { box_rect: 1 } };
+    accountForCanvas(result);
+    accountForCanvas(result, false);
+    assert.equal(result.fidelity, fidelity);
+    accountForCanvas(result, true);
+    assert.equal(result.fidelity, 'mismatch');
+    assert.deepEqual(result.fidelityKinds, { box_rect: 1, canvas_context: 1 });
+  }
 });
 
 test('isRowGroupOnly：只放过补 tbody 那层的边框级几何差', () => {
