@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   analyzeLayoutDump,
@@ -332,6 +333,52 @@ test('renderWorkbenchHtml 生成自包含交互式 SVG 叠加层报告并严格�
   assert.ok(!html.includes('<bad>'));
   assert.ok(html.includes('&lt;script&gt;alert(&quot;title&quot;)&lt;/script&gt;'));
   assert.ok(html.includes(escapeHtml('日文小说 <img src=x onerror=alert(2)>')));
+});
+
+test('离线 PNG 按同侧视口与 DPR 检查，正确处理非整数物理尺寸和独立对照', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-wb-png-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const png = fileURLToPath(new URL('../bindings/flutter/example/assets/horizontal.png', import.meta.url));
+  const base = createBaselineDump();
+  const pub = createPublicationDump();
+  base.meta.viewport = { width: 360, height: 640 };
+  base.meta.device_pixel_ratio = 1;
+  // 现有样图为 360×640，宽向上、高向下取整均应接受。
+  pub.meta.viewport = { width: 239.875, height: 426.75 };
+  pub.meta.device_pixel_ratio = 1.5;
+  const basePath = join(dir, 'base.json');
+  const pubPath = join(dir, 'pub.json');
+  const out = join(dir, 'report.html');
+  const report = () => {
+    writeFileSync(basePath, JSON.stringify(base));
+    writeFileSync(pubPath, JSON.stringify(pub));
+    runCli([
+      '--baseline-json', basePath, '--baseline-png', png,
+      '--publication-json', pubPath, '--publication-png', png, '--out', out,
+    ]);
+    return readFileSync(out, 'utf8');
+  };
+  const aligned = report();
+  assert.equal(aligned.match(/class="stage-img"/g)?.length, 2);
+  assert.ok(aligned.includes('viewBox="0 0 360 640"'));
+  assert.ok(aligned.includes(`viewBox="0 0 240 ${640 / 1.5}"`));
+  assert.ok(aligned.includes(`aspect-ratio: 240 / ${640 / 1.5};`));
+  base.meta.viewport.width = 361;
+  const mismatched = report();
+  assert.equal(mismatched.match(/class="stage-img"/g)?.length, 1);
+  assert.match(mismatched, /360×640.*361×640.*DPR 1/);
+  assert.match(mismatched, /class="layer-backdrop"/);
+  assert.equal(mismatched.match(/data:image\/png;base64,/g)?.length, 2);
+  base.meta.viewport.width = 360;
+  pub.meta.device_pixel_ratio = 2;
+  assert.match(report(), /360×640.*239\.875×426\.75.*DPR 2/);
+  delete pub.meta.device_pixel_ratio;
+  assert.match(report(), /无法核对/);
+  const previous = readFileSync(out, 'utf8');
+  assert.throws(() => runCli([
+    '--baseline-json', basePath, '--publication-json', pubPath, '--baseline-png', basePath, '--out', out,
+  ]), /PNG.*IHDR/);
+  assert.equal(readFileSync(out, 'utf8'), previous);
 });
 
 test('parseCliArgs 与离线 runCli 端到端生成报告并在结束时清理临时目录', () => {
