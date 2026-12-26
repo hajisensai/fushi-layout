@@ -391,20 +391,6 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
     stats.cssom++;
     return [...sheet.cssRules].map((r) => r.cssText).join('\n');
   };
-  const out = [];
-  const attrs = (el, drop, extra) => {
-    let s = '';
-    for (const a of el.attributes) {
-      if (drop.has(a.name) || (/^on/i.test(a.name) && a.name.toLowerCase() in el)) {
-        s += ` data-fl-frozen-${a.name}="${escAttr(a.value)}"`;
-        continue;
-      }
-      s += ` ${a.name}="${escAttr(a.value)}"`;
-    }
-    for (const [k, v] of extra) s += ` ${k}="${escAttr(v)}"`;
-    return s;
-  };
-  const NONE = new Set();
   // 只编码选项的布尔状态。默认已能回放时保留原属性，尤其不能给隐式首选项添加 [selected]。
   const selection = new Map();
   const recordSelect = (select) => {
@@ -436,6 +422,21 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
     }
     return attrs(el, NONE, []);
   };
+
+  const out = [];
+  const attrs = (el, drop, extra) => {
+    let s = '';
+    for (const a of el.attributes) {
+      if (drop.has(a.name) || (/^on/i.test(a.name) && a.name.toLowerCase() in el)) {
+        s += ` data-fl-frozen-${a.name}="${escAttr(a.value)}"`;
+        continue;
+      }
+      s += ` ${a.name}="${escAttr(a.value)}"`;
+    }
+    for (const [k, v] of extra) s += ` ${k}="${escAttr(v)}"`;
+    return s;
+  };
+  const NONE = new Set();
   const walk = (node, inRaw) => {
     if (node.nodeType === Node.TEXT_NODE) {
       out.push(inRaw ? node.data : escText(node.data));
