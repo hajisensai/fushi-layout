@@ -994,6 +994,20 @@ pub(super) struct FontBindings {
     by_instance: BTreeMap<String, String>,
 }
 
+impl FontBindings {
+    /// 替换源族后，旧请求（含 None）和旧实例签名均不能复用。
+    /// 保留已登记的实例族，先前生成的显示列表仍可按原键找到字体。
+    pub(super) fn invalidate_family(&mut self, family: &str) {
+        self.by_query.retain(|(name, _), _| name != family);
+        // 签名以规范化族名和 U+0001 开头，需完整匹配，不能误删同前缀的其他族。
+        self.by_instance.retain(|signature, _| {
+            signature
+                .split_once('\u{1}')
+                .is_none_or(|(name, _)| name != family)
+        });
+    }
+}
+
 impl FontRegistry {
     /// 把某族的 `@font-face` 按能力分组（`FontFaceCache::CapabilitiesSet`），
     /// 返回每组的能力与组内面的下标（声明顺序）。
@@ -1150,6 +1164,51 @@ mod tests {
             width: FontSelectionValue::new(width),
             slope: FontSelectionValue::new(slope),
         }
+    }
+
+    #[test]
+    fn appending_faces_preserves_other_families_and_rebinds_changed_shards() {
+        let mut fonts = FontRegistry::new();
+        let bytes = include_bytes!("../tests/corpus/assets/ahem.woff");
+        fonts
+            .load_bytes_with_ranges("Book", bytes.to_vec(), &[(65, 65)])
+            .unwrap();
+        let bold = FontQuery {
+            request: request(700., 100., 0.),
+            italic_keyword: false,
+            synthesize_weight: true,
+            synthesize_style: true,
+            optical_sizing: true,
+            font_size: 16.,
+            variations: Vec::new(),
+            legacy_weight: 700,
+        };
+        let old = fonts.bind_family("Book", &bold).unwrap();
+        let original = fonts.get(&old).unwrap().clone();
+        for i in 0..8 {
+            fonts
+                .load_bytes(&format!("Book{i}"), bytes.to_vec())
+                .unwrap();
+            assert_eq!(fonts.bind_family("BOOK", &bold).as_ref(), Some(&old));
+        }
+        fonts.adopt("\u{3}frame", &original);
+        fonts.add_fallback_fonts(&[original]);
+        assert_eq!(fonts.bindings.by_query.len(), 1);
+        assert_eq!(fonts.bindings.by_instance.len(), 1);
+        assert_eq!(fonts.faces.len(), 12); // 源族、一个实例、八个新族及两个帧内键。
+
+        // 同名追加应清除对应匹配结果，原实例仍引用此前的分片。
+        fonts
+            .load_bytes_with_ranges("book", bytes.to_vec(), &[(66, 66)])
+            .unwrap();
+        assert!(fonts.bindings.by_query.is_empty());
+        assert!(fonts.bindings.by_instance.is_empty());
+        let current = fonts.bind_family("Book", &bold).unwrap();
+        assert!(fonts.resolve_for_char(&[old], 'B').is_none());
+        assert!(fonts
+            .resolve_for_char(std::slice::from_ref(&current), 'A')
+            .is_some());
+        assert!(fonts.resolve_for_char(&[current], 'B').is_some());
     }
 
     #[test]
