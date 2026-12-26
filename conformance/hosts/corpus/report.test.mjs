@@ -48,7 +48,7 @@ test('正文保留重复和顺序，不计没有矩形的隐藏文字', () => {
 
 test('段数相同但断行位置不同，缺失、重复及隐藏锚点均不能放行', () => {
   const tree = { root: { path: '1', texts: [{ node_index: 0, clusters:
-    [0, 1, 2, 3].map(offset => ({ offset, rects: offset === 3 ? [] : [{}] })) }] } };
+    [0, 1, 2, 3].map(offset => ({ offset, rects: offset === 3 ? [] : [{ width: 8, height: 16 }] })) }] } };
   const starts = offsets => breaks(offsets.map(offset => ['1', 0, offset]), tree);
   assert.notDeepEqual(starts([0, 1]), starts([0, 2]));
   for (const bad of [[], [0, 0], [0, 3], [0, 4]]) assert.throws(() => starts(bad));
