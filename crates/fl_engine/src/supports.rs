@@ -74,7 +74,7 @@ fn font_format_supported(arg: &str) -> bool {
 
 /// `font-tech(<ident>)`：rustybuzz 处理 OpenType / AAT 排版特性与可变字体；本引擎不渲染彩色字形表、
 /// 不支持 Graphite 与增量加载。
-fn font_tech_supported(arg: &str) -> bool {
+pub(super) fn font_tech_supported(arg: &str) -> bool {
     matches!(
         arg.trim().to_ascii_lowercase().as_str(),
         "features-opentype" | "features-aat" | "variations"
