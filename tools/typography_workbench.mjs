@@ -559,18 +559,17 @@ function renderOverlaySvg(analysis, hasBackdropPng) {
 
   // 无 PNG 截图时绘制轻量结构底图，保证纯 JSON 诊断模式也有直观画面。
   const backdropParts = [];
-  if (!hasBackdropPng) {
-    for (const blk of analysis.blockRects ?? []) {
-      const r = blk.rect;
-      backdropParts.push(
-        `<rect x="${fmtNum(r.x)}" y="${fmtNum(r.y)}" width="${fmtNum(r.width)}" height="${fmtNum(r.height)}" class="wire-block" />`,
-      );
-    }
-    for (const line of analysis.lines ?? []) {
-      backdropParts.push(
-        `<rect x="${fmtNum(line.startX)}" y="${fmtNum(line.topY)}" width="${fmtNum(line.contentWidth)}" height="${fmtNum(Math.max(1, line.bottomY - line.topY))}" class="wire-line" />`,
-      );
-    }
+  // 正常显示截图时隐藏线框，加载失败后恢复。
+  for (const blk of analysis.blockRects ?? []) {
+    const r = blk.rect;
+    backdropParts.push(
+      `<rect x="${fmtNum(r.x)}" y="${fmtNum(r.y)}" width="${fmtNum(r.width)}" height="${fmtNum(r.height)}" class="wire-block" />`,
+    );
+  }
+  for (const line of analysis.lines ?? []) {
+    backdropParts.push(
+      `<rect x="${fmtNum(line.startX)}" y="${fmtNum(line.topY)}" width="${fmtNum(line.contentWidth)}" height="${fmtNum(Math.max(1, line.bottomY - line.topY))}" class="wire-line" />`,
+    );
   }
 
   // 图层 1：行网格基线辅助线 + 相邻步长标注。
@@ -631,7 +630,7 @@ function renderOverlaySvg(analysis, hasBackdropPng) {
   }
 
   return `<svg class="overlay-svg" viewBox="0 0 ${fmtNum(vw, 0)} ${fmtNum(vh, 0)}" preserveAspectRatio="xMinYMin meet" role="img" aria-label="排版诊断叠加层">
-    ${backdropParts.length ? `<g class="layer-backdrop">${backdropParts.join('')}</g>` : ''}
+    ${backdropParts.length ? `<g class="layer-backdrop${hasBackdropPng ? ' image-fallback' : ''}">${backdropParts.join('')}</g>` : ''}
     <g class="layer-grid" data-layer="grid">${gridParts.join('')}</g>
     <g class="layer-heatmap" data-layer="heatmap">${heatParts.join('')}</g>
     <g class="layer-annotations" data-layer="annotations">${annParts.join('')}</g>
@@ -834,6 +833,8 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
   .stage-img { object-fit: contain; object-position: top left; }
   .wire-block { fill: #f9fafb; stroke: #d6dde6; stroke-width: 1; }
   .wire-line { fill: rgba(29, 95, 208, 0.08); stroke: rgba(29, 95, 208, 0.25); stroke-width: 0.75; }
+  .stage-img + .overlay-svg .image-fallback { display: none; }
+  .image-warning { margin: 8px 12px; font-size: 13px; color: #9c221b; }
   .grid-baseline { stroke: rgba(29, 95, 208, 0.55); stroke-width: 1; stroke-dasharray: 4 3; }
   .grid-step-label { fill: #1d5fd0; font-size: 9px; font-family: ui-monospace, Consolas, monospace; }
   .heat-normal { fill: rgba(34, 165, 89, 0.24); }
@@ -872,6 +873,23 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
   </main>
   <script>
     (function () {
+      for (const image of document.querySelectorAll('.stage-img')) {
+        const showWireframe = () => {
+          const stage = image.parentElement;
+          if (!stage) return;
+          const warning = document.createElement('p');
+          warning.className = 'image-warning';
+          warning.setAttribute('role', 'status');
+          warning.textContent = '截图加载失败，已切换为线框。';
+          image.remove();
+          stage.after(warning);
+        };
+        if (image.complete) {
+          if (!image.naturalWidth || !image.naturalHeight) showWireframe();
+        } else {
+          image.addEventListener('error', showWireframe, { once: true });
+        }
+      }
       const inputs = document.querySelectorAll('input[data-toggle]');
       for (const input of inputs) {
         input.addEventListener('change', () => {

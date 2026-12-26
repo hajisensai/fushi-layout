@@ -380,3 +380,17 @@ test('parseCliArgs 与离线 runCli 端到端生成报告并在结束时清理�
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('工作台保留截图失败时可恢复的结构底图', () => {
+  const dump = createBaselineDump();
+  const html = renderWorkbenchHtml({ cases: [{
+    name: '截图回退',
+    baseline: { dump, pngPath: 'screenshot.png' },
+    publication: { dump },
+  }] });
+  assert.match(html, /class="stage-img" src="screenshot\.png"/);
+  assert.match(html, /<g class="layer-backdrop image-fallback"><rect/);
+  assert.match(html, /<g class="layer-backdrop"><rect/);
+  assert.match(html, /\.stage-img \+ \.overlay-svg \.image-fallback \{ display: none; \}/);
+  assert.match(html, /截图加载失败，已切换为线框/);
+});
