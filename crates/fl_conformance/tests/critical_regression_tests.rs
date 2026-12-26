@@ -84,6 +84,28 @@ fn repository_critical_manifest_is_valid_and_codeowners_protected() {
 }
 
 #[test]
+fn critical_manifest_must_cover_each_core_variant() {
+    let root = repo_root();
+    let conf = root.join("conformance");
+    let text = fs::read_to_string(conf.join("critical_regressions.toml")).unwrap();
+    let original = critical::CriticalManifest::from_toml(&text).unwrap();
+    let matrix_text = fs::read_to_string(conf.join("matrix.toml")).unwrap();
+    let config = fl_conformance::matrix::MatrixConfig::from_toml(&matrix_text).unwrap();
+    let core = fl_conformance::matrix::expand(&config, true).unwrap();
+    assert!(!core.is_empty());
+    for variant in core {
+        let mut manifest = original.clone();
+        for entry in &mut manifest.entries {
+            entry.variants.retain(|v| v != &variant.id);
+        }
+        manifest.entries.retain(|e| !e.variants.is_empty());
+        let errors = critical::validate_manifest(&manifest, &conf, Some(&root)).unwrap();
+        let expected = format!("关键回归清单未覆盖核心组合：{}", variant.id);
+        assert!(errors.contains(&expected), "未报告 {expected}：{errors:?}");
+    }
+}
+
+#[test]
 fn critical_guard_passes_baseline_and_blocks_missing_and_regression() {
     let root = repo_root();
     let text =
