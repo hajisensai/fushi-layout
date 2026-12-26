@@ -37,9 +37,6 @@ export function table(reports) {
     valid(types.has(report.category) && !byType.has(report.category));
     valid(natural(report.errors) && Array.isArray(report.groups) && report.groups.length);
     checkCounts(report);
-    // 错误按变体计数，每份文本未验证的文档至少有一次错误，文本已失败的文档也可能有错误。
-    valid(report.errors >= report.q0Text.unverified &&
-      (report.errors === 0 || report.q0Text.pass < report.documents));
     for (const g of report.groups) {
       checkCounts(g);
       valid(natural(g.minimum) && g.minimum > 0);
@@ -48,6 +45,9 @@ export function table(reports) {
     for (const k of keys) for (const field of ['pass', 'fail', 'unverified']) {
       valid(report[k][field] === report.groups.reduce((n, g) => n + g[k][field], 0));
     }
+    // 错误按变体计数，每份文本未验证的文档至少有一次错误，文本已失败的文档也可能有错误。
+    valid(report.errors >= report.q0Text.unverified &&
+      (report.errors === 0 || report.q0Text.pass < report.documents));
     byType.set(report.category, report);
   }
   const rows = [start, '| 内容 | 文档 | 可见文本一致 | Q1 几何候选 | Q1 含断点 | Q2 | 证据缺口 |',
