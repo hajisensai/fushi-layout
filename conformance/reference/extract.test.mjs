@@ -58,6 +58,37 @@ test('unlockedFonts：报告非锁定字体', async () => {
   assert.deepEqual(await unlockedFonts(cdp, 's'), ['Arial']);
 });
 
+test('unlockedFonts：生成字形按元素路径归属宿主，跳过的元素占下标，文字与注释不占', async () => {
+  const dom = structuredClone(DOC);
+  const host = {
+    nodeType: 1, nodeId: 5, localName: 'div',
+    pseudoElements: [
+      { nodeType: 1, nodeId: 6, pseudoType: 'before' },
+      { nodeType: 1, nodeId: 7, pseudoType: 'after' },
+    ],
+    shadowRoots: [{ nodeType: 11, shadowRootType: 'open', children: [{
+      nodeType: 1, nodeId: 8, localName: 'li',
+      pseudoElements: [{ nodeType: 1, nodeId: 9, pseudoType: 'marker' }],
+    }] }],
+  };
+  dom.root.children[0].children = [
+    { nodeType: 1, nodeId: 3, localName: 'head' }, { nodeType: 3 }, { nodeType: 8 }, host,
+  ];
+  const generated = new Map();
+  const cdp = {
+    send: async (method, params) => {
+      if (method === 'DOM.getDocument') return dom;
+      assert.equal(method, 'CSS.getPlatformFontsForNode');
+      return { fonts: [6, 9].includes(params.nodeId) ? [{ isCustomFont: true, glyphCount: 1 }] : [] };
+    },
+  };
+  assert.deepEqual(await unlockedFonts(cdp, 's', generated), []);
+  assert.deepEqual([...generated], [
+    ['/0/1', [['::before', true], ['::after', false]]],
+    ['/0/1/s/0', [['::marker', true]]],
+  ]);
+});
+
 test('assertNoBlockedRequests：有拦截记录即抛错并去重', () => {
   assert.doesNotThrow(() => assertNoBlockedRequests([], 'load 后'));
   assert.throws(

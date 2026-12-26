@@ -92,3 +92,80 @@ test('Chromium：行盒主字体不是锁定字体时判失败（没有文字的
     }
   }
 });
+
+test('Chromium：检查穿过无盒容器的行内内容、生成内容及宿主的行盒主字体', { skip: !process.env.CHROME }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-generated-font-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const link = '<link rel="stylesheet" href="' + pathToFileURL(join(fonts, 'fonts.css')).href + '">';
+  /** @param {string} rules @returns {string} */
+  const generated = (rules) => link + '<style>li{list-style-position:inside}' + rules + '</style><div>A</div><p>A</p><li>A</li>';
+  /** @param {string} rules @returns {string} */
+  const onlyGenerated = (rules) => link + '<style>li{list-style-position:inside}' + rules +
+    '</style><aside>A</aside><div></div><p></p><li></li><section></section><article></article>';
+  const contents = link + '<style>div{font:80px serif}span{display:contents;font:24px var(--fl-font-latin)}</style>';
+  /** @type {Array<[string, string, RegExp | null]>} */
+  const cases = [
+    // 文字和行内块穿过无盒容器，外层 div 仍提供行盒支柱。
+    ['contents-text', contents + '<div><span>x</span></div>', /行盒主字体不是锁定字体 \[div（serif）\]/],
+    ['contents-nested', contents + '<div><span><span><i style="display:inline-block"></i></span></span></div>',
+      /行盒主字体不是锁定字体 \[div（serif）\]/],
+    // 空白、隐藏内容和独立块盒不构成外层行盒。无盒容器自身的系统字体也不提供支柱。
+    ['contents-controls', contents + '<div><span> <i hidden>x</i><b style="display:block">x</b></span></div>' +
+      '<p><span style="font-family:serif"><b style="font-family:var(--fl-font-latin)">x</b></span></p>', null],
+    // 深处伪元素单独成行。空伪元素与外侧文字共行时才检查其主字体。
+    ['contents-generated', contents + '<style>#end::before{content:counter(item)}p span::after{content:"";font:80px serif}' +
+      'section span::before{content:"";font:80px serif}</style><div>' + '<span>'.repeat(128) +
+      '<span id="end"></span>' + '</span>'.repeat(128) + '</div><p><span></span>x</p><section><span></span></section>',
+      /行盒主字体不是锁定字体 \[div（serif）, span::after（serif）\]/],
+    // 正文始终用已加载的锁定字体。没有字形的空字符串仍然生成行内盒。
+    ['empty-pseudo', generated('div::before,p::after,li::marker{content:"";font:80px serif}'),
+      /行盒主字体不是锁定字体 \[div::before（serif）, li::marker（serif）, p::after（serif）\]/],
+    ['loaded-pseudo', generated('div::before,p::after,li::marker{content:"B";font:40px "FL Ahem"}'), null],
+    ['unloaded-pseudo', generated('@font-face{font-family:OnlyZ;src:url(data:font/ttf;base64,AAAA);unicode-range:U+5A}' +
+      'div::before{content:"B";font-family:OnlyZ,"FL Ahem"}'), /行盒主字体不是锁定字体 \[div::before（OnlyZ）\]/],
+    ['system-pseudo', generated('p::after{content:"B";font-family:serif}'), /回退到系统字体 \[[^\]]+\]/],
+    ['broken-pseudo', generated('@font-face{font-family:Broken;src:url(data:font/ttf;base64,AAAA)}' +
+      'li::marker{content:"B";font-family:Broken,"FL Ahem"}'), /加载失败 \[Broken\]/],
+    ['inactive-pseudo', generated('div::before{content:none;font-family:serif}p::after{content:"";display:none;font-family:serif}li::marker{content:"A"}'), null],
+    // 伪元素覆盖自身字体时仍受宿主支柱影响；继承未锁定字体则两处都应报告。
+    ['host-primary', onlyGenerated('div,p,li,section,article{font:80px serif}' +
+      'div::before,p::after,li::marker{content:"B";font:24px "FL Ahem"}' +
+      'section::before{content:"B";font-size:24px}article::after{content:" ";white-space:pre;font:24px "FL Ahem"}'),
+      /行盒主字体不是锁定字体 \[article（serif）, div（serif）, li（serif）, p（serif）, section::before（serif）, section（serif）\]/],
+    ['host-locked', onlyGenerated('div::before,p::after{content:"B"}li::marker{content:"B";font:24px "FL Ahem"}'), null],
+    ['no-host-line', onlyGenerated('div,p,li,section,article{font:80px serif}' +
+      'div::before,li::marker{content:""}p::after{content:" "}' +
+      'section::after{content:"B";position:absolute;font:24px "FL Ahem"}' +
+      'article::before{content:"B";display:block;font:24px "FL Ahem"}'), null],
+    // 计算后的 content 仍是函数或关键字。仅实际产生行内文字的宿主应被报告。
+    ['generated-functions', onlyGenerated('div,p,li,section,article{font:80px serif;counter-reset:item 2}' +
+      'div::before,p::after,li::marker,section::after,article::before{font:24px "FL Ahem"}' +
+      'div::before{content:counter(item)}p::after{content:counters(item,".")}' +
+      'li{list-style-type:decimal}section::after{quotes:"A" "B";content:open-quote}' +
+      'article::before{content:counter(item,none) "B"}'),
+      /行盒主字体不是锁定字体 \[article（serif）, div（serif）, li（serif）, p（serif）, section（serif）\]/],
+    ['silent-functions', onlyGenerated('div,p,li,section,article{font:80px serif;counter-reset:item 2}' +
+      'div::before{content:counter(item,none)}p::after{content:counters(item,".",none)}' +
+      'li{list-style-type:none}section::after{quotes:none;content:open-quote}' +
+      'article::before{content:"" / "B"}'), null],
+  ];
+  // 同一浏览器、独立页面，按 case_id 逐条断言，避免每个场景都启动进程。
+  const paths = cases.map(([name, body]) => {
+    const path = join(dir, name + '.html');
+    writeFileSync(path, '<!DOCTYPE html><meta charset="utf-8"><style>body{margin:0;font-family:var(--fl-font-latin)}</style>' + body);
+    return path;
+  });
+  const result = spawnSync(process.execPath, [
+    join(here, 'extract.mjs'), '--chrome', process.env.CHROME, '--case-root', dir,
+    '--concurrency', '1', '--out', join(dir, 'out'), ...paths,
+  ], { encoding: 'utf8', timeout: 60000 });
+  assert.ifError(result.error);
+  const output = result.stdout + result.stderr;
+  assert.equal(result.status, 1, output);
+  for (const [name, , expected] of cases) {
+    const prefix = expected ? '✗ ' + name + '.html：' : '✓ ' + name + '.html → ';
+    const line = output.split(/\r?\n/).find((s) => s.startsWith(prefix));
+    assert.ok(line, name + '\n' + output);
+    if (expected) assert.match(line, expected, name);
+  }
+});
