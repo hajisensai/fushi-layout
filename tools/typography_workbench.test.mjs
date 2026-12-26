@@ -17,6 +17,31 @@ function makeCluster(offset, text, x, y, width, height = 20) {
   return { offset, text, rects: [{ x, y, width, height }] };
 }
 
+test('不同块按视觉行排序后，行索引与热力图提示指向同一行', () => {
+  // DOM 顺序为右上、下、左上，映射到视觉行号是三循环，可检出映射方向写反。
+  const children = [
+    [makeCluster(0, 'A', 60, 0, 10), makeCluster(1, ' ', 70, 0, 5), makeCluster(2, 'B', 75, 0, 10)],
+    [makeCluster(0, '丙', 0, 60, 20), makeCluster(1, '丁', 27, 60, 20)],
+    [makeCluster(0, '甲', 0, 0, 20), makeCluster(1, '乙', 25, 0, 20)],
+  ].map((clusters, i) => ({
+    tag: 'p', path: String(i), rect: { ...clusters[0].rects[0], width: 50 },
+    texts: [{ node_index: 0, clusters }],
+  }));
+  const rect = { x: 0, y: 0, width: 120, height: 100 };
+  const analysis = analyzeLayoutDump({ schema: 'fl-tree/2', root: { tag: 'body', rect, children } });
+  assert.deepEqual(analysis.lines.map((l) => [l.index, l.containerPath]), [[0, '2'], [1, '0'], [2, '1']]);
+  assert.equal(analysis.spacingGaps.length, 3);
+  for (const gap of analysis.spacingGaps) {
+    const line = analysis.lines[gap.lineIndex];
+    assert.equal(line.topY, gap.y);
+    assert.ok(line.startX < gap.x && gap.x < line.endX);
+  }
+  const html = renderWorkbenchHtml({ cases: [{ baseline: { analysis }, publication: { analysis } }] });
+  assert.match(html, /<title>行 1 · 字间空隙/);
+  assert.match(html, /<title>行 2 · 词间空白/);
+  assert.match(html, /<title>行 3 · 字间空隙/);
+});
+
 /** 构造模拟归档基线 fl-tree/2 转储：含 <ruby> 撑裂行距与松散字距河流。 */
 function createBaselineDump() {
   return {
