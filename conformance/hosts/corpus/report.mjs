@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isValidLineHeight, THEMES, WRITING_MODES } from '../../reference/matrix_inject.mjs';
 
 const repo = fileURLToPath(new URL('../../../', import.meta.url));
 const categories = ['popup', 'reader', 'srs', 'lyrics', 'manga', 'tools'];
@@ -98,13 +99,37 @@ export function breaks(value, tree) {
   return result;
 }
 
+// 参照 conformance_report.mjs 识别完整矩阵编号，兼容小数字号、百分比行高和交互步。
+// 宿主自定义编号仍按原值匹配，不从局部前缀推断视口。
+const numeric = String.raw`\d+(?:\.\d+)?(?:e[+-]\d+)?`;
+const matrixVariant = new RegExp(
+  `^w([0-9]+)-h([0-9]+)-dpr(${numeric})-f${numeric}-lh([a-z0-9.%]+)` +
+  `-([a-z]+)-([a-z]+)-s${numeric}(?:-step[1-9][0-9]*)?$`);
+
+/**
+ * @param {{variant: string, viewport: {width: number, height: number}, device_pixel_ratio: number}} meta
+ * @param {string} expectedVariant
+ * @returns {void}
+ */
+export function validateVariant(meta, expectedVariant) {
+  requireValid(meta.variant === expectedVariant);
+  const match = matrixVariant.exec(expectedVariant);
+  if (!match) return;
+  const [, width, height, dpr, lineHeight, mode, theme] = match;
+  if (!isValidLineHeight(lineHeight) || !Object.values(WRITING_MODES).includes(mode) ||
+      !Object.hasOwn(THEMES, theme)) return;
+  requireValid(meta.viewport.width === Number(width) && meta.viewport.height === Number(height) &&
+    meta.device_pixel_ratio === Number(dpr));
+}
+
 export function measure(binary, root, sample, expectedVariant) {
   const ref = file(root, sample.reference);
   const actual = file(root, sample.actual);
   requireValid(ref !== actual);
   const r = read(ref), a = read(actual);
-  requireValid(r.meta.variant === expectedVariant && a.meta.variant === expectedVariant &&
-    r.meta.case_id === a.meta.case_id && r.meta.engine.startsWith('chromium/') &&
+  validateVariant(r.meta, expectedVariant);
+  validateVariant(a.meta, expectedVariant);
+  requireValid(r.meta.case_id === a.meta.case_id && r.meta.engine.startsWith('chromium/') &&
     a.meta.engine.startsWith('fushi-layout/'));
   const child = spawnSync(binary, ['diff', ref, actual, '--quality'], {
     encoding: 'utf8', timeout: 60000, windowsHide: true,
