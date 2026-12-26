@@ -10,7 +10,7 @@
 //   - 末尾补上按书语言选的锁定字体栈（conformance/fonts 的 Noto 系列）。
 // 锁定字体的 @font-face 追加在 Fushi 注入的 <style id="fushi-reader-style"> 末尾，不新增元素，
 // 元素路径与真实阅读器逐一相同。这是唯一偏离真实阅读器的地方，报告里单列。
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 // 字体与字重只登记在公共字体清单及其样式表。Ahem 仅用于 WPT。
@@ -246,6 +246,18 @@ export function dirOf(p) {
   return dirname(resolve(p));
 }
 
+/** 书内样式表和字体均须是解包目录内的普通文件，目录链接不能指向书外。
+ * @param {string} file @param {string} root @returns {boolean}
+ */
+export function isBookFile(file, root) {
+  /** @param {string} rel @returns {boolean} */
+  const inside = (rel) => !!rel && !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
+  if (!inside(relative(root, file))) return false;
+  try {
+    return inside(relative(realpathSync(root), realpathSync(file))) && statSync(file).isFile();
+  } catch { return false; }
+}
+
 /**
  * 诊断用预检。只在全部候选都明确不可用时去掉声明。
  * 这里不解码字体，实际成败仍看引擎与参考端的原样渲染。
@@ -270,8 +282,7 @@ export function engineFontFaceProblem(block, cssDir, bookRoot = cssDir) {
       error = 'format';
       continue;
     }
-    const rel = relative(bookRoot, file);
-    if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep) || !existsSync(file)) {
+    if (!isBookFile(file, bookRoot)) {
       error = 'missing';
       continue;
     }

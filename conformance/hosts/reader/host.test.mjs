@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 import {
   assertSafeOut,
@@ -286,4 +287,77 @@ test('只将外部样式表的诊断副本写入当前解包目录', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('buildDiag：嵌套导入按所在目录查字体，循环和重复边不重复计数，保留有效后备与媒体条件', (t) => {
+  const book = mkdtempSync(join(tmpdir(), 'fl-reader-import-'));
+  t.after(() => rmSync(book, { recursive: true, force: true }));
+  const sub = join(book, 'sub dir');
+  mkdirSync(sub);
+  const page = join(book, 'page.html');
+  const root = join(book, 'root.css');
+  const middle = join(sub, 'middle.css');
+  const leaf = join(sub, 'leaf.css');
+  const bad = '@font-face{font-family:Missing;src:url(absent.ttf)}';
+  const good = '@font-face{font-family:Book;src:url(absent.ttf),url(local.woff2)}';
+  writeFileSync(join(sub, 'local.woff2'), 'wOF2xxxx');
+  writeFileSync(page, '<link rel="stylesheet" href="root.css">');
+  writeFileSync(root, '/* @import "ignored.css"; */@import "sub%20dir/middle.css";@import "sub%20dir/middle.css";');
+  writeFileSync(middle, '@import "../root.css";@import url(leaf.css?v=1#frag) screen and (min-width: 800px);');
+  writeFileSync(leaf, bad + good);
+  writeFileSync(join(book, 'ignored.css'), bad);
+  /** @param {string} file @returns {string} */
+  const href = (file) => pathToFileURL(file).href;
+  assert.equal(buildDiag(page, 'phone-horizontal', book, new Set([href(root), href(middle)])), null);
+  const d = buildDiag(page, 'desktop-horizontal', book, new Set([href(root), href(middle), href(leaf)]));
+  assert.ok(d);
+  assert.deepEqual(d.problems, { missing: 1 });
+  /** @param {string} file @returns {string} */
+  const copy = (file) => readFileSync(file.replace(/\.css$/, '.fl-diag.desktop-horizontal.css'), 'utf8');
+  assert.equal(copy(leaf), good);
+  assert.equal(readFileSync(leaf, 'utf8'), bad + good);
+  assert.equal(copy(root).match(/middle\.fl-diag\.desktop-horizontal\.css/g)?.length, 2);
+  assert.match(copy(root), /^\/\* @import "ignored\.css"; \*\//);
+  assert.match(copy(middle), /root\.fl-diag\.desktop-horizontal\.css/);
+  assert.match(copy(middle), /leaf\.fl-diag\.desktop-horizontal\.css\?v=1#frag.* screen and \(min-width: 800px\);/);
+});
+
+test('buildDiag：只跟随书内导入，保留无问题的导入和普通声明中的同名文本', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-reader-import-boundary-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const book = join(dir, 'book');
+  mkdirSync(book);
+  const bad = '@font-face{font-family:M;src:url(absent.ttf)}';
+  writeFileSync(join(dir, 'outside.css'), bad);
+  writeFileSync(join(book, 'good.css'), 'p{color:red}');
+  writeFileSync(join(book, 'bad.css'), bad);
+  const page = join(book, 'page.html');
+  const imports = '@import "%2e%2e/outside.css";@import "https://example.invalid/a.css";@import "good.css";';
+  const tail = 'p::before{content:\'@import "bad.css";\'}';
+  writeFileSync(page, '<style>' + imports + tail + '</style>');
+  assert.equal(buildDiag(page, 'desktop-horizontal', book), null);
+  writeFileSync(page, '<style>' + imports + '@import "bad.css";' + tail + '</style>');
+  const d = buildDiag(page, 'desktop-horizontal', book);
+  assert.ok(d);
+  assert.deepEqual(d.problems, { missing: 1 });
+  const output = readFileSync(d.file, 'utf8');
+  assert.ok(output.includes(imports) && output.includes(tail));
+  assert.match(output, /bad\.fl-diag\.desktop-horizontal\.css/);
+  assert.equal(existsSync(join(dir, 'outside.fl-diag.desktop-horizontal.css')), false);
+  assert.equal(existsSync(join(book, 'good.fl-diag.desktop-horizontal.css')), false);
+});
+
+test('buildDiag：导入深度上限处仍处理当前字体，越过上限的导入原样保留', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-reader-import-depth-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const page = join(dir, 'page.html');
+  writeFileSync(page, '<style>@import "1.css";</style>');
+  const bad = '@font-face{font-family:M;src:url(absent.ttf)}';
+  for (let i = 1; i <= 17; i++) {
+    writeFileSync(join(dir, `${i}.css`), `@import "${i + 1}.css";${i >= 16 ? bad : ''}`);
+  }
+  const d = buildDiag(page, 'desktop-horizontal', dir);
+  assert.deepEqual(d?.problems, { missing: 1 });
+  assert.equal(readFileSync(join(dir, '16.fl-diag.desktop-horizontal.css'), 'utf8'), '@import "17.css";');
+  assert.equal(existsSync(join(dir, '17.fl-diag.desktop-horizontal.css')), false);
 });
