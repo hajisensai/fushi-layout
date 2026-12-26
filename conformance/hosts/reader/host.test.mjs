@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 
 import {
+  assertChapterCoverage,
   assertSafeOut,
   allPrimaryPassed,
   assertSameRender,
@@ -110,6 +111,35 @@ test('redact 与 bucket：去掉路径 / URL，计数只给量级', () => {
   const s = redact('读不到 C:\\books\\a.html，又见 /home/u/书.epub 与 file:///tmp/x.html 和 https://fushi.local/f.woff2');
   assert.doesNotMatch(s, /books|home|tmp|fushi\.local|a\.html|书/);
   assert.deepEqual([0, 7, 42, 512, 48155].map(bucket), ['0', '1-9', '10-99', '100-999', '1000+']);
+});
+
+test('批次覆盖按输入书目逐本核对，不能缺书、替换或重复', () => {
+  const job = { samples: 2, books: [{ id: 'b01' }, { id: 'b02' }] };
+  const first = { id: 'b01', chapterCount: 1, chapters: [{ index: 0 }] };
+  const second = { ...first, id: 'b02' };
+  const manifest = { samples: 2, books: [second, first] };
+  assert.doesNotThrow(() => assertChapterCoverage(job, manifest));
+  for (const books of [[first], [first, first], [first, { ...second, id: 'b03' }]]) {
+    assert.throws(() => assertChapterCoverage(job, { ...manifest, books }), /批次书目/);
+  }
+  assert.throws(() => assertChapterCoverage({ ...job, books: [first, first] }, manifest), /批次书目/);
+  assert.throws(() => assertChapterCoverage({ ...job, books: [] }, { ...manifest, books: [] }), /批次书目/);
+  assert.throws(() => assertChapterCoverage(job, { ...manifest, samples: 1 }), /抽样数量/);
+});
+
+test('章节按书脊下标确定性抽样，重复路径合法，重复下标或漏抽无效', () => {
+  const job = { samples: 2, books: [{ id: 'b01' }] };
+  /** @param {number} chapterCount @param {(number|string)[]} indices @returns {void} */
+  function check(chapterCount, indices) {
+    const chapters = indices.map((index) => ({ index, path: 'same.xhtml' }));
+    assertChapterCoverage(job, { samples: 2, books: [{ id: 'b01', chapterCount, chapters }] });
+  }
+  assert.doesNotThrow(() => check(2, [0, 1]));
+  assert.doesNotThrow(() => check(11, [2, 8]));
+  assert.throws(() => check(0, []), /章节抽样/);
+  for (const indices of [[], [2], [2, 8, 9], [2, 2], [0, 1], [8, 2], [2, 11], [2, '8']]) {
+    assert.throws(() => check(11, indices), /章节抽样/);
+  }
 });
 
 test('buildSummary：匿名章节编号、计数分桶、参考端无法判定不计入通过率、主对照无保真字段', () => {
