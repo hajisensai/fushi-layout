@@ -279,6 +279,35 @@ test('analyzeLayoutDump 兼容旧版 DisplayList 基线输入并识别 <rtc> 副
   assert.equal(rtcOverhangs[1].overhangPx, 10);
 });
 
+test('超长预格式化单行逐簇计边，正文与两端悬挂分别度量', () => {
+  const n = 131_072;
+  const rect = { x: 0, y: 0, width: n, height: 20 };
+  const clusters = Array.from({ length: n }, (_, i) => makeCluster(i, 'x', i, 3, 1, 12));
+  clusters[0] = makeCluster(0, '「', -1, 2, 2, 14);
+  clusters[n - 1] = makeCluster(n - 1, '。', n - 1, 4, 2, 14);
+  const root = { tag: 'pre', rect, texts: [{ node_index: 0, clusters }] };
+  const result = analyzeLayoutDump({ schema: 'fl-tree/2', root });
+  assert.equal(result.lines.length, 1);
+  const [line] = result.lines;
+  assert.equal(line.clusterCount, n);
+  assert.deepEqual([line.topY, line.bottomY], [2, 18]);
+  assert.deepEqual([line.startX, line.endX, line.contentWidth], [1, n - 1, n - 2]);
+  assert.deepEqual([line.inkStartX, line.inkEndX], [-1, n + 1]);
+  assert.deepEqual(result.hangingBoxes.map(box => box.side), ['start', 'end']);
+  assert.equal(result.spacingGaps.length, 0);
+});
+
+test('只有空格或悬挂标点的行仍按全部字素计宽', () => {
+  const rect = { x: 0, y: 0, width: 40, height: 60 };
+  const clusters = [
+    makeCluster(0, ' ', 3, 0, 8),
+    makeCluster(1, '「', -4, 30, 4), makeCluster(2, ' ', 0, 30, 8),
+  ];
+  const root = { tag: 'pre', rect, texts: [{ node_index: 0, clusters }] };
+  const { lines } = analyzeLayoutDump({ root });
+  assert.deepEqual(lines.map(l => [l.startX, l.endX, l.contentWidth]), [[3, 11, 8], [-4, 8, 12]]);
+});
+
 test('analyzeLayoutDump 拒绝旧版 schema 或缺失 root 的转储', () => {
   assert.throws(() => analyzeLayoutDump(null), /缺少 root/);
   assert.throws(() => analyzeLayoutDump({ schema: 'fl-tree/1', root: {} }), /fl-tree\/2/);
