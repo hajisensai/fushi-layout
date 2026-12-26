@@ -279,61 +279,6 @@ test('analyzeLayoutDump 兼容旧版 DisplayList 基线输入并识别 <rtc> 副
   assert.equal(rtcOverhangs[1].overhangPx, 10);
 });
 
-test('analyzeLayoutDump 拒绝旧版 schema 或缺失 root 的转储', () => {
-  assert.throws(() => analyzeLayoutDump(null), /缺少 root/);
-  assert.throws(() => analyzeLayoutDump({ schema: 'fl-tree/1', root: {} }), /fl-tree\/2/);
-});
-
-test('renderWorkbenchHtml 生成自包含交互式 SVG 叠加层报告并严格防 XSS 转义', () => {
-  const baseDump = createBaselineDump();
-  baseDump.meta.engine = 'legacy<script>alert(1)</script>';
-  const pubDump = createPublicationDump();
-
-  const html = renderWorkbenchHtml({
-    title: 'V2 对比台 <script>alert("title")</script> & "quotes"',
-    cases: [
-      {
-        name: '日文小说 <img src=x onerror=alert(2)>',
-        description: '验证 & <b>转义</b>',
-        baseline: {
-          label: '归档基线 <bad>',
-          dump: baseDump,
-          pngBase64: 'iVBORw0KGgo=',
-        },
-        publication: {
-          label: 'fushi-layout 出版级',
-          dump: pubDump,
-          frame: createPublicationFrame(),
-          pngPath: 'pub.png',
-        },
-      },
-    ],
-  });
-
-  // 必备可视化叠加层、开关与指标对比表。
-  assert.ok(html.includes('data-toggle="grid"'));
-  assert.ok(html.includes('data-toggle="heatmap"'));
-  assert.ok(html.includes('data-toggle="annotations"'));
-  assert.ok(html.includes('class="layer-grid"'));
-  assert.ok(html.includes('class="layer-heatmap"'));
-  assert.ok(html.includes('class="layer-annotations"'));
-  assert.ok(html.includes('class="metrics-table"'));
-  assert.ok(html.includes('grid-baseline'));
-  assert.ok(html.includes('heat-overstretched'));
-  assert.ok(html.includes('overhang-box'));
-  assert.ok(html.includes('hanging-box'));
-  assert.ok(html.includes('Δ36.0px'));
-  assert.ok(html.includes('data:image/png;base64,iVBORw0KGgo='));
-  assert.ok(html.includes('src="pub.png"'));
-
-  // 严格防 XSS：任意注入标签均已被转义，绝不出现未转义攻击载荷。
-  assert.ok(!html.includes('<script>alert('));
-  assert.ok(!html.includes('<img src=x onerror='));
-  assert.ok(!html.includes('<bad>'));
-  assert.ok(html.includes('&lt;script&gt;alert(&quot;title&quot;)&lt;/script&gt;'));
-  assert.ok(html.includes(escapeHtml('日文小说 <img src=x onerror=alert(2)>')));
-});
-
 test('离线工作台拒绝同侧帧与布局转储错配，保留已有报告', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'fl-wb-invalid-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -396,6 +341,61 @@ test('离线工作台允许两侧独立设置视口和 DPR，兼容旧帧与长�
     // 未读取帧时第一行基线为 26，确保旧格式的基线仍实际进入报告。
     assert.match(readFileSync(out, 'utf8'), /y1="26\.50".*?class="grid-baseline"/);
   }
+});
+
+test('analyzeLayoutDump 拒绝旧版 schema 或缺失 root 的转储', () => {
+  assert.throws(() => analyzeLayoutDump(null), /缺少 root/);
+  assert.throws(() => analyzeLayoutDump({ schema: 'fl-tree/1', root: {} }), /fl-tree\/2/);
+});
+
+test('renderWorkbenchHtml 生成自包含交互式 SVG 叠加层报告并严格防 XSS 转义', () => {
+  const baseDump = createBaselineDump();
+  baseDump.meta.engine = 'legacy<script>alert(1)</script>';
+  const pubDump = createPublicationDump();
+
+  const html = renderWorkbenchHtml({
+    title: 'V2 对比台 <script>alert("title")</script> & "quotes"',
+    cases: [
+      {
+        name: '日文小说 <img src=x onerror=alert(2)>',
+        description: '验证 & <b>转义</b>',
+        baseline: {
+          label: '归档基线 <bad>',
+          dump: baseDump,
+          pngBase64: 'iVBORw0KGgo=',
+        },
+        publication: {
+          label: 'fushi-layout 出版级',
+          dump: pubDump,
+          frame: createPublicationFrame(),
+          pngPath: 'pub.png',
+        },
+      },
+    ],
+  });
+
+  // 必备可视化叠加层、开关与指标对比表。
+  assert.ok(html.includes('data-toggle="grid"'));
+  assert.ok(html.includes('data-toggle="heatmap"'));
+  assert.ok(html.includes('data-toggle="annotations"'));
+  assert.ok(html.includes('class="layer-grid"'));
+  assert.ok(html.includes('class="layer-heatmap"'));
+  assert.ok(html.includes('class="layer-annotations"'));
+  assert.ok(html.includes('class="metrics-table"'));
+  assert.ok(html.includes('grid-baseline'));
+  assert.ok(html.includes('heat-overstretched'));
+  assert.ok(html.includes('overhang-box'));
+  assert.ok(html.includes('hanging-box'));
+  assert.ok(html.includes('Δ36.0px'));
+  assert.ok(html.includes('data:image/png;base64,iVBORw0KGgo='));
+  assert.ok(html.includes('src="pub.png"'));
+
+  // 严格防 XSS：任意注入标签均已被转义，绝不出现未转义攻击载荷。
+  assert.ok(!html.includes('<script>alert('));
+  assert.ok(!html.includes('<img src=x onerror='));
+  assert.ok(!html.includes('<bad>'));
+  assert.ok(html.includes('&lt;script&gt;alert(&quot;title&quot;)&lt;/script&gt;'));
+  assert.ok(html.includes(escapeHtml('日文小说 <img src=x onerror=alert(2)>')));
 });
 
 test('parseCliArgs 与离线 runCli 端到端生成报告并在结束时清理临时目录', () => {
