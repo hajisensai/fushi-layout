@@ -9,6 +9,7 @@ import {
   assertSafeOut,
   allPrimaryPassed,
   assertSameRender,
+  beginRefresh,
   bucket,
   buildDiag,
   buildSummary,
@@ -16,6 +17,7 @@ import {
   classifyEngineError,
   errorKind,
   isEngineError,
+  loadPrepared,
   primaryOf,
   redact,
   referenceProblems,
@@ -286,4 +288,33 @@ test('只将外部样式表的诊断副本写入当前解包目录', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('重录在用例之间中断后，局部补跑只能解除所选用例，重跑对照也不能跳过未完成的渲染', (t) => {
+  const out = mkdtempSync(join(tmpdir(), 'fl-reader-refresh-'));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const run = 'run-sample';
+  const root = join(out, run);
+  mkdirSync(root);
+  writeFileSync(join(out, 'manifest.json'), JSON.stringify({ run }));
+  writeFileSync(join(out, 'job.json'), JSON.stringify({ out: join(root, 'host') }));
+  const read = () => loadPrepared(out);
+  assert.doesNotThrow(read);
+  beginRefresh(root, 'render', ['first', 'second']);
+  assert.throws(read, /请重新执行 render/);
+  assert.throws(() => loadPrepared(out, 'baseline'), /请重新执行 render/);
+  assert.doesNotThrow(() => loadPrepared(out, 'render'));
+  beginRefresh(root, 'render', ['first'], true)();
+  beginRefresh(root, 'render', ['unrelated'], true)();
+  assert.throws(read, /请重新执行 render/);
+  beginRefresh(root, 'render', ['second'], true)();
+  assert.doesNotThrow(read);
+
+  beginRefresh(root, 'baseline');
+  assert.throws(read, /请重新执行 baseline/);
+  beginRefresh(root, 'render', ['first', 'second'])();
+  assert.throws(read, /请重新执行 baseline/);
+  assert.doesNotThrow(() => loadPrepared(out, 'baseline'));
+  beginRefresh(root, 'baseline')();
+  assert.doesNotThrow(read);
 });

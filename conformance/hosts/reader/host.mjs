@@ -159,14 +159,43 @@ function readJson(p) {
   return JSON.parse(readFileSync(p, 'utf8'));
 }
 
-/** @param {string} out @returns {any} */
-function loadPrepared(out) {
+/**
+ * 单例版本号无法识别两例之间的中断，后续用例仍可能保留上轮成对的通过记录。
+ * @param {string} out @param {'render' | 'baseline' | 'read'} [stage] @returns {any}
+ */
+export function loadPrepared(out, stage = 'read') {
   const manifest = readJson(join(out, 'manifest.json'));
   const job = readJson(join(out, 'job.json'));
   if (!/^run-[a-z0-9]{6}$/i.test(manifest.run) || join(out, manifest.run, 'host') !== job.out) {
     throw new Error('当前批次导出不完整，请重新执行 prepare');
   }
+  const root = join(out, manifest.run);
+  if (stage !== 'render' && existsSync(join(root, 'render.pending.json'))) {
+    throw new Error('当前批次渲染未完成，请重新执行 render');
+  }
+  if (stage === 'read' && existsSync(join(root, 'baseline.pending.json'))) {
+    throw new Error('当前批次对照未完成，请重新执行 baseline');
+  }
   return manifest;
+}
+
+/**
+ * 在启动外部程序前登记本次范围，整轮写完才撤销。中断后 --only 只能补齐实际选中的用例。
+ * baseline 总是整批运行，只需标记文件存在。正常记录的失败用例仍由汇总按原口径处理。
+ * @param {string} root @param {'render' | 'baseline'} stage
+ * @param {string[]} [selected] @param {boolean} [partial] @returns {() => void}
+ */
+export function beginRefresh(root, stage, selected = [], partial = false) {
+  const path = join(root, `${stage}.pending.json`);
+  const pending = new Set(selected);
+  const remaining = partial && existsSync(path)
+    ? readJson(path).filter((/** @type {string} */ id) => !pending.has(id))
+    : [];
+  writeAtomic(path, JSON.stringify([...remaining, ...pending]));
+  return () => {
+    if (remaining.length) writeAtomic(path, JSON.stringify(remaining));
+    else rmSync(path);
+  };
 }
 
 /** @param {string} p @param {unknown} v @returns {void} */
@@ -777,17 +806,17 @@ async function render(argv) {
   if (!o.chrome || !existsSync(o.chrome)) usage('需要 --chrome <chrome-headless-shell>（或环境变量 CHROME）');
   if (!Number.isInteger(o.concurrency) || o.concurrency < 1) usage('--concurrency 必须是正整数');
   if (!Number.isInteger(o.timeout) || o.timeout < 1000) usage('--timeout 必须是不少于 1000 的整数（毫秒）');
-  const manifest = loadPrepared(out);
+  const manifest = loadPrepared(out, 'render');
   /** @type {Map<string, import('./profiles.mjs').Profile>} */
   const profiles = new Map(manifest.profiles.map((p) => [p.id, p]));
-  /** @type {Array<{ book: string, index: number, profile: string, served: any }>} */
+  /** @type {Array<{ caseId: string, book: string, index: number, profile: string, served: any }>} */
   const jobs = [];
   for (const b of manifest.books) {
     for (const c of b.chapters) {
       for (const [pid, s] of Object.entries(c.served)) {
         const caseId = `${b.id}/${chapterDir(c.index)}/${pid}`;
         if (!caseId.includes(o.only)) continue;
-        jobs.push({ book: b.id, index: c.index, profile: pid, served: s });
+        jobs.push({ caseId, book: b.id, index: c.index, profile: pid, served: s });
       }
     }
   }
@@ -802,6 +831,7 @@ async function render(argv) {
     if (group) group.push(j);
     else byDpr.set(dpr, [j]);
   }
+  const finish = beginRefresh(join(out, manifest.run), 'render', jobs.map(j => j.caseId), !!o.only);
   let failures = 0;
   let done = 0;
   for (const [dpr, group] of byDpr) {
@@ -821,7 +851,7 @@ async function render(argv) {
         while (next < group.length) {
           const j = group[next++];
           const p = /** @type {import('./profiles.mjs').Profile} */ (profiles.get(j.profile));
-          const caseId = `${j.book}/${chapterDir(j.index)}/${j.profile}`;
+          const { caseId } = j;
           const dir = caseDir(join(out, manifest.run), j.book, j.index, j.profile);
           // 渲染未完成时不能继续消费旧的通过记录。
           writeJson(join(dir, 'render.json'), { ok: false, caseId });
@@ -912,6 +942,7 @@ async function render(argv) {
     }
   }
   writeJson(join(out, 'manifest.json'), manifest);
+  finish();
   console.log(`render 完成：${jobs.length - failures}/${jobs.length} 成功`);
   if (failures) process.exitCode = 1;
 }
@@ -1115,7 +1146,8 @@ function baseline(argv) {
   // render 步骤在本机用 Chrome 生成参考答案，默认按本机平台的字体后端对齐；在别处生成的参考须显式指定。
   const glyphMetrics = resolveGlyphMetrics({ explicit: o.glyphMetrics, env: process.env.FL_GLYPH_METRICS, referencePlatform: process.platform });
   const tools = { engineBin: o.engine, differ: o.differ, hyphen: o.hyphen, glyphMetrics };
-  const manifest = loadPrepared(out);
+  const manifest = loadPrepared(out, 'baseline');
+  const finish = beginRefresh(join(out, manifest.run), 'baseline');
   const profiles = new Map(manifest.profiles.map((p) => [p.id, p]));
   let n = 0;
   for (const b of manifest.books) {
@@ -1167,6 +1199,7 @@ function baseline(argv) {
       }
     }
   }
+  finish();
   console.log(`baseline 完成：${n} 个用例`);
 }
 
