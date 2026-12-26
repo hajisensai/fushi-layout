@@ -1,6 +1,7 @@
 // host.mjs / static_page.mjs 中不依赖 Chromium、flutter 与引擎的逻辑的单测（node --test，只用内置模块）。
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -265,6 +266,55 @@ test('缺组合、未判定、诊断变体或单个视口通过都不算整章�
   assert.throws(() => result(ok), /缺少已选组合/);
   manifest.profiles = profiles.slice(0, 1);
   assert.equal(allPrimaryPassed(result(ok)), false);
+});
+
+test('summary 和 verify 核对渲染与基线的书、章节和组合，同版本的整对错放也要拒绝', (t) => {
+  const out = mkdtempSync(resolve(tmpdir(), 'fl-reader-bind-'));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const run = 'run-abc123';
+  const profiles = expandProfiles([]).filter((p) => p.group === 'primary');
+  const served = Object.fromEntries(profiles.map(({ id }) => [id, {}]));
+  const books = [{ id: 'b01', chapters: [{ index: 17, served }] }];
+  writeFileSync(join(out, 'manifest.json'), JSON.stringify({ run, profiles, books }));
+  writeFileSync(join(out, 'job.json'), JSON.stringify({ out: join(out, run, 'host') }));
+  const root = join(out, run, 'cases', 'b01', 'ch0017');
+  const target = 'desktop-horizontal';
+  const expected = 'b01/ch0017/' + target;
+  /** @param {string} id @param {string} renderId @param {string} baseId @param {string} version */
+  function writePair(id, renderId, baseId, version) {
+    const dir = join(root, id);
+    mkdirSync(dir, { recursive: true });
+    const info = { caseId: renderId, version, ok: true, reference: 'ok' };
+    const base = { caseId: baseId, version, strict: { pass: true, mismatches: 0 } };
+    writeFileSync(join(dir, 'render.json'), JSON.stringify(info));
+    writeFileSync(join(dir, 'baseline.json'), JSON.stringify(base));
+  }
+  for (const { id } of profiles) writePair(id, 'b01/ch0017/' + id, 'b01/ch0017/' + id, id);
+  /** @param {string} command @param {number} status */
+  function check(command, status) {
+    const cli = join(import.meta.dirname, 'host.mjs');
+    const result = spawnSync(process.execPath, [cli, command, '--out', out], {
+      encoding: 'utf8', windowsHide: true, timeout: 15000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, status, result.stderr);
+    if (status === 2) assert.match(result.stderr, /当前用例不符/);
+  }
+  check('verify', 0);
+  const other = 'b01/ch0017/desktop-vertical';
+  for (const file of ['render.json', 'baseline.json']) {
+    copyFileSync(join(root, 'desktop-vertical', file), join(root, target, file));
+  }
+  check('verify', 2);
+  check('summary', 2);
+  const wrongChapter = 'b01/ch0018/' + target;
+  const wrongBook = 'b02/ch0017/' + target;
+  for (const [renderId, baseId] of [
+    [other, expected], [expected, other], [wrongChapter, wrongChapter], [wrongBook, wrongBook],
+  ]) {
+    writePair(target, renderId, baseId, target);
+    check('verify', 2);
+  }
 });
 
 test('旧输出不得冒充新渲染的结果', () => {
