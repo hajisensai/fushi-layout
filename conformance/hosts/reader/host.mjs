@@ -159,13 +159,43 @@ function readJson(p) {
   return JSON.parse(readFileSync(p, 'utf8'));
 }
 
-/** @param {string} out @returns {any} */
-function loadPrepared(out) {
+/**
+ * 汇总前按 prepare 的书目和 Dart 导出器的 _sampleIndices 核对章节。
+ * 同一路径可以在书脊中出现多次，必须按书内下标计数。
+ * @param {{samples: number, books: {id: string}[]}} job
+ * @param {{samples: number, books: {id: string, chapterCount: number, chapters: {index: unknown}[]}[]}} manifest
+ * @returns {void}
+ */
+export function assertChapterCoverage(job, manifest) {
+  const { samples, books } = job;
+  if (!Number.isSafeInteger(samples) || samples < 1 || manifest.samples !== samples ||
+      !Array.isArray(books) || !books.length || !Array.isArray(manifest.books) || manifest.books.length !== books.length) {
+    throw new Error('批次书目或抽样数量不符，请重新执行 prepare');
+  }
+  const pending = new Set(books.map((book) => book.id));
+  for (const { id, chapterCount, chapters } of manifest.books) {
+    if (typeof id !== 'string' || !id || !pending.delete(id)) {
+      throw new Error('批次书目重复或不符，请重新执行 prepare');
+    }
+    if (!Number.isSafeInteger(chapterCount) || chapterCount < 1 || !Array.isArray(chapters) ||
+        chapters.length !== Math.min(chapterCount, samples)) {
+      throw new Error('章节抽样数量不符，请重新执行 prepare');
+    }
+    for (const [i, chapter] of chapters.entries()) {
+      const expected = chapterCount <= samples ? i : Math.floor((i + 0.5) * chapterCount / samples);
+      if (chapter.index !== expected) throw new Error('章节抽样下标不符，请重新执行 prepare');
+    }
+  }
+}
+
+/** @param {string} out @param {{checkChapters?: boolean}} [options] @returns {any} */
+function loadPrepared(out, { checkChapters = false } = {}) {
   const manifest = readJson(join(out, 'manifest.json'));
   const job = readJson(join(out, 'job.json'));
   if (!/^run-[a-z0-9]{6}$/i.test(manifest.run) || join(out, manifest.run, 'host') !== job.out) {
     throw new Error('当前批次导出不完整，请重新执行 prepare');
   }
+  if (checkChapters) assertChapterCoverage(job, manifest);
   return manifest;
 }
 
@@ -1397,7 +1427,7 @@ function summary(argv, check) {
     },
   });
   const out = outDir(o.out);
-  const manifest = loadPrepared(out);
+  const manifest = loadPrepared(out, { checkChapters: true });
   const result = buildSummary(manifest, (book, chapter, profile) => {
     const dir = caseDir(join(out, manifest.run), book, chapter, profile);
     const info = readJson(join(dir, 'render.json'));
