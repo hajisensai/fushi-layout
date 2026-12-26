@@ -52,6 +52,35 @@ test('classifyDiff：结构差异归 dom-structure；没有差异即通过', () 
   assert.equal(ok.primary, null);
 });
 
+test('classifyDiff：按文档顺序选主因，同路径并列时保留原始首项', () => {
+  const features = { '1/0': ['vertical', 'ruby'], '1/1': ['image'], '2': ['table'] };
+  const mism = [
+    { kind: 'meta' },
+    { kind: 'box_rect', path: '2' },
+    { kind: 'box_rect', path: '1/1' },
+    { kind: 'box_rect', path: '1' },
+    { kind: 'cluster_rect', path: '1/0' },
+    { kind: 'cluster_offset', path: '1/0' },
+  ];
+  const expected = {
+    pass: false,
+    mismatches: 6,
+    primary: 'vertical/ruby',
+    mechanisms: ['dom-structure', 'vertical', 'ruby', 'image', 'table'],
+    kinds: { meta: 1, box_rect: 3, cluster_rect: 1, cluster_offset: 1 },
+  };
+  assert.deepEqual(classifyDiff(mism, features, REF), expected);
+  assert.equal(classifyDiff([...mism].reverse(), features, REF).primary, 'dom-structure');
+});
+
+test('classifyDiff：参考树外路径按输入顺序并列，纯环境差异仍计入失败', () => {
+  const mism = [{ kind: 'box_rect', path: '9' }, { kind: 'box_rect', path: '3' }];
+  assert.equal(classifyDiff(mism, { '9': ['image'], '3': ['table'] }, REF).primary, 'image');
+  assert.deepEqual(classifyDiff([{ kind: 'meta' }], {}, REF), {
+    pass: false, mismatches: 1, primary: null, mechanisms: [], kinds: { meta: 1 },
+  });
+});
+
 test('primaryOf：按优先级取；竖排细分为 vertical/<次级机制>', () => {
   assert.equal(primaryOf(['inline', 'image']), 'image');
   assert.equal(primaryOf(['vertical', 'inline']), 'vertical/inline');

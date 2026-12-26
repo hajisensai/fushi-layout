@@ -980,11 +980,11 @@ export function primaryOf(mechs) {
   return `vertical/${ranked[1] ?? 'block'}`;
 }
 
-/** @param {string[]} xs @returns {Record<string, number>} */
-function countBy(xs) {
+/** @param {{ kind: string }[]} mism @returns {Record<string, number>} */
+function countKinds(mism) {
   /** @type {Record<string, number>} */
   const out = {};
-  for (const x of xs) out[x] = (out[x] ?? 0) + 1;
+  for (const { kind } of mism) out[kind] = (out[kind] ?? 0) + 1;
   return out;
 }
 
@@ -1010,27 +1010,37 @@ export function classifyDiff(mism, features, refRoot) {
   };
   walk(refRoot);
   // meta 是两端渲染环境不同，没有元素路径，不参与叶子与主因判定。
-  const real = mism.filter((m) => m.kind !== 'meta');
   const containers = new Set();
-  for (const { path } of real) {
-    let p = path;
+  for (const m of mism) {
+    if (m.kind === 'meta') continue;
+    let p = m.path;
     while (p) {
       p = p.slice(0, Math.max(0, p.lastIndexOf('/')));
       if (containers.has(p)) break;
       containers.add(p);
     }
   }
-  const leaves = real.filter((m) => STRUCTURE_KINDS.has(m.kind) || !containers.has(m.path));
   const mech = new Set();
-  for (const m of leaves) for (const k of mechanismsOf(m, features, textPaths)) mech.add(k);
-  const first = [...leaves].sort((x, y) => (order.get(x.path) ?? 1e9) - (order.get(y.path) ?? 1e9))[0];
-  const firstMech = first ? mechanismsOf(first, features, textPaths) : [];
+  let firstOrder = Infinity;
+  /** @type {string[]} */
+  let firstMech = [];
+  for (const m of mism) {
+    if (m.kind === 'meta' || (!STRUCTURE_KINDS.has(m.kind) && containers.has(m.path))) continue;
+    const mechanisms = mechanismsOf(m, features, textPaths);
+    for (const k of mechanisms) mech.add(k);
+    // 只需最早的叶子，无需复制并排序整章差异。并列时保留输入中的第一项。
+    const position = order.get(m.path) ?? 1e9;
+    if (position < firstOrder) {
+      firstOrder = position;
+      firstMech = mechanisms;
+    }
+  }
   return {
     pass: mism.length === 0,
     mismatches: mism.length,
     primary: primaryOf(firstMech),
     mechanisms: MECHANISM_ORDER.filter((k) => mech.has(k)),
-    kinds: countBy(mism.map((m) => m.kind)),
+    kinds: countKinds(mism),
   };
 }
 
@@ -1138,7 +1148,7 @@ function baseline(argv) {
         if (existsSync(join(dir, 'live.json'))) {
           const fidelity = diffDumps(o.differ, join(dir, 'live.json'), join(dir, 'frozen.json'));
           res.fidelityMismatches = fidelity.length;
-          res.fidelityKinds = countBy(fidelity.map((m) => m.kind));
+          res.fidelityKinds = countKinds(fidelity);
         }
         // 诊断：去掉引擎加载不了的 @font-face 后的同一页（参考端同样重渲染）。先跑它：严格结果整页报错时，
         // 要靠它跑通与否确认是不是字体所致。
