@@ -1421,7 +1421,7 @@ function writeSummaryContents(fd, result) {
  * @returns {void}
  */
 export function writeSummary(file, result) {
-  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
   const fd = openSync(tmp, 'wx', 0o600);
   try {
     try {
