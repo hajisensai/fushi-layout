@@ -62,7 +62,7 @@ import {
   lockedFontFaces,
   isBookFile,
 } from './fontlock.mjs';
-import { ACTIVE_SHEETS_JS, diagnoseSheet } from './font_imports.mjs';
+import { ACTIVE_IMPORTS_JS, diagnoseSheet, parseActiveImports } from './font_imports.mjs';
 import { commandLine, resolveExecutable } from '../../reference/proc.mjs';
 import { anchorExpression, compareStudy, validBookmarks, validWindows, resumeBoot, restoredFromDisk } from './anchors.mjs';
 import { expandProfiles, variantId } from './profiles.mjs';
@@ -587,7 +587,7 @@ export function referenceProblems(s) {
  * 打开一个页面并完成一次渲染；返回 L1 根节点与附加信息。
  * @param {any} cdp
  * @param {{ url: string, profile: import('./profiles.mjs').Profile, inject: { engine: string, boot: string } | null, timeout: number, freeze: boolean, features: boolean, inspectImports?: boolean, offsets?: number[], initialOnly?: boolean }} job
- * @returns {Promise<{ root: object, features: Record<string, string[]> | null, frozen: { html: string, notes: string[], compatMode: string } | null, problems: string[], restored: boolean, compatMode: string, errors: string[], activeSheets?: Set<string>, study?: any }>}
+ * @returns {Promise<{ root: object, features: Record<string, string[]> | null, frozen: { html: string, notes: string[], compatMode: string } | null, problems: string[], restored: boolean, compatMode: string, errors: string[], activeImports?: Map<string, Set<string>>, study?: any }>}
  */
 async function renderPage(cdp, job) {
   const p = job.profile;
@@ -676,7 +676,7 @@ async function renderPage(cdp, job) {
     const errs = await cdp.send('Runtime.evaluate', { expression: 'window.__flErrors || []', returnByValue: true }, sid);
     return {
       root: JSON.parse(tree),
-      activeSheets: job.inspectImports ? new Set(JSON.parse(await evaluateString(cdp, sid, ACTIVE_SHEETS_JS))) : undefined,
+      activeImports: job.inspectImports ? parseActiveImports(await evaluateString(cdp, sid, ACTIVE_IMPORTS_JS)) : undefined,
       study,
       features,
       frozen,
@@ -711,10 +711,10 @@ function writeDump(path, engine, caseId, p, root) {
  * @param {string} pageFile
  * @param {string} tag 组合 id
  * @param {string} [bookRoot]
- * @param {Set<string>} [activeSheets] 当前视口启用的本地样式表 URL
+ * @param {Map<string, Set<string>>} [activeImports] 当前视口启用的书内样式导入关系
  * @returns {{ file: string, problems: Record<string, number> } | null}
  */
-export function buildDiag(pageFile, tag, bookRoot = dirname(pageFile), activeSheets) {
+export function buildDiag(pageFile, tag, bookRoot = dirname(pageFile), activeImports) {
   const dir = dirname(pageFile);
   if (!/^[a-z0-9-]+$/i.test(tag)) throw new Error('诊断组合名非法');
   /** @type {Record<string, number>} */
@@ -724,8 +724,9 @@ export function buildDiag(pageFile, tag, bookRoot = dirname(pageFile), activeShe
     for (const [k, v] of Object.entries(p)) problems[k] = (problems[k] ?? 0) + v;
   };
   let html = readFileSync(pageFile, 'utf8');
+  let styleIndex = 0;
   html = html.replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi, (_m, open, body, close) => {
-    const r = diagnoseSheet(body, pageFile, bookRoot, tag, activeSheets, writeAtomic);
+    const r = diagnoseSheet(body, pageFile, bookRoot, tag, activeImports, writeAtomic, 'inline:' + styleIndex++);
     add(r.problems);
     return `${open}${r.css}${close}`;
   });
@@ -735,7 +736,7 @@ export function buildDiag(pageFile, tag, bookRoot = dirname(pageFile), activeShe
     if (!h) return link;
     const cssPath = join(dir, h[2]);
     if (!/\.css$/i.test(cssPath) || !isBookFile(cssPath, bookRoot)) return link;
-    const r = diagnoseSheet(readFileSync(cssPath, 'utf8'), cssPath, bookRoot, tag, activeSheets, writeAtomic);
+    const r = diagnoseSheet(readFileSync(cssPath, 'utf8'), cssPath, bookRoot, tag, activeImports, writeAtomic);
     if (Object.keys(r.problems).length === 0) return link;
     add(r.problems);
     const suffix = `.fl-diag.${tag}.css`;
@@ -864,7 +865,7 @@ async function render(argv) {
             if (p.staticPage && ref.compatMode !== 'CSS1Compat') problems.push('non-standard-mode');
             if (live && !live.restored) problems.push('restore-incomplete');
             if (live?.errors.length || ref.errors.length) problems.push('page-error');
-            const diag = buildDiag(pageFile, j.profile, join(out, manifest.run, 'books', j.book), ref.activeSheets);
+            const diag = buildDiag(pageFile, j.profile, join(out, manifest.run, 'books', j.book), ref.activeImports);
             if (diag) {
               const d = await renderPage(cdp, {
                 url: pathToFileURL(diag.file).href,

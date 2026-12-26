@@ -1,33 +1,72 @@
 // 读取浏览器已启用的本地样式表，不在 Node 重新求值媒体条件或加载远程资源。
 import { readFileSync } from 'node:fs';
-import { dirname, relative, sep } from 'node:path';
+import { dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isBookFile, stripEngineUnloadableFontFaces } from './fontlock.mjs';
 
-export const ACTIVE_SHEETS_JS = String.raw`(() => {
-  const active = new Set();
-  const visit = (sheet, depth) => {
-    if (!sheet || sheet.disabled || depth > 16 || active.size >= 256) return;
-    if (sheet.media.mediaText && !matchMedia(sheet.media.mediaText).matches) return;
-    if (sheet.href) {
-      const url = new URL(sheet.href);
-      if (url.protocol !== 'file:' || url.host) return;
-      url.search = url.hash = '';
-      if (active.has(url.href)) return;
-      active.add(url.href);
-    }
+export const ACTIVE_IMPORTS_JS = String.raw`(() => {
+  const visited = new Set();
+  const edges = new Map();
+  const inline = Array.from(document.querySelectorAll('style'));
+  const local = (href, base = document.baseURI) => {
+    if (!href) return null;
+    const url = new URL(href, base);
+    if (url.protocol !== 'file:' || url.host) return null;
+    url.search = url.hash = '';
+    return url.href;
+  };
+  const enabled = (sheet) => sheet && !sheet.disabled &&
+    (!sheet.media.mediaText || matchMedia(sheet.media.mediaText).matches);
+  const visit = (sheet, source, depth) => {
+    if (!enabled(sheet) || depth >= 16 || visited.has(sheet) || visited.size >= 256) return;
+    visited.add(sheet);
     let rules;
     try { rules = sheet.cssRules; } catch { return; }
     for (const rule of rules) {
       if (!(rule instanceof CSSImportRule)) continue;
       if (rule.media.mediaText && !matchMedia(rule.media.mediaText).matches) continue;
       if (rule.supportsText && !CSS.supports(rule.supportsText)) continue;
-      visit(rule.styleSheet, depth + 1);
+      const child = rule.styleSheet;
+      if (child && !enabled(child)) continue;
+      const target = local(child?.href ?? rule.href, sheet.href ?? document.baseURI);
+      if (!target) continue;
+      if (!edges.has(source)) edges.set(source, new Set());
+      edges.get(source).add(target);
+      visit(child, target, depth + 1);
     }
   };
-  for (const sheet of document.styleSheets) visit(sheet, 0);
-  return JSON.stringify([...active]);
+  for (const sheet of document.styleSheets) {
+    const index = inline.indexOf(sheet.ownerNode);
+    const key = sheet.href ? local(sheet.href) : index < 0 ? null : 'inline:' + index;
+    if (key) visit(sheet, key, 0);
+  }
+  return JSON.stringify([...edges].map(([source, targets]) => [source, [...targets]]));
 })()`;
+
+/**
+ * CSSOM 的 URL 按文件路径合并，避免百分号编码的拼写差异改变匹配结果。
+ * @param {string} json
+ * @returns {Map<string, Set<string>>}
+ */
+export function parseActiveImports(json) {
+  /** @type {Map<string, Set<string>>} */
+  const imports = new Map();
+  /** @param {string} href @returns {string | null} */
+  const file = (href) => {
+    try { return fileURLToPath(href); } catch { return null; }
+  };
+  for (const [source, targets] of JSON.parse(json)) {
+    const key = source.startsWith('inline:') ? source : file(source);
+    if (!key) continue;
+    if (!imports.has(key)) imports.set(key, new Set());
+    const active = imports.get(key);
+    for (const target of targets) {
+      const path = file(target);
+      if (path) active.add(path);
+    }
+  }
+  return imports;
+}
 
 /**
  * 只扫描样式表开头。保留注释、媒体条件和层声明原文，不在普通声明或字符串中查找导入。
@@ -58,11 +97,12 @@ function* imports(css) {
  * @param {string} source
  * @param {string} bookRoot
  * @param {string} tag
- * @param {Set<string>|undefined} active
+ * @param {Map<string, Set<string>>|undefined} active
  * @param {(file:string,text:string)=>void} write
+ * @param {string} [entryKey] 内联样式的文档顺序键
  * @returns {{css:string,problems:Record<string,number>}}
  */
-export function diagnoseSheet(css, source, bookRoot, tag, active, write) {
+export function diagnoseSheet(css, source, bookRoot, tag, active, write, entryKey = resolve(source)) {
   /** @typedef {{text:string, dirty:boolean, refs:Array<{start:number,end:number,target:string,tail:string}>}} Sheet */
   /** @type {Map<string,Sheet>} */
   const graph = new Map();
@@ -86,9 +126,10 @@ export function diagnoseSheet(css, source, bookRoot, tag, active, write) {
       try {
         const url = new URL(href, pathToFileURL(file));
         url.search = url.hash = '';
-        if (url.protocol !== 'file:' || url.host || (active && !active.has(url.href))) continue;
+        if (url.protocol !== 'file:' || url.host) continue;
         target = fileURLToPath(url);
       } catch { continue; }
+      if (active && !active.get(depth === 0 ? entryKey : file)?.has(target)) continue;
       if (!/\.css$/i.test(target) || !isBookFile(target, bookRoot)) continue;
       if (!graph.has(target)) visit(target, readFileSync(target, 'utf8'), depth + 1);
       sheet.refs.push({ start, end, target, tail: href.match(/[?#].*$/s)?.[0] ?? '' });

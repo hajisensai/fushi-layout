@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { parseActiveImports } from './font_imports.mjs';
 
 import {
   assertSafeOut,
@@ -306,10 +307,10 @@ test('buildDiag：嵌套导入按所在目录查字体，循环和重复边不�
   writeFileSync(middle, '@import "../root.css";@import url(leaf.css?v=1#frag) screen and (min-width: 800px);');
   writeFileSync(leaf, bad + good);
   writeFileSync(join(book, 'ignored.css'), bad);
-  /** @param {string} file @returns {string} */
-  const href = (file) => pathToFileURL(file).href;
-  assert.equal(buildDiag(page, 'phone-horizontal', book, new Set([href(root), href(middle)])), null);
-  const d = buildDiag(page, 'desktop-horizontal', book, new Set([href(root), href(middle), href(leaf)]));
+  const phone = new Map([[root, new Set([middle])], [middle, new Set([root])]]);
+  const desktop = new Map([[root, new Set([middle])], [middle, new Set([root, leaf])]]);
+  assert.equal(buildDiag(page, 'phone-horizontal', book, phone), null);
+  const d = buildDiag(page, 'desktop-horizontal', book, desktop);
   assert.ok(d);
   assert.deepEqual(d.problems, { missing: 1 });
   /** @param {string} file @returns {string} */
@@ -320,6 +321,25 @@ test('buildDiag：嵌套导入按所在目录查字体，循环和重复边不�
   assert.match(copy(root), /^\/\* @import "ignored\.css"; \*\//);
   assert.match(copy(middle), /root\.fl-diag\.desktop-horizontal\.css/);
   assert.match(copy(middle), /leaf\.fl-diag\.desktop-horizontal\.css\?v=1#frag.* screen and \(min-width: 800px\);/);
+});
+
+test('buildDiag：共享样式表只按当前入口启用的导入生成诊断', (t) => {
+  const book = mkdtempSync(join(tmpdir(), 'fl-reader-import-active-'));
+  t.after(() => rmSync(book, { recursive: true, force: true }));
+  const page = join(book, 'page.html');
+  const shared = join(book, 'shared.css');
+  const parent = join(book, 'parent.css');
+  const enabled = '<style>@import "shared%2Ecss" supports(display: grid);</style>';
+  const disabled = '<style>@import "shared.css" print;</style>';
+  const link = '<link rel="stylesheet" href="parent.css">';
+  writeFileSync(page, enabled + disabled + link);
+  writeFileSync(shared, '@font-face{font-family:M;src:url(absent.ttf)}');
+  writeFileSync(parent, '@import "shared.css" print;');
+  const cssom = JSON.stringify([['inline:0', [pathToFileURL(shared).href.replace('shared.css', 'shared%2Ecss')]]]);
+  const diag = buildDiag(page, 'desktop-horizontal', book, parseActiveImports(cssom));
+  assert.deepEqual(diag?.problems, { missing: 1 });
+  assert.equal(readFileSync(diag.file, 'utf8'), enabled.replace('shared%2Ecss', 'shared.fl-diag.desktop-horizontal.css') + disabled + link);
+  assert.equal(existsSync(join(book, 'parent.fl-diag.desktop-horizontal.css')), false);
 });
 
 test('buildDiag：只跟随书内导入，保留无问题的导入和普通声明中的同名文本', (t) => {
