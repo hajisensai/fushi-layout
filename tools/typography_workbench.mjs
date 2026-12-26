@@ -887,6 +887,8 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
 }
 
 const USAGE = String.raw`用法：
+  两种模式的专用参数不能混用。--title、--case-name 和 --out 可用于任一模式。
+
   模式 A（离线对比已导出的 fl-tree/2 JSON 与可选 PNG / Frame）：
     node tools/typography_workbench.mjs --baseline-json <a.json> --publication-json <b.json> \
       [--baseline-frame <a.frame.json>] [--publication-frame <b.frame.json>] \
@@ -918,29 +920,33 @@ export function parseCliArgs(argv) {
     lang: null,
   };
 
+  // 只记录实际解析到的选项名，避免把默认值或形似选项的标题计入模式判断。
+  const offline = new Set();
+  const runner = new Set();
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    const next = () => {
+    const next = (modeFlags) => {
+      modeFlags?.add(flag);
       if (i + 1 >= argv.length) throw new Error(`${flag} 缺少参数`);
       i += 1;
       return argv[i];
     };
     switch (flag) {
-      case '--baseline-json': opts.baselineJson = next(); break;
-      case '--publication-json': opts.publicationJson = next(); break;
-      case '--baseline-frame': opts.baselineFrame = next(); break;
-      case '--publication-frame': opts.publicationFrame = next(); break;
-      case '--baseline-png': opts.baselinePng = next(); break;
-      case '--publication-png': opts.publicationPng = next(); break;
-      case '--run-fl-engine': opts.runFlEngine = next(); break;
-      case '--case': opts.caseFile = next(); break;
+      case '--baseline-json': opts.baselineJson = next(offline); break;
+      case '--publication-json': opts.publicationJson = next(offline); break;
+      case '--baseline-frame': opts.baselineFrame = next(offline); break;
+      case '--publication-frame': opts.publicationFrame = next(offline); break;
+      case '--baseline-png': opts.baselinePng = next(offline); break;
+      case '--publication-png': opts.publicationPng = next(offline); break;
+      case '--run-fl-engine': opts.runFlEngine = next(runner); break;
+      case '--case': opts.caseFile = next(runner); break;
       case '--out': opts.out = next(); break;
       case '--title': opts.title = next(); break;
       case '--case-name': opts.caseName = next(); break;
-      case '--viewport': opts.viewport = next(); break;
-      case '--dpr': opts.dpr = next(); break;
-      case '--font-size': opts.fontSize = next(); break;
-      case '--lang': opts.lang = next(); break;
+      case '--viewport': opts.viewport = next(runner); break;
+      case '--dpr': opts.dpr = next(runner); break;
+      case '--font-size': opts.fontSize = next(runner); break;
+      case '--lang': opts.lang = next(runner); break;
       case '-h':
       case '--help':
         throw new Error(USAGE);
@@ -952,12 +958,12 @@ export function parseCliArgs(argv) {
   if (!opts.out) {
     throw new Error(`缺少必需参数 --out\n${USAGE}`);
   }
-  const hasOffline = Boolean(opts.baselineJson || opts.publicationJson);
-  const hasRunner = Boolean(opts.runFlEngine || opts.caseFile);
-  if (hasOffline && hasRunner) {
-    throw new Error('不能同时混用 --baseline-json/--publication-json 与 --run-fl-engine/--case');
+  if (offline.size && runner.size) {
+    throw new Error(
+      `不能同时混用离线参数 ${[...offline].join('、')} 与渲染参数 ${[...runner].join('、')}`,
+    );
   }
-  if (hasRunner) {
+  if (runner.size) {
     if (!opts.runFlEngine || !opts.caseFile) {
       throw new Error('--run-fl-engine 与 --case 必须成对提供');
     }

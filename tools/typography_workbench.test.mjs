@@ -284,6 +284,45 @@ test('analyzeLayoutDump 拒绝旧版 schema 或缺失 root 的转储', () => {
   assert.throws(() => analyzeLayoutDump({ schema: 'fl-tree/1', root: {} }), /fl-tree\/2/);
 });
 
+test('工作台拒绝两个方向上会被静默忽略的参数，并指出具体冲突', () => {
+  const offline = ['--baseline-json', 'a.json', '--publication-json', 'b.json'];
+  const runner = ['--run-fl-engine', 'engine', '--case', 'sample.html'];
+  const checkConflict = (args, flag, value) => {
+    for (const mixed of [[flag, value, ...args], [...args, flag, value]]) {
+      assert.throws(
+        () => parseCliArgs([...mixed, '--out', 'out.html']),
+        (error) => error.message.includes('不能同时混用')
+          && error.message.includes(flag) && error.message.includes(args[0]),
+      );
+    }
+  };
+  for (const side of ['baseline', 'publication']) {
+    for (const kind of ['json', 'png', 'frame']) checkConflict(runner, `--${side}-${kind}`, 'file');
+  }
+  // 即便与引擎默认值相同，显式传入的渲染参数在离线模式下仍不会生效。
+  checkConflict(offline, '--viewport', '480x640');
+  checkConflict(offline, '--dpr', '2');
+  checkConflict(offline, '--font-size', '16');
+  checkConflict(offline, '--lang', 'ja');
+});
+
+test('工作台保留合法选项组合、后值覆盖与形似选项的标题', () => {
+  const common = ['--out', 'out.html', '--title', '--case', '--case-name', '--baseline-json'];
+  const offline = parseCliArgs([
+    ...common, '--baseline-json', 'a.json', '--publication-json', 'b.json',
+    '--baseline-png', 'a.png', '--publication-frame', 'b.frame.json',
+    '--baseline-png', 'new.png',
+  ]);
+  assert.equal(offline.baselinePng, 'new.png');
+  assert.equal(offline.publicationFrame, 'b.frame.json');
+  assert.equal(offline.title, '--case');
+  const runner = parseCliArgs([
+    '--dpr', '3', '--run-fl-engine', 'engine', '--case', 'sample.html', '--dpr', '1', ...common,
+  ]);
+  assert.equal(runner.dpr, '1');
+  assert.equal(runner.caseName, '--baseline-json');
+});
+
 test('renderWorkbenchHtml 生成自包含交互式 SVG 叠加层报告并严格防 XSS 转义', () => {
   const baseDump = createBaselineDump();
   baseDump.meta.engine = 'legacy<script>alert(1)</script>';
