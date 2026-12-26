@@ -317,9 +317,13 @@ pub fn validate_manifest(
     let matrix_text = fs::read_to_string(conformance_dir.join("matrix.toml"))
         .map_err(|e| format!("读不到 matrix.toml：{e}"))?;
     let matrix_cfg = matrix::MatrixConfig::from_toml(&matrix_text)?;
-    let valid_variants: BTreeSet<String> = matrix::expand(&matrix_cfg, false)?
-        .into_iter()
-        .map(|v| v.id)
+    let expanded = matrix::expand(&matrix_cfg, false)?;
+    let valid_variants: BTreeSet<&str> = expanded.iter().map(|v| v.id.as_str()).collect();
+    // 即使运行报告和结果同时漏掉整个核心组合，独立清单仍须能发现缺项。
+    let mut uncovered_core: BTreeSet<&str> = expanded
+        .iter()
+        .filter(|v| v.core)
+        .map(|v| v.id.as_str())
         .collect();
 
     let wpt_text = fs::read_to_string(conformance_dir.join("corpus/wpt/wpt.toml"))
@@ -372,6 +376,7 @@ pub fn validate_manifest(
 
         let mut local_variants: BTreeSet<&str> = BTreeSet::new();
         for variant in &entry.variants {
+            uncovered_core.remove(variant.as_str());
             if !local_variants.insert(variant.as_str()) {
                 errors.push(format!("条目 {} 包含重复组合：{variant}", entry.id));
             }
@@ -404,6 +409,10 @@ pub fn validate_manifest(
                 .entry(entry.category.as_str())
                 .or_insert(0) += 1;
         }
+    }
+
+    for variant in uncovered_core {
+        errors.push(format!("关键回归清单未覆盖核心组合：{variant}"));
     }
 
     for &cat in REQUIRED_CATEGORIES {
