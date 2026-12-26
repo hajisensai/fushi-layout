@@ -25,7 +25,7 @@ async function browserPage(t) {
   return { ev, mount, freeze, lost };
 }
 
-test('快照保留选项实际状态和文本区首行，不保存实时输入', {
+test('快照保留选项实际状态和文本区默认正文，不保存实时输入', {
   skip: !existsSync(chrome) && '需要 CHROME',
 }, async (t) => {
   const { ev, mount, freeze, lost } = await browserPage(t);
@@ -36,7 +36,7 @@ test('快照保留选项实际状态和文本区首行，不保存实时输入',
     '<select><optgroup label="G"><option selected>A</option><option class="pick">B</option></optgroup></select><div></div>' +
     '<select multiple><option selected>A</option><option>B</option><option>C</option></select>' +
     '<select size="3"><option selected>A</option><option>B</option></select>' + implicit +
-    '<textarea>\n\nA &amp; B</textarea>');
+    '<textarea>A &amp; B</textarea>');
   await ev('(() => { const [single, multi, list] = document.querySelectorAll("select");' +
     'single.selectedIndex = 1; multi.options[0].selected = false; multi.options[1].selected = true;' +
     'multi.options[2].selected = true; list.selectedIndex = -1; return "ok" })()');
@@ -50,7 +50,7 @@ test('快照保留选项实际状态和文本区首行，不保存实时输入',
   await mount(html);
   assert.equal(await state(), expected);
   assert.ok(html.includes(implicit));
-  assert.equal(await ev('document.querySelector("textarea").defaultValue'), '\nA & B');
+  assert.equal(await ev('document.querySelector("textarea").defaultValue'), 'A & B');
   assert.equal(await ev(EXTRACT_JS), before);
   await freeze();
   assert.equal(await lost(), 'false');

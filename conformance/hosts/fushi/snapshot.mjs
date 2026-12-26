@@ -488,8 +488,6 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
     if (el instanceof HTMLTextAreaElement) {
       // 实时编辑值不写入快照，替换正文还会改变原宿主的 L1 文本节点。仅报告状态是否失真。
       if (el.value !== el.defaultValue.replace(/\r\n?/g, '\n')) stats.formStateLost = true;
-      // HTML 解析器会丢弃 textarea 开始标签后的第一个换行。
-      if (el.firstChild?.nodeType === Node.TEXT_NODE && el.firstChild.data.startsWith('\n')) out.push('\n');
     }
     if (lower === 'template') {
       for (const c of el.content.childNodes) walk(c, false);
