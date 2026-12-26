@@ -1,6 +1,6 @@
 // host.mjs / static_page.mjs 中不依赖 Chromium、flutter 与引擎的逻辑的单测（node --test，只用内置模块）。
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -19,6 +19,7 @@ import {
   primaryOf,
   redact,
   referenceProblems,
+  writeSummary,
 } from './host.mjs';
 import { expandProfiles } from './profiles.mjs';
 import { htmlDocumentMode, toStandardsMode } from './static_page.mjs';
@@ -158,6 +159,46 @@ test('buildSummary：匿名章节编号、计数分桶、参考端无法判定�
   assert.equal(s.byProfile['d-p'].fidelityOk, 1);
   assert.equal(s.byGroup.primary.judged, 1);
   assert.deepEqual(s.byGroup.primary.primaryChapters, { image: 1 });
+});
+
+test('writeSummary：空报告、批次边界、尾批与多字节文本均保持原 JSON 逐字节一致', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-reader-summary-'));
+  try {
+    const file = join(dir, 'summary.json');
+    for (const n of [0, 1, 255, 256, 257, 512, 513]) {
+      const rows = Array.from({ length: n }, (_, i) => ({
+        chapter: 'c' + i, note: '漢字 🌊 " \\ \n  ]\n}', missing: undefined, kinds: [i, null, { pass: true }],
+      }));
+      const result = { books: [], byProfile: {}, byGroup: {}, rows };
+      writeSummary(file, result);
+      assert.equal(readFileSync(file, 'utf8'), JSON.stringify(result, null, 2) + '\n');
+    }
+    assert.deepEqual(readdirSync(dir), ['summary.json']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('writeSummary：后续批次失败不发布部分报告，不覆盖旧结果且清除临时文件', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-reader-summary-fail-'));
+  try {
+    const file = join(dir, 'summary.json');
+    const rows = Array.from({ length: 300 }, (_, i) => ({ id: i }));
+    const result = { rows };
+    for (const existing of [false, true]) {
+      if (existing) writeFileSync(file, '{"previous":true}\n');
+      const broken = { rows: [...rows, { toJSON() { throw new Error('模拟第二批失败'); } }] };
+      assert.throws(() => writeSummary(file, broken), /模拟第二批失败/);
+      assert.deepEqual(readdirSync(dir), existing ? ['summary.json'] : []);
+      if (existing) assert.equal(readFileSync(file, 'utf8'), '{"previous":true}\n');
+    }
+    const blocked = join(dir, 'blocked');
+    mkdirSync(blocked);
+    assert.throws(() => writeSummary(blocked, result));
+    assert.deepEqual(readdirSync(dir).sort(), ['blocked', 'summary.json']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('assertSafeOut：仓库外与 conformance/out/ 之下放行；仓库里其余位置（含语料目录）拒绝', () => {

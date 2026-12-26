@@ -38,7 +38,7 @@
 // 退出码：0 成功；1 有用例渲染失败；2 用法错误或工具错误。
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, realpathSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1388,6 +1388,54 @@ export function allPrimaryPassed(result) {
     result.byProfile[id]?.strictPass === group.chapters);
 }
 
+/**
+ * 分批序列化占主体的 rows，保留 JSON.stringify(result, null, 2) 的缩进和字段顺序。
+ * @param {number} fd
+ * @param {ReturnType<typeof buildSummary>} result
+ * @returns {void}
+ */
+function writeSummaryContents(fd, result) {
+  const batchSize = 256;
+  // 拼接依赖 rows 是末字段。小报告或结构变化时沿用完整序列化。
+  if (result.rows.length <= batchSize || Object.keys(result).at(-1) !== 'rows') {
+    writeFileSync(fd, JSON.stringify(result, null, 2) + '\n');
+    return;
+  }
+  const prefix = '{\n  "rows": [';
+  const suffix = '\n  ]\n}';
+  for (let i = 0; i < result.rows.length; i += batchSize) {
+    const rows = result.rows.slice(i, i + batchSize);
+    // 各批包在同层对象中，首批保留报告头，其余只写数组元素，末尾统一闭合。
+    const text = JSON.stringify(i === 0 ? { ...result, rows } : { rows }, null, 2);
+    if (!text.endsWith(suffix) || (i > 0 && !text.startsWith(prefix))) throw new Error('汇总行序列化格式异常');
+    const body = text.slice(i === 0 ? 0 : prefix.length, -suffix.length);
+    writeFileSync(fd, i === 0 ? body : ',' + body);
+  }
+  writeFileSync(fd, suffix + '\n');
+}
+
+/**
+ * 仅在全部批次写入和关闭成功后替换报告。临时文件与目标同目录，避免读到半份汇总。
+ * @param {string} file
+ * @param {ReturnType<typeof buildSummary>} result
+ * @returns {void}
+ */
+export function writeSummary(file, result) {
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  const fd = openSync(tmp, 'wx', 0o600);
+  try {
+    try {
+      writeSummaryContents(fd, result);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, file);
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    throw error;
+  }
+}
+
 /** @param {string[]} argv @param {boolean} check @returns {void} */
 function summary(argv, check) {
   const o = { out: /** @type {string | undefined} */ (undefined), inputs: /** @type {string[]} */ ([]) };
@@ -1405,7 +1453,7 @@ function summary(argv, check) {
     assertSameRender(info, base);
     return { info, base };
   });
-  writeJson(join(out, 'summary.json'), result);
+  writeSummary(join(out, 'summary.json'), result);
   if (check && !allPrimaryPassed(result)) {
     console.error('阅读器主对照未全过或组合不完整');
     process.exitCode = 1;
