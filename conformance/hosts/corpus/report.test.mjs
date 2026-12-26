@@ -5,7 +5,9 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { aggregate, visibleRuns, breaks, manifestPath, publicSummary } from './report.mjs';
+import { formatVariantId, MATRIX_DEFAULTS } from '../../reference/matrix_inject.mjs';
+import { stepVariantId } from '../../reference/steps.mjs';
+import { aggregate, visibleRuns, breaks, manifestPath, publicSummary, validateVariant } from './report.mjs';
 
 const ok = { q0Text: true, q1Geometry: true, q1: true, q2: true };
 const group = { minimum: 1, variants: ['one', 'two'],
@@ -52,6 +54,35 @@ test('段数相同但断行位置不同，缺失、重复及隐藏锚点均不�
   const starts = offsets => breaks(offsets.map(offset => ['1', 0, offset]), tree);
   assert.notDeepEqual(starts([0, 1]), starts([0, 2]));
   for (const bad of [[], [0, 0], [0, 3], [0, 4]]) assert.throws(() => starts(bad));
+});
+
+test('标准组合和交互步要求转储视口与像素比符合组合编号', () => {
+  const base = { ...MATRIX_DEFAULTS, vw: 380, vh: 640 };
+  const vertical = { ...base, dpr: 1.5, writingMode: 'vertical-rl', theme: 'dark',
+    fontSize: 17.5, lineHeight: '125%', uiScale: 1.25 };
+  for (const [variant, dpr] of [
+    [formatVariantId(base), base.dpr],
+    [stepVariantId(formatVariantId(vertical), 3), vertical.dpr],
+  ]) {
+    const viewport = { width: base.vw, height: base.vh };
+    const meta = { variant, viewport, device_pixel_ratio: dpr };
+    assert.doesNotThrow(() => validateVariant(meta, variant));
+    for (const change of [
+      { viewport: { ...viewport, width: 360 } },
+      { viewport: { ...viewport, height: 641 } },
+      { device_pixel_ratio: 1 },
+    ]) {
+      assert.throws(() => validateVariant({ ...meta, ...change }, variant), /输入或证据无效/);
+    }
+  }
+});
+
+test('宿主自定义组合只比对完整名称，不把类似矩阵的前缀当作视口', () => {
+  for (const variant of ['reader/mobile', 'w380-h640-dpr2-preview']) {
+    const meta = { variant, viewport: { width: 360, height: 640 }, device_pixel_ratio: 1 };
+    assert.doesNotThrow(() => validateVariant(meta, variant));
+    assert.throws(() => validateVariant(meta, variant + '-other'), /输入或证据无效/);
+  }
 });
 
 test('清单必须在指定根内，拒绝越界、目录和非本机清单', t => {
