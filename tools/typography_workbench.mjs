@@ -451,6 +451,15 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
   }
 
   lines.sort((a, b) => a.baselineY - b.baselineY || a.startX - b.startX);
+  // 空隙记录的是遍历块容器时的行号，排序后同步映射到视觉行号。
+  const visualIndices = new Array(lines.length);
+  lines.forEach((line, index) => {
+    visualIndices[line.index] = index;
+    line.index = index;
+  });
+  for (const gap of spacingGaps) {
+    gap.lineIndex = visualIndices[gap.lineIndex];
+  }
   const baselineYs = lines.map((l) => l.baselineY);
   const topYs = lines.map((l) => l.topY);
 
