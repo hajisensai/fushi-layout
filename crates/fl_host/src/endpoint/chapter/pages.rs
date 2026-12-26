@@ -71,6 +71,30 @@ fn page_at(pages: &[fl_engine::paged::Page], reverse: bool, x: f64) -> usize {
     })
 }
 
+/// 用页带内仍可见的宽度归页。贴在外缘但没有交集的盒不可定位。
+fn fragment_page(pages: &[fl_engine::paged::Page], reverse: bool, rect: &Rect) -> Option<usize> {
+    let first = pages.first()?.page_box;
+    let last = pages.last()?.page_box;
+    let (left, right) = if reverse {
+        (last, first)
+    } else {
+        (first, last)
+    };
+    let x = rect.x.max(left.x);
+    let end = (rect.x + rect.width).min(right.x + right.width);
+    if end <= x {
+        return None;
+    }
+    let visible = Rect {
+        x,
+        width: end - x,
+        ..*rect
+    };
+    let n = page_at(pages, reverse, x + visible.width / 2.);
+    let page = pages.get(n)?;
+    crate::text::page_owns(page.page_box.into(), &visible).then_some(n)
+}
+
 impl Deck {
     fn build(doc: &Document, index: &Index) -> Result<Self, Error> {
         let s = &doc.snapshot;
@@ -137,14 +161,9 @@ impl Deck {
             else {
                 continue;
             };
-            let x = rect.x + rect.width / 2.;
-            let n = page_at(pages, reverse, x);
-            if !pages
-                .get(n)
-                .is_some_and(|p| crate::text::page_owns(p.page_box.into(), rect))
-            {
+            let Some(n) = fragment_page(pages, reverse, rect) else {
                 continue;
-            }
+            };
             if let Some(target) = key {
                 fragments.entry(target.to_owned()).or_insert(n);
             }
