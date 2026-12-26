@@ -12,6 +12,12 @@ function requireValid(ok) {
   if (!ok) throw new Error('输入或证据无效');
 }
 
+// 空白不能充当证据标识。仅用 trim 判空，匹配仍保留文件名中的空格。
+/** @param {unknown} value @returns {boolean} */
+export function validCaseId(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
 function read(path) {
   return JSON.parse(readFileSync(path, 'utf8'));
 }
@@ -106,6 +112,7 @@ export function measure(binary, root, sample, expectedVariant) {
   requireValid(r.meta.variant === expectedVariant && a.meta.variant === expectedVariant &&
     r.meta.case_id === a.meta.case_id && r.meta.engine.startsWith('chromium/') &&
     a.meta.engine.startsWith('fushi-layout/'));
+  requireValid(validCaseId(r.meta.case_id));
   const child = spawnSync(binary, ['diff', ref, actual, '--quality'], {
     encoding: 'utf8', timeout: 60000, windowsHide: true,
   });
@@ -137,9 +144,19 @@ function tally(rows) {
   return counts;
 }
 
-export function aggregate(plan, run) {
+// 生产入口提供授权根，用设备号和文件号识别硬链接。文件号不可用或只在内存中汇总时按路径去重。
+/** @param {string | undefined} root @param {string} name @returns {string} */
+function referenceKey(root, name) {
+  if (root !== undefined) {
+    const { dev, ino } = statSync(file(root, name), { bigint: true });
+    if (ino !== 0n) return `${dev}:${ino}`;
+  }
+  return name.replaceAll('\\', '/');
+}
+
+export function aggregate(plan, run, root = undefined) {
   requireValid(categories.includes(plan.category) && Array.isArray(plan.groups) && plan.groups.length);
-  const all = [], seen = new Set();
+  const all = [], seen = new Set(), references = new Set();
   let errors = 0;
   const groups = plan.groups.map((group, index) => {
     const { variants, minimum, documents } = group;
@@ -150,13 +167,23 @@ export function aggregate(plan, run) {
       requireValid(typeof doc.id === 'string' && doc.id && !seen.has(doc.id));
       seen.add(doc.id);
       const results = variants.map(variant => {
+        let sample, result;
         try {
           requireValid(Object.hasOwn(doc.samples, variant));
-          return run(doc.samples[variant], variant);
+          sample = doc.samples[variant];
+          result = run(sample, variant);
         } catch {
           errors++;
           return {};
         }
+        // 清单可另取文档 ID，但同一参考转储只能计一次。
+        // 在测量后检查，保留缺文件等逐变体错误；重复证据则使整份清单无效。
+        if (typeof sample?.reference === 'string') {
+          const key = referenceKey(root, sample.reference);
+          requireValid(!references.has(key));
+          references.add(key);
+        }
+        return result;
       });
       const row = {};
       for (const key of stages) {
@@ -200,8 +227,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     const manifest = manifestPath(process.argv[2]);
     const tool = executable(process.argv[3]);
+    const root = dirname(manifest);
     const report = publicSummary(aggregate(read(manifest), (sample, variant) =>
-      measure(tool, dirname(manifest), sample, variant)));
+      measure(tool, root, sample, variant), root));
     process.stdout.write(JSON.stringify(report, null, 2) + '\n');
     if (report.errors || report.groups.some(g => g.insufficient)) process.exitCode = 2;
     else if (stages.some(k => report[k].fail || report[k].unverified)) process.exitCode = 1;
