@@ -52,6 +52,18 @@ export function slimMismatch(m) {
 }
 
 /**
+ * 静态 HTML 无法重建顶层状态。几何相同也可能丢失伪类样式、背景遮罩和堆叠。
+ * @param {Pick<CaseResult, 'fidelity' | 'fidelityKinds'>} result
+ * @param {{modalDialog?: boolean, openPopover?: boolean}} stable
+ */
+export function accountForTopLayer(result, stable) {
+  if (!stable.modalDialog && !stable.openPopover) return;
+  result.fidelity = 'mismatch';
+  if (stable.modalDialog) result.fidelityKinds.modal_dialog = 1;
+  if (stable.openPopover) result.fidelityKinds.open_popover = 1;
+}
+
+/**
  * 异步跑一个命令，带超时。
  * @param {string} cmd
  * @param {string[]} args
@@ -181,18 +193,6 @@ export function isRowGroupOnly(mismatches, hoisted, maxDelta = ROWGROUP_MAX_DELT
     }
     return false;
   });
-}
-
-/**
- * 纯 HTML 无法重建顶层状态；几何相同也可能丢失伪类样式、遮罩和层叠顺序。
- * @param {Pick<CaseResult, 'fidelity' | 'fidelityKinds'>} result
- * @param {{modalDialog?: boolean, openPopover?: boolean}} stable
- */
-export function accountForTopLayer(result, stable) {
-  if (!stable.modalDialog && !stable.openPopover) return;
-  result.fidelity = 'mismatch';
-  if (stable.modalDialog) result.fidelityKinds.modal_dialog = 1;
-  if (stable.openPopover) result.fidelityKinds.open_popover = 1;
 }
 
 /**
@@ -338,7 +338,6 @@ export async function runEngine(opt) {
           );
         }
       }
-      accountForTopLayer(res, stable);
       const caseId = JSON.parse(readFileSync(ref, 'utf8')).meta.case_id;
       const act = join(opt.work, 'engine', hostKey, `${j.id}.json`);
       mkdirSync(dirname(act), { recursive: true });
@@ -350,6 +349,7 @@ export async function runEngine(opt) {
       if (rowGroups) args.push('--host-row-groups', rowGroups);
       if (stable.restoredAnchors) args.push('--restore-nested-anchors', String(stable.restoredAnchors));
       if (existsSync(hyphenData)) args.push('--hyphen-data', hyphenData);
+      accountForTopLayer(res, stable);
       // 像素守卫按目录和文件名校验用例 + 变体；使用同一参考文件的相对路径。
       const frame = join(opt.work, 'frames', hostKey, relative(refDir, ref).replace(/\.json$/, '.png'));
       if (opt.pixels && res.fidelity === 'exact') res.pixels = { painter: opt.painter ?? 'tiny-skia', pass: false, failedPixels: null };

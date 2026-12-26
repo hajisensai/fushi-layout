@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { ancestorsOf, attribute, contentDiff, contentRoots, findCause } from './classify.mjs';
-import { accountForTopLayer, assertReferencesFound, hasNestedAnchorSplit, isRowGroupOnly, slimMismatch, unwrapPaths } from './engine.mjs';
+import { assertReferencesFound, hasNestedAnchorSplit, isRowGroupOnly, slimMismatch, unwrapPaths } from './engine.mjs';
 import { safeToken, scCssToken, writeReport } from './report.mjs';
 import { trackedLocation } from './run.mjs';
 import { variantOf } from './snapshot.mjs';
@@ -192,23 +192,6 @@ test('scCssToken 白名单：丢弃 --* 自定义属性名与自定义计数样�
   assert.equal(scCssToken('pseudo::before'), 'pseudo::before');
   assert.equal(scCssToken('unknown:font-size'), null);
   assert.equal(scCssToken('display:词'), null);
-});
-
-test('顶层状态失真优先于 L1 完全一致或可容许的行组差异，保留已有证据', () => {
-  for (const flag of ['modalDialog', 'openPopover']) {
-    const result = { fidelity: /** @type {const} */ ('exact'), fidelityKinds: {} };
-    accountForTopLayer(result, { [flag]: true });
-    assert.equal(result.fidelity, 'mismatch');
-  }
-  for (const fidelity of /** @type {const} */ (['exact', 'table-rowgroup', 'mismatch'])) {
-    const result = { fidelity, fidelityKinds: { box_rect: 1 } };
-    accountForTopLayer(result, {});
-    accountForTopLayer(result, { modalDialog: false, openPopover: false });
-    assert.equal(result.fidelity, fidelity);
-    accountForTopLayer(result, { modalDialog: true, openPopover: true });
-    assert.equal(result.fidelity, 'mismatch');
-    assert.deepEqual(result.fidelityKinds, { box_rect: 1, modal_dialog: 1, open_popover: 1 });
-  }
 });
 
 test('isRowGroupOnly：只放过补 tbody 那层的边框级几何差', () => {

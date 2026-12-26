@@ -371,9 +371,7 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
   const escAttr = (s) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/ /g, '&nbsp;');
   // <style> 一律保留原始文本（引擎要测的正是对原始 CSS 的解析容错）。只有页面脚本经 CSSOM
   // （insertRule / deleteRule）改过、原文本已经表达不了当前规则时，才退回 CSSOM 序列化并计数。
-  const stats = (window.__flFreezeStats = {
-    cssom: 0, restoredAnchors: nested.size, modalDialog: false, openPopover: false,
-  });
+  const stats = (window.__flFreezeStats = { cssom: 0, restoredAnchors: nested.size });
   const cssOf = (styleEl) => {
     const text = styleEl.textContent;
     const sheet = styleEl.sheet;
@@ -420,9 +418,6 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
     const el = node;
     // 对照工具自己注入的矩阵层序标记（参考端会重新注入，且提取时跳过）不属于 Fushi 页面，不进快照。
     if (el.hasAttribute(skipAttr)) return;
-    // open 也可能来自普通 show()，popover 属性只声明能力。仅记录实际处于顶层的状态。
-    if (el instanceof HTMLDialogElement && el.matches(':modal')) stats.modalDialog = true;
-    if (el.hasAttribute('popover') && el.matches(':popover-open')) stats.openPopover = true;
     const tag = nested.has(el) ? 'fl-frozen-anchor'
       : el.namespaceURI === 'http://www.w3.org/1999/xhtml' ? el.localName : el.tagName;
     if (nested.size && el === shim) {
@@ -480,6 +475,27 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
   out.push('<!DOCTYPE html>');
   walk(root, false);
   return out.join('');
+}
+
+/**
+ * 只读检查活页与开放影子树中的运行期顶层状态。
+ * @returns {{modalDialog: boolean, openPopover: boolean}}
+ */
+export function readSnapshotTopLayer() {
+  const state = { modalDialog: false, openPopover: false };
+  /** @param {Document | ShadowRoot} root */
+  function visit(root) {
+    for (const el of root.querySelectorAll('*')) {
+      if (el.localName === 'dialog' && el.namespaceURI === 'http://www.w3.org/1999/xhtml' && el.matches(':modal')) {
+        state.modalDialog = true;
+      }
+      if (el.hasAttribute('popover') && el.matches(':popover-open')) state.openPopover = true;
+      if (el.shadowRoot) visit(el.shadowRoot);
+      if (state.modalDialog && state.openPopover) return;
+    }
+  }
+  visit(document);
+  return state;
 }
 
 /**
@@ -747,19 +763,19 @@ async function renderOne(cdp, job) {
     // 合并相邻文本节点、删空文本节点：重新解析时本来就会合并，不改布局。
     await ev('document.documentElement.normalize(); true;');
 
+    const topLayer = { modalDialog: false, openPopover: false };
+    const observeTopLayer = `(${readSnapshotTopLayer.toString()})()`;
+    // 子帧的顶层状态也会丢失，即使父页的几何没有变化。
+    const recordTopLayer = (/** @type {ReturnType<typeof readSnapshotTopLayer>} */ state) => {
+      topLayer.modalDialog ||= state.modalDialog;
+      topLayer.openPopover ||= state.openPopover;
+    };
+
     // 沙箱 iframe：逐个进 frame 定格。
     const frames = {};
     const { frameTree } = await cdp.send('Page.getFrameTree', {}, sid);
     let frameIdx = 0;
     let cssomStyles = 0;
-    let modalDialog = false;
-    let openPopover = false;
-    // 子帧的顶层状态也会丢失，即使父页的几何没有变化。
-    const recordStats = (/** @type {{cssom: number, modalDialog: boolean, openPopover: boolean}} */ stats) => {
-      cssomStyles += stats.cssom;
-      modalDialog ||= stats.modalDialog;
-      openPopover ||= stats.openPopover;
-    };
     for (const child of frameTree.childFrames ?? []) {
       const frameId = child.frame.id;
       const owner = await cdp.send('DOM.getFrameOwner', { frameId }, sid).catch(() => null);
@@ -774,8 +790,13 @@ async function renderOne(cdp, job) {
         `(${freezeDocument.toString()})({}, ${JSON.stringify(HOST_LOCK_CSS)}, ${JSON.stringify(FONT_HREFS)}, true, ${JSON.stringify(LAYER_ORDER_ATTR)})`,
         { contextId: world.executionContextId },
       );
-      const fs = await cdp.send('Runtime.evaluate', { expression: 'window.__flFreezeStats', returnByValue: true, contextId: world.executionContextId }, sid);
-      recordStats(fs.result.value);
+      const frameStats = await evaluateString(cdp, sid,
+        `JSON.stringify({ cssom: window.__flFreezeStats?.cssom ?? 0, topLayer: ${observeTopLayer} })`,
+        { contextId: world.executionContextId },
+      );
+      const { cssom, topLayer: frameTopLayer } = JSON.parse(frameStats);
+      recordTopLayer(frameTopLayer);
+      cssomStyles += cssom;
     }
     await ev('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))', true);
 
@@ -783,7 +804,13 @@ async function renderOne(cdp, job) {
     const tree = await evaluateString(cdp, sid, EXTRACT_JS);
     // 之后才做解析器等价化（补 <tbody>）。补出来的元素在 Fushi DOM 里没有对应，保真比对时从快照 L1 里
     // 摘掉（子节点上提）再比；补完不在活页面上重新取几何（Blink 对动态插入的行组不重算折叠边框几何）。
-    const parserFixes = await ev(`(${parserNormalize.toString()})(${JSON.stringify(LAYER_ORDER_ATTR)}, ${Boolean(job.offline)})`);
+    // 活 DOM 中的行组调整可能移动对话框并退出模态状态，必须先记录。
+    const { originalTopLayer, parserFixes } = await ev(`({
+      originalTopLayer: ${observeTopLayer},
+      parserFixes: (${parserNormalize.toString()})(${JSON.stringify(LAYER_ORDER_ATTR)}, ${Boolean(job.offline)}),
+    })`);
+    recordTopLayer(originalTopLayer);
+    Object.assign(stable, topLayer);
     // 记录动态链接数量；恢复后仍需与未改写的原始 DOM 逐项核对。
     const nestedAnchors = await ev(`document.querySelectorAll('a a').length`);
     const features = JSON.parse(
@@ -793,9 +820,8 @@ async function renderOne(cdp, job) {
       `(${collectScCss.toString()})(${JSON.stringify(job.yomitanDicts)}, ${JSON.stringify(job.dictAnon)}, ${JSON.stringify([...STANDARD_COUNTER_STYLES])})`,
     );
     const html = await evaluateString(cdp, sid, `(${freezeDocument.toString()})(${JSON.stringify(frames)}, '', [], false, ${JSON.stringify(LAYER_ORDER_ATTR)})`);
-    const mainStats = await ev('window.__flFreezeStats');
-    recordStats(mainStats);
-    const restoredAnchors = mainStats.restoredAnchors;
+    cssomStyles += Number(await ev('window.__flFreezeStats?.cssom ?? 0'));
+    const restoredAnchors = Number(await ev('window.__flFreezeStats.restoredAnchors'));
     if (job.offline && !isOfflineSnapshot(html)) throw new Error('快照未满足离线限制，拒绝写出');
     mkdirSync(dirname(job.outSnapshot), { recursive: true });
     writeFileSync(job.outSnapshot, html);
@@ -808,13 +834,7 @@ async function renderOne(cdp, job) {
     mkdirSync(dirname(job.outLive), { recursive: true });
     writeFileSync(job.outLive, JSON.stringify(dump));
     mkdirSync(dirname(job.outFeatures), { recursive: true });
-    writeFileSync(job.outFeatures, JSON.stringify({
-      stable: {
-        ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors,
-        restoredAnchors, cssomStyles, modalDialog, openPopover,
-      },
-      features, scCss,
-    }));
+    writeFileSync(job.outFeatures, JSON.stringify({ stable: { ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors, restoredAnchors, cssomStyles }, features, scCss }));
     return { ok: true };
   } finally {
     offFetch();
