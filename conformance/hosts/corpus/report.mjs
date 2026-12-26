@@ -87,7 +87,10 @@ export function breaks(value, tree) {
   function visit(box) {
     for (const run of box.texts ?? []) {
       for (const c of run.clusters) {
-        if (c.rects.length) keys.add(JSON.stringify([box.path, run.node_index, c.offset]));
+        // 折叠空白也可能有零面积矩形。与阅读器锚点一致，至少一段须同时有正宽和正高。
+        if (c.rects.some(rect => rect.width > 0 && rect.height > 0)) {
+          keys.add(JSON.stringify([box.path, run.node_index, c.offset]));
+        }
       }
     }
     for (const child of box.children ?? []) visit(child);
