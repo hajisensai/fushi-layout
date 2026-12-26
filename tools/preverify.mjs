@@ -34,6 +34,7 @@ import { availableParallelism } from 'node:os';
 import { dirname, isAbsolute, join, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveExecutable } from '../conformance/reference/proc.mjs';
+import { forwardToLog } from './preverify_log.mjs';
 
 const isWin = process.platform === 'win32';
 /** 去掉 Windows verbatim 前缀，避免 cargo 把 `\\?\` 路径烤进 CARGO_MANIFEST_DIR。 @param {string} p @returns {string} */
@@ -174,8 +175,8 @@ const slug = (s) => s.replace(/[^\w.-]+/g, '_').slice(0, 60);
 function track(p, log, stdoutToLog) {
   return new Promise((ok) => {
     running.add(p);
-    p.stderr?.pipe(log, { end: false });
-    if (stdoutToLog) p.stdout?.pipe(log, { end: false });
+    forwardToLog(p.stderr, log);
+    if (stdoutToLog) forwardToLog(p.stdout, log);
     p.on('error', (e) => log.write(`启动失败：${e.message}\n`));
     p.on('close', (code) => { running.delete(p); ok(code ?? 1); });
   });
