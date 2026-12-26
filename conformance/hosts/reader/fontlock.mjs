@@ -129,20 +129,19 @@ export function embeddedFamilies(css) {
 
 /**
  * 改写一个 family 列表：保留书自带字体，其余去掉，末尾补锁定栈。
- * @param {string} value 声明值（可带 !important）
+ * @param {string} value 族名区间，不含末尾的 !important 和注释
  * @param {Set<string>} embedded
  * @param {readonly string[]} stack
  * @param {string} quote 给锁定族名加的引号（style 属性里要避开属性自己的引号）
  * @returns {string}
  */
 function rewriteFamilyList(value, embedded, stack, quote) {
-  const important = /!\s*important\s*$/i.test(value);
-  const bare = value.replace(/!\s*important\s*$/i, '').trim();
+  const bare = value.trim();
   if (/^(inherit|initial|unset|revert|revert-layer|var\()/i.test(bare)) return value;
   const kept = splitFamilies(bare).filter((f) => embedded.has(unquote(f).toLowerCase()));
   const lockedNames = stack.map((s) => `${quote}${s}${quote}`);
   const merged = [...kept, ...lockedNames.filter((n) => !kept.includes(n))];
-  return `${merged.join(', ')}${important ? ' !important' : ''}`;
+  return merged.join(', ');
 }
 
 /**
@@ -165,6 +164,54 @@ export function lockCss(css, embedded, stack, quote = '"') {
 }
 
 /**
+ * 在已屏蔽注释、引号和函数参数的 font 简写中，定位字号和可选行高之后的族名。
+ * 正数若不带单位表示字重，只有零可以作无单位字号。斜体角度也不是字号。
+ * @param {string} value
+ * @returns {number}
+ */
+function shorthandFamilyStart(value) {
+  const tokens = [...value.matchAll(/[^\s/]+|\//g)];
+  let size = -1;
+  for (const [i, m] of tokens.entries()) {
+    const token = m[0];
+    if (token === '/') break;
+    if (/^(?:calc|min|max|clamp|var)\(/i.test(token)) {
+      // 函数也可能提供字重。若后面还有明确字号，优先采用后者。
+      size = i;
+      continue;
+    }
+    if (/^(?:normal|italic|oblique|small-caps|bold(?:er)?|lighter)$/i.test(token)) continue;
+    if (/^(?:(?:ultra|extra|semi)-)?(?:condensed|expanded)$/i.test(token)) continue;
+    if (/^[+-]?[\d.]+(?:deg|grad|rad|turn)$/i.test(token)) continue;
+    const number = /^(\+?(?:\d*\.)?\d+(?:e[+-]?\d+)?)([a-z]+|%)?$/i.exec(token);
+    if (number && !number[2] && Number(number[1]) > 0) continue;
+    if (number || /^(?:x{1,2}-small|small|medium|(?:x{1,3}-)?large|smaller|larger|math)$/i.test(token)) size = i;
+    break;
+  }
+  if (size < 0) return -1;
+  const family = size + (tokens[size + 1]?.[0] === '/' ? 3 : 1);
+  return tokens[family]?.index ?? -1;
+}
+
+/**
+ * 等长屏蔽字符串、转义与函数参数，防止分号、空格和斜杠干扰声明切分。
+ * 注释在词法上可以分隔记号，替换为空格，保留原串索引。
+ * @param {string} css
+ * @returns {string}
+ */
+function maskCssValues(css) {
+  let depth = 0;
+  const pieces = /\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\\[\s\S]|[()]|[^/"'\\()]+|\//g;
+  return css.replace(pieces, part => {
+    if (part === '(') depth++;
+    if (part === ')' && depth) depth--;
+    if (!depth && part.startsWith('/*')) return ' '.repeat(part.length);
+    if ((depth && part !== '(') || /^["'\\]/.test(part)) return '_'.repeat(part.length);
+    return part;
+  });
+}
+
+/**
  * 改写一段不含 @font-face 的 CSS 文本里的 font-family 与 font 简写。
  * @param {string} css
  * @param {Set<string>} embedded
@@ -173,15 +220,21 @@ export function lockCss(css, embedded, stack, quote = '"') {
  * @returns {string}
  */
 function lockDeclarations(css, embedded, stack, quote) {
-  const out = css.replace(
-    /(^|[;{\s])(font-family\s*:\s*)([^;{}]+)/gi,
-    (_m, pre, head, value) => `${pre}${head}${rewriteFamilyList(value, embedded, stack, quote)}`,
-  );
-  // font 简写：<…> <size>[/<line-height>] <family-list>
-  return out.replace(
-    /(^|[;{\s])(font\s*:\s*)([^;{}]*?(?:\d|\))(?:[a-z%]*)(?:\s*\/\s*[^\s;{}]+)?\s+)([^;{}]+)/gi,
-    (_m, pre, head, lead, value) => `${pre}${head}${lead}${rewriteFamilyList(value, embedded, stack, quote)}`,
-  );
+  // 原文只替换族名区间，保留前置属性、注释和末尾优先级。
+  const masked = maskCssValues(css);
+  let out = '';
+  let last = 0;
+  for (const m of masked.matchAll(/(?:^|[;{])\s*(font(?:-family)?)\s*:\s*([^;{}]+)/gi)) {
+    const value = m[2].trimEnd().replace(/!\s*important$/i, '').trimEnd();
+    const offset = m[1].toLowerCase() === 'font' ? shorthandFamilyStart(value) : 0;
+    if (offset < 0 || !value) continue;
+    const valueStart = m.index + m[0].length - m[2].length;
+    const start = valueStart + offset;
+    const end = valueStart + value.length;
+    out += css.slice(last, start) + rewriteFamilyList(css.slice(start, end), embedded, stack, quote);
+    last = end;
+  }
+  return out + css.slice(last);
 }
 
 /**
