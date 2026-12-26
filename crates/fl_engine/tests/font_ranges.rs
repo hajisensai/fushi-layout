@@ -130,6 +130,7 @@ fn font_face_name_matches_the_same_spelling_in_a_fallback_list() {
 fn font_face_name_rejects_lists_and_invalid_overrides() {
     for invalid in [
         "One, Two",
+        "Other !important",
         "''",
         "Book 123",
         r#""Book" Family"#,

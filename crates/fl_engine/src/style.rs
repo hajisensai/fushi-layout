@@ -3130,7 +3130,7 @@ fn load_font_face_rule(
             .position(|k| d.key == *k)
         {
             descriptors[slot] = Some(d.value);
-        } else if d.key == "font-family" {
+        } else if d.key == "font-family" && !d.important {
             if let Some(name) = font_face_family(&d.value) {
                 family = Some(name);
             }
