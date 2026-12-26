@@ -281,6 +281,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
   walk(dump.root, 'root', rootRect, false, null);
 
   const lines = [];
+  const nonLastLines = [];
   const spacingGaps = [];
   const rhythmSteps = [];
 
@@ -445,6 +446,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
 
     if (containerLines.length >= 2) {
       for (let i = 0; i + 1 < containerLines.length; i++) {
+        nonLastLines.push(containerLines[i]);
         rhythmSteps.push(containerLines[i + 1].baselineY - containerLines[i].baselineY);
       }
     }
@@ -473,10 +475,10 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
   const lineStepVariance = cleanZero(rawVariance);
   const lineStepStdDev = cleanZero(Math.sqrt(lineStepVariance));
 
-  // 非末行平均行填充率（单行段落时退回全体行）。
-  const nonLastLines = lines.length > 1 ? lines.slice(0, -1) : lines;
-  const avgFillRatio = nonLastLines.length > 0
-    ? nonLastLines.reduce((acc, l) => acc + l.fillRatio, 0) / nonLastLines.length
+  // 逐个块容器排除末行，只有全页都没有非末行时才取全体行。
+  const fillLines = nonLastLines.length > 0 ? nonLastLines : lines;
+  const avgFillRatio = fillLines.length > 0
+    ? fillLines.reduce((acc, l) => acc + l.fillRatio, 0) / fillLines.length
     : 0;
 
   const spacingCounts = { normal: 0, loose: 0, overstretched: 0 };
