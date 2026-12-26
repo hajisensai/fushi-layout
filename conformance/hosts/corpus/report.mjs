@@ -86,13 +86,18 @@ export function breaks(value, tree) {
   const result = value.map(row => JSON.stringify(row));
   const counts = new Map(result.map(key => [key, 0]));
   requireValid(counts.size === result.length);
+  // 矩形判据筛出候选，身份统计只保留断点证据引用的键。
+  const keys = {
+    /** @param {string} key @returns {void} */
+    add(key) {
+      const count = counts.get(key);
+      if (count !== undefined) counts.set(key, count + 1);
+    },
+  };
   function visit(box) {
     for (const run of box.texts ?? []) {
       for (const c of run.clusters) {
-        if (!c.rects.length) continue;
-        // 只统计证据引用的锚点。一个字素即使跨行有多个矩形，也只算一次。
-        const key = JSON.stringify([box.path, run.node_index, c.offset]);
-        if (counts.has(key)) counts.set(key, counts.get(key) + 1);
+        if (c.rects.length) keys.add(JSON.stringify([box.path, run.node_index, c.offset]));
       }
     }
     for (const child of box.children ?? []) visit(child);
