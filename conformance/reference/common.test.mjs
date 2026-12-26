@@ -2,9 +2,12 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 
 import {
+  PRIMARY_FONT_ERRORS_JS,
   buildDump,
+  buildPrimaryFontErrorsJs,
   matrixCliDefaults,
   matrixSetters,
   matrixVariant,
@@ -12,6 +15,33 @@ import {
   parseCli,
   validateMatrixCli,
 } from './common.mjs';
+
+test('行盒主字体：多层无盒容器只遍历一次，文字和生成内容都归属外层行盒', () => {
+  const depth = 256;
+  let reads = 0;
+  const leaf = { nodeType: 3, data: ' ' };
+  const element = (level) => ({
+    nodeType: 1, tagName: level ? 'SPAN' : 'DIV',
+    get childNodes() {
+      ++reads;
+      return [level === depth ? leaf : element(level + 1)];
+    },
+  });
+  const context = {
+    document: { documentElement: element(0), fonts: [{ family: 'Locked', status: 'loaded' }] },
+    getComputedStyle: (el, pseudo) => pseudo ? { display: 'inline', fontFamily: 'Locked' } :
+      { display: el.tagName === 'DIV' ? 'block' : 'contents', fontFamily: 'serif' },
+  };
+  const check = (script, expected) => {
+    reads = 0;
+    assert.deepEqual([...runInNewContext(script, context)], expected);
+    assert.equal(reads, depth + 1);
+  };
+  check(PRIMARY_FONT_ERRORS_JS, []);
+  check(buildPrimaryFontErrorsJs(new Map([['/0'.repeat(depth + 1), [['::before', true]]]])), ['div（serif）']);
+  leaf.data = 'A';
+  check(PRIMARY_FONT_ERRORS_JS, ['div（serif）']);
+});
 
 test('parseCli + validateMatrixCli：承接全部 7 个矩阵维度', () => {
   const opt = matrixCliDefaults('/tmp/out');

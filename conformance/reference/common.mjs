@@ -248,32 +248,57 @@ export const FONT_ERRORS_JS = `document.fonts.ready.then(() => [...document.font
  * 系统字体（例如 Windows 的 Times New Roman 16px 正常行高 18px），引擎没有这些字体，参考答案就不
  * 可移植。这里按静态规则判定：凡是含行内级内容（非空白文字或行内级子元素）的元素，其计算后的
  * font-family 第一个族必须是已加载的 @font-face 锁定族（不认通用族与系统字体，宁可误红）。
+ * @param {Map<string, Array<[string, boolean]>>} generated 宿主元素路径 → 伪元素名、是否有实际字形
+ * @returns {string}
  */
-export const PRIMARY_FONT_ERRORS_JS = `(() => {
+export function buildPrimaryFontErrorsJs(generated) {
+  return `(() => {
+  const generated = new Map(${JSON.stringify([...generated])});
   const locked = new Set([...document.fonts].filter((f) => f.status === 'loaded').map((f) => f.family.replace(/^["']|["']$/g, '')));
   const skip = new Set(['HEAD', 'SCRIPT', 'STYLE', 'TITLE', 'TEMPLATE', 'NOSCRIPT', 'META', 'LINK']);
   const firstFamily = (list) => {
     const m = /^\\s*(?:"((?:[^"\\\\]|\\\\.)*)"|'((?:[^'\\\\]|\\\\.)*)'|([^,]+))/.exec(list);
     return m ? (m[1] ?? m[2] ?? m[3]).trim() : '';
   };
-  const inlineLevel = (el) => /^inline/.test(getComputedStyle(el).display);
-  const hasInlineContent = (el) => [...el.childNodes].some((n) =>
-    (n.nodeType === 3 && /\\S/.test(n.data)) || (n.nodeType === 1 && !skip.has(n.tagName) && inlineLevel(n)));
   const bad = new Set();
-  const visit = (el) => {
+  const check = (label, style) => {
+    const family = firstFamily(style.fontFamily);
+    if (!locked.has(family)) bad.add(label + '（' + family + '）');
+  };
+  const visit = (el, path, parent) => {
     if (skip.has(el.tagName)) return;
     const cs = getComputedStyle(el);
     if (cs.display === 'none') return;
-    if (cs.display !== 'contents' && hasInlineContent(el)) {
-      const family = firstFamily(cs.fontFamily);
-      if (!locked.has(family)) bad.add(el.tagName.toLowerCase() + '（' + family + '）');
+    const tag = el.tagName.toLowerCase();
+    if (parent && /^inline/.test(cs.display)) parent.present = true;
+    // 无盒容器的文字和行内盒直接参与外层行盒。沿途共用状态，只在有盒宿主处结算一次。
+    const line = parent && cs.display === 'contents' ? parent : { present: false, pseudos: [] };
+    // 计数器、引号等生成内容不在 childNodes 中。用实际字形判定是否成行，
+    // 不从 content 表达式猜测结果。空行内盒仍可能改变同一行其它文字的基线。
+    for (const [pseudo, hasGlyphs] of generated.get(path) ?? []) {
+      const style = getComputedStyle(el, pseudo);
+      if (!/^inline/.test(style.display)) continue;
+      if (hasGlyphs || style.display !== 'inline') line.present = true;
+      if (hasGlyphs || style.display === 'inline') line.pseudos.push([tag + pseudo, style]);
     }
-    for (const c of el.children) visit(c);
-    if (el.shadowRoot) for (const c of el.shadowRoot.children) visit(c);
+    let i = 0;
+    for (const n of el.childNodes) {
+      if (n.nodeType === 3 && /\\S/.test(n.data)) line.present = true;
+      if (n.nodeType === 1) visit(n, path + '/' + i++, line);
+    }
+    if (line !== parent && line.present) {
+      if (cs.display !== 'contents') check(tag, cs);
+      for (const [label, style] of line.pseudos) check(label, style);
+    }
+    i = 0;
+    if (el.shadowRoot) for (const c of el.shadowRoot.children) visit(c, path + '/s/' + i++, null);
   };
-  visit(document.documentElement);
+  visit(document.documentElement, '/0', null);
   return [...bad].sort();
 })()`;
+}
+
+export const PRIMARY_FONT_ERRORS_JS = buildPrimaryFontErrorsJs(new Map());
 
 /**
  * 被拦截的外网请求非空即抛错。

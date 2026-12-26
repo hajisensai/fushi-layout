@@ -39,7 +39,7 @@ import {
   ALLOWED_LOCAL_SCHEMES,
   EXTRACT_JS,
   FONT_ERRORS_JS,
-  PRIMARY_FONT_ERRORS_JS,
+  buildPrimaryFontErrorsJs,
   assertNoBlockedRequests,
   buildDump,
   caseIdFor,
@@ -393,23 +393,33 @@ const FONT_CHECK_SKIP_TAGS = new Set(['head', 'script', 'style', 'title', 'templ
  * 任何节点的字体查询出错都直接抛出（判用例失败）：查不到不等于没用系统字体，宁可红。
  * @param {Pick<Cdp, 'send'>} cdp
  * @param {string} sid
+ * @param {Map<string, Array<[string, boolean]>>} [generated] 可选输出，供行盒主字体守卫复用查询结果
  * @returns {Promise<string[]>}
  */
-export async function unlockedFonts(cdp, sid) {
+export async function unlockedFonts(cdp, sid, generated) {
   const { root } = await cdp.send('DOM.getDocument', { depth: -1, pierce: true }, sid);
   /** @type {number[]} */
   const ids = [];
-  const visit = (n) => {
+  /** @type {Map<number, [string, string]>} */
+  const pseudos = new Map();
+  const visit = (n, path) => {
     const name = (n.localName ?? '').toLowerCase();
     if (FONT_CHECK_SKIP_TAGS.has(name)) return;
     if (n.nodeType === 1 && n.nodeId > 0) {
       ids.push(n.nodeId);
     }
-    for (const p of n.pseudoElements ?? []) visit(p);
-    for (const sr of n.shadowRoots ?? []) visit(sr);
-    for (const c of n.children ?? []) visit(c);
+    for (const p of n.pseudoElements ?? []) {
+      if (path != null && ['before', 'after', 'marker'].includes(p.pseudoType)) {
+        pseudos.set(p.nodeId, [path, '::' + p.pseudoType]);
+      }
+      visit(p, null);
+    }
+    // 与页面端 children 的下标一致，包含被跳过的元素，不计文字和注释。页面只能访问开放影子树。
+    for (const sr of n.shadowRoots ?? []) visit(sr, path != null && sr.shadowRootType === 'open' ? path + '/s' : null);
+    let i = 0;
+    for (const c of n.children ?? []) visit(c, path != null && c.nodeType === 1 ? path + '/' + i++ : null);
   };
-  visit(root);
+  visit(root, generated ? '' : null);
 
   const bad = new Set();
   const BATCH_SIZE = 64;
@@ -424,7 +434,14 @@ export async function unlockedFonts(cdp, sid) {
         }),
       ),
     );
-    for (const { fonts } of results) {
+    for (const [j, { fonts }] of results.entries()) {
+      const pseudo = pseudos.get(batch[j]);
+      if (generated && pseudo) {
+        const [path, name] = pseudo;
+        const list = generated.get(path) ?? [];
+        list.push([name, fonts.some((f) => f.glyphCount > 0)]);
+        generated.set(path, list);
+      }
       for (const f of fonts ?? []) {
         if (!f.isCustomFont && (f.glyphCount ?? 1) > 0) bad.add(f.familyName);
       }
@@ -477,8 +494,9 @@ async function assertLockedFonts(cdp, sid) {
   );
   if (fontState.exceptionDetails) throw new Error(`字体状态查询异常：${fontState.exceptionDetails.text}`);
   const fontErrors = fontState.result?.value ?? [];
-  const unlocked = await unlockedFonts(cdp, sid);
-  const primary = /** @type {string[]} */ (await evaluateOrThrow(cdp, sid, PRIMARY_FONT_ERRORS_JS, '检查行盒主字体'));
+  const generated = new Map();
+  const unlocked = await unlockedFonts(cdp, sid, generated);
+  const primary = /** @type {string[]} */ (await evaluateOrThrow(cdp, sid, buildPrimaryFontErrorsJs(generated), '检查行盒主字体'));
   if (fontErrors.length || unlocked.length || primary.length) {
     throw new Error(
       `字体不确定：加载失败 [${fontErrors.join(', ')}]；回退到系统字体 [${unlocked.join(', ')}]；行盒主字体不是锁定字体 [${primary.join(', ')}]。先跑 node conformance/fonts/fetch_fonts.mjs，并检查用例的 font-family。`,
