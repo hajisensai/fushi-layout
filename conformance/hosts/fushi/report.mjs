@@ -204,6 +204,10 @@ export function writeReport(opt) {
     push(`其中 ${nested}/${bad.length} 个含嵌套 \`<a>\`，${split} 个观察到内层链接变为外层链接的相邻兄弟，另 ${nested - split} 个未确认此结构变化（含旧结果未检测的用例）。快照用占位标签在两端恢复链接，保真仍以原始宿主 DOM 对照为准；该结构变化不一定是唯一原因，仍按失真排除。`);
     push();
   }
+  if (badKinds.modal_dialog || badKinds.open_popover) {
+    push(`活页中有 ${badKinds.modal_dialog ?? 0} 个用例含模态对话框，${badKinds.open_popover ?? 0} 个含已打开的弹出层。静态快照无法恢复这些顶层状态，保守排除。两种原因可同时出现。`);
+    push();
+  }
   /** @type {Record<string, number>} */
   const refErr = {};
   for (const r of results.filter((/** @type {any} */ r) => r.snapshot && !r.reference)) bump(refErr, safeToken(r.referenceError ?? 'missing'));

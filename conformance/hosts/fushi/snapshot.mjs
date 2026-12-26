@@ -478,6 +478,27 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
 }
 
 /**
+ * 只读检查活页与开放影子树中的运行期顶层状态。
+ * @returns {{modalDialog: boolean, openPopover: boolean}}
+ */
+export function readSnapshotTopLayer() {
+  const state = { modalDialog: false, openPopover: false };
+  /** @param {Document | ShadowRoot} root */
+  function visit(root) {
+    for (const el of root.querySelectorAll('*')) {
+      if (el.localName === 'dialog' && el.namespaceURI === 'http://www.w3.org/1999/xhtml' && el.matches(':modal')) {
+        state.modalDialog = true;
+      }
+      if (el.hasAttribute('popover') && el.matches(':popover-open')) state.openPopover = true;
+      if (el.shadowRoot) visit(el.shadowRoot);
+      if (state.modalDialog && state.openPopover) return;
+    }
+  }
+  visit(document);
+  return state;
+}
+
+/**
  * 页面里：解析器等价化——把脚本直接挂在 <table> 下的 <tr> 包进 <tbody>（HTML 解析器重新解析时本来就会补；
  * 在 CSS 表格模型里它原本就是匿名行组）。返回补出的 <tbody> 的元素路径（与 BoxNode.path 同口径，补完后的树）。
  * @param {string} skipAttr 路径计数时跳过带这个属性的元素（与 extract.mjs 同口径）
@@ -727,8 +748,8 @@ async function renderOne(cdp, job) {
       article = { dictionary: dictNames[0], vertical: host.article.vertical };
     }
     const setData = `window.__flHost.media = ${JSON.stringify(p.media)}; window.__flHost.assets = ${JSON.stringify(p.assets)}; true;`;
-    const ev = async (/** @type {string} */ expression, awaitPromise = false) => {
-      const r = await cdp.send('Runtime.evaluate', { expression, awaitPromise, returnByValue: true }, sid, job.timeout);
+    const ev = async (/** @type {string} */ expression, awaitPromise = false, /** @type {number | undefined} */ contextId = undefined) => {
+      const r = await cdp.send('Runtime.evaluate', { expression, awaitPromise, returnByValue: true, contextId }, sid, job.timeout);
       if (r.exceptionDetails) throw new Error(`页面脚本异常：${r.exceptionDetails.exception?.description?.split('\n')[0] ?? r.exceptionDetails.text}`);
       return r.result?.value;
     };
@@ -741,6 +762,14 @@ async function renderOne(cdp, job) {
     if (stable.timedOut) throw new Error('宿主渲染未在时限内稳定，拒绝生成快照');
     // 合并相邻文本节点、删空文本节点：重新解析时本来就会合并，不改布局。
     await ev('document.documentElement.normalize(); true;');
+
+    const topLayer = { modalDialog: false, openPopover: false };
+    const observeTopLayer = `(${readSnapshotTopLayer.toString()})()`;
+    // 子帧的顶层状态也会丢失，即使父页的几何没有变化。
+    const recordTopLayer = (/** @type {ReturnType<typeof readSnapshotTopLayer>} */ state) => {
+      topLayer.modalDialog ||= state.modalDialog;
+      topLayer.openPopover ||= state.openPopover;
+    };
 
     // 沙箱 iframe：逐个进 frame 定格。
     const frames = {};
@@ -755,12 +784,12 @@ async function renderOne(cdp, job) {
       const idx = String(frameIdx++);
       await cdp.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(){ this.setAttribute('data-fl-frame-idx', ${JSON.stringify(idx)}); }` }, sid);
       const world = await cdp.send('Page.createIsolatedWorld', { frameId, worldName: 'fl-freeze' }, sid);
-      frames[idx] = await evaluateString(
-        cdp,
-        sid,
-        `(${freezeDocument.toString()})({}, ${JSON.stringify(HOST_LOCK_CSS)}, ${JSON.stringify(FONT_HREFS)}, true, ${JSON.stringify(LAYER_ORDER_ATTR)})`,
-        { contextId: world.executionContextId },
-      );
+      const { frameHtml, frameTopLayer } = await ev(`({
+        frameHtml: (${freezeDocument.toString()})({}, ${JSON.stringify(HOST_LOCK_CSS)}, ${JSON.stringify(FONT_HREFS)}, true, ${JSON.stringify(LAYER_ORDER_ATTR)}),
+        frameTopLayer: ${observeTopLayer},
+      })`, false, world.executionContextId);
+      frames[idx] = frameHtml;
+      recordTopLayer(frameTopLayer);
       const fs = await cdp.send('Runtime.evaluate', { expression: 'window.__flFreezeStats?.cssom ?? 0', returnByValue: true, contextId: world.executionContextId }, sid);
       cssomStyles += Number(fs.result?.value ?? 0);
     }
@@ -770,7 +799,13 @@ async function renderOne(cdp, job) {
     const tree = await evaluateString(cdp, sid, EXTRACT_JS);
     // 之后才做解析器等价化（补 <tbody>）。补出来的元素在 Fushi DOM 里没有对应，保真比对时从快照 L1 里
     // 摘掉（子节点上提）再比；补完不在活页面上重新取几何（Blink 对动态插入的行组不重算折叠边框几何）。
-    const parserFixes = await ev(`(${parserNormalize.toString()})(${JSON.stringify(LAYER_ORDER_ATTR)}, ${Boolean(job.offline)})`);
+    // 活 DOM 中的行组调整可能移动对话框并退出模态状态，必须先记录。
+    const { originalTopLayer, parserFixes } = await ev(`({
+      originalTopLayer: ${observeTopLayer},
+      parserFixes: (${parserNormalize.toString()})(${JSON.stringify(LAYER_ORDER_ATTR)}, ${Boolean(job.offline)}),
+    })`);
+    recordTopLayer(originalTopLayer);
+    Object.assign(stable, topLayer);
     // 记录动态链接数量；恢复后仍需与未改写的原始 DOM 逐项核对。
     const nestedAnchors = await ev(`document.querySelectorAll('a a').length`);
     const features = JSON.parse(
