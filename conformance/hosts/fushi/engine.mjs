@@ -157,6 +157,17 @@ export function hasNestedAnchorSplit(live, snapshot) {
 }
 
 /**
+ * L1 不含滚动位置。仅伪元素等绘制内容滚动时，两份布局树可能完全相同。
+ * @param {Pick<CaseResult, 'fidelity' | 'fidelityKinds'>} result
+ * @param {boolean} [scrolled]
+ */
+export function accountForScroll(result, scrolled) {
+  if (!scrolled) return;
+  result.fidelity = 'mismatch';
+  result.fidelityKinds.scroll_offset = 1;
+}
+
+/**
  * 保真差异是否全部是「脚本造出的无 tbody 行组 → 快照显式 tbody」带来的边框级几何差：
  * 只允许 box_rect / fragment_rect / cluster_rect；只落在补出的 tbody 那一层，即原来在补出的 tbody 里、摘掉 tbody
  * 后上提到表格下的行及其后代（hoisted，见 unwrapPaths），表格自身、同表里原有的 thead / tbody / 行
@@ -181,17 +192,6 @@ export function isRowGroupOnly(mismatches, hoisted, maxDelta = ROWGROUP_MAX_DELT
     }
     return false;
   });
-}
-
-/**
- * L1 不含滚动位置。仅伪元素等绘制内容滚动时，两份布局树可能完全相同。
- * @param {Pick<CaseResult, 'fidelity' | 'fidelityKinds'>} result
- * @param {boolean} [scrolled]
- */
-export function accountForScroll(result, scrolled) {
-  if (!scrolled) return;
-  result.fidelity = 'mismatch';
-  result.fidelityKinds.scroll_offset = 1;
 }
 
 /**

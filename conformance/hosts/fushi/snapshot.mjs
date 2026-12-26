@@ -786,7 +786,7 @@ async function renderOne(cdp, job) {
     await ev('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))', true);
 
     // 原页面 L1（与参考端同一个提取脚本），取在 Fushi 真实 DOM 上。
-    const scrolled = await ev('(' + hasScrollOffset.toString() + ')()');
+    stable.scrolled = await ev('(' + hasScrollOffset.toString() + ')()');
     const tree = await evaluateString(cdp, sid, EXTRACT_JS);
     // 之后才做解析器等价化（补 <tbody>）。补出来的元素在 Fushi DOM 里没有对应，保真比对时从快照 L1 里
     // 摘掉（子节点上提）再比；补完不在活页面上重新取几何（Blink 对动态插入的行组不重算折叠边框几何）。
@@ -814,7 +814,7 @@ async function renderOne(cdp, job) {
     mkdirSync(dirname(job.outLive), { recursive: true });
     writeFileSync(job.outLive, JSON.stringify(dump));
     mkdirSync(dirname(job.outFeatures), { recursive: true });
-    writeFileSync(job.outFeatures, JSON.stringify({ stable: { ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors, restoredAnchors, cssomStyles, scrolled }, features, scCss }));
+    writeFileSync(job.outFeatures, JSON.stringify({ stable: { ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors, restoredAnchors, cssomStyles }, features, scCss }));
     return { ok: true };
   } finally {
     offFetch();

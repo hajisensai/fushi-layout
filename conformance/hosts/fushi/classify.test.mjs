@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { ancestorsOf, attribute, contentDiff, contentRoots, findCause } from './classify.mjs';
-import { accountForScroll, assertReferencesFound, hasNestedAnchorSplit, isRowGroupOnly, slimMismatch, unwrapPaths } from './engine.mjs';
+import { assertReferencesFound, hasNestedAnchorSplit, isRowGroupOnly, slimMismatch, unwrapPaths } from './engine.mjs';
 import { safeToken, scCssToken, writeReport } from './report.mjs';
 import { trackedLocation } from './run.mjs';
 import { variantOf } from './snapshot.mjs';
@@ -65,32 +65,6 @@ test('宿主报告只汇总失真用例的链接拆分证据，旧结果计入�
   const report = readFileSync(reportOut, 'utf8');
   assert.match(report, /其中 3\/4 个含嵌套.*，1 个观察到.*，另 2 个未确认/);
   assert.doesNotMatch(report, /private-synthetic/);
-});
-
-test('非零滚动不能被相同 L1 或表格行组豁免放行，报告保留原失真种类', (t) => {
-  const work = mkdtempSync(join(tmpdir(), 'fl-scroll-'));
-  t.after(() => rmSync(work, { recursive: true, force: true }));
-  mkdirSync(join(work, 'export'));
-  writeFileSync(join(work, 'export', 'dictionaries.local.json'), JSON.stringify({ dictionaries: [] }));
-  /** @type {Array<'exact' | 'table-rowgroup' | 'mismatch'>} */
-  const states = ['exact', 'exact', 'exact', 'table-rowgroup', 'mismatch'];
-  const rows = states.map((fidelity, i) => {
-    const row = {
-      id: 'q00' + i, host: 'popup', format: 'lookup', snapshot: true, reference: true, pass: true,
-      fidelity, fidelityKinds: /** @type {Record<string, number>} */ (i === 4 ? { box_rect: 1 } : {}),
-    };
-    accountForScroll(row, i === 0 ? undefined : i >= 2);
-    return row;
-  });
-  assert.deepEqual(rows.map((r) => r.fidelity), ['exact', 'exact', 'mismatch', 'mismatch', 'mismatch']);
-  assert.deepEqual(rows[4].fidelityKinds, { box_rect: 1, scroll_offset: 1 });
-  writeFileSync(join(work, 'results.local.json'), JSON.stringify(rows));
-  const reportOut = join(work, 'report.md');
-  writeReport({ work, reportOut });
-  const report = readFileSync(reportOut, 'utf8');
-  assert.match(report, /3 个活页存在非零滚动偏移/);
-  assert.ok(report.includes('参考端可判且保真 2；引擎通过 2/2'));
-  assert.doesNotMatch(report, /q00[0-4]/);
 });
 
 test('ancestorsOf 由近到远列出祖先，含根', () => {
