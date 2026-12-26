@@ -188,6 +188,15 @@ export function buildReport(dir, expected = caseIds()) {
   for (const page of pages.values()) {
     if (page.results.some((r) => !r)) throw new Error('页面缺少组合：' + page.id);
   }
+  // conformance.mjs 从初始态逐步记录到最后一步。仅检查本轮输入，历史摘要允许保留缺测步骤。
+  for (const id of pages.keys()) {
+    const match = /^(.*)#step([1-9]\d*)$/.exec(id);
+    if (!match) continue;
+    const step = Number(match[2]);
+    if (!Number.isSafeInteger(step) || (step > 1 && !pages.has(match[1] + '#step' + (step - 1)))) {
+      throw new Error('交互步骤断号：' + id);
+    }
+  }
   const report = { variants, pages: [...pages.values()].sort((a, b) => byCodeUnit(a.id, b.id)) };
   validate(report, expected);
   checkBatch(report, JSON.parse(readFileSync(join(dir, 'engine-batch-report.json'), 'utf8')));
