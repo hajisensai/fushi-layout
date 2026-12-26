@@ -7,6 +7,7 @@ import { test } from 'node:test';
 
 import {
   embeddedFamilies,
+  stageReaderFonts,
   lockCss,
   lockHtml,
   lockedFontFaces,
@@ -16,6 +17,16 @@ import {
 } from './fontlock.mjs';
 
 const JA = lockStack('ja');
+
+test('阅读器在导出前拒绝缺失的字体和同名但内容不符的字体', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-reader-source-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const staged = mkdtempSync(join(dir, 'stage-'));
+  assert.throws(() => stageReaderFonts(dir, staged), /锁定字体文件不存在.*fetch_fonts\.mjs/);
+  const files = JSON.parse(readFileSync(new URL('../../fonts/fonts.json', import.meta.url), 'utf8')).files;
+  for (const f of files) writeFileSync(join(dir, f.file), Buffer.from([0, 1, 0, 0]));
+  assert.throws(() => stageReaderFonts(dir, staged), /锁定字体哈希不符.*fetch_fonts\.mjs/);
+});
 
 test('锁定栈按语言选择', () => {
   assert.deepEqual(lockStack('ja-JP'), ['FL Noto Sans JP', 'FL Noto Serif']);

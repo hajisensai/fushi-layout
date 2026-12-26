@@ -55,6 +55,7 @@ import {
 import { waitEmulatedMetrics, Cdp, createPageTarget, EXTRACT_JS, evaluateString, launch, navigateAndWaitLoad, unlockedFonts } from '../../reference/extract.mjs';
 import {
   collectEmbedded,
+  stageReaderFonts,
   supplementalFamilies,
   lockCssFiles,
   lockHtml,
@@ -363,7 +364,6 @@ function prepare(argv) {
   if (requested.some((id) => !profiles.some((p) => p.id === id))) usage('--profiles 含未知组合');
   if (profiles.length === 0) usage('--profiles 没有匹配任何组合');
   if (o.inputs.length === 0) usage('需要至少一个 EPUB 或目录');
-  if (!existsSync(join(fontsDir, 'NotoSansJP.ttf'))) usage('缺锁定字体：先跑 node conformance/fonts/fetch_fonts.mjs');
   const fushiDir = join(o.codehibiki, 'fushi');
   if (!existsSync(join(fushiDir, 'pubspec.yaml'))) usage(`不是 codehibiki 检出：${o.codehibiki}`);
   if (o.lib && !existsSync(o.lib)) usage(`找不到 fushi_compute 动态库：${o.lib}`);
@@ -373,6 +373,25 @@ function prepare(argv) {
   const files = collectEpubs(o.inputs);
   if (files.length === 0) usage('没有匹配的 EPUB');
   mkdirSync(out, { recursive: true });
+  const staged = mkdtempSync(join(out, 'fonts-'));
+  try {
+    stageReaderFonts(fontsDir, staged);
+    exportBooks(o, profiles, files, out, staged);
+  } finally {
+    rmSync(staged, { recursive: true, force: true });
+  }
+}
+
+/**
+ * @param {{ codehibiki: string, lib: string, samples: number, studySamples: number }} o
+ * @param {ReturnType<typeof expandProfiles>} profiles
+ * @param {string[]} files
+ * @param {string} out
+ * @param {string} fontsDir 本批已核验的字体副本
+ * @returns {void}
+ */
+function exportBooks(o, profiles, files, out, fontsDir) {
+  const fushiDir = join(o.codehibiki, 'fushi');
   // 每次独立解包，不删除用户已有目录；跨批次也不会复用旧的章节和差异。
   const runRoot = mkdtempSync(join(out, 'run-'));
   const books = files.map((f, i) => {
@@ -420,8 +439,7 @@ function prepare(argv) {
   const r = run(runner.cmd, runner.args, { cwd: fushiDir, env, ...runner.options });
   writeFileSync(join(out, 'flutter-test.log'), `${r.stdout}\n${r.stderr}`);
   if (r.status !== 0) {
-    console.error(`flutter test 失败（退出码 ${r.status}），见 ${join(out, 'flutter-test.log')}`);
-    process.exit(2);
+    throw new Error(`flutter test 失败（退出码 ${r.status}），见 ${join(out, 'flutter-test.log')}`);
   }
 
   const manifest = readJson(join(job.out, 'manifest.json'));

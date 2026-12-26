@@ -10,8 +10,10 @@
 //   - 末尾补上按书语言选的锁定字体栈（conformance/fonts 的 Noto 系列）。
 // 锁定字体的 @font-face 追加在 Fushi 注入的 <style id="fushi-reader-style"> 末尾，不新增元素，
 // 元素路径与真实阅读器逐一相同。这是唯一偏离真实阅读器的地方，报告里单列。
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { createHash } from 'node:crypto';
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { assertLockedFontHash, parseLockedFaces } from '../../reference/font_coverage.mjs';
 
 // 字体与字重只登记在公共字体清单及其样式表。Ahem 仅用于 WPT。
 const registry = JSON.parse(readFileSync(new URL('../../fonts/fonts.json', import.meta.url), 'utf8')).files;
@@ -299,4 +301,36 @@ export function stripEngineUnloadableFontFaces(css, cssDir, bookRoot = cssDir) {
     return '';
   });
   return { css: out, problems };
+}
+
+/**
+ * 导出前将阅读器引用的字体复制到本批独立目录，校验副本本身。导出后只从该目录取用。
+ * @param {string} fontsDir
+ * @param {string} staged
+ * @returns {void}
+ */
+export function stageReaderFonts(fontsDir, staged) {
+  const buffer = Buffer.allocUnsafe(256 * 1024);
+  // 样式表中的 files/ 是公共目录前缀，清单键只取文件名。
+  const faces = parseLockedFaces(rules.join('\n'), fontsDir);
+  const files = new Set(faces.map(({ file }) => basename(file)));
+  for (const file of files) {
+    const entry = registry.find((f) => f.file === file);
+    if (!entry) throw new Error('锁定字体登记不完整');
+    const path = join(staged, file);
+    try {
+      copyFileSync(join(fontsDir, file), path);
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      throw new Error(`锁定字体文件不存在：${file}（先跑 node conformance/fonts/fetch_fonts.mjs）`);
+    }
+    const hash = createHash('sha256');
+    const fd = openSync(path, 'r');
+    try {
+      for (let n; (n = readSync(fd, buffer)) > 0;) hash.update(buffer.subarray(0, n));
+    } finally {
+      closeSync(fd);
+    }
+    assertLockedFontHash(file, hash.digest('hex'), entry.sha256);
+  }
 }

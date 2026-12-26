@@ -170,6 +170,19 @@ export function parseLockedFaces(css, baseDir) {
 }
 
 /**
+ * 校验清单中的文件摘要，支持整文件读取与分块读取。
+ * @param {string} file
+ * @param {string} actual
+ * @param {string} expected
+ * @returns {void}
+ */
+export function assertLockedFontHash(file, actual, expected) {
+  if (actual !== expected) {
+    throw new Error(`锁定字体哈希不符：${file}（请重跑 node conformance/fonts/fetch_fonts.mjs）`);
+  }
+}
+
+/**
  * 锁定字体覆盖表：族名（小写）→ 若干 { cmap, ranges }。
  * @typedef {Map<string, Array<{ cmap: Set<number>, emojiVariants?: Set<number>, ranges: Array<[number, number]> | null }>>} Coverage
  */
@@ -206,9 +219,7 @@ export function loadLockedCoverage(fontsCssPath) {
       } catch {
         throw new Error(`锁定字体文件不存在：${f.file}（先跑 node conformance/fonts/fetch_fonts.mjs）`);
       }
-      if (createHash('sha256').update(buf).digest('hex') !== entry.sha256) {
-        throw new Error(`锁定字体哈希不符：${f.file}（请重跑 node conformance/fonts/fetch_fonts.mjs）`);
-      }
+      assertLockedFontHash(f.file, createHash('sha256').update(buf).digest('hex'), entry.sha256);
       const key = f.family.toLowerCase();
       const list = cov.get(key) ?? [];
       const emojiVariants = new Set();
