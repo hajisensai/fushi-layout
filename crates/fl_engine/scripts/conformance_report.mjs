@@ -8,6 +8,7 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { isEntryPoint } from '../../../conformance/reference/common.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
@@ -65,6 +66,11 @@ export function caseIds() {
  * @param {string} text @returns {Counts}
  */
 export function diffCounts(text) {
+  return parseDiff(text).counts;
+}
+
+/** @param {string} text @returns {{counts: Counts, first: object}} */
+function parseDiff(text) {
   const body = text.trimEnd();
   const cut = body.lastIndexOf('\n');
   if (cut < 0) throw new Error('差异报告缺少摘要行');
@@ -84,7 +90,7 @@ export function diffCounts(text) {
     if (!kinds.has(item?.kind)) throw new Error('对照环境不匹配或差异类型未知：' + String(item?.kind));
     counts[item.kind] = (counts[item.kind] ?? 0) + 1;
   }
-  return counts;
+  return { counts, first: items[0] };
 }
 
 /**
@@ -127,26 +133,44 @@ function validatePage(page, width, seen) {
 
 /**
  * 逐页 L1 结果与 fl-conformance batch 的格子统计必须互相印证（批量只覆盖语料初始态）。
- * @param {Report} report @param {object} batch @returns {void}
+ * @param {Report} report @param {object} batch @param {Map<Counts, object>} [firstByCounts] @returns {void}
  */
-export function checkBatch(report, batch) {
-  const rows = report.pages.filter((p) => !p.id.startsWith('regression/') && !p.id.includes('#'))
-    .flatMap((p) => p.results);
-  const failures = rows.filter((counts) => Object.keys(counts).length).length;
+export function checkBatch(report, batch, firstByCounts) {
+  const runKey = (id, variant) => JSON.stringify([id, variant]);
+  const remaining = new Map();
+  let total = 0;
+  for (const page of report.pages) {
+    if (page.id.startsWith('regression/') || page.id.includes('#')) continue;
+    total += page.results.length;
+    page.results.forEach((counts, index) => {
+      if (Object.keys(counts).length) remaining.set(runKey(page.id, report.variants[index]), counts);
+    });
+  }
   if (!batch || !Array.isArray(batch.case_errors) || !Array.isArray(batch.failures)
-      || batch.case_errors.length || batch.failures.some((f) => f.error != null)
-      || batch.total_runs !== rows.length || batch.failed_runs !== failures
-      || batch.passed_runs !== rows.length - failures || batch.failures.length !== failures) {
+      || batch.case_errors.length || batch.total_runs !== total || batch.failed_runs !== remaining.size
+      || batch.passed_runs !== total - remaining.size || batch.failures.length !== remaining.size) {
     throw new Error('批量报告有工具错误或与逐页结果不一致，本轮不发布');
+  }
+  // 每条失败只匹配一次。相同的失败总数不能证明用例路径、组合或差异内容相同。
+  for (const failure of batch.failures) {
+    const key = runKey(failure?.case_id, failure?.variant);
+    const counts = remaining.get(key);
+    if (!counts || failure.error != null || failure.passed !== false
+        || failure.mismatch_count !== Object.values(counts).reduce((sum, n) => sum + n, 0)
+        || !Object.hasOwn(counts, failure.first_mismatch?.kind)
+        || (firstByCounts && !isDeepStrictEqual(firstByCounts.get(counts), failure.first_mismatch))) {
+      throw new Error('批量报告与逐项差异不一致，本轮不发布');
+    }
+    remaining.delete(key);
   }
 }
 
 /**
  * 把一条 L1 记录计入对应页面的对应组合。
  * @param {Map<string, {id: string, results: (Counts|null)[]}>} pages @param {object} row @param {string[]} variants @param {string} dir
- * @returns {void}
+ * @param {Map<Counts, object>} firstByCounts @returns {void}
  */
-function addRow(pages, row, variants, dir) {
+function addRow(pages, row, variants, dir, firstByCounts) {
   const [, base, step] = /^(.*?)(?:-step([1-9]\d*))?$/.exec(String(row.variant));
   const column = variants.indexOf(base);
   const regression = row.group === 'regression';
@@ -165,7 +189,14 @@ function addRow(pages, row, variants, dir) {
   if (existsSync(report) === row.pass) {
     throw new Error((row.pass ? '通过的组合留有差异报告：' : '缺少差异报告：') + report);
   }
-  page.results[column] = row.pass ? {} : diffCounts(readFileSync(report, 'utf8'));
+  if (row.pass) {
+    page.results[column] = {};
+  } else {
+    const { counts, first } = parseDiff(readFileSync(report, 'utf8'));
+    page.results[column] = counts;
+    // 仅在本地交叉核对，摘要不携带差异明细。
+    if (!regression && !interaction) firstByCounts.set(counts, first);
+  }
 }
 
 /**
@@ -182,15 +213,16 @@ export function buildReport(dir, expected = caseIds()) {
   const variants = checks.scope?.variants;
   if (!Array.isArray(variants)) throw new Error('engine-checks.json 缺少组合列表');
   const pages = new Map();
+  const firstByCounts = new Map();
   for (const row of checks.results) {
-    if (row?.level === 'L1') addRow(pages, row, variants, dir);
+    if (row?.level === 'L1') addRow(pages, row, variants, dir, firstByCounts);
   }
   for (const page of pages.values()) {
     if (page.results.some((r) => !r)) throw new Error('页面缺少组合：' + page.id);
   }
   const report = { variants, pages: [...pages.values()].sort((a, b) => byCodeUnit(a.id, b.id)) };
   validate(report, expected);
-  checkBatch(report, JSON.parse(readFileSync(join(dir, 'engine-batch-report.json'), 'utf8')));
+  checkBatch(report, JSON.parse(readFileSync(join(dir, 'engine-batch-report.json'), 'utf8')), firstByCounts);
   if (Buffer.byteLength(JSON.stringify(report)) > MAX_REPORT_BYTES) throw new Error('差异摘要过大，超出作业输出容量');
   return report;
 }
