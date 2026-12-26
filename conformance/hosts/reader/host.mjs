@@ -38,7 +38,8 @@
 // 退出码：0 成功；1 有用例渲染失败；2 用法错误或工具错误。
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -167,6 +168,104 @@ function loadPrepared(out) {
     throw new Error('当前批次导出不完整，请重新执行 prepare');
   }
   return manifest;
+}
+
+/**
+ * 同一 caseId 和成对的版本号也可能来自另一批书。抽样顺序决定报告中的匿名章号，
+ * 先计算整批有序目录的摘要，再逐例绑定实际送入阅读器的 HTML（分页组用定格前的页面）。
+ * 通过既有的 Fetch 拦截记录浏览器请求的本地样式表（含嵌套导入）。共享 CSS 每次命令只求一次摘要。
+ * 摘要及依赖清单只留在本机 render.json，不能进入脱敏汇总。
+ * @param {any} manifest
+ * @param {string} out
+ * @returns {{ start: (book: string, file: string) => {
+ *   addStyle: (url: string) => void, finish: (pid: string) => { chapterSource: string, stylesheets: string[] }
+ * }, check: (info: any, book: string, file: string, pid: string) => void }}
+ */
+export function chapterSources(manifest, out) {
+  const catalog = [];
+  const seen = new Set();
+  for (const book of manifest.books) {
+    const chapters = [];
+    for (const chapter of book.chapters) {
+      const key = `${book.id}/${chapterDir(chapter.index)}`;
+      if (seen.has(key)) throw new Error('清单的章节编号重复，请重新执行 prepare');
+      seen.add(key);
+      chapters.push([chapter.index, chapter.path]);
+    }
+    catalog.push([book.id, book.chapterCount, chapters]);
+  }
+  const batch = createHash('sha256').update(JSON.stringify([manifest.run, catalog])).digest('hex');
+  // 只绑定本组合实际传给渲染端的参数。横竖排和主题在导出时已写入页面样式。
+  const geometry = new Map();
+  for (const p of manifest.profiles) geometry.set(p.id, [variantId(p), p.mobile, p.staticPage]);
+  /** @type {Map<string, string>} */
+  const styles = new Map();
+  /**
+   * @param {string} book @param {string} file
+   * @returns {{ addStyle: (url: string) => void, finish: (pid: string) => { chapterSource: string, stylesheets: string[] } }}
+   */
+  function start(book, file) {
+    if (!/^b\d+$/.test(book)) throw new Error('清单的书号无效，请重新执行 prepare');
+    const root = join(out, manifest.run, 'books', book);
+    // 路径既来自浏览器也可能来自磁盘旧记录。先检查目录边界，再逐层拒绝符号链接和目录联接。
+    /** @param {string} path @returns {string} */
+    function digest(path) {
+      const rel = relative(root, path);
+      if (!isAbsolute(path) || !rel || isAbsolute(rel) || rel.split(sep)[0] === '..') throw new Error();
+      let current = out;
+      const parts = relative(out, path).split(sep);
+      for (const [i, part] of parts.entries()) {
+        current = join(current, part);
+        const entry = lstatSync(current);
+        if (i === parts.length - 1 ? !entry.isFile() : !entry.isDirectory()) throw new Error();
+      }
+      return createHash('sha256').update(readFileSync(current)).digest('hex');
+    }
+    let html;
+    try {
+      html = digest(file);
+    } catch {
+      throw new Error('无法读取导出的章节，请检查 prepare 产物');
+    }
+    /** @type {Map<string, string>} */
+    const used = new Map();
+    /** @param {string} url @returns {void} */
+    function addStyle(url) {
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol !== 'file:' || parsed.host) throw new Error();
+        const path = fileURLToPath(parsed);
+        const key = JSON.stringify([book, path]);
+        const hash = styles.get(key) ?? digest(path);
+        styles.set(key, hash);
+        used.set(url, hash);
+      } catch {
+        throw new Error('无法核对书内样式表，请检查 prepare 产物');
+      }
+    }
+    /** @param {string} pid @returns {{ chapterSource: string, stylesheets: string[] }} */
+    function finish(pid) {
+      if (!geometry.has(pid)) throw new Error('清单缺少渲染组合，请重新执行 prepare');
+      const stylesheets = [...used.keys()].sort();
+      const inputs = [batch, geometry.get(pid), file, html, stylesheets.map(url => [url, used.get(url)])];
+      const chapterSource = createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
+      return { chapterSource, stylesheets };
+    }
+    return { addStyle, finish };
+  }
+  return {
+    start,
+    check(info, book, file, pid) {
+      // 渲染失败（包括源文件无法读取）仍应进入失败统计。
+      if (!info.ok) return;
+      if (Array.isArray(info.stylesheets)) {
+        const source = start(book, file);
+        for (const url of info.stylesheets) source.addStyle(url);
+        if (info.chapterSource === source.finish(pid).chapterSource) return;
+      }
+      throw new Error('渲染记录与当前章节来源不符，请重新执行 render 和 baseline');
+    },
+  };
 }
 
 /** @param {string} p @param {unknown} v @returns {void} */
@@ -585,7 +684,7 @@ export function referenceProblems(s) {
 /**
  * 打开一个页面并完成一次渲染；返回 L1 根节点与附加信息。
  * @param {any} cdp
- * @param {{ url: string, profile: import('./profiles.mjs').Profile, inject: { engine: string, boot: string } | null, timeout: number, freeze: boolean, features: boolean, offsets?: number[], initialOnly?: boolean }} job
+ * @param {{ url: string, profile: import('./profiles.mjs').Profile, inject: { engine: string, boot: string } | null, timeout: number, freeze: boolean, features: boolean, offsets?: number[], initialOnly?: boolean, addStyle?: (url: string) => void }} job
  * @returns {Promise<{ root: object, features: Record<string, string[]> | null, frozen: { html: string, notes: string[], compatMode: string } | null, problems: string[], restored: boolean, compatMode: string, errors: string[], study?: any }>}
  */
 async function renderPage(cdp, job) {
@@ -614,8 +713,18 @@ async function renderPage(cdp, job) {
     // 外网拦截与 extract.mjs 同一口径（ALLOWED_LOCAL_SCHEMES 之外一律拦截、记下）。
     /** @type {string[]} */
     const blocked = [];
+    let styleFailed = false;
     offFetch = cdp.on('Fetch.requestPaused', sid, (params) => {
       const url = params.request?.url ?? '';
+      if (params.resourceType === 'Stylesheet' && /^file:/i.test(url)) {
+        try {
+          job.addStyle?.(url);
+        } catch {
+          styleFailed = true;
+          cdp.send('Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' }, sid).catch(() => {});
+          return;
+        }
+      }
       if (ALLOWED_LOCAL_SCHEMES.test(url)) {
         cdp.send('Fetch.continueRequest', { requestId: params.requestId }, sid).catch(() => {});
         return;
@@ -673,6 +782,7 @@ async function renderPage(cdp, job) {
     const features = job.features ? JSON.parse(await evaluateString(cdp, sid, FEATURES_JS)) : null;
     const frozen = job.freeze ? JSON.parse(await evaluateString(cdp, sid, FREEZE_JS)) : null;
     const errs = await cdp.send('Runtime.evaluate', { expression: 'window.__flErrors || []', returnByValue: true }, sid);
+    if (styleFailed) throw new Error('无法核对书内样式表，请检查 prepare 产物');
     return {
       root: JSON.parse(tree),
       study,
@@ -778,6 +888,7 @@ async function render(argv) {
   if (!Number.isInteger(o.concurrency) || o.concurrency < 1) usage('--concurrency 必须是正整数');
   if (!Number.isInteger(o.timeout) || o.timeout < 1000) usage('--timeout 必须是不少于 1000 的整数（毫秒）');
   const manifest = loadPrepared(out);
+  const sources = chapterSources(manifest, out);
   /** @type {Map<string, import('./profiles.mjs').Profile>} */
   const profiles = new Map(manifest.profiles.map((p) => [p.id, p]));
   /** @type {Array<{ book: string, index: number, profile: string, served: any }>} */
@@ -831,9 +942,11 @@ async function render(argv) {
             /** @type {Awaited<ReturnType<typeof renderPage>> | null} */
             let live = null;
             let pageFile = j.served.file;
+            const source = sources.start(j.book, pageFile);
             if (!p.staticPage) {
               // 分页参考组：按阅读器装配顺序注入脚本，再定格成无脚本静态页。
               live = await renderPage(cdp, {
+                addStyle: source.addStyle,
                 url: pathToFileURL(j.served.file).href,
                 profile: p,
                 inject: { engine: j.served.engine, boot: j.served.boot },
@@ -847,6 +960,7 @@ async function render(argv) {
             }
             // 主对照组直接渲染静态页；参考组渲染定格页。
             const ref = await renderPage(cdp, {
+              addStyle: source.addStyle,
               url: pathToFileURL(pageFile).href,
               profile: p,
               inject: null,
@@ -878,6 +992,7 @@ async function render(argv) {
               info.diagReferenceProblems = d.problems;
             }
             Object.assign(info, {
+              ...source.finish(j.profile),
               ok: true,
               pageFile,
               reference: problems.length ? 'undetermined' : 'ok',
@@ -1116,6 +1231,7 @@ function baseline(argv) {
   const glyphMetrics = resolveGlyphMetrics({ explicit: o.glyphMetrics, env: process.env.FL_GLYPH_METRICS, referencePlatform: process.platform });
   const tools = { engineBin: o.engine, differ: o.differ, hyphen: o.hyphen, glyphMetrics };
   const manifest = loadPrepared(out);
+  const sources = chapterSources(manifest, out);
   const profiles = new Map(manifest.profiles.map((p) => [p.id, p]));
   let n = 0;
   for (const b of manifest.books) {
@@ -1125,6 +1241,7 @@ function baseline(argv) {
         const dir = caseDir(join(out, manifest.run), b.id, c.index, pid);
         const info = readJson(join(dir, 'render.json'));
         if (!info.version) throw new Error('上次渲染未完成，请重新执行 render');
+        sources.check(info, b.id, c.served[pid].file, pid);
         writeJson(join(dir, 'baseline.json'), { caseId: info.caseId });
         /** @type {Record<string, unknown>} */
         const res = { caseId: info.caseId, version: info.version };
@@ -1184,6 +1301,7 @@ function classify(argv) {
   });
   const out = outDir(o.out);
   const manifest = loadPrepared(out);
+  const sources = chapterSources(manifest, out);
   let n = 0;
   for (const b of manifest.books) {
     for (const c of b.chapters) {
@@ -1192,7 +1310,9 @@ function classify(argv) {
         const bp = join(dir, 'baseline.json');
         if (!existsSync(bp)) continue;
         const res = readJson(bp);
-        if (res.version !== readJson(join(dir, 'render.json')).version) continue;
+        const info = readJson(join(dir, 'render.json'));
+        if (res.version !== info.version) continue;
+        sources.check(info, b.id, c.served[pid].file, pid);
         for (const [key, ref, feat] of [['strict', 'frozen', 'features'], ['diag', 'diag', 'diag.features']]) {
           const df = join(dir, `engine.${ref}.diff.json`);
           if (!res[key] || isEngineError(res[key]) || !existsSync(df)) continue;
@@ -1232,7 +1352,7 @@ function effectiveOf(r) {
  * 书与章节用本次运行内的匿名编号（bNN / cN，cN 是抽样顺序而不是章节下标）；计数分桶；
  * 错误信息去掉路径与 URL；嵌入字体只给数量级。
  * @param {any} manifest
- * @param {(book: string, chapter: number, profile: string) => { info: any, base: any }} load
+ * @param {(book: string, chapter: number, profile: string, file: string) => { info: any, base: any }} load
  * @returns {any}
  */
 export function buildSummary(manifest, load) {
@@ -1249,7 +1369,7 @@ export function buildSummary(manifest, load) {
     b.chapters.forEach((/** @type {any} */ c, /** @type {number} */ ci) => {
       for (const pid of groupOf.keys()) {
         if (!Object.hasOwn(c.served, pid)) throw new Error('清单缺少已选组合');
-        const { info, base } = load(b.id, c.index, pid);
+        const { info, base } = load(b.id, c.index, pid, c.served[pid].file);
         const group = groupOf.get(pid);
         rows.push({
           group,
@@ -1398,11 +1518,13 @@ function summary(argv, check) {
   });
   const out = outDir(o.out);
   const manifest = loadPrepared(out);
-  const result = buildSummary(manifest, (book, chapter, profile) => {
+  const sources = chapterSources(manifest, out);
+  const result = buildSummary(manifest, (book, chapter, profile, file) => {
     const dir = caseDir(join(out, manifest.run), book, chapter, profile);
     const info = readJson(join(dir, 'render.json'));
     const base = existsSync(join(dir, 'baseline.json')) ? readJson(join(dir, 'baseline.json')) : {};
     assertSameRender(info, base);
+    sources.check(info, book, file, profile);
     return { info, base };
   });
   writeJson(join(out, 'summary.json'), result);
@@ -1451,6 +1573,7 @@ async function reopen(cdp, out, manifest, receipt) {
   const file = join(out, `reopen-${receipt}-check.json`);
   const report = { run: manifest.run, complete: false, passed: 0 };
   writeJson(file, report);
+  const sources = chapterSources(manifest, out);
   const book = manifest.books.find(/** @param {any} b */ b => b.id === 'b02');
   for (const section of [0, 1]) for (const id of ['desktop-horizontal', 'desktop-vertical', 'phone-horizontal', 'phone-vertical']) {
     const chapter = book.chapters[section];
@@ -1465,6 +1588,7 @@ async function reopen(cdp, out, manifest, receipt) {
         render.caseId !== caseId || base.caseId !== caseId || record.version !== render.version)
       throw new Error('重开记录与参考版本不一致');
     const served = chapter.served[id];
+    sources.check(render, book.id, served.file, id);
     const boot = resumeBoot(served.boot, record.unit, chapter.study.total);
     const live = await renderPage(cdp, {
       url: pathToFileURL(served.file).href, profile, inject: { engine: served.engine, boot },
@@ -1502,6 +1626,7 @@ async function anchors(argv) {
       try { await reopen(cdp, out, manifest, o.receipt); } finally { cdp.ws.close(); }
       return;
     }
+    const sources = chapterSources(manifest, out);
     for (const p of manifest.profiles) {
       const row = { cases: 0, restored: 0, valid: 0, samples: 0, js: 0, engine: 0, visits: 0, passed: 0 };
       report.byProfile[p.id] = row;
@@ -1511,6 +1636,7 @@ async function anchors(argv) {
         const info = readJson(join(dir, 'render.json'));
         const base = readJson(join(dir, 'baseline.json'));
         assertSameRender(info, base);
+        sources.check(info, book.id, served.file, p.id);
         const id = `${book.id}/${chapterDir(chapter.index)}/${p.id}`;
         if (!chapter.study || !info.ok || info.reference !== 'ok' || !base.strict ||
             isEngineError(base.strict) || info.caseId !== id || base.caseId !== id) {
