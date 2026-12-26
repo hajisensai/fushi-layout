@@ -160,7 +160,7 @@ function readJson(p) {
 }
 
 /** @param {string} out @returns {any} */
-export function loadPrepared(out) {
+function loadPrepared(out) {
   const manifest = readJson(join(out, 'manifest.json'));
   const job = readJson(join(out, 'job.json'));
   if (!/^run-[a-z0-9]{6}$/i.test(manifest.run) || join(out, manifest.run, 'host') !== job.out) {
@@ -183,7 +183,7 @@ function writeJson(p, v) {
  * @returns {void}
  */
 function writeAtomic(p, text, mode = 0o666) {
-  const tmp = `${p}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  const tmp = `${p}.${process.pid}.${crypto.randomUUID()}.tmp`;
   // 只清理自己独占创建的临时文件，不删除重名文件或旧目标。
   const fd = openSync(tmp, 'wx', mode);
   try {

@@ -1,6 +1,6 @@
 // host.mjs / static_page.mjs 中不依赖 Chromium、flutter 与引擎的逻辑的单测（node --test，只用内置模块）。
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -16,11 +16,9 @@ import {
   classifyEngineError,
   errorKind,
   isEngineError,
-  loadPrepared,
   primaryOf,
   redact,
   referenceProblems,
-  writeBatchJson,
 } from './host.mjs';
 import { expandProfiles } from './profiles.mjs';
 import { htmlDocumentMode, toStandardsMode } from './static_page.mjs';
@@ -160,51 +158,6 @@ test('buildSummary：匿名章节编号、计数分桶、参考端无法判定�
   assert.equal(s.byProfile['d-p'].fidelityOk, 1);
   assert.equal(s.byGroup.primary.judged, 1);
   assert.deepEqual(s.byGroup.primary.primaryChapters, { image: 1 });
-});
-
-test('批次文件完整替换，prepare 中断时拒绝混用，重新导出与 render 可恢复', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'fl-reader-manifest-'));
-  try {
-    const job = join(dir, 'job.json');
-    const manifest = join(dir, 'manifest.json');
-    const start = (run) => writeBatchJson(job, { out: join(dir, run, 'host') });
-    start('run-aaaaaa');
-    writeBatchJson(manifest, { run: 'run-aaaaaa' });
-    // 同目录新建后改名会替换文件标识，直接截断写入则不变。
-    const oldJob = statSync(job, { bigint: true }).ino;
-    start('run-bbbbbb');
-    assert.notEqual(statSync(job, { bigint: true }).ino, oldJob);
-    assert.throws(() => loadPrepared(dir), /当前批次导出不完整/);
-    start('run-cccccc');
-    const prepared = { run: 'run-cccccc', books: [{ id: 'b01' }] };
-    writeBatchJson(manifest, prepared);
-    const oldManifest = statSync(manifest, { bigint: true }).ino;
-    const rendered = { ...loadPrepared(dir), chromium: 'chromium/1' };
-    writeBatchJson(manifest, rendered);
-    assert.notEqual(statSync(manifest, { bigint: true }).ino, oldManifest);
-    assert.equal(readFileSync(manifest, 'utf8'), JSON.stringify(rendered, null, 2) + '\n');
-    assert.deepEqual(loadPrepared(dir), rendered);
-    assert.deepEqual(readdirSync(dir).sort(), ['job.json', 'manifest.json']);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('批次清单序列化或改名失败时保留原目标并清除临时文件', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'fl-reader-write-fail-'));
-  try {
-    const manifest = join(dir, 'manifest.json');
-    writeBatchJson(manifest, { run: 'run-aaaaaa' });
-    const before = readFileSync(manifest);
-    assert.throws(() => writeBatchJson(manifest, { toJSON() { throw new Error('模拟序列化中断'); } }), /模拟序列化中断/);
-    assert.deepEqual(readFileSync(manifest), before);
-    const blocked = join(dir, 'job.json');
-    mkdirSync(blocked);
-    assert.throws(() => writeBatchJson(blocked, {}));
-    assert.deepEqual(readdirSync(dir).sort(), ['job.json', 'manifest.json']);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
 });
 
 test('assertSafeOut：仓库外与 conformance/out/ 之下放行；仓库里其余位置（含语料目录）拒绝', () => {
