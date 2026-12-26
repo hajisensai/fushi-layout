@@ -1,15 +1,15 @@
 // fontlock.mjs 的单元测试：node --test conformance/hosts/reader/fontlock.test.mjs
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 
 import {
   embeddedFamilies,
   lockCss,
   lockHtml,
-  lockedFontFaces,
+  prepareLockedFontFaces,
   supplementalFamilies,
   lockStack,
   stripEngineUnloadableFontFaces,
@@ -91,13 +91,19 @@ test('诊断不应删除首项失败但后备字体存在的规则', () => {
   }
 });
 
+/** @param {string} dir @returns {void} */
+function writeTestFonts(dir) {
+  const fonts = JSON.parse(readFileSync(new URL('../../fonts/fonts.json', import.meta.url), 'utf8')).files;
+  for (const f of fonts) writeFileSync(join(dir, f.file), 'locked');
+}
+
 test('引用公共锁定字体，保留扩展 B–F/I 的码位限定，路径相对当前文档', () => {
   const dir = mkdtempSync(join(tmpdir(), 'fl-reader-stack-'));
   try {
-    const fonts = JSON.parse(readFileSync(new URL('../../fonts/fonts.json', import.meta.url), 'utf8')).files;
-    for (const f of fonts) writeFileSync(join(dir, f.file), 'test');
+    writeTestFonts(dir);
     const book = join(dir, 'book');
-    const css = lockedFontFaces(dir, book, join(book, 'EPUB'));
+    const facesFor = prepareLockedFontFaces(dir, book);
+    const css = facesFor(join(book, 'EPUB'));
     assert.match(css, /url\("\.\.\/__fl_fonts\/NotoSerif\.ttf"\)/);
     assert.doesNotMatch(css, /url\("files\/|FL Ahem/);
     assert.match(css, /unicode-range:\s*U\+20000-2A6DF, U\+2A700-2B73F, U\+2B740-2B81E, U\+2B820-2CEAD, U\+2CEB0-2EBE0, U\+2EBF0-2EE5D;/);
@@ -107,4 +113,30 @@ test('引用公共锁定字体，保留扩展 B–F/I 的码位限定，路径�
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('锁定字体避开书内同名资源，跨章节复用同一份副本', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-reader-collision-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeTestFonts(dir);
+  const book = join(dir, 'book');
+  const occupied = join(book, '__fl_fonts');
+  mkdirSync(occupied, { recursive: true });
+  writeFileSync(join(occupied, 'NotoSerif.ttf'), 'author');
+  writeFileSync(join(book, '__fl_fonts-1'), 'other');
+
+  const facesFor = prepareLockedFontFaces(dir, book);
+  const nested = join(book, 'EPUB', 'text');
+  /** @param {string} fromDir @returns {string} */
+  const lockedPath = (fromDir) => {
+    const match = facesFor(fromDir).match(/url\("([^"]*\/NotoSerif\.ttf)"\)/);
+    assert.ok(match);
+    return resolve(fromDir, match[1]);
+  };
+  const target = lockedPath(nested);
+  assert.equal(readFileSync(target, 'utf8'), 'locked');
+  assert.equal(lockedPath(book), target);
+  assert.deepEqual(readdirSync(occupied), ['NotoSerif.ttf']);
+  assert.equal(readFileSync(join(occupied, 'NotoSerif.ttf'), 'utf8'), 'author');
+  assert.equal(readFileSync(join(book, '__fl_fonts-1'), 'utf8'), 'other');
 });
