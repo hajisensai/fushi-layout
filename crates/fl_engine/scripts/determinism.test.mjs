@@ -3,7 +3,23 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { compareDirs, compareManifests, firstDifference, manifestOf, renderRequest } from './determinism.mjs';
+import { compareDirs, compareManifests, firstDifference, listHtml, manifestOf, renderRequest } from './determinism.mjs';
+
+test('确定性转储逐组检查语料，其他组有用例也不能掩盖缺失或空组', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'fl-det-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const corpus = join(root, 'corpus');
+  const regression = join(root, 'regression');
+  mkdirSync(corpus);
+  writeFileSync(join(corpus, 'a.html'), '');
+  const cases = () => [corpus, regression].flatMap(listHtml);
+  assert.throws(cases, /regression.*没有用例/);
+  mkdirSync(join(regression, 'nested'), { recursive: true });
+  writeFileSync(join(regression, 'README.md'), '');
+  assert.throws(cases, /regression.*没有用例/);
+  writeFileSync(join(regression, 'nested', 'b.html'), '');
+  assert.deepEqual(cases(), ['a.html', 'nested/b.html']);
+});
 
 test('首处差异给出偏移、行号和两边的行', () => {
   assert.equal(firstDifference(Buffer.from('a\nb\n'), Buffer.from('a\nb\n')), null);

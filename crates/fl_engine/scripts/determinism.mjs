@@ -39,7 +39,8 @@ export function byCodeUnit(a, b) {
 }
 
 /**
- * 列出 root 下全部 .html，返回相对 root 的 POSIX 路径，按字典序。
+ * 列出必跑语料组 root 下全部 .html，返回相对 root 的 POSIX 路径，按字典序。
+ * 必须逐组判空，否则各平台漏掉同一组时，剩下的产物仍会得到一致的摘要。
  * @param {string} root
  * @returns {string[]}
  */
@@ -55,6 +56,7 @@ export function listHtml(root) {
     }
   };
   if (existsSync(root)) walk(root);
+  if (!out.length) throw new Error(`${root} 没有用例（.html）`);
   return out;
 }
 
