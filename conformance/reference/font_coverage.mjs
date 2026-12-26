@@ -279,9 +279,10 @@ export function findFontProblems(report, cov) {
         .filter((cp) => !isIgnorable(cp));
       if (cps.length === 0) continue;
       // 默认文本呈现的符号后接 VS16 时，需要字体显式提供相应变体。原本以 emoji 呈现的字符不强制。
-      const variants = [...segment.matchAll(/(\p{Emoji})\uFE0F/gu)]
-        .filter((m) => !/\p{Emoji_Presentation}/u.test(m[1]))
-        .map((m) => m[1].codePointAt(0));
+      const taggedVariants = [...segment.matchAll(/(\p{Emoji})\uFE0F/gu)]
+        .filter((m) => !/\p{Emoji_Presentation}/u.test(m[1]));
+      const clusterVariants = taggedVariants.map((m) => m[1].codePointAt(0));
+      const firstVariant = taggedVariants[0]?.index === 0 ? clusterVariants[0] : undefined;
       const shown = JSON.stringify(segment);
       let resolved = false;
       for (const name of families) {
@@ -292,6 +293,11 @@ export function findFontProblems(report, cov) {
           break;
         }
         if (!familyCovers(faces, cps[0])) continue;
+        // 若首族缺少普通码位，只允许首字自身要求的变体改变落点。
+        const variants = clusterVariants.some((cp) => cp !== firstVariant) &&
+          !cps.every((cp) => familyCovers(faces, cp))
+          ? clusterVariants.filter((cp) => cp === firstVariant)
+          : clusterVariants;
         if (variants.some((cp) => !faces.some((f) => f.emojiVariants?.has(cp) && familyCovers([f], cp)))) continue;
         usedLocked.add(name.toLowerCase());
         const missing = cps.filter((cp) => !familyCovers(faces, cp));
