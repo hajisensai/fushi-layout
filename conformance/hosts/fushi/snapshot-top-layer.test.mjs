@@ -79,7 +79,7 @@ test('观察开放影子树、补行组前和另一文档创建的模态对话�
   await ev('const frame=document.createElement("iframe"); document.body.append(frame);' +
     'const adopted=frame.contentDocument.createElement("dialog"); document.body.append(adopted); adopted.showModal(); "ok"');
   assert.equal(await ev('String(adopted.ownerDocument === document)'), 'true');
-  assert.equal(await ev(topLayer + '.modalDialog'), 'true');
+  assert.equal(await ev('String(' + topLayer + '.modalDialog)'), 'true');
 });
 
 test('相同 L1 或表格行组豁免不能放过顶层状态，旧证据保留原判定', () => {
