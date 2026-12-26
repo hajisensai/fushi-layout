@@ -1403,6 +1403,10 @@ function summary(argv, check) {
     const info = readJson(join(dir, 'render.json'));
     const base = existsSync(join(dir, 'baseline.json')) ? readJson(join(dir, 'baseline.json')) : {};
     assertSameRender(info, base);
+    const caseId = `${book}/${chapterDir(chapter)}/${profile}`;
+    if (info.caseId !== caseId || base.caseId !== caseId) {
+      throw new Error('渲染或对照结果与当前用例不符，请重新执行 render 和 baseline');
+    }
     return { info, base };
   });
   writeJson(join(out, 'summary.json'), result);
