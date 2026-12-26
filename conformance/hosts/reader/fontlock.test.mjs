@@ -10,6 +10,7 @@ import {
   lockCss,
   lockHtml,
   lockedFontFaces,
+  stageReaderFonts,
   supplementalFamilies,
   lockStack,
   stripEngineUnloadableFontFaces,
@@ -91,14 +92,25 @@ test('诊断不应删除首项失败但后备字体存在的规则', () => {
   }
 });
 
+test('阅读器在导出前拒绝缺失的字体和同名但内容不符的字体', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-reader-source-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const staged = mkdtempSync(join(dir, 'stage-'));
+  assert.throws(() => stageReaderFonts(dir, staged), /锁定字体文件不存在.*fetch_fonts\.mjs/);
+  const files = JSON.parse(readFileSync(new URL('../../fonts/fonts.json', import.meta.url), 'utf8')).files;
+  for (const f of files) writeFileSync(join(dir, f.file), Buffer.from([0, 1, 0, 0]));
+  assert.throws(() => stageReaderFonts(dir, staged), /锁定字体哈希不符.*fetch_fonts\.mjs/);
+});
+
 test('引用公共锁定字体，保留扩展 B–F/I 的码位限定，路径相对当前文档', () => {
   const dir = mkdtempSync(join(tmpdir(), 'fl-reader-stack-'));
   try {
     const fonts = JSON.parse(readFileSync(new URL('../../fonts/fonts.json', import.meta.url), 'utf8')).files;
-    for (const f of fonts) writeFileSync(join(dir, f.file), 'test');
+    for (const f of fonts) writeFileSync(join(dir, f.file), f.file);
     const book = join(dir, 'book');
     const css = lockedFontFaces(dir, book, join(book, 'EPUB'));
     assert.match(css, /url\("\.\.\/__fl_fonts\/NotoSerif\.ttf"\)/);
+    assert.equal(readFileSync(join(book, '__fl_fonts', 'NotoSerif.ttf'), 'utf8'), 'NotoSerif.ttf');
     assert.doesNotMatch(css, /url\("files\/|FL Ahem/);
     assert.match(css, /unicode-range:\s*U\+20000-2A6DF, U\+2A700-2B73F, U\+2B740-2B81E, U\+2B820-2CEAD, U\+2CEB0-2EBE0, U\+2EBF0-2EE5D;/);
     for (const family of supplementalFamilies) assert.ok(css.includes('"' + family + '"'));

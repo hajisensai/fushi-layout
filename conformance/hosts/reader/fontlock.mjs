@@ -10,8 +10,10 @@
 //   - 末尾补上按书语言选的锁定字体栈（conformance/fonts 的 Noto 系列）。
 // 锁定字体的 @font-face 追加在 Fushi 注入的 <style id="fushi-reader-style"> 末尾，不新增元素，
 // 元素路径与真实阅读器逐一相同。这是唯一偏离真实阅读器的地方，报告里单列。
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { assertLockedFontHash } from '../../reference/font_coverage.mjs';
 
 // 字体与字重只登记在公共字体清单及其样式表。Ahem 仅用于 WPT。
 const registry = JSON.parse(readFileSync(new URL('../../fonts/fonts.json', import.meta.url), 'utf8')).files;
@@ -32,7 +34,38 @@ export const supplementalFamilies = (() => {
 // 两份样式表的 @font-face 都要读到：emoji 族在 fonts.css，数学 / 符号 / 遍黑体在 supplemental.css。
 const rules = Object.values(sheets).flatMap((css) =>
   [...css.matchAll(/@font-face\s*\{[^}]+\}/gi)].map((m) => m[0]).filter((rule) => !rule.includes('FL Ahem')),
-);
+).join('\n');
+const fontUrl = /url\("files\/([^"]+)"\)/g;
+
+/**
+ * 导出前将阅读器引用的字体复制到本批独立目录，校验副本本身。导出后只从该目录取用。
+ * @param {string} fontsDir
+ * @param {string} staged
+ * @returns {void}
+ */
+export function stageReaderFonts(fontsDir, staged) {
+  const buffer = Buffer.allocUnsafe(256 * 1024);
+  const files = new Set(Array.from(rules.matchAll(fontUrl), (m) => m[1]));
+  for (const file of files) {
+    const entry = registry.find((f) => f.file === file);
+    if (!entry) throw new Error('锁定字体登记不完整');
+    const path = join(staged, file);
+    try {
+      copyFileSync(join(fontsDir, file), path);
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      throw new Error(`锁定字体文件不存在：${file}（先跑 node conformance/fonts/fetch_fonts.mjs）`);
+    }
+    const hash = createHash('sha256');
+    const fd = openSync(path, 'r');
+    try {
+      for (let n; (n = readSync(fd, buffer)) > 0;) hash.update(buffer.subarray(0, n));
+    } finally {
+      closeSync(fd);
+    }
+    assertLockedFontHash(file, hash.digest('hex'), entry.sha256);
+  }
+}
 
 /** 锁定字体在解包目录里的子目录名。 */
 export const LOCK_DIR = '__fl_fonts';
@@ -55,7 +88,7 @@ export function lockStack(language) {
 
 /**
  * 把锁定字体复制进解包目录，返回相对 [fromDir] 的 @font-face 规则文本。
- * @param {string} fontsDir conformance/fonts/files
+ * @param {string} fontsDir 本批已校验的字体目录
  * @param {string} extractDir
  * @param {string} fromDir 引用这些规则的文档所在目录
  * @returns {string}
@@ -63,7 +96,7 @@ export function lockStack(language) {
 export function lockedFontFaces(fontsDir, extractDir, fromDir) {
   const dest = join(extractDir, LOCK_DIR);
   mkdirSync(dest, { recursive: true });
-  return rules.join('\n').replace(/url\("files\/([^"]+)"\)/g, (_, file) => {
+  return rules.replace(fontUrl, (_, file) => {
     if (!registry.some((f) => f.file === file)) throw new Error('锁定字体登记不完整');
     const target = join(dest, file);
     if (!existsSync(target)) copyFileSync(join(fontsDir, file), target);
