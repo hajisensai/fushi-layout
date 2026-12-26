@@ -22,7 +22,13 @@ function checkCounts(row) {
     valid(c && [c.pass, c.fail, c.unverified].every(natural) &&
       c.pass + c.fail + c.unverified === row.documents);
   }
-  valid(row.q1.pass <= row.q1Geometry.pass);
+  const { q0Text, q1Geometry, q1, q2 } = row;
+  // 严格几何通过必为几何候选，几何候选要求可见文本一致。
+  // 这三项仅在变体出错时才可能未验证。失败优先，因此更严格的项不会有更多未验证文档。
+  valid(q2.pass <= q1Geometry.pass && q1Geometry.pass <= q0Text.pass);
+  valid(q2.unverified <= q1Geometry.unverified && q1Geometry.unverified <= q0Text.unverified);
+  // 缺断点可单独导致 Q1 未验证，几何已失败则 Q1 必须失败。
+  valid(q1.pass <= q1Geometry.pass && q1Geometry.fail <= q1.fail);
 }
 
 export function table(reports) {
@@ -31,6 +37,9 @@ export function table(reports) {
     valid(types.has(report.category) && !byType.has(report.category));
     valid(natural(report.errors) && Array.isArray(report.groups) && report.groups.length);
     checkCounts(report);
+    // 错误按变体计数，每份文本未验证的文档至少有一次错误，文本已失败的文档也可能有错误。
+    valid(report.errors >= report.q0Text.unverified &&
+      (report.errors === 0 || report.q0Text.pass < report.documents));
     for (const g of report.groups) {
       checkCounts(g);
       valid(natural(g.minimum) && g.minimum > 0);
