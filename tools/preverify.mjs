@@ -34,6 +34,7 @@ import { availableParallelism } from 'node:os';
 import { dirname, isAbsolute, join, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveExecutable } from '../conformance/reference/proc.mjs';
+import { checkSyntax, stepResult } from './preverify_steps.mjs';
 
 const isWin = process.platform === 'win32';
 /** 去掉 Windows verbatim 前缀，避免 cargo 把 `\\?\` 路径烤进 CARGO_MANIFEST_DIR。 @param {string} p @returns {string} */
@@ -52,7 +53,8 @@ const MODES = new Set(['auto', 'always', 'never']);
  * @typedef {{ name: string, lane: string, result: 'ok'|'FAIL'|'skip'|'aborted', seconds: number, note?: string }} StepRecord
  * @typedef {(cmd: string, args: string[], o?: { cwd?: string, env?: NodeJS.ProcessEnv }) => Promise<number>} Runner
  * @typedef {{ log: import('node:fs').WriteStream, logFile: string, run: Runner }} StepContext
- * @typedef {number | { code: number, note?: string }} StepResult
+ * @typedef {import('./preverify_steps.mjs').StepOutcome} StepOutcome
+ * @typedef {number | StepOutcome} StepResult
  * @typedef {{ promise: Promise<void>, settle: (ok: boolean) => void }} Gate
  */
 
@@ -218,11 +220,11 @@ function tail(file, n) {
 /**
  * 跑一次步骤主体，返回退出码与备注；主体抛错按失败处理。
  * @param {(ctx: StepContext) => Promise<StepResult>} body @param {string} logFile @param {boolean} append
- * @returns {Promise<{ code: number, note?: string }>}
+ * @returns {Promise<StepOutcome>}
  */
 async function attempt(body, logFile, append) {
   const log = createWriteStream(logFile, { flags: append ? 'a' : 'w' });
-  /** @type {{ code: number, note?: string }} */
+  /** @type {StepOutcome} */
   let result;
   try {
     const r = await body({ log, logFile, run: (cmd, args, ro = {}) => exec(cmd, args, { ...ro, log }) });
@@ -238,12 +240,12 @@ async function attempt(body, logFile, append) {
 /**
  * 按重试次数反复执行；只有日志里像网络抖动（TLS、超时、下载失败）的失败才重试。
  * @param {string} lane @param {string} name @param {(ctx: StepContext) => Promise<StepResult>} body @param {string} logFile @param {number} retries
- * @returns {Promise<{ code: number, note?: string }>}
+ * @returns {Promise<StepOutcome>}
  */
 async function attemptWithRetries(lane, name, body, logFile, retries) {
   // 重试必须等上一次结束、看过它的日志才决定，天然串行，所以写成递归而不是并行：
   // 第 n 次失败且像网络抖动、还有重试次数时才进行第 n + 1 次。
-  /** @param {number} n 已重试次数 @param {boolean} append @returns {Promise<{ code: number, note?: string }>} */
+  /** @param {number} n 已重试次数 @param {boolean} append @returns {Promise<StepOutcome>} */
   const run = async (n, append) => {
     const result = await attempt(body, logFile, append);
     if (result.code === 0 || aborted || n >= retries || !NETWORK_ERROR.test(tail(logFile, 80))) return result;
@@ -263,7 +265,7 @@ function conclude(rec, logFile) {
   if (rec.result === 'aborted') throw new StepFailed(name);
   if (rec.result === 'FAIL') {
     console.log(`[${lane}] ✗ ${name}（${seconds.toFixed(1)} s，日志 ${logFile}）\n----- 日志末尾 -----\n${tail(logFile, 60)}\n--------------------`);
-    abortAll();
+    if (!aborted) abortAll();
     throw new StepFailed(name);
   }
   console.log(`[${lane}] ✓ ${name}（${seconds.toFixed(1)} s）${note ? ' — ' + note : ''}`);
@@ -280,12 +282,9 @@ async function step(lane, name, body, o = {}) {
   const logFile = join(logDir, `${String(++stepSeq).padStart(2, '0')}-${slug(name)}.log`);
   const started = Date.now();
   console.log(`[${lane}] ▶ ${name}`);
-  const { code, note } = await attemptWithRetries(lane, name, body, logFile, o.retries ?? 0);
+  const outcome = await attemptWithRetries(lane, name, body, logFile, o.retries ?? 0);
   const seconds = (Date.now() - started) / 1000;
-  /** @type {StepRecord['result']} */
-  let result = 'ok';
-  if (code !== 0) result = aborted ? 'aborted' : 'FAIL';
-  return conclude({ name, lane, result, seconds, note }, logFile);
+  return conclude({ name, lane, result: stepResult(outcome, aborted), seconds, note: outcome.note }, logFile);
 }
 
 /** @param {string} lane @param {string} name @param {string} why @returns {void} */
@@ -492,24 +491,6 @@ async function cargoLane(opt, det, fontsReady, debugDone) {
   if (opt.pixel) await pixelSteps(opt, fontsReady);
 }
 
-/**
- * 以有限并发对每个文件跑 node --check，返回失败个数。
- * @param {string[]} files @param {number} width @param {Runner} run @returns {Promise<number>}
- */
-async function checkSyntax(files, width, run) {
-  const queue = [...files];
-  let failed = 0;
-  /** @returns {Promise<void>} */
-  const worker = async () => {
-    const f = queue.shift();
-    if (f === undefined || aborted) return;
-    if (await run(process.execPath, ['--check', f])) failed++;
-    return worker();
-  };
-  await Promise.all(Array.from({ length: width }, worker));
-  return failed;
-}
-
 /** @param {Options} opt @param {Gate} fonts @param {Promise<void>} debugDone */
 async function nodeLane(opt, fonts, debugDone) {
   const L = 'node';
@@ -524,7 +505,7 @@ async function nodeLane(opt, fonts, debugDone) {
   await step(L, '第三方许可声明（third_party_notices --check）', ({ run }) =>
     run(process.execPath, [join(repo, 'tools/third_party_notices.mjs'), '--check']));
   const mjs = gitList(['ls-files', '*.mjs']);
-  await step(L, `.mjs 语法检查（${mjs.length} 个）`, async ({ run }) => ((await checkSyntax(mjs, Math.min(8, opt.jobs), run)) ? 1 : 0));
+  await step(L, `.mjs 语法检查（${mjs.length} 个）`, ({ run }) => checkSyntax(mjs, Math.min(8, opt.jobs), run, () => aborted));
   // 真浏览器测试（*.browser.test.mjs）需要锁定版本的 Chrome / WebKit 宿主，留给 CI 的 reference / webkit-host job。
   const tests = gitList(['ls-files', '*.test.mjs']).filter((f) => !f.endsWith('.browser.test.mjs'));
   // 有的单测会自己 cargo build 出 debug 版 fl-conformance（compare_refs）；与 cargo 道的 debug 测试共用 target 时，
