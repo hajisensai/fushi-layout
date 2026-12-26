@@ -305,8 +305,19 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
 
     for (const raw of rawLines) {
       raw.items.sort((a, b) => a.rect.x - b.rect.x);
-      const topY = Math.min(...raw.items.map((it) => it.rect.y));
-      const bottomY = Math.max(...raw.items.map((it) => it.rect.y + it.rect.height));
+      // 长行的字素数可能超过函数实参上限，逐簇累计边界，避免展开整行数组。
+      let topY = Infinity;
+      let bottomY = -Infinity;
+      let first = null;
+      let last = null;
+      for (const it of raw.items) {
+        topY = Math.min(topY, it.rect.y);
+        bottomY = Math.max(bottomY, it.rect.y + it.rect.height);
+        if (!it.isSpace) {
+          first ??= it;
+          last = it;
+        }
+      }
 
       // 优先匹配显示列表 / Frame 中落在该行纵向区间内、字号最大的正文基线。
       let baselineY = null;
@@ -322,10 +333,8 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
       }
 
       // 识别行首 / 行尾悬挂标点。
-      const nonSpaceItems = raw.items.filter((it) => !it.isSpace);
       const hangingSet = new Set();
-      if (nonSpaceItems.length > 0) {
-        const first = nonSpaceItems[0];
+      if (first) {
         if (HANGING_OPEN_CHARS.has(first.text) && first.rect.x < containerLeft - 0.5) {
           hangingSet.add(first);
           hangingBoxes.push({
@@ -337,7 +346,6 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
             containerPath: bucket.path,
           });
         }
-        const last = nonSpaceItems.at(-1);
         const lastRight = last.rect.x + last.rect.width;
         if (
           last !== first &&
@@ -363,12 +371,27 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
         ? Math.max(it.rect.x + it.rect.width, it.ruby.rect.x + it.ruby.rect.width)
         : it.rect.x + it.rect.width);
 
-      const bodyItems = nonSpaceItems.filter((it) => !hangingSet.has(it));
-      const measureItems = bodyItems.length > 0 ? bodyItems : raw.items;
-      const startX = Math.min(...measureItems.map(slotLeft));
-      const endX = Math.max(...measureItems.map(slotRight));
-      const inkStartX = Math.min(...raw.items.map(slotLeft));
-      const inkEndX = Math.max(...raw.items.map(slotRight));
+      let startX = Infinity;
+      let endX = -Infinity;
+      let inkStartX = Infinity;
+      let inkEndX = -Infinity;
+      const charSizes = [];
+      for (const it of raw.items) {
+        const left = slotLeft(it);
+        const right = slotRight(it);
+        inkStartX = Math.min(inkStartX, left);
+        inkEndX = Math.max(inkEndX, right);
+        if (it.isSpace) continue;
+        charSizes.push(Math.max(it.rect.width, it.rect.height * 0.8));
+        if (hangingSet.has(it)) continue;
+        startX = Math.min(startX, left);
+        endX = Math.max(endX, right);
+      }
+      // 没有可计量的正文时，仍按包含空格和悬挂标点的整行范围计宽。
+      if (startX === Infinity) {
+        startX = inkStartX;
+        endX = inkEndX;
+      }
       const contentWidth = Math.max(0, endX - startX);
       const availableWidth = Math.max(0, bucket.rect.width);
       const fillRatio = availableWidth > 0 ? Math.min(1, contentWidth / availableWidth) : 0;
@@ -393,7 +416,6 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
       containerLines.push(lineObj);
 
       // 估算本行 1em 参考尺寸，用于字距拉伸热力分级。
-      const charSizes = nonSpaceItems.map((it) => Math.max(it.rect.width, it.rect.height * 0.8));
       const emSize = charSizes.length > 0 ? median(charSizes) : 16;
       const nominalSpace = Math.max(2, emSize * 0.3);
 
