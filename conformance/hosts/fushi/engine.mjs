@@ -184,6 +184,19 @@ export function isRowGroupOnly(mismatches, hoisted, maxDelta = ROWGROUP_MAX_DELT
 }
 
 /**
+ * L1 不记录控件实时状态。控件失真时，即使几何相同或仅有行组差异也必须排除。
+ * @param {Parameters<typeof isRowGroupOnly>[0] | undefined} mismatches 仅 diff 成功且完全相同时为 undefined
+ * @param {string[]} hoisted
+ * @param {boolean} [formStateLost]
+ * @returns {'exact' | 'table-rowgroup' | 'mismatch'}
+ */
+export function snapshotFidelity(mismatches, hoisted, formStateLost = false) {
+  if (formStateLost) return 'mismatch';
+  if (mismatches === undefined) return 'exact';
+  return isRowGroupOnly(mismatches, hoisted) ? 'table-rowgroup' : 'mismatch';
+}
+
+/**
  * engine 步骤：用本仓库的 fl_engine / fl_conformance。
  * @param {{ work: string, only: string[], chrome: string, concurrency: number, pixels?: boolean, painter?: string, offline?: boolean, glyphMetrics?: string | null }} opt
  * @returns {Promise<number>} 工具级失败数（参考端进程崩溃、diff 出错）；引擎渲染失败属于基线结果，不计入
@@ -311,15 +324,12 @@ export async function runEngine(opt) {
       }
       const f = await run(differ, ['diff', refForFidelity, live], 120000);
       if (f.code !== 0 && f.code !== 1) throw new Error('无法验证宿主快照保真');
-      res.fidelity = f.code === 0 ? 'exact' : 'mismatch';
-      if (f.code === 1) {
-        const ms = JSON.parse(f.stdout);
+      const ms = f.code === 1 ? JSON.parse(f.stdout) : undefined;
+      res.fidelity = snapshotFidelity(ms, hoisted, stable.formStateLost);
+      if (stable.formStateLost) res.fidelityKinds.form_state = 1;
+      if (ms !== undefined) {
         for (const m of ms) res.fidelityKinds[m.kind] = (res.fidelityKinds[m.kind] ?? 0) + 1;
-        // 脚本直接挂在 <table> 下的 <tr>（匿名行组）HTML 语法表达不了，快照只能写成显式 <tbody>；
-        // Blink 在折叠边框下给两者的行 / 单元格几何差半个到一个边框。只有差异全是这种边框级
-        // 几何差（见 isRowGroupOnly）时才单列为「已知不可还原」，其余算失真。
-        if (isRowGroupOnly(ms, hoisted)) res.fidelity = 'table-rowgroup';
-        else if (stable.nestedAnchors > 0) {
+        if (res.fidelity === 'mismatch' && stable.nestedAnchors > 0) {
           res.nestedAnchorSplit = hasNestedAnchorSplit(
             JSON.parse(readFileSync(live, 'utf8')).root,
             JSON.parse(readFileSync(refForFidelity, 'utf8')).root,

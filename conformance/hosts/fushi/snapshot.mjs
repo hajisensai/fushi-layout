@@ -371,7 +371,7 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
   const escAttr = (s) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/ /g, '&nbsp;');
   // <style> 一律保留原始文本（引擎要测的正是对原始 CSS 的解析容错）。只有页面脚本经 CSSOM
   // （insertRule / deleteRule）改过、原文本已经表达不了当前规则时，才退回 CSSOM 序列化并计数。
-  const stats = (window.__flFreezeStats = { cssom: 0, restoredAnchors: nested.size });
+  const stats = (window.__flFreezeStats = { cssom: 0, restoredAnchors: nested.size, formStateLost: false });
   const cssOf = (styleEl) => {
     const text = styleEl.textContent;
     const sheet = styleEl.sheet;
@@ -391,6 +391,38 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
     stats.cssom++;
     return [...sheet.cssRules].map((r) => r.cssText).join('\n');
   };
+  // 只编码选项的布尔状态。默认已能回放时保留原属性，尤其不能给隐式首选项添加 [selected]。
+  const selection = new Map();
+  const recordSelect = (select) => {
+    const options = [...select.options];
+    if (!select.multiple) {
+      const first = select.size <= 1 ? options.find((o) => !o.matches(':disabled')) : undefined;
+      if (select.selectedIndex < 0 && first) {
+        // 单行下拉框解析时会自动选中首个可用项，无脚本且不改节点结构无法表达清空。
+        stats.formStateLost = true;
+        return;
+      }
+      const initial = options.findLast((o) => o.defaultSelected) ?? first;
+      if (options[select.selectedIndex] === initial) return;
+    }
+    for (const option of options) {
+      if (option.selected !== option.defaultSelected) selection.set(option, option.selected);
+    }
+  };
+  const withFlag = (el, name, active) => active
+    ? attrs(el, NONE, [[name, '']])
+    : attrs(el, new Set([name]), []);
+  const controlAttrs = (el) => {
+    if (el instanceof HTMLSelectElement) recordSelect(el);
+    if (selection.has(el)) return withFlag(el, 'selected', selection.get(el));
+    if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
+      // 当前 checked 已由浏览器按表单和单选组互斥处理。只取布尔状态，不读取输入值。
+      if (el.type === 'checkbox' && el.indeterminate) stats.formStateLost = true;
+      if (el.checked !== el.defaultChecked) return withFlag(el, 'checked', el.checked);
+    }
+    return attrs(el, NONE, []);
+  };
+
   const out = [];
   const attrs = (el, drop, extra) => {
     let s = '';
@@ -452,7 +484,11 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
       out.push(`<iframe${attrs(el, drop, extra)}></iframe>`);
       return;
     }
-    out.push(`<${tag}${attrs(el, NONE, [])}>`);
+    out.push(`<${tag}${controlAttrs(el)}>`);
+    if (el instanceof HTMLTextAreaElement) {
+      // 实时编辑值不写入快照，替换正文还会改变原宿主的 L1 文本节点。仅报告状态是否失真。
+      if (el.value !== el.defaultValue.replace(/\r\n?/g, '\n')) stats.formStateLost = true;
+    }
     if (lower === 'template') {
       for (const c of el.content.childNodes) walk(c, false);
     } else if (!VOID.has(lower)) {
@@ -782,6 +818,7 @@ async function renderOne(cdp, job) {
     const html = await evaluateString(cdp, sid, `(${freezeDocument.toString()})(${JSON.stringify(frames)}, '', [], false, ${JSON.stringify(LAYER_ORDER_ATTR)})`);
     cssomStyles += Number(await ev('window.__flFreezeStats?.cssom ?? 0'));
     const restoredAnchors = Number(await ev('window.__flFreezeStats.restoredAnchors'));
+    const formStateLost = await ev('window.__flFreezeStats.formStateLost === true');
     if (job.offline && !isOfflineSnapshot(html)) throw new Error('快照未满足离线限制，拒绝写出');
     mkdirSync(dirname(job.outSnapshot), { recursive: true });
     writeFileSync(job.outSnapshot, html);
@@ -794,7 +831,7 @@ async function renderOne(cdp, job) {
     mkdirSync(dirname(job.outLive), { recursive: true });
     writeFileSync(job.outLive, JSON.stringify(dump));
     mkdirSync(dirname(job.outFeatures), { recursive: true });
-    writeFileSync(job.outFeatures, JSON.stringify({ stable: { ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors, restoredAnchors, cssomStyles }, features, scCss }));
+    writeFileSync(job.outFeatures, JSON.stringify({ stable: { ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors, restoredAnchors, cssomStyles, formStateLost }, features, scCss }));
     return { ok: true };
   } finally {
     offFetch();
