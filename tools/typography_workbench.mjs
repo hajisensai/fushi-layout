@@ -553,10 +553,7 @@ function deltaBadge(baseVal, pubVal, lowerIsBetter) {
   return `<span class="badge ${cls}">${label} (${sign}${fmtNum(diff, 2)})</span>`;
 }
 
-function renderOverlaySvg(analysis, hasBackdropPng) {
-  const vw = Math.max(1, analysis.meta?.viewport?.width ?? 480);
-  const vh = Math.max(1, analysis.meta?.viewport?.height ?? 640);
-
+function renderOverlaySvg(analysis, hasBackdropPng, vw, vh) {
   // 无 PNG 截图时绘制轻量结构底图，保证纯 JSON 诊断模式也有直观画面。
   const backdropParts = [];
   if (!hasBackdropPng) {
@@ -630,7 +627,7 @@ function renderOverlaySvg(analysis, hasBackdropPng) {
     );
   }
 
-  return `<svg class="overlay-svg" viewBox="0 0 ${fmtNum(vw, 0)} ${fmtNum(vh, 0)}" preserveAspectRatio="xMinYMin meet" role="img" aria-label="排版诊断叠加层">
+  return `<svg class="overlay-svg" viewBox="0 0 ${vw} ${vh}" preserveAspectRatio="xMinYMin meet" role="img" aria-label="排版诊断叠加层">
     ${backdropParts.length ? `<g class="layer-backdrop">${backdropParts.join('')}</g>` : ''}
     <g class="layer-grid" data-layer="grid">${gridParts.join('')}</g>
     <g class="layer-heatmap" data-layer="heatmap">${heatParts.join('')}</g>
@@ -642,9 +639,13 @@ function renderPanel(side, analysis, defaultLabel) {
   const label = escapeHtml(side.label ?? defaultLabel);
   const engine = escapeHtml(analysis.meta?.engine ?? 'unknown');
   const imgSrc = resolveImageSrc(side);
-  const vw = Math.max(1, analysis.meta?.viewport?.width ?? 480);
-  const vh = Math.max(1, analysis.meta?.viewport?.height ?? 640);
-  const imgHtml = imgSrc
+  const vw = Number.isFinite(side.pngViewport?.width) ? side.pngViewport.width : Math.max(1, analysis.meta?.viewport?.width ?? 480);
+  const vh = Number.isFinite(side.pngViewport?.height) ? side.pngViewport.height : Math.max(1, analysis.meta?.viewport?.height ?? 640);
+  const warning = side.pngWarning && imgSrc
+    ? `<details class="png-warning"><summary>${escapeHtml(side.pngWarning)} 已停用底图叠加，展开查看原图。</summary>
+         <img src="${escapeHtml(imgSrc)}" alt="${label}" /></details>`
+    : '';
+  const imgHtml = imgSrc && !warning
     ? `<img class="stage-img" src="${escapeHtml(imgSrc)}" width="${fmtNum(vw, 0)}" height="${fmtNum(vh, 0)}" alt="${label}" />`
     : '';
   return `<div class="panel">
@@ -652,9 +653,10 @@ function renderPanel(side, analysis, defaultLabel) {
       <strong>${label}</strong>
       <span class="meta-tag">${engine}</span>
     </div>
-    <div class="stage" style="aspect-ratio: ${fmtNum(vw, 0)} / ${fmtNum(vh, 0)};">
+    ${warning}
+    <div class="stage" style="aspect-ratio: ${vw} / ${vh};">
       ${imgHtml}
-      ${renderOverlaySvg(analysis, Boolean(imgSrc))}
+      ${renderOverlaySvg(analysis, Boolean(imgHtml), vw, vh)}
     </div>
   </div>`;
 }
@@ -832,6 +834,9 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
     display: block;
   }
   .stage-img { object-fit: contain; object-position: top left; }
+  .png-warning { padding: 10px 12px; color: #7b4100; background: #fff4dc; font-size: 13px; }
+  .png-warning summary { cursor: pointer; }
+  .png-warning img { display: block; max-width: 100%; margin-top: 8px; }
   .wire-block { fill: #f9fafb; stroke: #d6dde6; stroke-width: 1; }
   .wire-line { fill: rgba(29, 95, 208, 0.08); stroke: rgba(29, 95, 208, 0.25); stroke-width: 0.75; }
   .grid-baseline { stroke: rgba(29, 95, 208, 0.55); stroke-width: 1; stroke-dasharray: 4 3; }
@@ -892,6 +897,7 @@ const USAGE = String.raw`用法：
       [--baseline-frame <a.frame.json>] [--publication-frame <b.frame.json>] \
       [--baseline-png <a.png>] [--publication-png <b.png>] \
       [--title <报告标题>] [--case-name <用例名>] --out <report.html>
+    PNG 应为同侧完整视口截图。尺寸不匹配或无法核对时，原图单独展示。
 
   模式 B（直接调用 fl-engine 双模式渲染并生成报告）：
     node tools/typography_workbench.mjs --run-fl-engine <fl-engine可执行文件> --case <用例.html> \
@@ -971,8 +977,47 @@ function readOptionalJson(filePath) {
   return filePath ? JSON.parse(readFileSync(filePath, 'utf8')) : null;
 }
 
-function readOptionalPngBase64(filePath) {
-  return filePath ? readFileSync(filePath).toString('base64') : null;
+/**
+ * 对照 pixel.rs 的 ensure_size_matches_meta，非整数物理尺寸允许向上或向下取整。
+ * @param {string | null} filePath
+ * @param {{viewport?: {width: number, height: number}, device_pixel_ratio?: number}} [meta]
+ * @returns {{pngBase64?: string, pngViewport?: {width: number, height: number}, pngWarning?: string}}
+ */
+function readOptionalPng(filePath, meta) {
+  if (!filePath) return {};
+  const bytes = readFileSync(filePath);
+  // 8 字节 PNG 签名，随后是长度为 13 的 IHDR 块（含 CRC 共需 33 字节）。
+  if (bytes.length < 33 || bytes.toString('hex', 0, 16) !== '89504e470d0a1a0a0000000d49484452') {
+    throw new Error('截图缺少有效的 PNG 签名或 IHDR 头');
+  }
+  const width = bytes.readUInt32BE(16);
+  const height = bytes.readUInt32BE(20);
+  if (!width || !height) throw new Error('PNG 截图尺寸不能为零');
+  const pngBase64 = bytes.toString('base64');
+  const viewport = meta?.viewport;
+  const dpr = meta?.device_pixel_ratio;
+  if (!viewport || typeof dpr !== 'number' ||
+      ![viewport.width, viewport.height, dpr].every(n => Number.isFinite(n) && n > 0)) {
+    return { pngBase64, pngWarning: '缺少有效视口或 DPR，无法核对 PNG 尺寸。' };
+  }
+  const fits = (/** @type {number} */ px, /** @type {number} */ css) =>
+    px === Math.floor(css * dpr) || px === Math.ceil(css * dpr);
+  if (!fits(width, viewport.width) || !fits(height, viewport.height)) {
+    const pngWarning = `PNG ${width}×${height} 与视口 ${viewport.width}×${viewport.height}（DPR ${dpr}）不符。`;
+    return { pngBase64, pngWarning };
+  }
+  // PNG 和 SVG 共享原点与缩放；取整改变画布边界，不应再次缩放字形坐标。
+  return { pngBase64, pngViewport: { width: width / dpr, height: height / dpr } };
+}
+
+/**
+ * @param {string} jsonPath
+ * @param {string | null} framePath
+ * @param {string | null} pngPath
+ */
+function readSideFiles(jsonPath, framePath, pngPath) {
+  const dump = readOptionalJson(jsonPath);
+  return { dump, frame: readOptionalJson(framePath), ...readOptionalPng(pngPath, dump?.meta) };
 }
 
 /** 执行 CLI 工作流并写出单文件自包含 HTML 报告。 */
@@ -1020,15 +1065,11 @@ export function runCli(argv) {
         name: opts.caseName ?? basename(opts.caseFile),
         baseline: {
           label: '归档基线（FreeType）',
-          dump: readOptionalJson(baseJson),
-          frame: readOptionalJson(baseFrame),
-          pngBase64: readOptionalPngBase64(basePng),
+          ...readSideFiles(baseJson, baseFrame, basePng),
         },
         publication: {
           label: 'fushi-layout 出版级（Exact）',
-          dump: readOptionalJson(pubJson),
-          frame: readOptionalJson(pubFrame),
-          pngBase64: readOptionalPngBase64(pubPng),
+          ...readSideFiles(pubJson, pubFrame, pubPng),
         },
       };
     } finally {
@@ -1039,15 +1080,11 @@ export function runCli(argv) {
       name: opts.caseName ?? basename(opts.publicationJson),
       baseline: {
         label: '归档基线',
-        dump: readOptionalJson(opts.baselineJson),
-        frame: readOptionalJson(opts.baselineFrame),
-        pngBase64: readOptionalPngBase64(opts.baselinePng),
+        ...readSideFiles(opts.baselineJson, opts.baselineFrame, opts.baselinePng),
       },
       publication: {
         label: 'fushi-layout 出版级',
-        dump: readOptionalJson(opts.publicationJson),
-        frame: readOptionalJson(opts.publicationFrame),
-        pngBase64: readOptionalPngBase64(opts.publicationPng),
+        ...readSideFiles(opts.publicationJson, opts.publicationFrame, opts.publicationPng),
       },
     };
   }
