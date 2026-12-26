@@ -88,6 +88,8 @@ const VALUE_FLAGS = {
 };
 /** 开关参数。 @type {Record<string, (opt: Options) => void>} */
 const SWITCH_FLAGS = {
+  '-h': () => usageError(''),
+  '--help': () => usageError(''),
   '--strict-baseline': (opt) => { opt.strictBaseline = true; },
   '--pixel': (opt) => { opt.pixel = true; },
 };
@@ -99,10 +101,13 @@ function parseArgs(argv) {
     pixel: false, chrome: process.env.CHROME || null, reference: null, jobs: availableParallelism() };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '-h' || a === '--help') usageError('');
-    if (SWITCH_FLAGS[a]) SWITCH_FLAGS[a](opt);
-    else if (VALUE_FLAGS[a]) VALUE_FLAGS[a](opt, argv[++i] ?? usageError(`${a} 缺参数`));
-    else usageError(`未知参数 ${a}`);
+    if (Object.hasOwn(SWITCH_FLAGS, a)) SWITCH_FLAGS[a](opt);
+    else if (Object.hasOwn(VALUE_FLAGS, a)) {
+      const value = argv[++i];
+      // 只拦已登记的选项，路径和发行版名本身也可能以连字符开头。
+      if (!value || Object.hasOwn(SWITCH_FLAGS, value) || Object.hasOwn(VALUE_FLAGS, value)) usageError(`${a} 缺参数`);
+      VALUE_FLAGS[a](opt, value);
+    } else usageError(`未知参数 ${a}`);
   }
   if (!MODES.has(opt.determinism) || !MODES.has(opt.wsl)) usageError('--determinism / --wsl 只能是 auto|always|never');
   if (!Number.isSafeInteger(opt.jobs) || opt.jobs < 1) usageError('--jobs 必须是正整数');
