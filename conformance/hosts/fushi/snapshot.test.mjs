@@ -52,9 +52,9 @@ test('离线行组清单只允许唯一的数字路径，不接受表达式、�
 });
 
 const chrome = process.env.CHROME ?? '';
-test('三层动态锚点回放保持原路径、样式与字素几何，不重放宿主脚本', {
-  skip: !existsSync(chrome) && '需要 CHROME',
-}, async (t) => {
+
+/** @param {import('node:test').TestContext} t */
+async function browserPage(t) {
   const { transport, proc, profile } = await launch(chrome, 30000);
   const cdp = await Cdp.connect(transport, 30000);
   t.after(async () => {
@@ -67,13 +67,55 @@ test('三层动态锚点回放保持原路径、样式与字素几何，不重�
   const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const ev = (/** @type {string} */ js) => evaluateString(cdp, sid, js);
   const mount = (/** @type {string} */ html) => ev('document.open(); document.write(' + JSON.stringify(html) + '); document.close(); "ok"');
+  const freeze = () => ev('(' + freezeDocument.toString() + ')({}, "", [], false, "data-fl-matrix-layer-order")');
+  return { ev, mount, freeze };
+}
+
+test('快照区分顶层状态与普通 open、show()、已关闭的弹出层', {
+  skip: !existsSync(chrome) && '需要 CHROME',
+}, async (t) => {
+  const { ev, mount, freeze } = await browserPage(t);
+  const flags = () => ev('JSON.stringify([window.__flFreezeStats.modalDialog, window.__flFreezeStats.openPopover])');
+  const left = () => ev('String(document.querySelector("dialog").getBoundingClientRect().left)');
+  await mount('<!doctype html><style>body{margin:0}dialog{position:fixed;inset:0;margin:0}</style>' +
+    '<body><section style="transform:translateX(64px)"><dialog open></dialog></section><div popover="manual"></div>');
+  await freeze();
+  assert.equal(await flags(), '[false,false]');
+  await ev('const dialog=document.querySelector("dialog"); dialog.close(); dialog.show(); "ok"');
+  const ordinary = await freeze();
+  assert.equal(await left(), '64');
+  assert.equal(await flags(), '[false,false]');
+  await ev('dialog.close(); dialog.showModal(); "ok"');
+  // 模态与普通对话框可有相同的标记，但不能仅按 open 属性判为等价。
+  assert.equal(await freeze(), ordinary);
+  assert.equal(await flags(), '[true,false]');
+  assert.equal(await left(), '0');
+  assert.equal(await ev('String(dialog.matches(":modal"))'), 'true');
+  await ev('dialog.close(); const popup=document.querySelector("[popover]"); popup.showPopover(); "ok"');
+  const shown = await freeze();
+  assert.equal(await flags(), '[false,true]');
+  assert.equal(await ev('String(popup.matches(":popover-open"))'), 'true');
+  await ev('popup.hidePopover(); "ok"');
+  assert.equal(await freeze(), shown);
+  assert.equal(await flags(), '[false,false]');
+  await mount(ordinary);
+  assert.equal(await left(), '64');
+  assert.equal(await ev('String(document.querySelector("dialog[open]").matches(":modal"))'), 'false');
+  await mount(shown);
+  assert.equal(await ev('String(document.querySelector("[popover]").matches(":popover-open"))'), 'false');
+});
+
+test('三层动态锚点回放保持原路径、样式与字素几何，不重放宿主脚本', {
+  skip: !existsSync(chrome) && '需要 CHROME',
+}, async (t) => {
+  const { ev, mount, freeze } = await browserPage(t);
   await mount('<!doctype html><head><style>a a {display:inline-block; padding:4px} a a a {font-size:28px}</style>' +
     '<script data-fl-host-shim>window.__ran = true</script></head><body><a href="#outer">L<span>text</span>R</a></body>');
   await ev('const span = document.querySelector("span"); const inner = document.createElement("a");' +
     'inner.href="#inner"; inner.textContent="中"; const leaf = document.createElement("a");' +
     'leaf.textContent="A"; leaf.setAttribute("title","x&y"); inner.append(leaf); span.append(inner); "ok"');
   const initial = await ev(EXTRACT_JS);
-  const html = await ev('(' + freezeDocument.toString() + ')({}, "", [], false, "data-fl-matrix-layer-order")');
+  const html = await freeze();
   assert.doesNotMatch(html, /window.__ran/);
   assert.equal((html.match(/<fl-frozen-anchor[ >]/g) ?? []).length, 2);
   await mount(html);
@@ -87,7 +129,7 @@ test('三层动态锚点回放保持原路径、样式与字素几何，不重�
   const host = buildHostHtml(popup, true);
   await mount(host.replace('</body>', '<script>window.__untrusted = true;</script></body>'));
   assert.equal(await ev('String(window.__trusted && !window.__untrusted)'), 'true');
-  const frozen = await ev('(' + freezeDocument.toString() + ')({}, "", [], false, "data-fl-matrix-layer-order")');
+  const frozen = await freeze();
   assert.ok(isOfflineSnapshot(frozen));
   assert.ok(!isOfflineSnapshot(host));
   assert.ok(!isOfflineSnapshot(frozen.replace('<head>', '<head><script></script>')));
@@ -102,7 +144,7 @@ test('三层动态锚点回放保持原路径、样式与字素几何，不重�
   const paths = await ev('(' + parserNormalize.toString() + ')("data-fl-matrix-layer-order", true).join(",")');
   assert.equal(paths, '1/0/0');
   assert.equal(await ev(EXTRACT_JS), before);
-  const saved = await ev('(' + freezeDocument.toString() + ')({}, "", [], false, "data-fl-matrix-layer-order")');
+  const saved = await freeze();
   await mount(saved);
   assert.notEqual(await ev(EXTRACT_JS), before);
   await assert.rejects(ev('String(' + restoreExpression('1/0/0/0') + ')'));

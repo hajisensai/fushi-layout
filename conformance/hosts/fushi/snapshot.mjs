@@ -371,7 +371,9 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
   const escAttr = (s) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/ /g, '&nbsp;');
   // <style> 一律保留原始文本（引擎要测的正是对原始 CSS 的解析容错）。只有页面脚本经 CSSOM
   // （insertRule / deleteRule）改过、原文本已经表达不了当前规则时，才退回 CSSOM 序列化并计数。
-  const stats = (window.__flFreezeStats = { cssom: 0, restoredAnchors: nested.size });
+  const stats = (window.__flFreezeStats = {
+    cssom: 0, restoredAnchors: nested.size, modalDialog: false, openPopover: false,
+  });
   const cssOf = (styleEl) => {
     const text = styleEl.textContent;
     const sheet = styleEl.sheet;
@@ -418,6 +420,9 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
     const el = node;
     // 对照工具自己注入的矩阵层序标记（参考端会重新注入，且提取时跳过）不属于 Fushi 页面，不进快照。
     if (el.hasAttribute(skipAttr)) return;
+    // open 也可能来自普通 show()，popover 属性只声明能力。仅记录实际处于顶层的状态。
+    if (el instanceof HTMLDialogElement && el.matches(':modal')) stats.modalDialog = true;
+    if (el.hasAttribute('popover') && el.matches(':popover-open')) stats.openPopover = true;
     const tag = nested.has(el) ? 'fl-frozen-anchor'
       : el.namespaceURI === 'http://www.w3.org/1999/xhtml' ? el.localName : el.tagName;
     if (nested.size && el === shim) {
@@ -747,6 +752,14 @@ async function renderOne(cdp, job) {
     const { frameTree } = await cdp.send('Page.getFrameTree', {}, sid);
     let frameIdx = 0;
     let cssomStyles = 0;
+    let modalDialog = false;
+    let openPopover = false;
+    // 子帧的顶层状态也会丢失，即使父页的几何没有变化。
+    const recordStats = (/** @type {{cssom: number, modalDialog: boolean, openPopover: boolean}} */ stats) => {
+      cssomStyles += stats.cssom;
+      modalDialog ||= stats.modalDialog;
+      openPopover ||= stats.openPopover;
+    };
     for (const child of frameTree.childFrames ?? []) {
       const frameId = child.frame.id;
       const owner = await cdp.send('DOM.getFrameOwner', { frameId }, sid).catch(() => null);
@@ -761,8 +774,8 @@ async function renderOne(cdp, job) {
         `(${freezeDocument.toString()})({}, ${JSON.stringify(HOST_LOCK_CSS)}, ${JSON.stringify(FONT_HREFS)}, true, ${JSON.stringify(LAYER_ORDER_ATTR)})`,
         { contextId: world.executionContextId },
       );
-      const fs = await cdp.send('Runtime.evaluate', { expression: 'window.__flFreezeStats?.cssom ?? 0', returnByValue: true, contextId: world.executionContextId }, sid);
-      cssomStyles += Number(fs.result?.value ?? 0);
+      const fs = await cdp.send('Runtime.evaluate', { expression: 'window.__flFreezeStats', returnByValue: true, contextId: world.executionContextId }, sid);
+      recordStats(fs.result.value);
     }
     await ev('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))', true);
 
@@ -780,8 +793,9 @@ async function renderOne(cdp, job) {
       `(${collectScCss.toString()})(${JSON.stringify(job.yomitanDicts)}, ${JSON.stringify(job.dictAnon)}, ${JSON.stringify([...STANDARD_COUNTER_STYLES])})`,
     );
     const html = await evaluateString(cdp, sid, `(${freezeDocument.toString()})(${JSON.stringify(frames)}, '', [], false, ${JSON.stringify(LAYER_ORDER_ATTR)})`);
-    cssomStyles += Number(await ev('window.__flFreezeStats?.cssom ?? 0'));
-    const restoredAnchors = Number(await ev('window.__flFreezeStats.restoredAnchors'));
+    const mainStats = await ev('window.__flFreezeStats');
+    recordStats(mainStats);
+    const restoredAnchors = mainStats.restoredAnchors;
     if (job.offline && !isOfflineSnapshot(html)) throw new Error('快照未满足离线限制，拒绝写出');
     mkdirSync(dirname(job.outSnapshot), { recursive: true });
     writeFileSync(job.outSnapshot, html);
@@ -794,7 +808,13 @@ async function renderOne(cdp, job) {
     mkdirSync(dirname(job.outLive), { recursive: true });
     writeFileSync(job.outLive, JSON.stringify(dump));
     mkdirSync(dirname(job.outFeatures), { recursive: true });
-    writeFileSync(job.outFeatures, JSON.stringify({ stable: { ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors, restoredAnchors, cssomStyles }, features, scCss }));
+    writeFileSync(job.outFeatures, JSON.stringify({
+      stable: {
+        ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors,
+        restoredAnchors, cssomStyles, modalDialog, openPopover,
+      },
+      features, scCss,
+    }));
     return { ok: true };
   } finally {
     offFetch();

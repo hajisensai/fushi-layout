@@ -184,6 +184,18 @@ export function isRowGroupOnly(mismatches, hoisted, maxDelta = ROWGROUP_MAX_DELT
 }
 
 /**
+ * 纯 HTML 无法重建顶层状态；几何相同也可能丢失伪类样式、遮罩和层叠顺序。
+ * @param {Pick<CaseResult, 'fidelity' | 'fidelityKinds'>} result
+ * @param {{modalDialog?: boolean, openPopover?: boolean}} stable
+ */
+export function accountForTopLayer(result, stable) {
+  if (!stable.modalDialog && !stable.openPopover) return;
+  result.fidelity = 'mismatch';
+  if (stable.modalDialog) result.fidelityKinds.modal_dialog = 1;
+  if (stable.openPopover) result.fidelityKinds.open_popover = 1;
+}
+
+/**
  * engine 步骤：用本仓库的 fl_engine / fl_conformance。
  * @param {{ work: string, only: string[], chrome: string, concurrency: number, pixels?: boolean, painter?: string, offline?: boolean, glyphMetrics?: string | null }} opt
  * @returns {Promise<number>} 工具级失败数（参考端进程崩溃、diff 出错）；引擎渲染失败属于基线结果，不计入
@@ -326,6 +338,7 @@ export async function runEngine(opt) {
           );
         }
       }
+      accountForTopLayer(res, stable);
       const caseId = JSON.parse(readFileSync(ref, 'utf8')).meta.case_id;
       const act = join(opt.work, 'engine', hostKey, `${j.id}.json`);
       mkdirSync(dirname(act), { recursive: true });
