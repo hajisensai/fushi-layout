@@ -170,6 +170,107 @@ fn jlreq_ruby_overhang_allows_kana_but_forbids_adjacent_han_and_respects_none() 
     );
 }
 
+/// CSS Text 4 §8.4.1：仅字符之间的非零行内盒边取消自动间距。
+#[test]
+fn autospace_respects_intervening_inline_edges() {
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    // 每组只切换自动间距，保留同一套作者盒边。间距大小由独立的默认排版测试约束。
+    let cases = [
+        ("", "雪A", 1.0),
+        ("", "雪<span style='padding-left:8px'>A</span>", 0.0),
+        ("", "<span style='margin-right:8px'>7</span>雪", 0.0),
+        (
+            "",
+            "雪<span style='border-left:2px solid'><span>A</span></span>",
+            0.0,
+        ),
+        ("", "雪<span style='padding-left:8px'>A</span>山", 1.0),
+        ("", "雪<span style='padding-right:8px'>A</span>山", 1.0),
+        (
+            "",
+            "雪<span style='margin-left:0;border:0;padding:0'>A</span>山",
+            2.0,
+        ),
+        ("", "<span style='padding-left:8px'>雪</span>A", 1.0),
+        ("", "雪<span style='margin-right:8px'>7</span>", 1.0),
+        (
+            "",
+            "<span style='padding:0 8px'>雪<span>A</span></span>",
+            1.0,
+        ),
+        ("", "雪<span style='padding-left:8px'></span>A", 0.0),
+        ("", "雪<span style='padding-top:8px'>A</span>", 1.0),
+        (
+            "",
+            "山<span class='off'>abc</span>林<b style='padding-left:8px'>123</b>海",
+            1.0,
+        ),
+        (
+            "direction:rtl",
+            "雪<span style='padding-left:8px'>A山</span>",
+            1.0,
+        ),
+        (
+            "direction:rtl",
+            "雪<span style='padding-right:8px'>A山</span>",
+            2.0,
+        ),
+        (
+            "writing-mode:vertical-rl",
+            "雪<span style='padding-top:8px'>A</span>",
+            0.0,
+        ),
+        (
+            "writing-mode:vertical-rl",
+            "雪<span style='padding-bottom:8px'>A</span>",
+            1.0,
+        ),
+    ];
+    let mut html = String::from(
+        r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>
+            body { margin:0; font-family:var(--fl-font-japanese); font-size:24px }
+            div { display:inline-block; text-autospace:normal }
+            .off { text-autospace:no-autospace }
+        </style><body>"#,
+    );
+    for (style, text, _) in cases {
+        html.push_str(&format!(
+            "<div style='{style}'>{text}</div><div class='off' style='{style}'>{text}</div>"
+        ));
+    }
+    let dump = render_html(
+        &html,
+        &fonts,
+        &base_options("spec/autospace-inline-edges.html"),
+    )
+    .unwrap()
+    .layout_dump;
+    let boxes = &dump.root.children[1].children;
+    assert_eq!(boxes.len(), cases.len() * 2);
+    let gap = boxes[0].rect.width - boxes[1].rect.width;
+    assert!(gap > 0.0);
+    // 既看内在尺寸，也看实际字位：保留 24px 汉字和 8px 内边距，A 不再右移。
+    for b in &boxes[2..4] {
+        let first = b.children[0].texts[0].clusters[0].rects[0];
+        assert_eq!(first.x - b.rect.x, 32.0);
+    }
+    for ((style, text, count), pair) in cases.iter().zip(boxes.chunks_exact(2)) {
+        let extent = |b: &BoxNode| -> f64 {
+            if style.starts_with("writing-mode:vertical") {
+                b.rect.height
+            } else {
+                b.rect.width
+            }
+        };
+        assert_eq!(
+            extent(&pair[0]) - extent(&pair[1]),
+            count * gap,
+            "{style} {text}"
+        );
+    }
+}
+
 #[test]
 fn default_typography_enables_cjk_autospace_and_text_spacing_none_opts_out() {
     let fonts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");

@@ -208,9 +208,8 @@ impl LayoutContext<'_> {
         ctx
     }
 
-    /// Blink `TextAutoSpace` 判定中文用的语言：取行内格式化上下文根（最近的非行内祖先）的
-    /// `lang`，与 Blink 用 `InlineNode::Style()` 的区域设置一致。
-    fn autospace_lang(&self, owner: NodeId) -> Option<String> {
+    /// 语言判定和行内轴方向都取行内格式化上下文根（最近的非行内祖先）。
+    fn autospace_root(&self, owner: NodeId) -> NodeId {
         let mut cur = owner;
         loop {
             let inline = self.styles.get(&cur).is_none_or(|s| {
@@ -227,7 +226,11 @@ impl LayoutContext<'_> {
                 None => break,
             }
         }
-        self.dom.effective_lang(cur)
+        cur
+    }
+
+    fn autospace_lang(&self, owner: NodeId) -> Option<String> {
+        self.dom.effective_lang(self.autospace_root(owner))
     }
 
     /// Blink `SimpleFontData::TextAutoSpaceInlineSize`：主字体里 U+6C34「水」的前进宽度的 1/8，
@@ -262,6 +265,65 @@ impl LayoutContext<'_> {
         ideographic.unwrap_or(style.font_size) / 8.0
     }
 
+    /// CSS Text 4 §8.4.1：只查两字间跨过的行内盒边，不计共同祖先的装饰。
+    /// 预测行宽时盒边还按逻辑顺序挂在首末项上，绘制时已经重排到视觉两端。
+    /// 两条路径都从盒本身取边，避免把 RTL 段落中 LTR 文字的外侧边当成内侧边。
+    fn intervening_inline_edge(&self, pair: &[InlineItem]) -> bool {
+        let [left, right] = pair else {
+            return false;
+        };
+        if left.owner_elem == right.owner_elem {
+            return false;
+        }
+        let root = self.autospace_root(left.owner_elem);
+        let Some(style) = self.styles.get(&root) else {
+            return false;
+        };
+        // 侧转字形仍沿列推进，不能用字形的整形轴判断盒边。
+        let sides = if style.writing_mode.is_vertical() {
+            super::vertical_pass_sides(style)
+        } else {
+            [3, 1]
+        };
+        let crossed = |mut id: NodeId, other: &InlineItem| -> [bool; 2] {
+            let mut edges = [false; 2];
+            while id != root && id != other.owner_elem {
+                let s = self.style(id);
+                if s.display == Display::Inline {
+                    let nonzero = sides.map(|i| {
+                        s.margin[i] != 0.0 || s.border_width[i] != 0.0 || s.padding[i] != 0.0
+                    });
+                    if nonzero != [false; 2] {
+                        if self.item_inside(other, id, root) {
+                            break;
+                        }
+                        edges[0] |= nonzero[0];
+                        edges[1] |= nonzero[1];
+                    }
+                }
+                let Some(parent) = self.dom.node(id).parent else {
+                    break;
+                };
+                id = parent;
+            }
+            edges
+        };
+        let [a_start, a_end] = crossed(left.owner_elem, right);
+        let [b_start, b_end] = crossed(right.owner_elem, left);
+        let forward = a_end || b_start;
+        let reverse = a_start || b_end;
+        if forward == reverse {
+            return forward;
+        }
+        // 只有方向会改变判定的非对称盒边才需解析双向顺序。
+        let order = self.line_visual_runs(pair, root, style);
+        if order.visual_items().first().is_some_and(|&(i, _)| i == 1) {
+            reverse
+        } else {
+            forward
+        }
+    }
+
     /// Blink 的 SpacingApplier 在有间距机会时才推进当前文本项。
     /// 如果上个机会仍停在更早的文本项，这次跨过整个左项才找到边界，
     /// 空隙属于右项的开头。禁用间距的文本项也会推进游标，但其内部会跳过。
@@ -285,7 +347,9 @@ impl LayoutContext<'_> {
             if !a.is_plain_text() || !b.is_plain_text() {
                 break;
             }
-            if !cjk_spacing::autospace_boundary(&a.shaped_text, &b.shaped_text, chinese) {
+            if !cjk_spacing::autospace_boundary(&a.shaped_text, &b.shaped_text, chinese)
+                || self.intervening_inline_edge(pair)
+            {
                 continue;
             }
             if self.style(a.owner_elem).text_autospace != TextAutospace::Normal {
@@ -325,22 +389,27 @@ impl LayoutContext<'_> {
         let is_chinese = cjk_spacing::is_macrolanguage_chinese(lang.as_deref());
         let mut offsets = cjk_spacing::autospace_offsets(&sub.text, next, is_chinese);
         let mut leading = Vec::new();
-        if !rtl {
-            if self.space_at_start(items, sub.item_indices[0], is_chinese) {
-                leading.push(0);
-            }
-            offsets.retain(|&offset| {
-                let index = sub.local_ranges.partition_point(|&(_, hi)| hi <= offset);
-                let at = sub.item_indices.get(index).copied().unwrap_or(end);
-                if !self.space_at_start(items, at, is_chinese) {
-                    return true;
-                }
-                if offset < sub.text.len() {
-                    leading.push(offset);
-                }
-                false
-            });
+        let blocked = |at: usize| -> bool {
+            at > 0 && at < items.len() && self.intervening_inline_edge(&items[at - 1..=at])
+        };
+        let first = sub.item_indices[0];
+        if !rtl && self.space_at_start(items, first, is_chinese) && !blocked(first) {
+            leading.push(0);
         }
+        offsets.retain(|&offset| {
+            let index = sub.local_ranges.partition_point(|&(_, hi)| hi <= offset);
+            let at = sub.item_indices.get(index).copied().unwrap_or(end);
+            if blocked(at) {
+                return false;
+            }
+            if rtl || !self.space_at_start(items, at, is_chinese) {
+                return true;
+            }
+            if offset < sub.text.len() {
+                leading.push(offset);
+            }
+            false
+        });
         if offsets.is_empty() && leading.is_empty() {
             return;
         }
