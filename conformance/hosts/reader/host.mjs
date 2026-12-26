@@ -170,6 +170,24 @@ function loadPrepared(out) {
   return manifest;
 }
 
+/** @param {string} p @param {unknown} v @returns {void} */
+function writeJson(p, v) {
+  mkdirSync(dirname(p), { recursive: true });
+  writeFileSync(p, JSON.stringify(v, null, 2) + '\n');
+}
+
+/**
+ * 原子写：先写同目录临时文件再改名（并发 worker 写同一路径时不会读到半截内容）。
+ * @param {string} p
+ * @param {string} text
+ * @returns {void}
+ */
+function writeAtomic(p, text) {
+  const tmp = `${p}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  writeFileSync(tmp, text);
+  renameSync(tmp, p);
+}
+
 /**
  * 同一 caseId 和成对的版本号也可能来自另一批书。抽样顺序决定报告中的匿名章号，
  * 先计算整批有序目录的摘要，再逐例绑定实际送入阅读器的 HTML（分页组用定格前的页面）。
@@ -266,24 +284,6 @@ export function chapterSources(manifest, out) {
       throw new Error('渲染记录与当前章节来源不符，请重新执行 render 和 baseline');
     },
   };
-}
-
-/** @param {string} p @param {unknown} v @returns {void} */
-function writeJson(p, v) {
-  mkdirSync(dirname(p), { recursive: true });
-  writeFileSync(p, JSON.stringify(v, null, 2) + '\n');
-}
-
-/**
- * 原子写：先写同目录临时文件再改名（并发 worker 写同一路径时不会读到半截内容）。
- * @param {string} p
- * @param {string} text
- * @returns {void}
- */
-function writeAtomic(p, text) {
-  const tmp = `${p}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-  writeFileSync(tmp, text);
-  renameSync(tmp, p);
 }
 
 /**
@@ -888,7 +888,6 @@ async function render(argv) {
   if (!Number.isInteger(o.concurrency) || o.concurrency < 1) usage('--concurrency 必须是正整数');
   if (!Number.isInteger(o.timeout) || o.timeout < 1000) usage('--timeout 必须是不少于 1000 的整数（毫秒）');
   const manifest = loadPrepared(out);
-  const sources = chapterSources(manifest, out);
   /** @type {Map<string, import('./profiles.mjs').Profile>} */
   const profiles = new Map(manifest.profiles.map((p) => [p.id, p]));
   /** @type {Array<{ book: string, index: number, profile: string, served: any }>} */
@@ -903,6 +902,7 @@ async function render(argv) {
     }
   }
   if (jobs.length === 0) usage('没有匹配的用例');
+  const sources = chapterSources(manifest, out);
   // 按档位 DPR 分组，每组单独启动一个浏览器。设备像素比由逐页的设备模拟给出（见 renderPage），
   // 分组只决定浏览器进程怎样复用，不影响渲染结果。
   /** @type {Map<number, typeof jobs>} */
@@ -1231,8 +1231,8 @@ function baseline(argv) {
   const glyphMetrics = resolveGlyphMetrics({ explicit: o.glyphMetrics, env: process.env.FL_GLYPH_METRICS, referencePlatform: process.platform });
   const tools = { engineBin: o.engine, differ: o.differ, hyphen: o.hyphen, glyphMetrics };
   const manifest = loadPrepared(out);
-  const sources = chapterSources(manifest, out);
   const profiles = new Map(manifest.profiles.map((p) => [p.id, p]));
+  const sources = chapterSources(manifest, out);
   let n = 0;
   for (const b of manifest.books) {
     for (const c of b.chapters) {
@@ -1519,13 +1519,18 @@ function summary(argv, check) {
   const out = outDir(o.out);
   const manifest = loadPrepared(out);
   const sources = chapterSources(manifest, out);
-  const result = buildSummary(manifest, (book, chapter, profile, file) => {
+  /** @param {string} book @param {number} chapter @param {string} profile */
+  const load = (book, chapter, profile) => {
     const dir = caseDir(join(out, manifest.run), book, chapter, profile);
     const info = readJson(join(dir, 'render.json'));
     const base = existsSync(join(dir, 'baseline.json')) ? readJson(join(dir, 'baseline.json')) : {};
     assertSameRender(info, base);
-    sources.check(info, book, file, profile);
     return { info, base };
+  };
+  const result = buildSummary(manifest, (book, chapter, profile, file) => {
+    const pair = load(book, chapter, profile);
+    sources.check(pair.info, book, file, profile);
+    return pair;
   });
   writeJson(join(out, 'summary.json'), result);
   if (check && !allPrimaryPassed(result)) {
