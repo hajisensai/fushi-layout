@@ -129,36 +129,6 @@ function classifyStretchLevel(kind, gapPx, emSize, nominalSpace) {
 }
 
 /**
- * 统计与网格共用相邻基线。块内按行顶配对，字号差异可能改变基线的高低顺序。
- * @param {{containerPath: string, topY: number, baselineY: number}[]} lines
- * @returns {{from: number, to: number, path?: string}[]}
- */
-function lineStepPairs(lines) {
-  const blocks = new Map();
-  for (const line of lines) {
-    if (!blocks.has(line.containerPath)) blocks.set(line.containerPath, []);
-    blocks.get(line.containerPath).push(line);
-  }
-
-  const pairs = [];
-  for (const [path, block] of blocks) {
-    block.sort((a, b) => a.topY - b.topY);
-    for (let i = 1; i < block.length; i++) {
-      pairs.push({ from: block[i - 1].baselineY, to: block[i].baselineY, path });
-    }
-  }
-
-  // 全部为单行块时退回全局基线，等高的行只取一次。
-  if (pairs.length === 0) {
-    const ys = dedupSorted(lines.map(l => l.baselineY));
-    for (let i = 1; i < ys.length; i++) {
-      pairs.push({ from: ys[i - 1], to: ys[i] });
-    }
-  }
-  return pairs;
-}
-
-/**
  * 解析 `fl-tree/2` 布局转储 JSON（及可选 `DisplayList` / `fl-display/2` 帧 JSON），
  * 返回结构化的排版美学诊断数据。
  */
@@ -312,6 +282,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
 
   const lines = [];
   const spacingGaps = [];
+  const gridStepPairs = [];
 
   for (const bucket of containerBuckets.values()) {
     if (!bucket.clusters.length) continue;
@@ -330,6 +301,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
 
     const containerLeft = bucket.rect.x;
     const containerRight = bucket.rect.x + bucket.rect.width;
+    const containerLines = [];
 
     for (const raw of rawLines) {
       raw.items.sort((a, b) => a.rect.x - b.rect.x);
@@ -418,6 +390,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
         clusterCount: raw.items.length,
       };
       lines.push(lineObj);
+      containerLines.push(lineObj);
 
       // 估算本行 1em 参考尺寸，用于字距拉伸热力分级。
       const charSizes = nonSpaceItems.map((it) => Math.max(it.rect.width, it.rect.height * 0.8));
@@ -469,12 +442,30 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
         });
       }
     }
+
+    if (containerLines.length >= 2) {
+      for (let i = 0; i + 1 < containerLines.length; i++) {
+        gridStepPairs.push({
+          from: containerLines[i].baselineY,
+          to: containerLines[i + 1].baselineY,
+          rect: bucket.rect,
+        });
+      }
+    }
   }
 
-  const lineSteps = lineStepPairs(lines).map(({ from, to }) => to - from);
   lines.sort((a, b) => a.baselineY - b.baselineY || a.startX - b.startX);
   const baselineYs = lines.map((l) => l.baselineY);
   const topYs = lines.map((l) => l.topY);
+
+  // 若每个块容器仅含单行（例如逐行独立 `<p>`），退回全局基线序列计算相邻行步长。
+  if (gridStepPairs.length === 0) {
+    const uniqueBaselines = dedupSorted(baselineYs, 1e-3);
+    for (let i = 0; i + 1 < uniqueBaselines.length; i++) {
+      gridStepPairs.push({ from: uniqueBaselines[i], to: uniqueBaselines[i + 1] });
+    }
+  }
+  const lineSteps = gridStepPairs.map(({ from, to }) => to - from);
 
   const meanLineStep = lineSteps.length > 0
     ? lineSteps.reduce((acc, s) => acc + s, 0) / lineSteps.length
@@ -507,6 +498,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
     baselineYs,
     topYs,
     lineSteps,
+    gridStepPairs,
     lineStepVariance,
     lineStepStdDev,
     spacingGaps,
@@ -565,6 +557,40 @@ function deltaBadge(baseVal, pubVal, lowerIsBetter) {
   return `<span class="badge ${cls}">${label} (${sign}${fmtNum(diff, 2)})</span>`;
 }
 
+/**
+ * 尝试恢复未保存行距端点的旧分析。恢复结果须与原统计一致。
+ * @param {{lines?: {index: number, containerPath: string, topY: number, baselineY: number}[], lineSteps?: number[]}} analysis
+ * @returns {{from: number, to: number, path?: string}[]}
+ */
+function legacyGridStepPairs(analysis) {
+  const lines = [...(analysis.lines ?? [])].sort((a, b) => a.index - b.index);
+  const blocks = new Map();
+  for (const line of lines) {
+    if (!blocks.has(line.containerPath)) blocks.set(line.containerPath, []);
+    blocks.get(line.containerPath).push(line);
+  }
+
+  const pairs = [];
+  for (const [path, block] of blocks) {
+    block.sort((a, b) => a.topY - b.topY);
+    for (let i = 1; i < block.length; i++) {
+      pairs.push({ from: block[i - 1].baselineY, to: block[i].baselineY, path });
+    }
+  }
+
+  // 全部为单行块时退回全局基线，等高的行只取一次。
+  if (pairs.length === 0) {
+    const ys = dedupSorted(lines.map(l => l.baselineY));
+    for (let i = 1; i < ys.length; i++) {
+      pairs.push({ from: ys[i - 1], to: ys[i] });
+    }
+  }
+  const steps = analysis.lineSteps ?? [];
+  return pairs.length === steps.length && pairs.every(({ from, to }, i) => to - from === steps[i])
+    ? pairs
+    : [];
+}
+
 function renderOverlaySvg(analysis, hasBackdropPng) {
   const vw = Math.max(1, analysis.meta?.viewport?.width ?? 480);
   const vh = Math.max(1, analysis.meta?.viewport?.height ?? 640);
@@ -595,10 +621,9 @@ function renderOverlaySvg(analysis, hasBackdropPng) {
     );
   }
   const rects = new Map((analysis.blockRects ?? []).map(b => [b.path, b.rect]));
-  // 已保存的分析按基线排序，先恢复生成顺序使标注与 lineSteps 顺序一致。
-  const ordered = [...lines].sort((a, b) => a.index - b.index);
-  for (const { from, to, path } of lineStepPairs(ordered)) {
-    const rect = rects.get(path);
+  const pairs = analysis.gridStepPairs ?? legacyGridStepPairs(analysis);
+  for (const { from, to, rect: measuredRect, path } of pairs) {
+    const rect = measuredRect ?? rects.get(path);
     const right = rect ? Math.min(vw, rect.x + rect.width) : vw;
     const x = Math.max(4, rect?.x ?? 0, right - 58);
     gridParts.push(
