@@ -424,7 +424,7 @@ pub struct FontRegistry {
     faces: BTreeMap<String, Vec<RegisteredFace>>,
     /// `@font-feature-values` 按小写字族名登记的命名值。
     feature_values: crate::font_features::FeatureValuesMap,
-    /// 字体匹配登记过的实例族（见 [`font_match::FontBindings`]）；登记新字体时清空。
+    /// 字体匹配的请求和实例缓存。只在对应源族发生变化时失效。
     bindings: font_match::FontBindings,
 }
 
@@ -508,22 +508,30 @@ impl FontRegistry {
             .map(|f| f.family.as_str())
     }
 
+    /// 匹配只依赖本族分片。未注册的族在 bind_family 建立缓存前已返回。
+    fn faces_for_append(&mut self, family: &str) -> &mut Vec<RegisteredFace> {
+        use std::collections::btree_map::Entry;
+        match self.faces.entry(normalize_family(family)) {
+            Entry::Vacant(entry) => entry.insert(Vec::new()),
+            Entry::Occupied(entry) => {
+                self.bindings.invalidate_family(entry.key());
+                entry.into_mut()
+            }
+        }
+    }
+
     /// 登记子文档帧里引用、本文档没有的字体。`key` 只作帧内键，不含 NUL，
     /// 以控制字符开头，不会与作者样式里的任何族名相同，因而不参与本文档的字体匹配。
     pub(crate) fn adopt(&mut self, key: &str, font: &LoadedFont) {
         debug_assert!(!key.contains('\0'));
         let mut font = font.clone();
         font.family = key.to_owned();
-        self.bindings = font_match::FontBindings::default();
-        self.faces
-            .entry(normalize_family(key))
-            .or_default()
-            .push(RegisteredFace {
-                font,
-                ranges: Vec::new(),
-                // 子文档的字体已带匹配实例，本文档不再按描述符分组。
-                caps: FontCapabilities::default(),
-            });
+        self.faces_for_append(key).push(RegisteredFace {
+            font,
+            ranges: Vec::new(),
+            // 子文档的字体已带匹配实例，本文档不再按描述符分组。
+            caps: FontCapabilities::default(),
+        });
     }
 
     /// 合并一条 `@font-feature-values` 规则。
@@ -537,11 +545,25 @@ impl FontRegistry {
     }
 
     /// 注册一个 @font-face 字体文件（TrueType / OpenType / WOFF / WOFF2）。
+    /// 同名加载成功后替换原族，失败时原族及已缓存的匹配结果不变。
     pub fn load_file(&mut self, family: &str, path: &Path) -> Result<(), String> {
         // 注册表 API 的再次加载替换旧族；样式表内部仍通过带范围的入口追加字体分片。
         let mut replacement = Self::new();
         replacement.load_file_with_ranges(family, path, &[])?;
-        self.faces.extend(replacement.faces);
+        for (name, faces) in replacement.faces {
+            if let Some(previous) = self.faces.get(&name) {
+                // 重复加载相同的单面字体时可复用实例。即便字节相同，描述符和范围仍可能改变。
+                let unchanged = matches!((previous.as_slice(), faces.as_slice()), ([old], [new])
+                    if old.caps == new.caps && old.ranges == new.ranges
+                        && old.font.face_index == new.font.face_index
+                        && old.font.instance == new.font.instance
+                        && old.font.data == new.font.data);
+                if !unchanged {
+                    self.bindings.invalidate_family(&name);
+                }
+            }
+            self.faces.insert(name, faces);
+        }
         Ok(())
     }
 
@@ -619,8 +641,7 @@ impl FontRegistry {
         ranges: &[(u32, u32)],
         caps: FontCapabilities,
     ) {
-        self.bindings = font_match::FontBindings::default();
-        let faces = self.faces.entry(normalize_family(family)).or_default();
+        let faces = self.faces_for_append(family);
         // 字形 ID 只在对应字体内有意义。多分片时为每个分片保留独立的帧内键，
         // 使整形、度量和显示列表回查到同一个文件。CSS 输入的 NUL 不是合法族名字符。
         if let [first] = faces.as_mut_slice() {

@@ -178,6 +178,75 @@ mod matching {
     }
 
     #[test]
+    fn file_reload_rebinds_only_the_replaced_family_and_keeps_issued_keys() {
+        let mut fonts = registry(
+            r#"
+            @font-face {font-family:Book;src:url("ahem.woff");unicode-range:U+41}
+            @font-face {font-family:Booklet;src:url("ahem.woff")}
+        "#,
+        );
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file = root.join("tests/corpus/assets/ahem.woff");
+        let bold = query(700., 0.);
+        let old = fonts.bind_family("Book", &bold).unwrap();
+        let alias = fonts.bind_family("Booklet", &bold).unwrap();
+        let covers_b = |fonts: &fl_engine::fonts::FontRegistry, key: &String| {
+            fonts
+                .resolve_for_char(std::slice::from_ref(key), 'B')
+                .is_some()
+        };
+        assert!(!covers_b(&fonts, &old));
+
+        // 读文件失败和解码失败都应保留已有绑定。
+        for invalid in [root.join("missing-font.woff"), root.join("Cargo.toml")] {
+            assert!(fonts.load_file("BOOK", &invalid).is_err());
+            assert_eq!(fonts.bind_family("book", &bold).as_ref(), Some(&old));
+            assert!(!covers_b(&fonts, &old));
+        }
+
+        // 同一文件移除了 unicode-range，合成粗体签名不变，旧实例不能被重新命中。
+        fonts.load_file("BOOK", &file).unwrap();
+        let current = fonts.bind_family("book", &bold).unwrap();
+        assert_ne!(current, old);
+        assert!(covers_b(&fonts, &current));
+        assert!(!covers_b(&fonts, &old));
+        assert_eq!(fonts.bind_family("Booklet", &bold), Some(alias));
+        // 重复加载同一份无范围、无描述符的文件应继续复用实例。
+        fonts.load_file("BOOK", &file).unwrap();
+        assert_eq!(fonts.bind_family("Book", &bold), Some(current));
+    }
+
+    #[test]
+    fn file_reload_drops_cached_no_binding_and_previous_weight_groups() {
+        let file =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/assets/ahem.woff");
+        let bold = query(700., 0.);
+        let normal = query(400., 0.);
+        let mut fonts =
+            registry(r#"@font-face {font-family:Book;src:url("ahem.woff");font-weight:700}"#);
+        // 原本已有粗体，缓存的是无需实例的 None。替换后需要合成。
+        assert_eq!(fonts.bind_family("Book", &bold), None);
+        fonts.load_file("Book", &file).unwrap();
+        let key = fonts.bind_family("Book", &bold).unwrap();
+        assert!(fonts.get(&key).unwrap().synthetic_bold());
+
+        let mut pair = registry(
+            r#"
+            @font-face {font-family:Pair;src:url("ahem.woff");font-weight:300}
+            @font-face {font-family:Pair;src:url("ahem.woff2");font-weight:700}
+        "#,
+        );
+        let old_light = pair.bind_family("Pair", &normal).unwrap();
+        let old_bold = pair.bind_family("Pair", &bold).unwrap();
+        pair.load_file("pair", &file).unwrap();
+        assert_eq!(pair.bind_family("Pair", &normal), None);
+        let new_bold = pair.bind_family("Pair", &bold).unwrap();
+        assert!(pair.get(&new_bold).unwrap().synthetic_bold());
+        assert!(!pair.get(&old_bold).unwrap().synthetic_bold());
+        assert!(pair.get(&old_light).is_some());
+    }
+
+    #[test]
     fn weight_descriptors_select_one_face_group_per_request() {
         let mut fonts = registry(
             r#"
