@@ -64,6 +64,12 @@ flutter test --no-pub -r expanded tool/chapter_test.dart
 
 检查 render、baseline、anchor-map 的版本一致后，逐项比较原生首码点、Fushi 阅读器 DOM 坐标和 fl_host 返回的字素。首个视图保存的定位记录跨视图复用。每次恢复后再用字素中心点点击，确认仍映射到同一学习单位。另以 2500、5000、7500、9899 为归一化旧进度，在 Chrome 的同一阅读器会话中调用 findNodeAtProgress 和 restoreProgress。按顺序重放到 Flutter，比较目标节点的首个学习单位、路径和节点序号。Chrome 窗口滚动取整，连续阅读实测要求两端滚动向量差的长度不超过 0.5 CSS px。没有目标时两端都须保持原位。分页定格组不计入连续阅读。
 
+### 非正文子树回归
+
+章节索引排除 `data-fushi-chrome` 标记的元素及其子树。标记值即使是 `false` 也生效。页面探针须在原 DOM 上检查这个属性，绘制转储只含标签和几何。普通隐藏正文仍占学习单位序号。
+
+独立回归用原创章节在工具栏和正文重复同一字，核对原生点击、精确跳转和页面锚点。设置 `CHROME`、`FL_ENGINE` 和 `FL_VIEW_HOST` 分别指向无头 Chrome、fl-engine 和 fl_view_host 后，运行 `node --test conformance/hosts/reader/anchors_noncontent.browser.test.mjs`。测试用阅读器接口替身注入错误目标，真实阅读器的行为仍需上面的完整宿主实测确认。
+
 ### 旧书签与阅读位置往返
 
 从仓库根目录开始。先完成上面两本原创 EPUB 的 prepare、render、baseline 和 anchors。Fushi 检出须有可用的 Flutter 工作区和 heavy.dart 调度器，环境变量与 prepare 相同。
