@@ -12,6 +12,12 @@ function requireValid(ok) {
   if (!ok) throw new Error('输入或证据无效');
 }
 
+// 空白不能充当证据标识。仅用 trim 判空，匹配仍保留文件名中的空格。
+/** @param {unknown} value @returns {boolean} */
+export function validCaseId(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
 function read(path) {
   return JSON.parse(readFileSync(path, 'utf8'));
 }
@@ -98,20 +104,15 @@ export function breaks(value, tree) {
   return result;
 }
 
-// 空白不能充当证据标识。仅用 trim 判空，匹配仍保留文件名中的空格。
-/** @param {unknown} expected @param {unknown} actual @returns {boolean} */
-export function sameCaseId(expected, actual) {
-  return typeof expected === 'string' && expected.trim().length > 0 && expected === actual;
-}
-
 export function measure(binary, root, sample, expectedVariant) {
   const ref = file(root, sample.reference);
   const actual = file(root, sample.actual);
   requireValid(ref !== actual);
   const r = read(ref), a = read(actual);
   requireValid(r.meta.variant === expectedVariant && a.meta.variant === expectedVariant &&
-    sameCaseId(r.meta.case_id, a.meta.case_id) && r.meta.engine.startsWith('chromium/') &&
+    r.meta.case_id === a.meta.case_id && r.meta.engine.startsWith('chromium/') &&
     a.meta.engine.startsWith('fushi-layout/'));
+  requireValid(validCaseId(r.meta.case_id));
   const child = spawnSync(binary, ['diff', ref, actual, '--quality'], {
     encoding: 'utf8', timeout: 60000, windowsHide: true,
   });
@@ -125,7 +126,7 @@ export function measure(binary, root, sample, expectedVariant) {
   let q1 = q1Geometry ? null : false;
   if (sample.breaks != null) {
     const b = read(file(root, sample.breaks));
-    requireValid(sameCaseId(r.meta.case_id, b.case_id) && b.variant === expectedVariant);
+    requireValid(b.case_id === r.meta.case_id && b.variant === expectedVariant);
     const same = ['lines', 'columns'].map(key =>
       JSON.stringify(breaks(b.reference[key], r)) === JSON.stringify(breaks(b.actual[key], a)));
     q1 = q1Geometry && same.every(Boolean);
