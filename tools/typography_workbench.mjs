@@ -34,6 +34,26 @@ const HANGING_END_CHARS = new Set([
 
 const NOISE_EPS = 1e-12;
 
+/**
+ * 转储没有作者样式。仅记录接触物理边界、且同侧正文未越界的悬挂候选。
+ * @param {{ isSpace: boolean, rect: {x: number, width: number} }[]} items
+ * @param {{ isSpace: boolean, rect: {x: number, width: number} }} item
+ * @param {Set<object>} hangingSet
+ * @param {object[]} hangingBoxes
+ * @param {{side: 'start' | 'end', rect: {x: number, width: number}, containerRect: {x: number, width: number}}} candidate
+ * @returns {void}
+ */
+function recordHangingCandidate(items, item, hangingSet, hangingBoxes, candidate) {
+  const left = candidate.side === 'start';
+  const { x, width } = candidate.containerRect;
+  const boundary = left ? x - 0.5 : x + width + 0.5;
+  const touches = left ? item.rect.x + item.rect.width >= boundary : item.rect.x <= boundary;
+  if (!touches || !items.every((other) => other === item || other.isSpace ||
+    (left ? other.rect.x >= boundary : other.rect.x + other.rect.width <= boundary))) return;
+  hangingSet.add(item);
+  hangingBoxes.push(candidate);
+}
+
 /** 严格转义 HTML 文本与属性值，防止报告中注入任意标签或脚本。 */
 export function escapeHtml(value) {
   return String(value ?? '')
@@ -301,8 +321,6 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
 
     const containerLeft = bucket.rect.x;
     const containerRight = bucket.rect.x + bucket.rect.width;
-    const leftLimit = containerLeft - 0.5;
-    const rightLimit = containerRight + 0.5;
     const containerLines = [];
 
     for (const raw of rawLines) {
@@ -323,19 +341,13 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
         baselineY = topY + (bottomY - topY) * 0.8;
       }
 
-      // 转储没有作者样式。只把触及容器边界、且同侧其余正文未越界的标点列为悬挂候选。
+      // 识别行首 / 行尾悬挂标点。
       const nonSpaceItems = raw.items.filter((it) => !it.isSpace);
       const hangingSet = new Set();
       if (nonSpaceItems.length > 0) {
         const first = nonSpaceItems[0];
-        if (
-          HANGING_OPEN_CHARS.has(first.text) &&
-          first.rect.x < leftLimit &&
-          first.rect.x + first.rect.width >= leftLimit &&
-          nonSpaceItems.every((it) => it === first || it.rect.x >= leftLimit)
-        ) {
-          hangingSet.add(first);
-          hangingBoxes.push({
+        if (HANGING_OPEN_CHARS.has(first.text) && first.rect.x < containerLeft - 0.5) {
+          recordHangingCandidate(raw.items, first, hangingSet, hangingBoxes, {
             char: first.text,
             side: 'start',
             rect: first.rect,
@@ -349,12 +361,9 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
         if (
           last !== first &&
           HANGING_END_CHARS.has(last.text) &&
-          lastRight > rightLimit &&
-          last.rect.x <= rightLimit &&
-          nonSpaceItems.every((it) => it === last || it.rect.x + it.rect.width <= rightLimit)
+          lastRight > containerRight + 0.5
         ) {
-          hangingSet.add(last);
-          hangingBoxes.push({
+          recordHangingCandidate(raw.items, last, hangingSet, hangingBoxes, {
             char: last.text,
             side: 'end',
             rect: last.rect,
