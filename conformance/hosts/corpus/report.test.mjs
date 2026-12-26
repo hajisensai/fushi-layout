@@ -97,3 +97,44 @@ test('报告只允许已知类别和整数，不输出正文、错误消息及�
   assert.throws(() => publicSummary({ ...data, errors: 'private-error' }));
   assert.throws(() => publicSummary({ ...data, documents: -1 }));
 });
+
+test('达到抽样下限时缺组合或读取异常仍保留文档分母，不把 19/20 报成 19/19', () => {
+  const complete = Array.from({ length: 19 }, (_, i) => ({
+    id: String(i), samples: { one: ok, two: ok },
+  }));
+  for (const samples of [{ one: ok }, { one: null, two: ok }]) {
+    const documents = [...complete, { id: 'partial', samples }];
+    const data = { ...plan, groups: [{ ...group, minimum: 20, documents }] };
+    const result = publicSummary(aggregate(data, sample => {
+      if (sample === null) throw new Error('读取异常');
+      return sample;
+    }));
+    assert.equal(result.errors, 1);
+    assert.equal(result.groups[0].insufficient, false);
+    for (const row of [result, result.groups[0]]) {
+      assert.equal(row.documents, 20);
+      for (const stage of ['q0Text', 'q1Geometry', 'q1', 'q2']) {
+        assert.deepEqual(row[stage], { pass: 19, fail: 0, unverified: 1 });
+      }
+    }
+  }
+});
+
+test('抽样不足按组判定，缺测按变体计错，已知失败优先于未验证', () => {
+  const groups = [
+    { ...group, minimum: 2, documents: [{ id: 'a', samples: { one: ok, two: ok } }] },
+    { ...group, minimum: 2, documents: [
+      { id: 'b', samples: {} },
+      { id: 'c', samples: { two: { ...ok, q1: false } } },
+    ] },
+  ];
+  const result = publicSummary(aggregate({ ...plan, groups }, sample => sample));
+  const [short, partial] = result.groups;
+  assert.equal(short.insufficient, true);
+  assert.equal(short.q1.pass, 1);
+  assert.equal(partial.insufficient, false);
+  assert.equal(result.errors, 3);
+  assert.deepEqual(partial.q1, { pass: 0, fail: 1, unverified: 1 });
+  assert.deepEqual(result.q1, { pass: 1, fail: 1, unverified: 1 });
+  assert.deepEqual(result.q1Geometry, { pass: 1, fail: 0, unverified: 2 });
+});
