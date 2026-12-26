@@ -183,7 +183,7 @@ function writeJson(p, v) {
  * @returns {void}
  */
 function writeAtomic(p, text) {
-  const tmp = `${p}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  const tmp = `${p}.${process.pid}.${crypto.randomUUID()}.tmp`;
   writeFileSync(tmp, text);
   renameSync(tmp, p);
 }
@@ -229,13 +229,17 @@ export function chapterSources(manifest, out) {
     /** @param {string} path @returns {string} */
     function digest(path) {
       const rel = relative(root, path);
-      if (!isAbsolute(path) || !rel || isAbsolute(rel) || rel.split(sep)[0] === '..') throw new Error();
+      if (!isAbsolute(path) || !rel || isAbsolute(rel) || rel.split(sep)[0] === '..') {
+        throw new Error('章节输入不在当前书目录内');
+      }
       let current = out;
       const parts = relative(out, path).split(sep);
       for (const [i, part] of parts.entries()) {
         current = join(current, part);
         const entry = lstatSync(current);
-        if (i === parts.length - 1 ? !entry.isFile() : !entry.isDirectory()) throw new Error();
+        if (i === parts.length - 1 ? !entry.isFile() : !entry.isDirectory()) {
+          throw new Error('章节输入缺少普通文件或目录');
+        }
       }
       return createHash('sha256').update(readFileSync(current)).digest('hex');
     }
@@ -251,7 +255,7 @@ export function chapterSources(manifest, out) {
     function addStyle(url) {
       try {
         const parsed = new URL(url);
-        if (parsed.protocol !== 'file:' || parsed.host) throw new Error();
+        if (parsed.protocol !== 'file:' || parsed.host) throw new Error('样式表须为本机文件');
         const path = fileURLToPath(parsed);
         const key = JSON.stringify([book, path]);
         const hash = styles.get(key) ?? digest(path);
@@ -264,7 +268,11 @@ export function chapterSources(manifest, out) {
     /** @param {string} pid @returns {{ chapterSource: string, stylesheets: string[] }} */
     function finish(pid) {
       if (!geometry.has(pid)) throw new Error('清单缺少渲染组合，请重新执行 prepare');
-      const stylesheets = [...used.keys()].sort();
+      // 依赖顺序写入摘要，沿用 UTF-16 码元排序以便复用现有记录。
+      const stylesheets = [...used.keys()].sort((left, right) => {
+        if (left === right) return 0;
+        return left < right ? -1 : 1;
+      });
       const inputs = [batch, geometry.get(pid), file, html, stylesheets.map(url => [url, used.get(url)])];
       const chapterSource = createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
       return { chapterSource, stylesheets };
