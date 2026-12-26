@@ -89,7 +89,7 @@ impl Deck {
         if pages.is_empty() {
             return Err(Error::InvalidRange);
         }
-        let model = Model::build(&doc.parsed.dom, &book.layout.layout_dump.root, &book.styles);
+        let model = Model::build(&doc.parsed.dom, &book.layout, &book.styles);
         let mut rects = std::collections::HashMap::new();
         for span in &model.body.spans {
             if let Some(r) = span.rects.iter().find(|r| r.width > 0. && r.height > 0.) {
