@@ -66,6 +66,30 @@ fn load_reflow_hit_and_search_on_the_same_session() {
 }
 
 #[test]
+fn search_highlights_the_match_after_a_paragraph_break() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut host = Endpoint::new(&dir).unwrap();
+    let html = r#"<!doctype html><html data-fl-flow="neutral"><link rel="stylesheet" href="fonts.css"><style>body{font-family:var(--fl-font-japanese)}</style><p>あ</p><p>あ<span>あ</span></p>"#;
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let a = call(
+            &mut host,
+            json!({"op":"load","html":html,"view":settings(16,mode)}),
+        )
+        .unwrap();
+        let v = json!({"document":a.metadata["document"],"revision":0});
+        let mark = call(&mut host, json!({"op":"search","version":v,"query":"ああ"})).unwrap();
+        assert_eq!(mark.metadata["matches"], 1);
+        let expected = call(
+            &mut host,
+            json!({"op":"highlight","version":v,"start":1,"end":3,"color":[81,178,235,105]}),
+        )
+        .unwrap();
+        assert!(!expected.metadata["overlay"].as_array().unwrap().is_empty());
+        assert_eq!(mark.metadata["overlay"], expected.metadata["overlay"]);
+    }
+}
+
+#[test]
 fn reject_unsupported_protocol_and_root_override() {
     let mut host = Endpoint::new(Path::new(".")).unwrap();
     assert_eq!(
