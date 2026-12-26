@@ -56,16 +56,26 @@ export function anchorExpression(offsets, continuous = false, initialOnly = fals
     const units = window.fushiStudyUnits;
     const total = reader._textIndex().total;
     const offsets = ${JSON.stringify(offsets)};
-    const locate = index => {
+    const graphemes = new Intl.Segmenter('und', { granularity: 'grapheme' });
+    let previous;
+    const locate = (index, ordered = false) => {
       const hit = reader.textNodeAtCharOffset(index);
-      if (!hit || !reader.charOffsetInRange(index)) return null;
+      if (!hit || !reader.charOffsetInRange(index) || hit.node?.nodeType !== Node.TEXT_NODE ||
+          !Number.isSafeInteger(hit.remaining) || hit.remaining < 0) return null;
+      const base = reader.nodeStartOffsets.get(hit.node);
+      if (!Number.isSafeInteger(base) || base < 0 || base + hit.remaining !== index) return null;
       const text = hit.node.textContent;
       const offset = units.unitStartOffset(text, hit.remaining);
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset >= text.length) return null;
+      // 与 fl-tree/2 一样，在原 DOM 文本节点内按扩展字素取半开区间。禁止向前吸附。
+      const part = graphemes.segment(text).containing(offset);
+      if (!part || part.index !== offset) return null;
       const cp = text.codePointAt(offset);
-      if (cp === undefined) return null;
+      if (cp >= 0xd800 && cp <= 0xdfff) return null;
+      const extent = part.segment.length;
       const range = document.createRange();
       range.setStart(hit.node, offset);
-      range.setEnd(hit.node, offset + (cp > 0xffff ? 2 : 1));
+      range.setEnd(hit.node, offset + extent);
       const rects = [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0);
       const drawn = rects.length > 0;
       const visible = rects.some(r => r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight);
@@ -76,13 +86,18 @@ export function anchorExpression(offsets, continuous = false, initialOnly = fals
         if (!n.parentElement) return null;
         path.push(Array.prototype.indexOf.call(n.parentElement.children, n));
       }
-      const base = reader.nodeStartOffsets.get(hit.node);
-      if (!Number.isSafeInteger(base) || base + hit.remaining !== index) return null;
-      return { index, cp, drawn, visible, path: path.reverse().join('/'),
+      // 只有初始抽样序号递增。复位、旧进度等跳转可以逆向，不能沿用上一次抽样位置。
+      if (ordered) {
+        if (previous && (previous.node === hit.node
+          ? offset <= previous.offset
+          : !(previous.node.compareDocumentPosition(hit.node) & Node.DOCUMENT_POSITION_FOLLOWING))) return null;
+        previous = { node: hit.node, offset };
+      }
+      return { index, cp, extent, drawn, visible, path: path.reverse().join('/'),
         node: Array.prototype.indexOf.call(el.childNodes, hit.node), offset };
     };
     reader.buildNodeOffsets();
-    const points = offsets.map(locate);
+    const points = offsets.map(index => locate(index, true));
     if (${initialOnly === true}) return {total, points, mismatch: window.__flCalls.includes('onTextMapMismatch')};
     const visits = [];
     if (offsets.length) {
@@ -93,7 +108,8 @@ export function anchorExpression(offsets, continuous = false, initialOnly = fals
         const current = locate(index);
         const before = points[n];
         visits.push(Boolean(before && current && current.visible && current.path === before.path &&
-          current.node === before.node && current.offset === before.offset && current.cp === before.cp));
+          current.node === before.node && current.offset === before.offset &&
+          current.cp === before.cp && current.extent === before.extent));
       }
     }
     const bookmarks = [];
@@ -174,7 +190,7 @@ export function compareStudy(study, live, root, limit = 64) {
     positions.add(key);
     js++;
     const run = index.get(p.path + ':' + p.node);
-    if (run?.some(c => c.offset === p.offset && c.text.codePointAt(0) === cp &&
+    if (run?.some(c => c.offset === p.offset && c.text.codePointAt(0) === cp && c.text.length === p.extent &&
         c.rects.some(/** @param {any} r */ r => r.width > 0 && r.height > 0))) engine++;
   }
   const visits = Array.isArray(live?.visits) && live.visits.length === 4

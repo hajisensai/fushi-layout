@@ -33,6 +33,8 @@ node "$reader/host.mjs" verify --out $out
 
 `prepare --study-samples N` 按每章原生学习单位数等距抽取至多 N 项（1–64，超过一项时包含首尾）。不指定时跳过这项导出。沿用 Fushi 的 chapterPlainText、chapterCharacterCount 和 studyCharClassOf。首码点可还原内容，含此信息的 manifest.json 和原始转储只留在本机。
 
+独立检查 Unicode 范围可运行 `node --test conformance/hosts/reader/anchors_unicode.test.mjs`。准备好锁定字体并设置 `CHROME` 后，再运行 `node --test conformance/hosts/reader/anchors_unicode.browser.test.mjs`。后者对原创章节指定学习单位起点，检查真实换行和 Range 边界，不替代下方的 Fushi 实测。
+
 在仓库根目录准备上述环境，运行两本原创书的定位回归。
 
 ```powershell
@@ -47,7 +49,9 @@ node "$reader/host.mjs" verify --out $out
 node "$reader/host.mjs" anchors --out $out --chrome $env:CHROME
 ```
 
-`anchors` 在单独页面中运行导出的真实 ReaderEngineBundle 和启动配置，不改变 render 的静态主对照。它检查当前批次、浏览器版本和用例标识。每个位置经阅读器 textNodeAtCharOffset、unitStartOffset 和节点基址核对，再按元素路径、文本节点序号、UTF-16 字素偏移与首码点在引擎转储中查找有面积的矩形。注音等非正文子树不能提供命中。每章依次恢复抽样首项、中项、末项和首项，等待两帧后检查定位结果仍在视口内。
+`anchors` 在单独页面中运行导出的真实 ReaderEngineBundle 和启动配置，不改变 render 的静态主对照。它检查当前批次、浏览器版本和用例标识。每个位置经阅读器 textNodeAtCharOffset、unitStartOffset 和节点基址核对，在原始文本节点内按扩展字素取完整 Range。偏移落在字素内部时拒绝命中。初始抽样按 DOM 逻辑顺序前进，RTL 文字也不按屏幕坐标排序。
+
+引擎转储须在相同元素路径、文本节点序号和 UTF-16 偏移处命中首码点与 UTF-16 长度一致的字素，并有面积非零的矩形。注音等非正文子树不能提供命中。每章依次恢复抽样首项、中项、末项和首项，等待两帧后检查定位结果仍在视口内。字素长度只用于本轮核对，不改变学习单位计数或存档格式。
 
 只有八个组合完整、每章都有可测单位、每个抽样位置和四次跳转都成功且没有页面错误时，anchors 才返回 0。anchors.json 只记录批次与各组计数。该命令独立于 verify，不比较像素、翻页几何或原生宿主的持久化。分页参考组可能通过锚点核验而存在布局差异。真实文件的日志和原始数据不能提交。
 

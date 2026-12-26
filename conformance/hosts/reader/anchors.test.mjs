@@ -48,7 +48,9 @@ function fixture() {
   const root = { tag: 'p', path: '1/0', texts: [{ node_index: 0, clusters }] };
   const live = {
     total: 3, mismatch: false, bounds: true, visits: [true, true, true, true],
-    points: anchors.map(([index, cp], i) => ({ index, cp, offset: offsets[i], path: '1/0', node: 0, drawn: true })),
+    points: anchors.map(([index, cp], i) => ({
+      index, cp, offset: offsets[i], extent: clusters[i].text.length, path: '1/0', node: 0, drawn: true,
+    })),
   };
   return { study: { total: 3, anchors }, root, live };
 }
