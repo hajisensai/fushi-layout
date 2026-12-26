@@ -34,6 +34,7 @@ import { availableParallelism } from 'node:os';
 import { dirname, isAbsolute, join, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveExecutable } from '../conformance/reference/proc.mjs';
+import { nextRetryOffset } from './preverify_retry.mjs';
 
 const isWin = process.platform === 'win32';
 /** 去掉 Windows verbatim 前缀，避免 cargo 把 `\\?\` 路径烤进 CARGO_MANIFEST_DIR。 @param {string} p @returns {string} */
@@ -43,7 +44,6 @@ const outRoot = join(repo, 'target', 'preverify');
 const logDir = join(outRoot, 'logs');
 const dumpScript = join(repo, 'crates/fl_engine/scripts/determinism_dump.mjs');
 const ENGINE_PATHS = /^(crates\/|third_party\/|Cargo\.(toml|lock)$|conformance\/(corpus\/|fonts\/|matrix\.toml$))/;
-const NETWORK_ERROR = /(tls|ssl|handshake|timed? ?out|connection (reset|refused|closed)|could not resolve|network|ECONNRESET|ETIMEDOUT|EAI_AGAIN|failed to download|spurious)/i;
 const MODES = new Set(['auto', 'always', 'never']);
 
 /**
@@ -243,14 +243,16 @@ async function attempt(body, logFile, append) {
 async function attemptWithRetries(lane, name, body, logFile, retries) {
   // 重试必须等上一次结束、看过它的日志才决定，天然串行，所以写成递归而不是并行：
   // 第 n 次失败且像网络抖动、还有重试次数时才进行第 n + 1 次。
-  /** @param {number} n 已重试次数 @param {boolean} append @returns {Promise<{ code: number, note?: string }>} */
-  const run = async (n, append) => {
-    const result = await attempt(body, logFile, append);
-    if (result.code === 0 || aborted || n >= retries || !NETWORK_ERROR.test(tail(logFile, 80))) return result;
+  /** @param {number} n 已重试次数 @param {number} start 本轮日志起始字节 @returns {Promise<{ code: number, note?: string }>} */
+  const run = async (n, start) => {
+    const result = await attempt(body, logFile, n > 0);
+    if (result.code === 0 || aborted || n >= retries) return result;
+    const next = nextRetryOffset(logFile, start);
+    if (next === null) return result;
     console.log(`[${lane}] ↻ ${name}：疑似网络抖动，第 ${n + 1} 次重试`);
-    return run(n + 1, true);
+    return run(n + 1, next);
   };
-  return run(0, false);
+  return run(0, 0);
 }
 
 /**
