@@ -48,6 +48,42 @@ test('font 简写只改族名部分；@font-face 描述符不动；inherit 不�
   );
 });
 
+test('font 数字字重不能吃掉字号、行高或其他前置属性', () => {
+  for (const lead of [
+    '24px', 'normal 24px', '700 24px', '700 24px/36px', 'italic 650.5 1.2em / 1.6',
+    '500 small-caps 120%/normal', 'oblique 12deg 600 large / 150%',
+    '700 0/0', '700 +0/0', '700 -0/0', '700 -0px/0', '700 -0%/0',
+    'var(--weight) 24px/36px', '700 var(--size)/1.5', '700 calc(1em + 2px)/calc(1.5em + 1px)',
+  ]) {
+    const input = `p{font:${lead} "Book, Serif", serif !important;color:red}`;
+    assert.equal(lockCss(input, new Set(['book, serif']), JA),
+      `p{font:${lead} "Book, Serif", "FL Noto Sans JP", "FL Noto Serif" !important;color:red}`);
+  }
+});
+
+test('font 简写跳过注释与引号中的假声明，保留字号和行高之间的注释', () => {
+  const prefix = '/* font:700 9px serif; */ p{content:" font:500 10px serif;";';
+  const lead = 'font:700/**/24px /* 1px; */ / /* 2px */ 36px /* 字体 */ ';
+  const input = prefix + lead + '"Body; Text", serif}';
+  assert.equal(lockCss(input, new Set(['body; text']), JA),
+    prefix + lead + '"Body; Text", "FL Noto Sans JP", "FL Noto Serif"}');
+  assert.equal(lockCss('p{font:700 /* 保留 */ 24px/36px serif}b{color:red}', new Set(), JA),
+    'p{font:700 /* 保留 */ 24px/36px "FL Noto Sans JP", "FL Noto Serif"}b{color:red}');
+  const suffix = ' /* 保留 */ !/**/important /* 3px; */';
+  assert.equal(lockCss('p{font:700 24px serif' + suffix + '}', new Set(), JA),
+    'p{font:700 24px "FL Noto Sans JP", "FL Noto Serif"' + suffix + '}');
+  const unresolved = 'p{font:inherit}b{font:caption}i{font:var(--body)}';
+  assert.equal(lockCss(unresolved, new Set(), JA), unresolved);
+});
+
+test('阅读器 style 块与行内 font 简写保留数字字重、字号和行高', () => {
+  const html = '<style id="fushi-reader-style">p{font:700 24px/36px serif}</style>' +
+    '<p style="font:italic 500 16px/1.5 serif">文</p>';
+  const out = lockHtml(html, new Set(), JA, '');
+  assert.ok(out.includes('p{font:700 24px/36px "FL Noto Sans JP", "FL Noto Serif"}'));
+  assert.ok(out.includes(`style="font:italic 500 16px/1.5 'FL Noto Sans JP', 'FL Noto Serif'"`));
+});
+
 test('HTML：改 <style> 与 style 属性，锁定 @font-face 追加进 fushi-reader-style，编码声明改 utf-8', () => {
   const html =
     '<?xml version="1.0" encoding="Shift_JIS"?><html><head><meta charset="shift_jis"/>' +
