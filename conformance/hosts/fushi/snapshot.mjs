@@ -4,7 +4,7 @@
 //
 // - 元素一个不删（<script> 改成惰性的 type，内容清空；L1 不进 script），注释、文本节点原样保留，
 //   所以快照与原页面的 BoxNode.path / node_index 一一对应；
-// - <style> 用 CSSOM 当前规则重写（捕获 insertRule 之类的运行期修改），内联 style 属性随 DOM 带走；
+// - <style> 保留原文，规则变化时按 CSSOM 重写，另保存样式表的启用状态与媒体条件；
 // - 带脚本的 MDX 条目：沙箱 iframe 在页面里执行完后，经 CDP 进 iframe 定格其 DOM，写回 srcdoc，
 //   去掉 sandbox / csp 属性（脚本已惰性化，去掉它们只为让定格文档能引用锁定字体）；
 // - CSP <meta> 的 http-equiv 改名失效（属性不进 L1）。
@@ -405,6 +405,19 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
     return s;
   };
   const NONE = new Set();
+  const styleAttrs = (el) => {
+    // 修改 sheet.disabled 或 sheet.media 不会同步到 <style> 属性，也不改变 cssRules。
+    // 无脚本回放用永不匹配的媒体条件表示禁用；仅序列化不同的条件，保留作者原有写法。
+    const sheet = el.sheet;
+    if (sheet) {
+      const media = sheet.disabled ? 'not all' : sheet.media.mediaText;
+      const original = el.getAttribute('media') ?? '';
+      if (media !== original && media !== new CSSStyleSheet({ media: original }).media.mediaText) {
+        return attrs(el, new Set(['media']), [['media', media]]);
+      }
+    }
+    return attrs(el, NONE, []);
+  };
   const walk = (node, inRaw) => {
     if (node.nodeType === Node.TEXT_NODE) {
       out.push(inRaw ? node.data : escText(node.data));
@@ -441,7 +454,7 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
       return;
     }
     if (lower === 'style') {
-      out.push(`<style${attrs(el, NONE, [])}>${cssOf(el).replace(/<\/style/gi, '<\\/style')}</style>`);
+      out.push(`<style${styleAttrs(el)}>${cssOf(el).replace(/<\/style/gi, '<\\/style')}</style>`);
       return;
     }
     if (lower === 'iframe') {
