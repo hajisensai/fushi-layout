@@ -59,7 +59,7 @@ import {
   lockCssFiles,
   lockHtml,
   lockStack,
-  lockedFontFaces,
+  prepareLockedFontFaces,
   stripEngineUnloadableFontFaces,
 } from './fontlock.mjs';
 import { commandLine, resolveExecutable } from '../../reference/proc.mjs';
@@ -435,9 +435,10 @@ function prepare(argv) {
     // 字体锁定：书样式表就地改写；每份 served 章节改写 <style> / style 属性并追加锁定 @font-face。
     const embedded = collectEmbedded(cssFiles, servedFiles);
     lockCssFiles(cssFiles, stack, embedded);
+    const facesFor = prepareLockedFontFaces(fontsDir, extractDir);
     for (const c of book.chapters) {
       for (const [pid, sv] of Object.entries(c.served)) {
-        const faces = lockedFontFaces(fontsDir, extractDir, dirname(sv.file));
+        const faces = facesFor(dirname(sv.file));
         let html = lockHtml(readFileSync(sv.file, 'utf8'), embedded, stack, faces);
         // 原始文档模式（Fushi 以 text/html 下发时 WebView 实际进入的模式），各组合同一份源，记一次即可。
         c.sourceMode ??= htmlDocumentMode(html);

@@ -34,7 +34,7 @@ const rules = Object.values(sheets).flatMap((css) =>
   [...css.matchAll(/@font-face\s*\{[^}]+\}/gi)].map((m) => m[0]).filter((rule) => !rule.includes('FL Ahem')),
 );
 
-/** 锁定字体在解包目录里的子目录名。 */
+/** 锁定字体在解包目录里的首选子目录名。 */
 export const LOCK_DIR = '__fl_fonts';
 
 /**
@@ -54,20 +54,40 @@ export function lockStack(language) {
 }
 
 /**
- * 把锁定字体复制进解包目录，返回相对 [fromDir] 的 @font-face 规则文本。
- * @param {string} fontsDir conformance/fonts/files
+ * 每本书独占一个新目录。已有同名目录或文件属于原书，不能覆盖或拿来充当锁定字体。
  * @param {string} extractDir
- * @param {string} fromDir 引用这些规则的文档所在目录
  * @returns {string}
  */
-export function lockedFontFaces(fontsDir, extractDir, fromDir) {
-  const dest = join(extractDir, LOCK_DIR);
-  mkdirSync(dest, { recursive: true });
-  return rules.join('\n').replace(/url\("files\/([^"]+)"\)/g, (_, file) => {
+function reserveFontDir(extractDir) {
+  mkdirSync(extractDir, { recursive: true });
+  for (let i = 0; ; i++) {
+    const dest = join(extractDir, i ? `${LOCK_DIR}-${i}` : LOCK_DIR);
+    try {
+      mkdirSync(dest);
+      return dest;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+  }
+}
+
+/**
+ * 每本书复制一次锁定字体，返回按章节所在目录生成相对 @font-face 引用的函数。
+ * @param {string} fontsDir conformance/fonts/files
+ * @param {string} extractDir
+ * @returns {(fromDir: string) => string}
+ */
+export function prepareLockedFontFaces(fontsDir, extractDir) {
+  const dest = reserveFontDir(extractDir);
+  const css = rules.join('\n');
+  const url = /url\("files\/([^"]+)"\)/g;
+  for (const [, file] of css.matchAll(url)) {
     if (!registry.some((f) => f.file === file)) throw new Error('锁定字体登记不完整');
-    const target = join(dest, file);
-    if (!existsSync(target)) copyFileSync(join(fontsDir, file), target);
-    return 'url("' + relative(fromDir, target).split(sep).join('/') + '")';
+    copyFileSync(join(fontsDir, file), join(dest, file));
+  }
+  return (fromDir) => css.replace(url, (_, file) => {
+    const path = relative(fromDir, join(dest, file)).split(sep).join('/');
+    return `url("${path}")`;
   });
 }
 
