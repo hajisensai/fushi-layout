@@ -748,8 +748,8 @@ async function renderOne(cdp, job) {
       article = { dictionary: dictNames[0], vertical: host.article.vertical };
     }
     const setData = `window.__flHost.media = ${JSON.stringify(p.media)}; window.__flHost.assets = ${JSON.stringify(p.assets)}; true;`;
-    const ev = async (/** @type {string} */ expression, awaitPromise = false) => {
-      const r = await cdp.send('Runtime.evaluate', { expression, awaitPromise, returnByValue: true }, sid, job.timeout);
+    const ev = async (/** @type {string} */ expression, awaitPromise = false, /** @type {number | undefined} */ contextId = undefined) => {
+      const r = await cdp.send('Runtime.evaluate', { expression, awaitPromise, returnByValue: true, contextId }, sid, job.timeout);
       if (r.exceptionDetails) throw new Error(`页面脚本异常：${r.exceptionDetails.exception?.description?.split('\n')[0] ?? r.exceptionDetails.text}`);
       return r.result?.value;
     };
@@ -784,19 +784,14 @@ async function renderOne(cdp, job) {
       const idx = String(frameIdx++);
       await cdp.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(){ this.setAttribute('data-fl-frame-idx', ${JSON.stringify(idx)}); }` }, sid);
       const world = await cdp.send('Page.createIsolatedWorld', { frameId, worldName: 'fl-freeze' }, sid);
-      frames[idx] = await evaluateString(
-        cdp,
-        sid,
-        `(${freezeDocument.toString()})({}, ${JSON.stringify(HOST_LOCK_CSS)}, ${JSON.stringify(FONT_HREFS)}, true, ${JSON.stringify(LAYER_ORDER_ATTR)})`,
-        { contextId: world.executionContextId },
-      );
-      const frameStats = await evaluateString(cdp, sid,
-        `JSON.stringify({ cssom: window.__flFreezeStats?.cssom ?? 0, topLayer: ${observeTopLayer} })`,
-        { contextId: world.executionContextId },
-      );
-      const { cssom, topLayer: frameTopLayer } = JSON.parse(frameStats);
+      const { frameHtml, frameTopLayer } = await ev(`({
+        frameHtml: (${freezeDocument.toString()})({}, ${JSON.stringify(HOST_LOCK_CSS)}, ${JSON.stringify(FONT_HREFS)}, true, ${JSON.stringify(LAYER_ORDER_ATTR)}),
+        frameTopLayer: ${observeTopLayer},
+      })`, false, world.executionContextId);
+      frames[idx] = frameHtml;
       recordTopLayer(frameTopLayer);
-      cssomStyles += cssom;
+      const fs = await cdp.send('Runtime.evaluate', { expression: 'window.__flFreezeStats?.cssom ?? 0', returnByValue: true, contextId: world.executionContextId }, sid);
+      cssomStyles += Number(fs.result?.value ?? 0);
     }
     await ev('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))', true);
 
