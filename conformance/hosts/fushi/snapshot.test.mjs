@@ -52,9 +52,9 @@ test('离线行组清单只允许唯一的数字路径，不接受表达式、�
 });
 
 const chrome = process.env.CHROME ?? '';
-test('三层动态锚点回放保持原路径、样式与字素几何，不重放宿主脚本', {
-  skip: !existsSync(chrome) && '需要 CHROME',
-}, async (t) => {
+
+/** @param {import('node:test').TestContext} t */
+async function browserPage(t) {
   const { transport, proc, profile } = await launch(chrome, 30000);
   const cdp = await Cdp.connect(transport, 30000);
   t.after(async () => {
@@ -67,6 +67,53 @@ test('三层动态锚点回放保持原路径、样式与字素几何，不重�
   const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const ev = (/** @type {string} */ js) => evaluateString(cdp, sid, js);
   const mount = (/** @type {string} */ html) => ev('document.open(); document.write(' + JSON.stringify(html) + '); document.close(); "ok"');
+  return { ev, mount };
+}
+
+test('内联样式表按当前启用状态、媒体条件和 CSSOM 规则顺序回放，静态原文保持不变', {
+  skip: !existsSync(chrome) && '需要 CHROME',
+}, async (t) => {
+  const { ev, mount } = await browserPage(t);
+  const last = '<style media="  ScReEn  ">/* 保留原文 */ #box{ margin-top:11px }</style>';
+  await mount('<!doctype html><head>' +
+    '<style>#box { width:12px; height:13px }</style>' +
+    '<style id="off">#box { width:78px }</style>' +
+    '<style id="hide" media="screen">#box { height:79px }</style>' +
+    '<style id="show" media="print">#box { padding-left:7px }</style>' +
+    '<style id="drop">#box { padding-bottom:21px }</style>' +
+    '<style id="nested">@media screen { @media (min-width:1px) { #box { padding-right:6px } } }</style>' +
+    '<style id="add"></style>' + last + '</head><body><div id="box" style="margin-left: 3px"></div></body>');
+  await ev(`(() => {
+    const sheet = id => document.getElementById(id).sheet;
+    sheet('off').disabled = true;
+    sheet('hide').media.mediaText = 'not all';
+    sheet('show').media.mediaText = 'all';
+    sheet('drop').deleteRule(0);
+    sheet('nested').cssRules[0].cssRules[0].insertRule('#box { padding-right:23px }', 1);
+    sheet('add').insertRule('#box { margin-top:17px; margin-right:5px }');
+    return 'ok';
+  })()`);
+  const values = async () => JSON.parse(await ev(`(() => {
+    const s = getComputedStyle(document.getElementById('box'));
+    return JSON.stringify([s.width, s.height, s.paddingLeft, s.paddingBottom, s.paddingRight,
+      s.marginRight, s.marginTop, s.marginLeft]);
+  })()`));
+  const live = await values();
+  assert.deepEqual(live, ['12px', '13px', '7px', '0px', '23px', '5px', '11px', '3px']);
+  const before = await ev(EXTRACT_JS);
+  const html = await ev('(' + freezeDocument.toString() + ')({}, "", [], false, "data-fl-matrix-layer-order")');
+  assert.equal(await ev('String(window.__flFreezeStats.cssom)'), '3');
+  assert.ok(html.includes(last));
+  assert.equal(await ev(EXTRACT_JS), before);
+  await mount(html);
+  assert.deepEqual(await values(), live);
+  assert.equal(await ev(EXTRACT_JS), before);
+});
+
+test('三层动态锚点回放保持原路径、样式与字素几何，不重放宿主脚本', {
+  skip: !existsSync(chrome) && '需要 CHROME',
+}, async (t) => {
+  const { ev, mount } = await browserPage(t);
   await mount('<!doctype html><head><style>a a {display:inline-block; padding:4px} a a a {font-size:28px}</style>' +
     '<script data-fl-host-shim>window.__ran = true</script></head><body><a href="#outer">L<span>text</span>R</a></body>');
   await ev('const span = document.querySelector("span"); const inner = document.createElement("a");' +
