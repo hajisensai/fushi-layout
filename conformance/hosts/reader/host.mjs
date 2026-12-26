@@ -38,7 +38,7 @@
 // 退出码：0 成功；1 有用例渲染失败；2 用法错误或工具错误。
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, realpathSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -160,7 +160,7 @@ function readJson(p) {
 }
 
 /** @param {string} out @returns {any} */
-function loadPrepared(out) {
+export function loadPrepared(out) {
   const manifest = readJson(join(out, 'manifest.json'));
   const job = readJson(join(out, 'job.json'));
   if (!/^run-[a-z0-9]{6}$/i.test(manifest.run) || join(out, manifest.run, 'host') !== job.out) {
@@ -179,12 +179,34 @@ function writeJson(p, v) {
  * 原子写：先写同目录临时文件再改名（并发 worker 写同一路径时不会读到半截内容）。
  * @param {string} p
  * @param {string} text
+ * @param {number} [mode]
  * @returns {void}
  */
-function writeAtomic(p, text) {
+function writeAtomic(p, text, mode = 0o666) {
   const tmp = `${p}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-  writeFileSync(tmp, text);
-  renameSync(tmp, p);
+  // 只清理自己独占创建的临时文件，不删除重名文件或旧目标。
+  const fd = openSync(tmp, 'wx', mode);
+  try {
+    try {
+      writeFileSync(fd, text);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, p);
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * 批次文件分别完整发布。新任务先替换 job，清单完成前由 loadPrepared 拒绝跨批次读取。
+ * @param {string} file
+ * @param {unknown} value
+ * @returns {void}
+ */
+export function writeBatchJson(file, value) {
+  writeAtomic(file, JSON.stringify(value, null, 2) + '\n', 0o600);
 }
 
 /**
@@ -399,7 +421,7 @@ function prepare(argv) {
     books,
   };
   const jobPath = join(out, 'job.json');
-  writeJson(jobPath, job);
+  writeBatchJson(jobPath, job);
 
   const git = resolveExecutable('git');
   const revision = run(git, ['-C', o.codehibiki, 'rev-parse', 'HEAD']);
@@ -456,7 +478,7 @@ function prepare(argv) {
   manifest.studySamples = o.studySamples;
   manifest.run = relative(out, runRoot);
   manifest.profiles = profiles;
-  writeJson(join(out, 'manifest.json'), manifest);
+  writeBatchJson(join(out, 'manifest.json'), manifest);
   const nChapters = manifest.books.reduce((n, b) => n + b.chapters.length, 0);
   console.log(
     `✓ ${manifest.books.length} 本书、${nChapters} 个章节 × ${profiles.length} 个组合（codehibiki ${commit.slice(0, 11)}${dirty ? '，工作区有改动' : ''}）`,
@@ -911,7 +933,7 @@ async function render(argv) {
       }
     }
   }
-  writeJson(join(out, 'manifest.json'), manifest);
+  writeBatchJson(join(out, 'manifest.json'), manifest);
   console.log(`render 完成：${jobs.length - failures}/${jobs.length} 成功`);
   if (failures) process.exitCode = 1;
 }
