@@ -279,6 +279,70 @@ test('analyzeLayoutDump 兼容旧版 DisplayList 基线输入并识别 <rtc> 副
   assert.equal(rtcOverhangs[1].overhangPx, 10);
 });
 
+test('离线工作台拒绝同侧帧与布局转储错配，保留已有报告', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-wb-invalid-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dumpPath = join(dir, 'dump.json');
+  const framePath = join(dir, 'frame.json');
+  const out = join(dir, 'report.html');
+  writeFileSync(dumpPath, JSON.stringify(createPublicationDump()));
+  writeFileSync(out, '保留原报告');
+  const frame = createPublicationFrame();
+  for (const [flag, input, field] of [
+    ['--baseline-frame', { ...frame, viewport: [640, 240] }, 'viewport'],
+    ['--publication-frame', { ...frame, viewport: [320, 480] }, 'viewport'],
+    ['--baseline-frame', { ...frame, viewport: [320, 240, 1] }, 'viewport'],
+    ['--baseline-frame', { ...frame, dpr: 1.5 }, 'dpr'],
+    ['--publication-frame', { ...frame, dpr: undefined }, 'dpr'],
+    ['--publication-frame', { ...frame, schema: 'fl-display/3' }, 'schema'],
+    ['--baseline-frame', createPublicationDump(), 'schema'],
+    ['--publication-frame', { ...frame, items: [] }, 'commands'],
+    ['--baseline-frame', { ...frame, commands: undefined }, 'commands'],
+    ['--publication-frame', null, 'schema'],
+  ]) {
+    writeFileSync(framePath, JSON.stringify(input));
+    assert.throws(() => runCli([
+      '--baseline-json', dumpPath, '--publication-json', dumpPath, flag, framePath, '--out', out,
+    ]), new RegExp(flag + '.*' + field));
+    assert.equal(readFileSync(out, 'utf8'), '保留原报告');
+  }
+});
+
+test('离线工作台允许两侧独立设置视口和 DPR，兼容旧帧与长文档显示列表', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-wb-valid-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const basePath = join(dir, 'base.json');
+  const pubPath = join(dir, 'pub.json');
+  const baseFramePath = join(dir, 'base.frame.json');
+  const framePath = join(dir, 'frame.json');
+  const out = join(dir, 'report.html');
+  const base = createBaselineDump();
+  base.meta.viewport = { width: 420, height: 300 };
+  base.meta.device_pixel_ratio = 1.5;
+  base.meta.case_id = 'other.html';
+  writeFileSync(basePath, JSON.stringify(base));
+  const pub = createPublicationDump();
+  const frame = createPublicationFrame();
+  writeFileSync(baseFramePath, JSON.stringify({ ...frame, viewport: [420, 300], dpr: 1.5, commands: [] }));
+  const legacy = { width: 400, height: 900, items: [
+    { op: 'glyph_run', font_size: 20, baseline_y: 26.5, glyphs: [] },
+  ] };
+  for (const [dump, input] of [
+    [pub, frame], [pub, { ...frame, schema: 'fl-display/1' }], [pub, legacy],
+    [{ ...pub, meta: undefined }, frame],
+  ]) {
+    writeFileSync(pubPath, JSON.stringify(dump));
+    writeFileSync(framePath, JSON.stringify(input));
+    writeFileSync(out, '');
+    runCli([
+      '--baseline-json', basePath, '--baseline-frame', baseFramePath,
+      '--publication-json', pubPath, '--publication-frame', framePath, '--out', out,
+    ]);
+    // 未读取帧时第一行基线为 26，确保旧格式的基线仍实际进入报告。
+    assert.match(readFileSync(out, 'utf8'), /y1="26\.50".*?class="grid-baseline"/);
+  }
+});
+
 test('analyzeLayoutDump 拒绝旧版 schema 或缺失 root 的转储', () => {
   assert.throws(() => analyzeLayoutDump(null), /缺少 root/);
   assert.throws(() => analyzeLayoutDump({ schema: 'fl-tree/1', root: {} }), /fl-tree\/2/);

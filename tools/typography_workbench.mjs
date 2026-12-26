@@ -975,6 +975,36 @@ function readOptionalPngBase64(filePath) {
   return filePath ? readFileSync(filePath).toString('base64') : null;
 }
 
+/**
+ * 离线输入只核对同一侧。Frame 没有 case_id，两侧也可能刻意选用不同的视口。
+ * @param {string} flag
+ * @param {{dump: {meta?: {viewport?: {width: number, height: number}, device_pixel_ratio?: number}},
+ *   frame: {schema?: string, commands?: unknown[], items?: unknown[], viewport?: number[], dpr?: number} | null}} side
+ * @returns {void}
+ */
+function checkOfflineFrame(flag, { dump, frame }) {
+  // 旧版 DisplayList 无版本号，width、height 是整篇文档的尺寸。
+  if (Array.isArray(frame?.items) && frame.schema === undefined && frame.commands === undefined) return;
+  if (frame?.schema !== 'fl-display/1' && frame?.schema !== 'fl-display/2') {
+    throw new Error(`${flag} 的 schema 无效，需要 fl-display/1、fl-display/2 或旧版 DisplayList`);
+  }
+  if (!Array.isArray(frame.commands) || frame.items !== undefined) {
+    throw new Error(`${flag} 必须使用 commands 数组，不能混用 items`);
+  }
+  const { viewport, dpr } = frame;
+  const meta = dump?.meta;
+  if (!Array.isArray(viewport) || viewport.length !== 2 ||
+      !viewport.every(n => Number.isFinite(n) && n > 0) ||
+      (meta?.viewport !== undefined &&
+        (viewport[0] !== meta.viewport?.width || viewport[1] !== meta.viewport?.height))) {
+    throw new Error(`${flag} 的 viewport 无效或与同侧布局转储不一致`);
+  }
+  if (typeof dpr !== 'number' || !Number.isFinite(dpr) || dpr <= 0 ||
+      (meta?.device_pixel_ratio !== undefined && dpr !== meta.device_pixel_ratio)) {
+    throw new Error(`${flag} 的 dpr 无效或与同侧布局转储不一致`);
+  }
+}
+
 /** 执行 CLI 工作流并写出单文件自包含 HTML 报告。 */
 export function runCli(argv) {
   const opts = parseCliArgs(argv);
@@ -1050,6 +1080,8 @@ export function runCli(argv) {
         pngBase64: readOptionalPngBase64(opts.publicationPng),
       },
     };
+    if (opts.baselineFrame) checkOfflineFrame('--baseline-frame', caseItem.baseline);
+    if (opts.publicationFrame) checkOfflineFrame('--publication-frame', caseItem.publication);
   }
 
   const html = renderWorkbenchHtml({ title: opts.title, cases: [caseItem] });
