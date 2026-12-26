@@ -7,6 +7,7 @@
 // - <style> 用 CSSOM 当前规则重写（捕获 insertRule 之类的运行期修改），内联 style 属性随 DOM 带走；
 // - 带脚本的 MDX 条目：沙箱 iframe 在页面里执行完后，经 CDP 进 iframe 定格其 DOM，写回 srcdoc，
 //   去掉 sandbox / csp 属性（脚本已惰性化，去掉它们只为让定格文档能引用锁定字体）；
+// - 画布位图不进快照。观察到成功取得绘图上下文或移交离屏时，保真检查保守排除该用例；
 // - CSP <meta> 的 http-equiv 改名失效（属性不进 L1）。
 //
 // 宿主替身（与 Fushi 的差别，均不改布局语义，见报告「宿主替身」一节）：
@@ -664,6 +665,58 @@ function collectScCss(yomitanDicts, dictAnon, counterStyles) {
   return counts;
 }
 
+// 在页面脚本之前记录已取得上下文或已移交的画布。主动调用 getContext 会锁定绘图模式，
+// 因而只观察页面自身成功的调用。静态 HTML 不含位图，保守排除仍连接在文档中的这些画布。
+export function observeCanvas() {
+  const seen = new WeakSet();
+  /** @type {WeakRef<HTMLCanvasElement>[]} */
+  const refs = [];
+  const proto = HTMLCanvasElement.prototype;
+  for (const key of ['getContext', 'transferControlToOffscreen']) {
+    if (typeof proto[key] !== 'function') continue;
+    proto[key] = new Proxy(proto[key], {
+      apply(method, canvas, args) {
+        const result = Reflect.apply(method, canvas, args);
+        if (result && !seen.has(canvas)) {
+          seen.add(canvas);
+          refs.push(new WeakRef(canvas));
+        }
+        return result;
+      },
+    });
+  }
+  Object.defineProperty(window, '__flCanvasContextObserved', {
+    get: () => refs.some((ref) => ref.deref()?.isConnected),
+  });
+}
+
+/**
+ * iframe 快照在隔离世界生成，只有宿主脚本所在的默认世界能看到它自己的画布记录。
+ * @param {Cdp} cdp
+ * @param {string} sid
+ */
+export async function monitorCanvas(cdp, sid) {
+  /** @type {Map<string, number>} */
+  const contexts = new Map();
+  const stop = cdp.on('Runtime.executionContextCreated', sid, (/** @type {any} */ { context }) => {
+    if (context.auxData?.isDefault) contexts.set(context.auxData.frameId, context.id);
+  });
+  try {
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + observeCanvas.toString() + ')()' }, sid);
+  } catch (error) {
+    stop();
+    throw error;
+  }
+  const hasObservedContext = async (/** @type {string} */ frameId) => {
+    const contextId = contexts.get(frameId);
+    if (contextId === undefined) throw new Error('缺少画布所在的宿主执行环境');
+    const r = await cdp.send('Runtime.evaluate', { contextId, expression: 'window.__flCanvasContextObserved', returnByValue: true }, sid);
+    if (typeof r.result?.value !== 'boolean') throw new Error('未能取得宿主画布观察记录');
+    return r.result.value;
+  };
+  return { hasObservedContext, stop };
+}
+
 /**
  * 渲染一个 case × 宿主：原页面 L1、快照 HTML、特征。
  * @param {Cdp} cdp
@@ -677,8 +730,11 @@ async function renderOne(cdp, job) {
   const [vw, vh] = host.viewport.split('x').map(Number);
   const targetId = await createPageTarget(cdp);
   let offFetch = () => {};
+  let offCanvas = () => {};
   try {
     const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    const canvas = await monitorCanvas(cdp, sid);
+    offCanvas = canvas.stop;
     await Promise.all([
       cdp.send('Page.enable', {}, sid),
       cdp.send('DOM.enable', {}, sid),
@@ -747,6 +803,7 @@ async function renderOne(cdp, job) {
     const { frameTree } = await cdp.send('Page.getFrameTree', {}, sid);
     let frameIdx = 0;
     let cssomStyles = 0;
+    let canvasContextObserved = false;
     for (const child of frameTree.childFrames ?? []) {
       const frameId = child.frame.id;
       const owner = await cdp.send('DOM.getFrameOwner', { frameId }, sid).catch(() => null);
@@ -763,11 +820,13 @@ async function renderOne(cdp, job) {
       );
       const fs = await cdp.send('Runtime.evaluate', { expression: 'window.__flFreezeStats?.cssom ?? 0', returnByValue: true, contextId: world.executionContextId }, sid);
       cssomStyles += Number(fs.result?.value ?? 0);
+      if (await canvas.hasObservedContext(frameId)) canvasContextObserved = true;
     }
     await ev('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))', true);
 
     // 原页面 L1（与参考端同一个提取脚本），取在 Fushi 真实 DOM 上。
     const tree = await evaluateString(cdp, sid, EXTRACT_JS);
+    stable.canvasContextObserved = await canvas.hasObservedContext(frameTree.frame.id) || canvasContextObserved;
     // 之后才做解析器等价化（补 <tbody>）。补出来的元素在 Fushi DOM 里没有对应，保真比对时从快照 L1 里
     // 摘掉（子节点上提）再比；补完不在活页面上重新取几何（Blink 对动态插入的行组不重算折叠边框几何）。
     const parserFixes = await ev(`(${parserNormalize.toString()})(${JSON.stringify(LAYER_ORDER_ATTR)}, ${Boolean(job.offline)})`);
@@ -797,6 +856,7 @@ async function renderOne(cdp, job) {
     writeFileSync(job.outFeatures, JSON.stringify({ stable: { ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors, restoredAnchors, cssomStyles }, features, scCss }));
     return { ok: true };
   } finally {
+    offCanvas();
     offFetch();
     await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
   }

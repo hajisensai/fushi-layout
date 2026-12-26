@@ -5,10 +5,11 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Cdp, EXTRACT_JS, createPageTarget, evaluateString, launch } from '../../reference/extract.mjs';
+import { EXTRACT_JS } from '../../reference/extract.mjs';
 import { dictionaryPaths } from './run.mjs';
 import { restoreExpression, validateGroups } from './offline.mjs';
-import { buildHostHtml, freezeDocument, isOfflineSnapshot, loadJobs, parserNormalize } from './snapshot.mjs';
+import { buildHostHtml, isOfflineSnapshot, loadJobs, parserNormalize } from './snapshot.mjs';
+import { openSnapshotTestPage } from './snapshot-test-page.mjs';
 
 test('正式版与测试版数据库、词典目录必须成对识别，禁止跨目录混搭', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'fl-data-'));
@@ -55,25 +56,14 @@ const chrome = process.env.CHROME ?? '';
 test('三层动态锚点回放保持原路径、样式与字素几何，不重放宿主脚本', {
   skip: !existsSync(chrome) && '需要 CHROME',
 }, async (t) => {
-  const { transport, proc, profile } = await launch(chrome, 30000);
-  const cdp = await Cdp.connect(transport, 30000);
-  t.after(async () => {
-    cdp.ws.close();
-    proc.kill();
-    if (proc.exitCode === null && proc.signalCode === null) await new Promise((ok) => proc.once('exit', ok));
-    try { rmSync(profile, { recursive: true, force: true }); } catch { /* Windows 子进程可能尚未释放目录。 */ }
-  });
-  const targetId = await createPageTarget(cdp);
-  const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-  const ev = (/** @type {string} */ js) => evaluateString(cdp, sid, js);
-  const mount = (/** @type {string} */ html) => ev('document.open(); document.write(' + JSON.stringify(html) + '); document.close(); "ok"');
+  const { ev, mount, freeze } = await openSnapshotTestPage(t, chrome);
   await mount('<!doctype html><head><style>a a {display:inline-block; padding:4px} a a a {font-size:28px}</style>' +
     '<script data-fl-host-shim>window.__ran = true</script></head><body><a href="#outer">L<span>text</span>R</a></body>');
   await ev('const span = document.querySelector("span"); const inner = document.createElement("a");' +
     'inner.href="#inner"; inner.textContent="中"; const leaf = document.createElement("a");' +
     'leaf.textContent="A"; leaf.setAttribute("title","x&y"); inner.append(leaf); span.append(inner); "ok"');
   const initial = await ev(EXTRACT_JS);
-  const html = await ev('(' + freezeDocument.toString() + ')({}, "", [], false, "data-fl-matrix-layer-order")');
+  const html = await freeze();
   assert.doesNotMatch(html, /window.__ran/);
   assert.equal((html.match(/<fl-frozen-anchor[ >]/g) ?? []).length, 2);
   await mount(html);
@@ -87,7 +77,7 @@ test('三层动态锚点回放保持原路径、样式与字素几何，不重�
   const host = buildHostHtml(popup, true);
   await mount(host.replace('</body>', '<script>window.__untrusted = true;</script></body>'));
   assert.equal(await ev('String(window.__trusted && !window.__untrusted)'), 'true');
-  const frozen = await ev('(' + freezeDocument.toString() + ')({}, "", [], false, "data-fl-matrix-layer-order")');
+  const frozen = await freeze();
   assert.ok(isOfflineSnapshot(frozen));
   assert.ok(!isOfflineSnapshot(host));
   assert.ok(!isOfflineSnapshot(frozen.replace('<head>', '<head><script></script>')));
@@ -102,7 +92,7 @@ test('三层动态锚点回放保持原路径、样式与字素几何，不重�
   const paths = await ev('(' + parserNormalize.toString() + ')("data-fl-matrix-layer-order", true).join(",")');
   assert.equal(paths, '1/0/0');
   assert.equal(await ev(EXTRACT_JS), before);
-  const saved = await ev('(' + freezeDocument.toString() + ')({}, "", [], false, "data-fl-matrix-layer-order")');
+  const saved = await freeze();
   await mount(saved);
   assert.notEqual(await ev(EXTRACT_JS), before);
   await assert.rejects(ev('String(' + restoreExpression('1/0/0/0') + ')'));

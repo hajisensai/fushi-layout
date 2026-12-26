@@ -339,6 +339,7 @@ export async function runEngine(opt) {
       if (existsSync(hyphenData)) args.push('--hyphen-data', hyphenData);
       // 像素守卫按目录和文件名校验用例 + 变体；使用同一参考文件的相对路径。
       const frame = join(opt.work, 'frames', hostKey, relative(refDir, ref).replace(/\.json$/, '.png'));
+      accountForCanvas(res, stable.canvasContextObserved);
       if (opt.pixels && res.fidelity === 'exact') res.pixels = { painter: opt.painter ?? 'tiny-skia', pass: false, failedPixels: null };
       const e = await run(engine, args, 180000);
       res.engineExit = e.timedOut ? -1 : e.code;
@@ -389,6 +390,17 @@ export async function runEngine(opt) {
   assertReferencesFound(results);
   const toolFailures = results.filter((r) => r.engineError === 'diff-failed').length + refCrashes;
   return toolFailures;
+}
+
+/**
+ * L1 不含画布位图。成功取得绘图上下文或移交离屏可以确认绘图接口已启用，无法证明仍有笔迹。
+ * @param {Pick<CaseResult, 'fidelity' | 'fidelityKinds'>} result
+ * @param {boolean} [canvasContextObserved]
+ */
+export function accountForCanvas(result, canvasContextObserved) {
+  if (!canvasContextObserved) return;
+  result.fidelity = 'mismatch';
+  result.fidelityKinds.canvas_context = 1;
 }
 
 /**

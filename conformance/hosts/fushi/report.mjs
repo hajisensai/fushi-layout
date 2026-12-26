@@ -202,6 +202,9 @@ export function writeReport(opt) {
     push(`失真用例的差异类型：${Object.entries(badKinds).map(([k, n]) => `${k} ${n}`).join('，')}。`);
     const split = bad.filter((/** @type {any} */ r) => r.nestedAnchors > 0 && r.nestedAnchorSplit === true).length;
     push(`其中 ${nested}/${bad.length} 个含嵌套 \`<a>\`，${split} 个观察到内层链接变为外层链接的相邻兄弟，另 ${nested - split} 个未确认此结构变化（含旧结果未检测的用例）。快照用占位标签在两端恢复链接，保真仍以原始宿主 DOM 对照为准；该结构变化不一定是唯一原因，仍按失真排除。`);
+    if (badKinds.canvas_context) {
+      push(`其中 ${badKinds.canvas_context} 个活页观察到仍连接的画布取得绘图上下文或移交离屏。静态快照未保存画布位图，故保守排除，未验证可见笔迹。`);
+    }
     push();
   }
   /** @type {Record<string, number>} */
