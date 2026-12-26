@@ -145,6 +145,30 @@ test('findFontProblems：系统回退、非锁定族在前、簇内字符不全�
   assert.match(all, /无法判定的生成内容：li::marker/);
 });
 
+test('findFontProblems：簇内后续 VS16 不能跳过覆盖首字却缺少其余字符的族', () => {
+  const coverage = new Map([
+    ['lead', [{ ranges: null, cmap: new Set([0x1f3f3]) }]],
+    ['full', [{ ranges: null, cmap: new Set([0x1f3f3, 0x26a7, 0x301]), emojiVariants: new Set([0x1f3f3, 0x26a7]) }]],
+  ]);
+  /** @param {string} text @param {string[]} [loadedFamilies] @returns {string[]} */
+  function check(text, loadedFamilies = ['Lead', 'Full']) {
+    return findFontProblems({
+      usages: [{ families: 'Lead, Full', text, where: 'p' }],
+      faces: loadedFamilies.map((family) => ({ family, status: 'loaded' })),
+      unknown: [],
+    }, coverage);
+  }
+  for (const suffix of ['', '\uFE0E', '\uFE0F']) {
+    assert.match(check('🏳\u200D⚧' + suffix).join(), /U\+26A7 不在「Lead」里/);
+  }
+  // 相同码位再次出现，VS16 只修饰第二处；首族缺少附标仍须报告。
+  assert.match(check('🏳\u200D🏳\uFE0F\u0301').join(), /U\+0301 不在「Lead」里/);
+  // 首字自身要求变体，或首族已覆盖全部基字而只缺变体，仍可找下一族。
+  for (const text of ['🏳\uFE0F\u200D⚧\uFE0F', '🏳\u200D🏳\uFE0F']) {
+    assert.deepEqual(check(text), []);
+    assert.match(check(text, ['Lead']).join(), /锁定字体「full」没有以 @font-face 加载/);
+  }
+});
 
 test('附加字体守卫拒绝非法范围、未登记字族、样式表错位或文件哈希不匹配', (t) => {
   for (const invalid of ['U+1234567', 'U+110000', 'U+2?????', 'U+00-?F', 'U+20-10', 'U+1?2', 'U+41,']) {
