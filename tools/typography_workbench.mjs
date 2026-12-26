@@ -479,9 +479,14 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
       }
     }
 
-    for (const containerLines of linesByRect.values()) {
+    // 按转储里的片段顺序保留整段行序列，行距只统计片段内的相邻行。
+    const fragmentLines = [...linesByRect.values()];
+    const containerLines = columns ? fragmentLines.flat() : fragmentLines[0];
+    const fragmentEnds = columns ? new Set(fragmentLines.map(group => group.at(-1))) : null;
+    if (containerLines.length >= 2) {
       for (let i = 0; i + 1 < containerLines.length; i++) {
         rhythmSteps.push(containerLines[i + 1].baselineY - containerLines[i].baselineY);
+        if (fragmentEnds?.has(containerLines[i])) rhythmSteps.pop();
       }
     }
   }
