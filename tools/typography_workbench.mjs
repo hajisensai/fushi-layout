@@ -77,7 +77,27 @@ function dedupSorted(values, tol = 1e-3) {
   return out;
 }
 
-/** 从可选的旧版 `DisplayList` 或 `fl-display/2` `Frame` JSON 中提取字形基线列表。 */
+/** @typedef {{sx: number, sy: number, tx: number, ty: number}} BaselineTransform */
+
+/**
+ * 行主序矩阵作用于 CSS 像素列向量。只合成正向轴对齐变换，子组继承父组的限制。
+ * @param {BaselineTransform | null} parent
+ * @param {number[]} matrix
+ * @returns {BaselineTransform | null}
+ */
+function composeBaselineTransform(parent, matrix) {
+  if (!parent || !Array.isArray(matrix) || matrix.length !== 9 || !matrix.every(Number.isFinite)) return null;
+  const [a, c, e, b, d, f, p, q, w] = matrix;
+  if (a <= 0 || d <= 0 || b !== 0 || c !== 0 || p !== 0 || q !== 0 || w !== 1) return null;
+  const sx = parent.sx * a;
+  const sy = parent.sy * d;
+  const tx = parent.sx * e + parent.tx;
+  const ty = parent.sy * f + parent.ty;
+  if (sx <= 0 || sy <= 0 || ![sx, sy, tx, ty].every(Number.isFinite)) return null;
+  return { sx, sy, tx, ty };
+}
+
+/** 从旧版 DisplayList 或 fl-display 帧提取横排基线及对应的字形横向区间。 */
 function extractGlyphBaselines(displayListOrFrame) {
   if (!displayListOrFrame || typeof displayListOrFrame !== 'object') {
     return [];
@@ -90,18 +110,50 @@ function extractGlyphBaselines(displayListOrFrame) {
     items = displayListOrFrame.commands;
   }
 
+  // 普通图层和变换组共用 pop。局部坐标无法可靠换算时，跳过该组直到弹栈。
+  const identity = { sx: 1, sy: 1, tx: 0, ty: 0 };
+  const stack = [identity];
   for (const item of items) {
-    if (item?.op !== 'glyph_run') continue;
+    const transform = stack.at(-1);
+    if (/^push(?:_|$)/.test(item?.op)) {
+      stack.push(item.op === 'push_transform' ? composeBaselineTransform(transform, item.matrix) : transform);
+      continue;
+    }
+    if (item?.op === 'pop') {
+      if (stack.length > 1) stack.pop();
+      continue;
+    }
+    if (!transform || item?.op !== 'glyph_run') continue;
     const fontSize = Number.isFinite(item.font_size) ? item.font_size : 0;
     if (Number.isFinite(item.baseline_y)) {
-      runs.push({ baselineY: item.baseline_y, fontSize });
-    } else if (Array.isArray(item.glyphs) && item.glyphs.length > 0) {
-      // fl-display/2 的横向 glyph_run 每个字形原点 y 即行基线坐标。
-      const ys = item.glyphs.map((g) => g?.y).filter(Number.isFinite);
-      if (ys.length > 0) {
-        runs.push({ baselineY: median(ys), fontSize });
-      }
+      // 旧版 DisplayList 的字形坐标可能相对 run 原点，保留显式基线。
+      if (transform === identity) runs.push({ baselineY: item.baseline_y, fontSize });
+      continue;
     }
+    if (!Array.isArray(item.glyphs) || !item.glyphs.length) continue;
+    // linear 只作用于轮廓。排除旋转、翻转及竖向前进的字形，不能把它再乘到原点。
+    if (item.linear && (item.linear[1] !== 0 || !(item.linear[0] > 0 && item.linear[3] > 0))) continue;
+    if (item.glyphs.some(g => g?.y_advance)) continue;
+
+    // 原点是当前坐标系中的 CSS 像素。只映射每个字形自身的前进区间，不累加或乘 DPR。
+    const { sx, sy, tx, ty } = transform;
+    const ys = [];
+    const spans = [];
+    for (const glyph of item.glyphs) {
+      if (!Number.isFinite(glyph?.y)) continue;
+      const y = glyph.y * sy + ty;
+      if (!Number.isFinite(y)) continue;
+      if (Number.isFinite(glyph.x)) {
+        const x = glyph.x * sx + tx;
+        const end = Number.isFinite(glyph.x_advance) ? x + glyph.x_advance * sx : x;
+        if (!Number.isFinite(x) || !Number.isFinite(end)) continue;
+        spans.push({ left: Math.min(x, end), right: Math.max(x, end) });
+      } else if (transform !== identity) {
+        continue;
+      }
+      ys.push(y);
+    }
+    if (ys.length) runs.push({ baselineY: median(ys), fontSize, spans });
   }
   return runs;
 }
@@ -283,6 +335,8 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
   const lines = [];
   const spacingGaps = [];
   const rhythmSteps = [];
+  const estimated = new Set();
+  const matchedSteps = [];
 
   for (const bucket of containerBuckets.values()) {
     if (!bucket.clusters.length) continue;
@@ -308,16 +362,20 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
       const topY = Math.min(...raw.items.map((it) => it.rect.y));
       const bottomY = Math.max(...raw.items.map((it) => it.rect.y + it.rect.height));
 
-      // 优先匹配显示列表 / Frame 中落在该行纵向区间内、字号最大的正文基线。
+      // 字形须与本行字素范围重合，避免相邻段落串用基线。缺少横坐标时沿用纵向匹配。
+      const leftX = raw.items[0].rect.x;
+      const rightX = Math.max(...raw.items.map(it => it.rect.x + it.rect.width));
       let baselineY = null;
       let bestFontSize = -1;
       for (const run of glyphRuns) {
-        if (run.baselineY >= topY - 2.0 && run.baselineY <= bottomY + 2.0 && run.fontSize >= bestFontSize) {
-          bestFontSize = run.fontSize;
-          baselineY = run.baselineY;
-        }
+        if (run.baselineY < topY - 2.0 || run.baselineY > bottomY + 2.0 || run.fontSize < bestFontSize) continue;
+        if (run.spans?.length && !run.spans.some(({ left, right }) =>
+          left === right ? left >= leftX && left < rightX : left < rightX && right > leftX)) continue;
+        bestFontSize = run.fontSize;
+        baselineY = run.baselineY;
       }
       if (baselineY === null) {
+        estimated.add(lines.length);
         baselineY = topY + (bottomY - topY) * 0.8;
       }
 
@@ -445,7 +503,11 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
 
     if (containerLines.length >= 2) {
       for (let i = 0; i + 1 < containerLines.length; i++) {
-        rhythmSteps.push(containerLines[i + 1].baselineY - containerLines[i].baselineY);
+        const a = containerLines[i];
+        const b = containerLines[i + 1];
+        const step = b.baselineY - a.baselineY;
+        rhythmSteps.push(step);
+        if (!estimated.has(a.index) && !estimated.has(b.index)) matchedSteps.push(step);
       }
     }
   }
@@ -488,8 +550,22 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
     if (gap.stretchRatio > maxStretchRatio) maxStretchRatio = gap.stretchRatio;
   }
 
+  // 全量步长始终包含估计行。只把同一块内两端都匹配到帧的相邻步长单列，不能跨过缺测行。
+  let baselineCoverage;
+  if (estimated.size && Array.isArray(displayListOrFrame?.commands)) {
+    const mean = matchedSteps.length ? matchedSteps.reduce((sum, v) => sum + v, 0) / matchedSteps.length : 0;
+    baselineCoverage = {
+      matchedLines: lines.length - estimated.size,
+      estimatedLines: estimated.size,
+      matchedSteps,
+      matchedStepStdDev: matchedSteps.length < 2 ? null
+        : cleanZero(Math.sqrt(matchedSteps.reduce((sum, v) => sum + (v - mean) ** 2, 0) / matchedSteps.length)),
+    };
+  }
+
   return {
     meta,
+    ...(baselineCoverage && { baselineCoverage }),
     blockRects,
     lines,
     baselineYs,
@@ -647,12 +723,19 @@ function renderPanel(side, analysis, defaultLabel) {
   const imgHtml = imgSrc
     ? `<img class="stage-img" src="${escapeHtml(imgSrc)}" width="${fmtNum(vw, 0)}" height="${fmtNum(vh, 0)}" alt="${label}" />`
     : '';
+  const coverage = analysis.baselineCoverage;
+  const coverageNote = coverage
+    ? `<p class="coverage-note">全量行距含估计 ${escapeHtml(coverage.estimatedLines)} 行，匹配帧基线 ${escapeHtml(coverage.matchedLines)} 行。`
+      + `段内实测步长 ${escapeHtml(coverage.matchedSteps.length)} 个，`
+      + (coverage.matchedStepStdDev === null ? '样本不足，未计算其标准差。' : `其标准差为 ${fmtNum(coverage.matchedStepStdDev, 3)} px。`)
+      + '</p>'
+    : '';
   return `<div class="panel">
     <div class="panel-head">
       <strong>${label}</strong>
       <span class="meta-tag">${engine}</span>
     </div>
-    <div class="stage" style="aspect-ratio: ${fmtNum(vw, 0)} / ${fmtNum(vh, 0)};">
+    ${coverageNote}<div class="stage" style="aspect-ratio: ${fmtNum(vw, 0)} / ${fmtNum(vh, 0)};">
       ${imgHtml}
       ${renderOverlaySvg(analysis, Boolean(imgSrc))}
     </div>
@@ -697,7 +780,9 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
             <td>行距均匀度标准差（lineStepStdDev，越低越稳）</td>
             <td>${fmtNum(bm.lineStepStdDev, 3)} px</td>
             <td>${fmtNum(pm.lineStepStdDev, 3)} px</td>
-            <td>${deltaBadge(bm.lineStepStdDev, pm.lineStepStdDev, true)}</td>
+            <td>${baseAnalysis.baselineCoverage || pubAnalysis.baselineCoverage
+              ? '<span class="badge neutral">基线覆盖不完整</span>'
+              : deltaBadge(bm.lineStepStdDev, pm.lineStepStdDev, true)}</td>
           </tr>
           <tr>
             <td>非末行平均行填充率（avgFillRatio，越高越饱满）</td>
@@ -832,6 +917,7 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
     display: block;
   }
   .stage-img { object-fit: contain; object-position: top left; }
+  .coverage-note { margin: 0; padding: 8px 12px; color: #724315; background: #fff5dc; font-size: 13px; }
   .wire-block { fill: #f9fafb; stroke: #d6dde6; stroke-width: 1; }
   .wire-line { fill: rgba(29, 95, 208, 0.08); stroke: rgba(29, 95, 208, 0.25); stroke-width: 0.75; }
   .grid-baseline { stroke: rgba(29, 95, 208, 0.55); stroke-width: 1; stroke-dasharray: 4 3; }
