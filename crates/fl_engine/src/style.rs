@@ -5988,7 +5988,7 @@ fn extract_src_urls(v: &str) -> Option<Vec<String>> {
             valid |= if name.starts_with(['"', '\'']) {
                 src_url_token(name).is_some()
             } else {
-                !name.is_empty() && name.split_ascii_whitespace().all(query_cond::is_ident)
+                is_unquoted_local_font_name(name)
             };
             continue;
         }
@@ -6019,6 +6019,41 @@ fn extract_src_urls(v: &str) -> Option<Vec<String>> {
         }
     }
     valid.then_some(urls)
+}
+
+/// CSS Fonts 4 §4.3.3.1：未加引号的 local() 名称由自定义标识符组成。
+fn is_unquoted_local_font_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split_ascii_whitespace().all(|word| {
+            word != "-"
+                && query_cond::is_ident(word)
+                && !matches!(
+                    word.to_ascii_lowercase().as_str(),
+                    "inherit"
+                        | "initial"
+                        | "unset"
+                        | "revert"
+                        | "revert-layer"
+                        | "default"
+                        | "serif"
+                        | "sans-serif"
+                        | "system-ui"
+                        | "cursive"
+                        | "fantasy"
+                        | "math"
+                        | "monospace"
+                        | "ui-serif"
+                        | "ui-sans-serif"
+                        | "ui-monospace"
+                        | "ui-rounded"
+                        | "caption"
+                        | "icon"
+                        | "menu"
+                        | "message-box"
+                        | "small-caption"
+                        | "status-bar"
+                )
+        })
 }
 
 /// 参数须是单个字符串或不含未转义空白、括号和引号的 URL。
@@ -6155,6 +6190,10 @@ mod tests {
             "local()",
             "local(123)",
             "local(a,b)",
+            "local(-)",
+            "local(inherit)",
+            "local(SERIF)",
+            "local(default)",
             "url(name space.ttf)",
             "url('a' 'b')",
             "url(absent.ttf) format(woff2-variations)",
@@ -6178,6 +6217,8 @@ mod tests {
             "url(absent.ttf), invalid",
             "url(ahem.woff2) format('svg'), url(absent.ttf)",
             "local('Missing Local Face')",
+            "local(Missing Local Face)",
+            "local('serif')",
             "local('')",
             "url()",
             "url('')",
