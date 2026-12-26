@@ -18,7 +18,7 @@ use crate::text::{
     can_trim_han_kerning_close, can_trim_han_kerning_open, is_space_for_ruby_overhang,
     maybe_han_kerning_middle,
 };
-use icu_properties::{maps, Script};
+use icu_properties::{maps, GraphemeClusterBreak, Script};
 
 /// Blink `kHanKerningHalf` / `kHanKerningQuarter`。
 const HAN_KERNING_HALF: f64 = 0.5;
@@ -102,6 +102,35 @@ fn emphasis_on_ruby_side(ruby: &ComputedStyle, text: &ComputedStyle) -> bool {
 fn is_jlreq_han_ideograph(ch: char) -> bool {
     maps::script().get(ch) == Script::Han
         || matches!(ch, '\u{3005}' | '\u{3006}' | '\u{3007}' | '\u{303B}')
+}
+
+/// 字素按文本节点切分，UAX #29 GB9 的 Extend（浊点、异体选择符等）可能独占行内项。
+/// 只在本行连续文本中找回假名基字，不从独立附标跨过盒边、控制项或其他文字借宽。
+fn auto_start_neighbor(items: &[InlineItem], last: usize) -> Option<usize> {
+    let mut i = last;
+    while !items[i].shaped_text.is_empty()
+        && items[i]
+            .shaped_text
+            .chars()
+            .all(|ch| maps::grapheme_cluster_break().get(ch) == GraphemeClusterBreak::Extend)
+    {
+        i = i.checked_sub(1)?;
+        if !is_text(&items[i])
+            || items[i..=i + 1]
+                .iter()
+                .any(|item| item.edges.iter().any(|edge| edge.advance != 0.0))
+        {
+            return None;
+        }
+    }
+    // 与末端一致，按簇首分类。JLREQ §3.3.7 禁止注音探入前邻汉字。
+    let ch = items[i].shaped_text.chars().next()?;
+    if is_jlreq_han_ideograph(ch)
+        || (i != last && !matches!(maps::script().get(ch), Script::Hiragana | Script::Katakana))
+    {
+        return None;
+    }
+    Some(i)
 }
 
 impl LayoutContext<'_> {
@@ -508,24 +537,20 @@ impl LayoutContext<'_> {
         if !is_text(prev) {
             return 0.0;
         }
-        let ruby_style = self.style(q.ruby_elem);
-        let prev_style = self.style(prev.owner_elem);
-        if prev_style.font_size.max(0.0) > ruby_style.font_size.max(0.0)
-            || emphasis_on_ruby_side(ruby_style, prev_style)
+        let neighbor = if spaces {
+            q.idx - 1
+        } else if let Some(i) = auto_start_neighbor(items, q.idx - 1) {
+            i
+        } else {
+            return 0.0;
+        };
+        if !items[neighbor..q.idx]
+            .iter()
+            .all(|item| self.neighbor_allows(q, item))
         {
             return 0.0;
         }
-        if !spaces
-            && prev
-                .shaped_text
-                .chars()
-                .next_back()
-                .is_some_and(is_jlreq_han_ideograph)
-        {
-            // JLREQ §3.3.7：严禁注音探入前邻汉字，避免造成相邻汉字误读。
-            return 0.0;
-        }
-        let begin = Self::text_run_start(items, q.idx - 1);
+        let begin = Self::text_run_start(items, neighbor);
         let run = &items[begin..q.idx];
         let advances = self.shape_ruby_run(run, q.vertical).advances;
         if spaces {
@@ -549,8 +574,8 @@ impl LayoutContext<'_> {
         q.line_items[q.idx + 1..].iter().chain(q.following.iter())
     }
 
-    /// 相邻文本是否允许末端探出（字号与着重号条件）。
-    fn end_neighbor_allows(&self, q: &RubyOverhangQuery<'_>, text: &InlineItem) -> bool {
+    /// 相邻文本是否允许探出（字号与着重号条件）。
+    fn neighbor_allows(&self, q: &RubyOverhangQuery<'_>, text: &InlineItem) -> bool {
         let ruby_style = self.style(q.ruby_elem);
         let text_style = self.style(text.owner_elem);
         ruby_style.font_size.max(0.0) >= text_style.font_size.max(0.0)
@@ -580,7 +605,7 @@ impl LayoutContext<'_> {
             return 0.0;
         };
         if !is_text(first)
-            || !self.end_neighbor_allows(q, first)
+            || !self.neighbor_allows(q, first)
             || first
                 .shaped_text
                 .chars()
@@ -625,7 +650,7 @@ impl LayoutContext<'_> {
             if is_control(it) {
                 after.next();
                 k += 1;
-                if !self.end_neighbor_allows(q, it) {
+                if !self.neighbor_allows(q, it) {
                     prev_char = it.shaped_text.chars().next_back();
                     continue;
                 }
@@ -660,7 +685,7 @@ impl LayoutContext<'_> {
                 run.push(x.clone());
             }
             k += run.len();
-            if !self.end_neighbor_allows(q, it) {
+            if !self.neighbor_allows(q, it) {
                 prev_char = run.last().and_then(|x| x.shaped_text.chars().next_back());
                 continue;
             }
