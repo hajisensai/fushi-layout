@@ -7,7 +7,7 @@
 // - <style> 用 CSSOM 当前规则重写（捕获 insertRule 之类的运行期修改），内联 style 属性随 DOM 带走；
 // - 带脚本的 MDX 条目：沙箱 iframe 在页面里执行完后，经 CDP 进 iframe 定格其 DOM，写回 srcdoc，
 //   去掉 sandbox / csp 属性（脚本已惰性化，去掉它们只为让定格文档能引用锁定字体）；
-// - 画布不读取或保存位图。已取得绘图上下文或移交离屏的画布由保真判断排除；
+// - 画布位图不进快照。观察到成功取得绘图上下文或移交离屏时，保真检查保守排除该用例；
 // - CSP <meta> 的 http-equiv 改名失效（属性不进 L1）。
 //
 // 宿主替身（与 Fushi 的差别，均不改布局语义，见报告「宿主替身」一节）：
@@ -667,7 +667,7 @@ function collectScCss(yomitanDicts, dictAnon, counterStyles) {
 
 // 在页面脚本之前记录已取得上下文或已移交的画布。主动调用 getContext 会锁定绘图模式，
 // 因而只观察页面自身成功的调用。静态 HTML 不含位图，保守排除仍连接在文档中的这些画布。
-function observeCanvas() {
+export function observeCanvas() {
   const seen = new WeakSet();
   /** @type {WeakRef<HTMLCanvasElement>[]} */
   const refs = [];
@@ -685,7 +685,7 @@ function observeCanvas() {
       },
     });
   }
-  Object.defineProperty(window, '__flCanvasUsed', {
+  Object.defineProperty(window, '__flCanvasContextObserved', {
     get: () => refs.some((ref) => ref.deref()?.isConnected),
   });
 }
@@ -707,14 +707,14 @@ export async function monitorCanvas(cdp, sid) {
     stop();
     throw error;
   }
-  const used = async (/** @type {string} */ frameId) => {
+  const hasObservedContext = async (/** @type {string} */ frameId) => {
     const contextId = contexts.get(frameId);
     if (contextId === undefined) throw new Error('缺少画布所在的宿主执行环境');
-    const r = await cdp.send('Runtime.evaluate', { contextId, expression: 'window.__flCanvasUsed', returnByValue: true }, sid);
-    if (typeof r.result?.value !== 'boolean') throw new Error('未能确认宿主画布状态');
+    const r = await cdp.send('Runtime.evaluate', { contextId, expression: 'window.__flCanvasContextObserved', returnByValue: true }, sid);
+    if (typeof r.result?.value !== 'boolean') throw new Error('未能取得宿主画布观察记录');
     return r.result.value;
   };
-  return { used, stop };
+  return { hasObservedContext, stop };
 }
 
 /**
@@ -803,7 +803,7 @@ async function renderOne(cdp, job) {
     const { frameTree } = await cdp.send('Page.getFrameTree', {}, sid);
     let frameIdx = 0;
     let cssomStyles = 0;
-    let canvasUsed = false;
+    let canvasContextObserved = false;
     for (const child of frameTree.childFrames ?? []) {
       const frameId = child.frame.id;
       const owner = await cdp.send('DOM.getFrameOwner', { frameId }, sid).catch(() => null);
@@ -820,7 +820,7 @@ async function renderOne(cdp, job) {
       );
       const fs = await cdp.send('Runtime.evaluate', { expression: 'window.__flFreezeStats?.cssom ?? 0', returnByValue: true, contextId: world.executionContextId }, sid);
       cssomStyles += Number(fs.result?.value ?? 0);
-      canvasUsed ||= await canvas.used(frameId);
+      if (await canvas.hasObservedContext(frameId)) canvasContextObserved = true;
     }
     await ev('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))', true);
 
@@ -839,8 +839,8 @@ async function renderOne(cdp, job) {
     );
     const html = await evaluateString(cdp, sid, `(${freezeDocument.toString()})(${JSON.stringify(frames)}, '', [], false, ${JSON.stringify(LAYER_ORDER_ATTR)})`);
     cssomStyles += Number(await ev('window.__flFreezeStats?.cssom ?? 0'));
-    canvasUsed ||= await canvas.used(frameTree.frame.id);
     const restoredAnchors = Number(await ev('window.__flFreezeStats.restoredAnchors'));
+    stable.canvasContextObserved = await canvas.hasObservedContext(frameTree.frame.id) || canvasContextObserved;
     if (job.offline && !isOfflineSnapshot(html)) throw new Error('快照未满足离线限制，拒绝写出');
     mkdirSync(dirname(job.outSnapshot), { recursive: true });
     writeFileSync(job.outSnapshot, html);
@@ -853,7 +853,7 @@ async function renderOne(cdp, job) {
     mkdirSync(dirname(job.outLive), { recursive: true });
     writeFileSync(job.outLive, JSON.stringify(dump));
     mkdirSync(dirname(job.outFeatures), { recursive: true });
-    writeFileSync(job.outFeatures, JSON.stringify({ stable: { ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors, restoredAnchors, cssomStyles, canvasUsed }, features, scCss }));
+    writeFileSync(job.outFeatures, JSON.stringify({ stable: { ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors, restoredAnchors, cssomStyles }, features, scCss }));
     return { ok: true };
   } finally {
     offCanvas();

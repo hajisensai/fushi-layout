@@ -184,12 +184,12 @@ export function isRowGroupOnly(mismatches, hoisted, maxDelta = ROWGROUP_MAX_DELT
 }
 
 /**
- * L1 不含画布位图。即使几何相同或仅有表格行组差异，静态标签仍无法保证画布保真。
+ * L1 不含画布位图。成功取得绘图上下文或移交离屏可以确认绘图接口已启用，无法证明仍有笔迹。
  * @param {Pick<CaseResult, 'fidelity' | 'fidelityKinds'>} result
- * @param {boolean} [canvasUsed]
+ * @param {boolean} [canvasContextObserved]
  */
-export function accountForCanvas(result, canvasUsed) {
-  if (!canvasUsed) return;
+export function accountForCanvas(result, canvasContextObserved) {
+  if (!canvasContextObserved) return;
   result.fidelity = 'mismatch';
   result.fidelityKinds.canvas_context = 1;
 }
@@ -337,7 +337,6 @@ export async function runEngine(opt) {
           );
         }
       }
-      accountForCanvas(res, stable.canvasUsed);
       const caseId = JSON.parse(readFileSync(ref, 'utf8')).meta.case_id;
       const act = join(opt.work, 'engine', hostKey, `${j.id}.json`);
       mkdirSync(dirname(act), { recursive: true });
@@ -351,6 +350,7 @@ export async function runEngine(opt) {
       if (existsSync(hyphenData)) args.push('--hyphen-data', hyphenData);
       // 像素守卫按目录和文件名校验用例 + 变体；使用同一参考文件的相对路径。
       const frame = join(opt.work, 'frames', hostKey, relative(refDir, ref).replace(/\.json$/, '.png'));
+      accountForCanvas(res, stable.canvasContextObserved);
       if (opt.pixels && res.fidelity === 'exact') res.pixels = { painter: opt.painter ?? 'tiny-skia', pass: false, failedPixels: null };
       const e = await run(engine, args, 180000);
       res.engineExit = e.timedOut ? -1 : e.code;
