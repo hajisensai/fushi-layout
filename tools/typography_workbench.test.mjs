@@ -380,3 +380,62 @@ test('parseCliArgs 与离线 runCli 端到端生成报告并在结束时清理�
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+/** 每个子块独立排版。坐标按 DOM 顺序输入，屏幕上的行序可以交错。 */
+function gridDump(blocks) {
+  const rect = { x: 0, y: 0, width: 280, height: 240 };
+  const children = blocks.map(([x, ...ys], i) => ({
+    tag: 'p', path: String(i),
+    rect: { x, y: ys[0], width: 110, height: ys.at(-1) + 20 - ys[0] },
+    texts: [{ node_index: 0, clusters: ys.map((y, j) => makeCluster(j, '行', x, y, 20)) }],
+  }));
+  return { schema: 'fl-tree/2', root: { tag: 'body', rect, children } };
+}
+
+/** 两个面板分别走转储与预分析入口，提取全部标注的位置和数值。 */
+function checkGrid(dump, steps, expected) {
+  const analysis = analyzeLayoutDump(dump);
+  assert.deepEqual(analysis.lineSteps, steps);
+  const saved = JSON.stringify(analysis);
+  const html = renderWorkbenchHtml({ cases: [{ baseline: { dump }, publication: { analysis } }] });
+  assert.equal(JSON.stringify(analysis), saved);
+  const grids = [...html.matchAll(/<g class="layer-grid"[^>]*>([\s\S]*?)<\/g>/g)];
+  assert.equal(grids.length, 2);
+  for (const [, grid] of grids) {
+    assert.equal((grid.match(/class="grid-baseline"/g) ?? []).length, analysis.lines.length);
+    const labels = [...grid.matchAll(/<text x="([^"]+)" y="([^"]+)" class="grid-step-label">Δ([^<]+)px<\/text>/g)];
+    assert.deepEqual(labels.map(([, x, y, step]) => [Number(x), Number(y), Number(step)]), expected);
+  }
+}
+
+test('行网格按独立块标步长，不标段间留白或夹在中间的单行块', () => {
+  checkGrid(gridDump([[4, 112, 150], [4, 8, 40], [4, 78]]), [38, 32], [[56, 147, 38], [56, 40, 32]]);
+});
+
+test('等高双栏的两个行距分别标在各自栏内', () => {
+  checkGrid(gridDump([[4, 8, 40], [144, 8, 40]]), [32, 32], [[56, 40, 32], [196, 40, 32]]);
+});
+
+test('错位双栏各自配对，步长与指标一致且不跨栏', () => {
+  checkGrid(gridDump([[144, 20, 56], [4, 8, 40]]), [36, 32], [[196, 54, 36], [56, 40, 32]]);
+});
+
+test('全单行块采用去重后的全局基线，空页与单行不标步长', () => {
+  checkGrid(gridDump([[4, 8], [144, 8], [4, 40]]), [32], [[222, 40, 32]]);
+  checkGrid(gridDump([[4, 8], [144, 8]]), [], []);
+  checkGrid(gridDump([[4, 8], [144, 8.0005], [4, 40]]), [32], [[222, 40, 32]]);
+  checkGrid(gridDump([[4, 8]]), [], []);
+  checkGrid(gridDump([]), [], []);
+});
+
+test('行高差异导致基线顺序反转时，步长仍按原行顶顺序计量', () => {
+  const dump = gridDump([[4, 8, 28]]);
+  dump.root.children[0].texts[0].clusters[0].rects[0].height = 60;
+  checkGrid(dump, [-12], [[56, 50, -12]]);
+});
+
+test('窄栏的步长标注起点不能越过该栏左边界', () => {
+  const dump = gridDump([[144, 8, 40]]);
+  dump.root.children[0].rect.width = 48;
+  checkGrid(dump, [32], [[144, 40, 32]]);
+});
