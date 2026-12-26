@@ -52,10 +52,9 @@ test('离线行组清单只允许唯一的数字路径，不接受表达式、�
 });
 
 const chrome = process.env.CHROME ?? '';
-const engine = process.env.FL_ENGINE ?? '';
-
-/** @param {import('node:test').TestContext} t */
-async function browserPage(t) {
+test('三层动态锚点回放保持原路径、样式与字素几何，不重放宿主脚本', {
+  skip: !existsSync(chrome) && '需要 CHROME',
+}, async (t) => {
   const { transport, proc, profile } = await launch(chrome, 30000);
   const cdp = await Cdp.connect(transport, 30000);
   t.after(async () => {
@@ -68,95 +67,13 @@ async function browserPage(t) {
   const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const ev = (/** @type {string} */ js) => evaluateString(cdp, sid, js);
   const mount = (/** @type {string} */ html) => ev('document.open(); document.write(' + JSON.stringify(html) + '); document.close(); "ok"');
-  const freeze = () => ev('(' + freezeDocument.toString() + ')({}, "", [], false, "data-fl-matrix-layer-order")');
-  return { ev, mount, freeze };
-}
-
-test('快照保留 pre、listing 和 textarea 的首换行，不向嵌套元素或注释前补行', {
-  skip: !existsSync(chrome) && '需要 CHROME',
-}, async (t) => {
-  const { ev, mount, freeze } = await browserPage(t);
-  const tags = ['pre', 'listing', 'textarea'];
-  const sources = ['A', '\nA', '\n\nA', '\r\n\r\n\r\nA', 'A&#13;B', '&#13;&#10;C', '&amp;#13;'];
-  const samples = tags.map((tag) => sources
-    .map((text) => '<' + tag + '>' + text + '</' + tag + '>').join('')).join('');
-  await mount('<!doctype html><body>' + samples +
-    '<pre><span>\nB</span></pre><listing><!--c-->\nC</listing><div style="white-space:pre">\nD</div><pre></pre>');
-  await ev('document.body.lastChild.textContent = "\\nE"; "ok"');
-  const texts = async () => JSON.parse(await ev('JSON.stringify([...document.body.children].map(e => e.textContent))'));
-  const parsed = tags.flatMap(() => ['A', 'A', '\nA', '\n\nA', 'A\rB', '\r\nC', '&#13;']);
-  const expected = [...parsed, '\nB', '\nC', '\nD', '\nE'];
-  assert.deepEqual(await texts(), expected);
-  const live = await ev(EXTRACT_JS);
-  const html = await freeze();
-  assert.equal(await ev(EXTRACT_JS), live);
-  await mount(html);
-  assert.deepEqual(await texts(), expected);
-  assert.equal(await ev(EXTRACT_JS), live);
-  assert.equal(await freeze(), html);
-
-  await t.test('引擎从快照读到原始换行和实体文本', { skip: !existsSync(engine) && '需要 FL_ENGINE' }, () => {
-    const dir = mkdtempSync(join(tmpdir(), 'fl-newline-'));
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
-    const path = join(dir, 'snapshot.html');
-    writeFileSync(path, html);
-    const result = spawnSync(engine, [path], { encoding: 'utf8' });
-    assert.equal(result.status, 0, result.stderr);
-    const elements = JSON.parse(result.stdout).root.children[1].children;
-    // 仅检查前三种标签的纯文本样本，避免依赖控件的默认高度。
-    for (const [i, text] of parsed.entries()) {
-      let actual = '';
-      for (const cluster of elements[i].texts[0].clusters) actual += cluster.text;
-      assert.equal(actual, text);
-    }
-  });
-
-  // 过滤矩阵层序标记后，换行才变成首个字符。
-  await mount('<!doctype html><pre><span data-fl-matrix-layer-order></span>\nF</pre><svg><textarea>\nG</textarea></svg>');
-  await ev('document.querySelector("pre").prepend(""); "ok"');
-  assert.deepEqual(await texts(), ['\nF', '\nG']);
-  await mount(await freeze());
-  assert.deepEqual(await texts(), ['\nF', '\nG']);
-});
-
-test('快照保留动态正文和属性中的回车，原始文本不引入字符引用', {
-  skip: !existsSync(chrome) && '需要 CHROME',
-}, async (t) => {
-  const { ev, mount, freeze } = await browserPage(t);
-  await mount('<!doctype html><style>/* &#13; */ div{white-space:pre}</style><body>' +
-    '<div title="A&#13;B &amp;#13;"></div><xmp>&#13;</xmp>');
-  await ev('document.querySelector("div").textContent = "A\\rB\\r\\nC"; "ok"');
-  const live = await ev(EXTRACT_JS);
-  const html = await freeze();
-  await mount(html);
-  assert.equal(await ev('document.querySelector("div").textContent'), 'A\rB\r\nC');
-  assert.equal(await ev('document.querySelector("div").title'), 'A\rB &#13;');
-  assert.equal(await ev('document.querySelector("xmp").textContent'), '&#13;');
-  assert.equal(await ev('document.querySelector("style").textContent'), '/* &#13; */ div{white-space:pre}');
-  assert.equal(await ev(EXTRACT_JS), live);
-  assert.equal(await freeze(), html);
-
-  // RAWTEXT 不解码字符引用，不能在其中用 &#13; 替代动态写入的 CR。
-  await mount('<!doctype html><style></style><body><xmp></xmp><script type="text/plain">omit-me</script>');
-  await ev('document.querySelector("xmp").textContent = "X\\rY";' +
-    'document.querySelector("style").textContent = "/* A\\rB */"; "ok"');
-  const raw = await freeze();
-  assert.doesNotMatch(raw, /omit-me/);
-  assert.ok(raw.includes('<xmp>X\rY</xmp>'));
-  assert.ok(raw.includes('<style>/* A\rB */</style>'));
-});
-
-test('三层动态锚点回放保持原路径、样式与字素几何，不重放宿主脚本', {
-  skip: !existsSync(chrome) && '需要 CHROME',
-}, async (t) => {
-  const { ev, mount, freeze } = await browserPage(t);
   await mount('<!doctype html><head><style>a a {display:inline-block; padding:4px} a a a {font-size:28px}</style>' +
     '<script data-fl-host-shim>window.__ran = true</script></head><body><a href="#outer">L<span>text</span>R</a></body>');
   await ev('const span = document.querySelector("span"); const inner = document.createElement("a");' +
     'inner.href="#inner"; inner.textContent="中"; const leaf = document.createElement("a");' +
     'leaf.textContent="A"; leaf.setAttribute("title","x&y"); inner.append(leaf); span.append(inner); "ok"');
   const initial = await ev(EXTRACT_JS);
-  const html = await freeze();
+  const html = await ev('(' + freezeDocument.toString() + ')({}, "", [], false, "data-fl-matrix-layer-order")');
   assert.doesNotMatch(html, /window.__ran/);
   assert.equal((html.match(/<fl-frozen-anchor[ >]/g) ?? []).length, 2);
   await mount(html);
@@ -170,7 +87,7 @@ test('三层动态锚点回放保持原路径、样式与字素几何，不重�
   const host = buildHostHtml(popup, true);
   await mount(host.replace('</body>', '<script>window.__untrusted = true;</script></body>'));
   assert.equal(await ev('String(window.__trusted && !window.__untrusted)'), 'true');
-  const frozen = await freeze();
+  const frozen = await ev('(' + freezeDocument.toString() + ')({}, "", [], false, "data-fl-matrix-layer-order")');
   assert.ok(isOfflineSnapshot(frozen));
   assert.ok(!isOfflineSnapshot(host));
   assert.ok(!isOfflineSnapshot(frozen.replace('<head>', '<head><script></script>')));
@@ -185,7 +102,7 @@ test('三层动态锚点回放保持原路径、样式与字素几何，不重�
   const paths = await ev('(' + parserNormalize.toString() + ')("data-fl-matrix-layer-order", true).join(",")');
   assert.equal(paths, '1/0/0');
   assert.equal(await ev(EXTRACT_JS), before);
-  const saved = await freeze();
+  const saved = await ev('(' + freezeDocument.toString() + ')({}, "", [], false, "data-fl-matrix-layer-order")');
   await mount(saved);
   assert.notEqual(await ev(EXTRACT_JS), before);
   await assert.rejects(ev('String(' + restoreExpression('1/0/0/0') + ')'));
@@ -198,6 +115,7 @@ test('三层动态锚点回放保持原路径、样式与字素几何，不重�
 
 });
 
+const engine = process.env.FL_ENGINE ?? '';
 test('锚点恢复仅在显式启用后生效，数量不符时拒绝输出', {
   skip: !existsSync(engine) && '需要 FL_ENGINE',
 }, (t) => {

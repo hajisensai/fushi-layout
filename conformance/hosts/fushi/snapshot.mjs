@@ -427,6 +427,7 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
       return;
     }
     const lower = el.localName;
+    const startTagIndex = out.length;
     if (lower === 'script') {
       out.push(`<script${attrs(el, new Set(['type', 'src']), [['type', 'text/x-fl-frozen']])}></script>`);
       return;
@@ -455,7 +456,6 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
       return;
     }
     out.push(`<${tag}${attrs(el, NONE, [])}>`);
-    const contentStart = out.length;
     if (lower === 'template') {
       for (const c of el.content.childNodes) walk(c, false);
     } else if (!VOID.has(lower)) {
@@ -466,7 +466,9 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
       }
       for (const c of el.childNodes) walk(c, RAW.has(lower));
     }
-    // HTML 解析会吞掉这三种开始标签后的一个 LF。以实际输出为准，首节点可能被过滤。
+    // 开始标签占一个输出片段。以实际输出为准，首个子节点可能被过滤。
+    // HTML 解析会吞掉这三种开始标签后的一个 LF。
+    const contentStart = startTagIndex + 1;
     if ((lower === 'pre' || lower === 'listing' || lower === 'textarea') &&
         el.namespaceURI === 'http://www.w3.org/1999/xhtml' && out[contentStart]?.startsWith('\n')) {
       out[contentStart] = '\n' + out[contentStart];
