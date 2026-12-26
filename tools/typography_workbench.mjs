@@ -332,11 +332,11 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
 
   walk(dump.root, 'root', rootRect, false, null);
 
+  const estimated = new Set();
+  const matchedSteps = [];
   const lines = [];
   const spacingGaps = [];
   const rhythmSteps = [];
-  const estimated = new Set();
-  const matchedSteps = [];
 
   for (const bucket of containerBuckets.values()) {
     if (!bucket.clusters.length) continue;
@@ -364,7 +364,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
 
       // 字形须与本行字素范围重合，避免相邻段落串用基线。缺少横坐标时沿用纵向匹配。
       const leftX = raw.items[0].rect.x;
-      const rightX = Math.max(...raw.items.map(it => it.rect.x + it.rect.width));
+      const rightX = raw.items.reduce((right, { rect }) => Math.max(right, rect.x + rect.width), leftX);
       let baselineY = null;
       let bestFontSize = -1;
       for (const run of glyphRuns) {
@@ -503,11 +503,10 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
 
     if (containerLines.length >= 2) {
       for (let i = 0; i + 1 < containerLines.length; i++) {
-        const a = containerLines[i];
-        const b = containerLines[i + 1];
-        const step = b.baselineY - a.baselineY;
-        rhythmSteps.push(step);
-        if (!estimated.has(a.index) && !estimated.has(b.index)) matchedSteps.push(step);
+        rhythmSteps.push(containerLines[i + 1].baselineY - containerLines[i].baselineY);
+        if (!estimated.has(containerLines[i].index) && !estimated.has(containerLines[i + 1].index)) {
+          matchedSteps.push(rhythmSteps.at(-1));
+        }
       }
     }
   }
