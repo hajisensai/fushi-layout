@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, linkSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { aggregate, visibleRuns, breaks, manifestPath, publicSummary } from './report.mjs';
+import { aggregate, visibleRuns, breaks, manifestPath, publicSummary, sameCaseId } from './report.mjs';
 
 const ok = { q0Text: true, q1Geometry: true, q1: true, q2: true };
 const group = { minimum: 1, variants: ['one', 'two'],
@@ -30,6 +30,64 @@ test('缺组合、缺组样本、工具异常和重复文档不能静默通过',
   assert.ok(!JSON.stringify(result).includes('private'));
   assert.throws(() => aggregate({ ...plan, groups: [group, group] }, sample => sample));
   assert.throws(() => aggregate({ ...plan, groups: [] }, sample => sample));
+});
+
+test('转储和断点的 case_id 必须是非空白字符串，按原值匹配', () => {
+  for (const id of [undefined, null, 0, '', ' ', '\t\r\n', '\u3000', '\u00a0\ufeff']) {
+    assert.equal(sameCaseId(id, id), false);
+  }
+  for (const id of ['0', 'external/sample-01234567.html', ' 章节 甲 /正文.html ']) {
+    assert.equal(sameCaseId(id, id), true);
+    assert.equal(sameCaseId(id, id + ' '), false);
+    assert.equal(sameCaseId(' ' + id, id), false);
+  }
+});
+
+test('不同文档不能重复使用同一参考转储凑足组内或跨组样本数', () => {
+  const first = { id: 'a', samples: { v: { reference: 'ref/a.json', actual: 'out/a.json' } } };
+  const second = { ...first, id: 'b' };
+  const one = { minimum: 1, variants: ['v'], documents: [first] };
+  const alias = { id: 'c', samples: { v: { reference: 'ref\\a.json', actual: 'out/c.json' } } };
+  for (const groups of [
+    [{ ...one, minimum: 2, documents: [first, second] }],
+    [one, { ...one, documents: [alias] }],
+  ]) {
+    assert.throws(() => aggregate({ ...plan, groups }, () => ok), /输入或证据无效/);
+  }
+});
+
+test('同一参考文件的硬链接不能重复计数，独立文件不按内容合并', t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'fl-corpus-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const original = join(root, 'a.json');
+  writeFileSync(original, '{}');
+  linkSync(original, join(root, 'link.json'));
+  copyFileSync(original, join(root, 'copy.json'));
+  const documents = ['a.json', 'copy.json'].map((reference, i) => ({
+    id: String(i), samples: { v: { reference } },
+  }));
+  const data = { ...plan, groups: [{ minimum: 2, variants: ['v'], documents }] };
+  const report = aggregate(data, () => ok, root);
+  assert.equal(report.q1.pass, 2);
+  assert.ok(!JSON.stringify(report).includes(root));
+  documents[1].samples.v.reference = 'link.json';
+  assert.throws(() => aggregate(data, () => ok, root), /输入或证据无效/);
+});
+
+test('不同参考转储可分别计数，重复读取失败仍逐变体记错', () => {
+  const documents = ['a', 'b'].map(id => ({ id, samples: {
+    one: { reference: 'ref/' + id + '.json' }, two: { reference: 'missing.json' },
+  } }));
+  const data = { ...plan, groups: [{ ...group, documents, minimum: 2 }] };
+  const result = aggregate(data, (sample, variant) => {
+    if (variant === 'two') throw new Error('missing');
+    return ok;
+  });
+  assert.equal(result.documents, 2);
+  assert.equal(result.errors, 2);
+  assert.equal(result.q1.unverified, 2);
+  assert.equal(result.groups[0].insufficient, false);
+  assert.ok(!JSON.stringify(result).includes('ref/'));
 });
 
 test('正文保留重复和顺序，不计没有矩形的隐藏文字', () => {

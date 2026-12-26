@@ -98,13 +98,19 @@ export function breaks(value, tree) {
   return result;
 }
 
+// 空白不能充当证据标识。仅用 trim 判空，匹配仍保留文件名中的空格。
+/** @param {unknown} expected @param {unknown} actual @returns {boolean} */
+export function sameCaseId(expected, actual) {
+  return typeof expected === 'string' && expected.trim().length > 0 && expected === actual;
+}
+
 export function measure(binary, root, sample, expectedVariant) {
   const ref = file(root, sample.reference);
   const actual = file(root, sample.actual);
   requireValid(ref !== actual);
   const r = read(ref), a = read(actual);
   requireValid(r.meta.variant === expectedVariant && a.meta.variant === expectedVariant &&
-    r.meta.case_id === a.meta.case_id && r.meta.engine.startsWith('chromium/') &&
+    sameCaseId(r.meta.case_id, a.meta.case_id) && r.meta.engine.startsWith('chromium/') &&
     a.meta.engine.startsWith('fushi-layout/'));
   const child = spawnSync(binary, ['diff', ref, actual, '--quality'], {
     encoding: 'utf8', timeout: 60000, windowsHide: true,
@@ -119,7 +125,7 @@ export function measure(binary, root, sample, expectedVariant) {
   let q1 = q1Geometry ? null : false;
   if (sample.breaks != null) {
     const b = read(file(root, sample.breaks));
-    requireValid(b.case_id === r.meta.case_id && b.variant === expectedVariant);
+    requireValid(sameCaseId(r.meta.case_id, b.case_id) && b.variant === expectedVariant);
     const same = ['lines', 'columns'].map(key =>
       JSON.stringify(breaks(b.reference[key], r)) === JSON.stringify(breaks(b.actual[key], a)));
     q1 = q1Geometry && same.every(Boolean);
@@ -137,9 +143,19 @@ function tally(rows) {
   return counts;
 }
 
-export function aggregate(plan, run) {
+// 生产入口提供授权根，用设备号和文件号识别硬链接。文件号不可用或只在内存中汇总时按路径去重。
+/** @param {string | undefined} root @param {string} name @returns {string} */
+function referenceKey(root, name) {
+  if (root !== undefined) {
+    const { dev, ino } = statSync(file(root, name), { bigint: true });
+    if (ino !== 0n) return `${dev}:${ino}`;
+  }
+  return name.replaceAll('\\', '/');
+}
+
+export function aggregate(plan, run, root = undefined) {
   requireValid(categories.includes(plan.category) && Array.isArray(plan.groups) && plan.groups.length);
-  const all = [], seen = new Set();
+  const all = [], seen = new Set(), references = new Set();
   let errors = 0;
   const groups = plan.groups.map((group, index) => {
     const { variants, minimum, documents } = group;
@@ -150,13 +166,23 @@ export function aggregate(plan, run) {
       requireValid(typeof doc.id === 'string' && doc.id && !seen.has(doc.id));
       seen.add(doc.id);
       const results = variants.map(variant => {
+        let sample, result;
         try {
           requireValid(Object.hasOwn(doc.samples, variant));
-          return run(doc.samples[variant], variant);
+          sample = doc.samples[variant];
+          result = run(sample, variant);
         } catch {
           errors++;
           return {};
         }
+        // 清单可另取文档 ID，但同一参考转储只能计一次。
+        // 在测量后检查，保留缺文件等逐变体错误；重复证据则使整份清单无效。
+        if (typeof sample?.reference === 'string') {
+          const key = referenceKey(root, sample.reference);
+          requireValid(!references.has(key));
+          references.add(key);
+        }
+        return result;
       });
       const row = {};
       for (const key of stages) {
@@ -200,8 +226,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     const manifest = manifestPath(process.argv[2]);
     const tool = executable(process.argv[3]);
+    const root = dirname(manifest);
     const report = publicSummary(aggregate(read(manifest), (sample, variant) =>
-      measure(tool, dirname(manifest), sample, variant)));
+      measure(tool, root, sample, variant), root));
     process.stdout.write(JSON.stringify(report, null, 2) + '\n');
     if (report.errors || report.groups.some(g => g.insufficient)) process.exitCode = 2;
     else if (stages.some(k => report[k].fail || report[k].unverified)) process.exitCode = 1;
