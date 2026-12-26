@@ -129,6 +129,30 @@ function classifyStretchLevel(kind, gapPx, emSize, nominalSpace) {
 }
 
 /**
+ * 按显式、横向互不重叠的块片段归属字素。越界或归属不明时整块沿用原分析。
+ * @template {{ x: number, y: number, width: number, height: number }} Rect
+ * @param {{ rect: Rect, ruby?: { rect: Rect } | null }[]} items
+ * @param {Rect[] | undefined} fragments
+ * @returns {Rect[] | null}
+ */
+function columnRects(items, fragments) {
+  if (!fragments || !fragments.every(f => isFiniteRect(f) && f.width > 0 && f.height > 0)) return null;
+  const byX = [...fragments].sort((a, b) => a.x - b.x);
+  for (let i = 1; i < byX.length; i++) {
+    if (byX[i - 1].x + byX[i - 1].width > byX[i].x) return null;
+  }
+
+  const result = [];
+  for (const { rect, ruby } of items) {
+    const part = byX.find(f => rect.x >= f.x && rect.x + rect.width <= f.x + f.width);
+    if (!part || rect.y < part.y || rect.y + rect.height > part.y + part.height) return null;
+    if (ruby && (ruby.rect.x < part.x || ruby.rect.x + ruby.rect.width > part.x + part.width)) return null;
+    result.push(part);
+  }
+  return result;
+}
+
+/**
  * 解析 `fl-tree/2` 布局转储 JSON（及可选 `DisplayList` / `fl-display/2` 帧 JSON），
  * 返回结构化的排版美学诊断数据。
  */
@@ -158,6 +182,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
 
   /** 按块容器路径归集正文可见字素簇。 */
   const containerBuckets = new Map();
+  const blockFragments = new Map();
   const rubyBoxes = [];
   const overhangSpans = [];
   const hangingBoxes = [];
@@ -245,6 +270,9 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
     if (!nextInAnnotation && BLOCK_TAGS.has(tag) && rect && rect.width > 0) {
       activePath = path || tag;
       activeRect = rect;
+      if (Array.isArray(node.fragments) && node.fragments.length > 1) {
+        blockFragments.set(activePath, node.fragments);
+      }
       if (tag !== 'body' && tag !== 'html') {
         blockRects.push({ path: activePath, tag, rect });
       }
@@ -283,27 +311,35 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
   const lines = [];
   const spacingGaps = [];
   const rhythmSteps = [];
+  let hasColumns = false;
 
   for (const bucket of containerBuckets.values()) {
     if (!bucket.clusters.length) continue;
     const sorted = [...bucket.clusters].sort((a, b) => a.rect.y - b.rect.y || a.rect.x - b.rect.x);
 
-    // 按 y 坐标（容差 2px）将同一容器内字素簇聚类成视觉行。
+    // 同一块内按原来的视觉顺序聚行，但每栏独立维护 2px 容差的行首锚点。
+    const fragments = blockFragments.get(bucket.path);
+    const columns = columnRects(sorted, fragments);
+    const lastByRect = new Map();
     const rawLines = [];
-    for (const item of sorted) {
-      const last = rawLines.at(-1);
+    for (const [i, item] of sorted.entries()) {
+      const rect = columns?.[i] ?? bucket.rect;
+      const last = lastByRect.get(rect);
       if (last && Math.abs(item.rect.y - last.anchorY) <= 2.0) {
         last.items.push(item);
       } else {
-        rawLines.push({ anchorY: item.rect.y, items: [item] });
+        const raw = { rect, anchorY: item.rect.y, items: [item] };
+        rawLines.push(raw);
+        lastByRect.set(rect, raw);
       }
     }
+    if (lastByRect.size > 1) hasColumns = true;
 
-    const containerLeft = bucket.rect.x;
-    const containerRight = bucket.rect.x + bucket.rect.width;
-    const containerLines = [];
-
+    // 统计顺序按转储中的片段顺序，兼容从右向左分栏。
+    const linesByRect = new Map((columns ? fragments : [bucket.rect]).map(r => [r, []]));
     for (const raw of rawLines) {
+      const containerLeft = raw.rect.x;
+      const containerRight = raw.rect.x + raw.rect.width;
       raw.items.sort((a, b) => a.rect.x - b.rect.x);
       const topY = Math.min(...raw.items.map((it) => it.rect.y));
       const bottomY = Math.max(...raw.items.map((it) => it.rect.y + it.rect.height));
@@ -332,7 +368,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
             char: first.text,
             side: 'start',
             rect: first.rect,
-            containerRect: bucket.rect,
+            containerRect: raw.rect,
             overhangPx: containerLeft - first.rect.x,
             containerPath: bucket.path,
           });
@@ -349,7 +385,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
             char: last.text,
             side: 'end',
             rect: last.rect,
-            containerRect: bucket.rect,
+            containerRect: raw.rect,
             overhangPx: lastRight - containerRight,
             containerPath: bucket.path,
           });
@@ -370,7 +406,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
       const inkStartX = Math.min(...raw.items.map(slotLeft));
       const inkEndX = Math.max(...raw.items.map(slotRight));
       const contentWidth = Math.max(0, endX - startX);
-      const availableWidth = Math.max(0, bucket.rect.width);
+      const availableWidth = Math.max(0, raw.rect.width);
       const fillRatio = availableWidth > 0 ? Math.min(1, contentWidth / availableWidth) : 0;
 
       const lineIndex = lines.length;
@@ -390,7 +426,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
         clusterCount: raw.items.length,
       };
       lines.push(lineObj);
-      containerLines.push(lineObj);
+      linesByRect.get(raw.rect).push(lineObj);
 
       // 估算本行 1em 参考尺寸，用于字距拉伸热力分级。
       const charSizes = nonSpaceItems.map((it) => Math.max(it.rect.width, it.rect.height * 0.8));
@@ -443,9 +479,14 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
       }
     }
 
+    // 按转储里的片段顺序保留整段行序列，行距只统计片段内的相邻行。
+    const fragmentLines = [...linesByRect.values()];
+    const containerLines = columns ? fragmentLines.flat() : fragmentLines[0];
+    const fragmentEnds = columns ? new Set(fragmentLines.map(group => group.at(-1))) : null;
     if (containerLines.length >= 2) {
       for (let i = 0; i + 1 < containerLines.length; i++) {
         rhythmSteps.push(containerLines[i + 1].baselineY - containerLines[i].baselineY);
+        if (fragmentEnds?.has(containerLines[i])) rhythmSteps.pop();
       }
     }
   }
@@ -454,9 +495,9 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
   const baselineYs = lines.map((l) => l.baselineY);
   const topYs = lines.map((l) => l.topY);
 
-  // 若每个块容器仅含单行（例如逐行独立 `<p>`），退回全局基线序列计算相邻行步长。
+  // 单行块退回全局基线序列。明确分栏时，跨栏高差不能当成行距。
   let lineSteps = rhythmSteps;
-  if (lineSteps.length === 0) {
+  if (lineSteps.length === 0 && !hasColumns) {
     const uniqueBaselines = dedupSorted(baselineYs, 1e-3);
     lineSteps = [];
     for (let i = 0; i + 1 < uniqueBaselines.length; i++) {

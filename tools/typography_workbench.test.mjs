@@ -380,3 +380,123 @@ test('parseCliArgs 与离线 runCli 端到端生成报告并在结束时清理�
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+/** 单段两栏，列内步长 32px。片段顺序可与屏幕横坐标相反。 */
+function columnExample({ shift = 0, rtl = false, one = false } = {}) {
+  const rect = { x: 0, y: 0, width: 240, height: 128 };
+  const fragments = [0, 140].map(x => ({ x, y: x ? 32 : 32 + shift, width: 100, height: one ? 20 : 52 }));
+  if (rtl) fragments.reverse();
+  const clusters = fragments.flatMap(({ x, y }, i) => {
+    const widths = i ? [60, 10] : [100, 90];
+    return widths.slice(0, one ? 1 : 2).map((width, j) => ({
+      offset: i * (one ? 1 : 2) + j, text: '字', rects: [{ x, y: y + j * 32, width, height: 20 }],
+    }));
+  });
+  const paragraph = {
+    path: '0', tag: 'p', rect: { x: 0, y: 32, width: 240, height: fragments[0].height + shift },
+    fragments, children: [{ path: '0/0', tag: 'span', texts: [{ node_index: 0, clusters }] }],
+  };
+  return { schema: 'fl-tree/2', root: { tag: 'body', path: '', rect, children: [paragraph] } };
+}
+
+test('同段等高双栏独立聚行，栏间空白不计字距', () => {
+  const a = analyzeLayoutDump(columnExample());
+  assert.deepEqual(a.lines.map(l => [l.contentWidth, l.availableWidth]), [[100, 100], [60, 100], [90, 100], [10, 100]]);
+  assert.deepEqual(a.lineSteps, [32, 32]);
+  assert.deepEqual(a.spacingGaps, []);
+  assert.deepEqual(a.lines.map(l => l.index), [0, 1, 2, 3]);
+});
+
+test('片段阅读顺序从右向左，保留视觉顺序并忽略尾部空片段', () => {
+  const dump = columnExample({ rtl: true });
+  dump.root.children[0].fragments.push({ x: 280, y: 32, width: 100, height: 52 });
+  dump.root.children[0].rect.width = 380;
+  const a = analyzeLayoutDump(dump);
+  assert.deepEqual(a.lines.map(l => l.contentWidth), [60, 100, 10, 90]);
+  // 右栏行距缩至 28px，应在左栏的 32px 之前输出。
+  dump.root.children[0].children[0].texts[0].clusters[1].rects[0].y -= 4;
+  assert.deepEqual(analyzeLayoutDump(dump).lineSteps, [28, 32]);
+});
+
+test('各片段均只有一行时，不把跨栏高差当行距', () => {
+  const a = analyzeLayoutDump(columnExample({ shift: 12, one: true }));
+  assert.deepEqual(a.lineSteps, []);
+});
+
+test('相接的栏没有栏沟，跨栏字素交错时仍各自按 2px 容差聚行', () => {
+  const rect = { x: 0, y: 0, width: 120, height: 24 };
+  const fragments = [0, 60].map(x => ({ ...rect, x, width: 60 }));
+  const clusters = [
+    makeCluster(0, '今', 20, 0, 20), makeCluster(1, '天', 40, 2, 20),
+    makeCluster(2, '天', 60, 1, 20), makeCluster(3, '晴', 80, 3, 20),
+  ];
+  const root = { path: '', tag: 'p', rect, fragments, texts: [{ node_index: 0, clusters }] };
+  const a = analyzeLayoutDump({ schema: 'fl-tree/2', root });
+  assert.deepEqual(a.lines.map(l => [l.startX, l.contentWidth, l.clusterCount]), [[20, 40, 2], [60, 40, 2]]);
+  assert.deepEqual(a.lineSteps, []);
+});
+
+test('普通段落和缺片段的宽行维持原布局，不能按大空隙推断分栏', () => {
+  const dump = columnExample();
+  const p = dump.root.children[0];
+  delete p.fragments;
+  const a = analyzeLayoutDump(dump);
+  assert.deepEqual(a.lines.map(l => [l.contentWidth, l.availableWidth]), [[200, 240], [150, 240]]);
+  assert.deepEqual(a.lineSteps, [32]);
+  assert.deepEqual(a.spacingGaps.map(g => g.gapPx), [40, 50]);
+  for (const fs of [
+    [p.rect],
+    [p.rect, p.rect],
+    [{ ...p.rect, width: 90 }, { ...p.rect, x: 140, width: 100 }],
+    [p.rect, null],
+    [{ ...p.rect, width: 100 }, { ...p.rect, x: 140, width: 0 }],
+    [{ ...p.rect, width: 100 }, { ...p.rect, x: 140, width: 100, height: 40 }],
+  ]) {
+    p.fragments = fs;
+    assert.deepEqual(analyzeLayoutDump(dump), a);
+  }
+});
+
+test('跨栏标题独立计行，标题和正文不配对，标题不缩至单栏宽度', () => {
+  const dump = columnExample();
+  const heading = { x: 0, y: 0, width: 240, height: 20 };
+  dump.root.children.unshift({
+    path: '1', tag: 'h2', rect: heading,
+    texts: [{ node_index: 0, clusters: [makeCluster(0, '题', 0, 0, 210)] }],
+  });
+  const a = analyzeLayoutDump(dump);
+  assert.equal(a.metrics.lineCount, 5);
+  assert.equal(a.lines[0].availableWidth, 240);
+  assert.equal(a.lines[0].contentWidth, 210);
+  assert.deepEqual(a.lineSteps, [32, 32]);
+});
+
+test('四栏错位且各栏宽度不同，字距和行距仅取同一片段内的相邻项', () => {
+  const rect = { x: 0, y: 0, width: 460, height: 96 };
+  const fragments = [100, 80, 110, 100].map((width, i) => ({
+    x: i * 120, y: i ? 0 : 12, width, height: i === 0 || i === 3 ? 64 : 96,
+  }));
+  const clusters = [];
+  for (const f of fragments) {
+    for (let y = f.y; y < f.y + f.height; y += 32) {
+      clusters.push(makeCluster(clusters.length, '春', f.x, y, 20));
+      clusters.push(makeCluster(clusters.length, '风', f.x + 25, y, 20));
+    }
+  }
+  const root = { path: '', tag: 'p', rect, fragments, texts: [{ node_index: 0, clusters }] };
+  const a = analyzeLayoutDump({ schema: 'fl-tree/2', root });
+  assert.equal(a.lines.length, 10);
+  assert.deepEqual(a.lineSteps, [32, 32, 32, 32, 32, 32]);
+  assert.equal(a.spacingGaps.length, 10);
+  for (const line of a.lines) {
+    const width = fragments.find(f => f.x === line.startX).width;
+    assert.equal(line.availableWidth, width);
+    assert.equal(line.contentWidth, 45);
+    assert.equal(line.fillRatio, 45 / width);
+  }
+  for (const gap of a.spacingGaps) {
+    assert.equal(gap.gapPx, 5);
+    assert.equal(a.lines[gap.lineIndex].startX + 20, gap.x);
+    assert.equal(a.lines[gap.lineIndex].topY, gap.y);
+  }
+});
