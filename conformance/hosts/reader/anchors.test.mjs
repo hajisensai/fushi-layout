@@ -65,10 +65,11 @@ test('原生、阅读器与绘制三端均命中才通过，结果不携带原�
   assert.equal(compareStudy(study, live, root).engine, 2);
 });
 
-test('注音、无可见几何、错节点及越界不能伪造正文命中', () => {
-  for (const tag of ['rt', 'rp', 'rtc', 'style', 'script']) {
+test('非正文子树、无可见几何、错节点及越界不能伪造正文命中', () => {
+  for (const tag of ['rt', 'rp', 'rtc', 'style', 'script', 'template', 'noscript', 'title',
+    'noembed', 'noframes', 'datalist', 'head']) {
     const { study, live, root } = fixture();
-    assert.equal(compareStudy(study, live, { tag, children: [root] }).engine, 0);
+    assert.equal(compareStudy(study, live, { tag, children: [root] }).engine, 0, tag);
   }
   const { study, live, root } = fixture();
   live.points[0].node++;

@@ -1,5 +1,10 @@
 // 只在本地阅读器回归里使用。传给页面的是抽样序号，原生首码点不注入参考端。
 const norms = [2500, 5000, 7500, 9899];
+// 与 fl_host 的章节 Index 一致，从 body 开始，排除整棵非正文子树。
+// fl-tree/2 没有元素属性，工具栏标记只能在页面 DOM 上核对。
+const excludedTags = ['head', 'rt', 'rp', 'rtc', 'script', 'style', 'template', 'noscript',
+  'title', 'noembed', 'noframes', 'datalist'];
+const excludedSelector = [...excludedTags, 'body[data-fushi-chrome]', 'body [data-fushi-chrome]'].join(',');
 
 /** @param {any} records @param {number} total @param {boolean} continuous */
 export function validBookmarks(records, total, continuous) {
@@ -70,7 +75,7 @@ export function anchorExpression(offsets, continuous = false, initialOnly = fals
       const drawn = rects.length > 0;
       const visible = rects.some(r => r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight);
       const el = hit.node.parentElement;
-      if (!el || el.closest('rt,rp,rtc,script,style')) return null;
+      if (!el || el.closest(${JSON.stringify(excludedSelector)})) return null;
       const path = [];
       for (let n = el; n !== document.documentElement; n = n.parentElement) {
         if (!n.parentElement) return null;
@@ -151,7 +156,7 @@ export function compareStudy(study, live, root, limit = 64) {
   const index = new Map();
   /** @param {any} el */
   function visit(el) {
-    if (['rt', 'rp', 'rtc', 'script', 'style'].includes(el.tag)) return;
+    if (excludedTags.includes(el.tag)) return;
     for (const run of el.texts ?? []) {
       const key = el.path + ':' + run.node_index;
       if (index.has(key)) throw new Error('正文节点重复');
