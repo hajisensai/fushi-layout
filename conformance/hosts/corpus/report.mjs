@@ -83,7 +83,17 @@ function executable(requested) {
 // 独立证据以每行/栏起始字素的三元组表示。未取到时不能把几何候选算成通过。
 export function breaks(value, tree) {
   requireValid(Array.isArray(value) && value.length > 0);
-  const keys = new Set();
+  const result = value.map(row => JSON.stringify(row));
+  const counts = new Map(result.map(key => [key, 0]));
+  requireValid(counts.size === result.length);
+  // 矩形判据筛出候选，身份统计只保留断点证据引用的键。
+  const keys = {
+    /** @param {string} key @returns {void} */
+    add(key) {
+      const count = counts.get(key);
+      if (count !== undefined) counts.set(key, count + 1);
+    },
+  };
   function visit(box) {
     for (const run of box.texts ?? []) {
       for (const c of run.clusters) {
@@ -93,8 +103,7 @@ export function breaks(value, tree) {
     for (const child of box.children ?? []) visit(child);
   }
   visit(tree.root);
-  const result = value.map(row => JSON.stringify(row));
-  requireValid(result.every(k => keys.has(k)) && new Set(result).size === result.length);
+  requireValid(result.every(key => counts.get(key) === 1));
   return result;
 }
 
