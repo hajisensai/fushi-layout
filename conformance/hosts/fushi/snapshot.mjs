@@ -367,8 +367,10 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
   }
   const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr']);
   const RAW = new Set(['style', 'script', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext', 'noscript']);
-  const escText = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/ /g, '&nbsp;');
-  const escAttr = (s) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/ /g, '&nbsp;');
+  // HTML 在解析字符引用前就把 CR 和 CRLF 归一为 LF。先转义原有 &，再用字符引用保留 DOM 中的 CR。
+  const escCommon = (s) => s.replace(/&/g, '&amp;').replace(/\r/g, '&#13;').replace(/ /g, '&nbsp;');
+  const escText = (s) => escCommon(s).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const escAttr = (s) => escCommon(s).replace(/"/g, '&quot;');
   // <style> 一律保留原始文本（引擎要测的正是对原始 CSS 的解析容错）。只有页面脚本经 CSSOM
   // （insertRule / deleteRule）改过、原文本已经表达不了当前规则时，才退回 CSSOM 序列化并计数。
   const stats = (window.__flFreezeStats = { cssom: 0, restoredAnchors: nested.size });
@@ -407,7 +409,7 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
   const NONE = new Set();
   const walk = (node, inRaw) => {
     if (node.nodeType === Node.TEXT_NODE) {
-      out.push(inRaw ? node.data : escText(node.data));
+      if (node.data) out.push(inRaw ? node.data : escText(node.data));
       return;
     }
     if (node.nodeType === Node.COMMENT_NODE) {
@@ -453,6 +455,7 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
       return;
     }
     out.push(`<${tag}${attrs(el, NONE, [])}>`);
+    const contentStart = out.length;
     if (lower === 'template') {
       for (const c of el.content.childNodes) walk(c, false);
     } else if (!VOID.has(lower)) {
@@ -462,6 +465,11 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
         out.push('</template>');
       }
       for (const c of el.childNodes) walk(c, RAW.has(lower));
+    }
+    // HTML 解析会吞掉这三种开始标签后的一个 LF。以实际输出为准，首节点可能被过滤。
+    if ((lower === 'pre' || lower === 'listing' || lower === 'textarea') &&
+        el.namespaceURI === 'http://www.w3.org/1999/xhtml' && out[contentStart]?.startsWith('\n')) {
+      out[contentStart] = '\n' + out[contentStart];
     }
     // iframe 文档：在 head 末尾补锁定字体与宿主替身样式（快照里没有沙箱 CSP，可直接引用本机字体）。
     // 只写进序列化结果，不动活页面（改活页面会让沙箱里的高度回报再触发一轮重排）。
