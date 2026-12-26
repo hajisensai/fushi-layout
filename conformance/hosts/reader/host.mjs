@@ -729,16 +729,28 @@ export function buildDiag(pageFile, tag, bookRoot = dirname(pageFile)) {
     if (!/rel\s*=\s*["']?stylesheet/i.test(link)) return link;
     const h = link.match(/href\s*=\s*(["'])([^"']*)\1/i);
     if (!h) return link;
-    const cssPath = join(dir, h[2]);
+    // 只处理书内相对链接。按 URL 解析一次，查询和片段不参与磁盘寻址。
+    const href = h[2].trim();
+    if (/^(?:[a-z][a-z0-9+.-]*:|[\\/])/i.test(href)) return link;
+    let cssPath;
+    try {
+      cssPath = fileURLToPath(new URL(href, pathToFileURL(pageFile)));
+    } catch {
+      return link;
+    }
     const rel = relative(bookRoot, cssPath);
-    if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) return link;
-    if (!existsSync(cssPath) || !/\.css$/i.test(cssPath)) return link;
+    if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) return link;
+    if (!/\.css$/i.test(cssPath) || !existsSync(cssPath) || !statSync(cssPath).isFile()) return link;
     const r = stripEngineUnloadableFontFaces(readFileSync(cssPath, 'utf8'), dirname(cssPath), bookRoot);
     if (Object.keys(r.problems).length === 0) return link;
     add(r.problems);
     const suffix = `.fl-diag.${tag}.css`;
-    writeAtomic(cssPath.replace(/\.css$/i, suffix), r.css);
-    return link.replace(h[0], `href=${h[1]}${h[2].replace(/\.css$/i, suffix)}${h[1]}`);
+    // 副本与原样式表同目录，保持 @import 和 url() 的相对路径基准。
+    const copy = cssPath.replace(/\.css$/i, suffix);
+    writeAtomic(copy, r.css);
+    const path = relative(dir, copy).split(sep).map(encodeURIComponent).join('/').replaceAll("'", '%27');
+    const tail = href.match(/[?#].*$/s)?.[0] ?? '';
+    return link.replace(h[0], () => `href=${h[1]}${path}${tail}${h[1]}`);
   });
   if (Object.keys(problems).length === 0) return null;
   const file = pageFile.replace(/(\.frozen)?\.html$/, '.diag.html');

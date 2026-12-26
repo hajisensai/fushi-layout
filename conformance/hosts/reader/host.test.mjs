@@ -106,6 +106,50 @@ test('buildDiag：去掉引擎加载不了的 @font-face，样式表副本按组
   }
 });
 
+test('buildDiag：书内样式表按链接 URL 解码一次，副本保持导入基准和每个链接的查询与片段', (t) => {
+  const book = mkdtempSync(join(tmpdir(), 'fl-reader-sheet-'));
+  t.after(() => rmSync(book, { recursive: true, force: true }));
+  const chapter = join(book, 'Text');
+  const styles = join(book, 'Book Styles');
+  const literal = join(book, 'Book%20Styles');
+  for (const dir of [chapter, styles, literal]) mkdirSync(dir);
+  const bad = '@font-face{font-family:M;src:url(absent.ttf)}';
+  const css = '@import "nested/base.css";@font-face{font-family:A;src:url("local%20face.ttf")}';
+  writeFileSync(join(styles, 'local face.ttf'), Buffer.from([0, 1, 0, 0]));
+  writeFileSync(join(styles, 'face.css'), css + bad);
+  writeFileSync(join(literal, 'face.css'), 'p{color:red}' + bad);
+  const page = join(chapter, 'ch.html');
+  const links = [
+    '<link rel="stylesheet" href="../Book%20Styles/face.css">',
+    '<link rel="stylesheet" href="../Book%20Styles/face.css?v=1#first">',
+    '<link rel="stylesheet" href="../Book%2520Styles/face.css#second">',
+  ].join('');
+  writeFileSync(page, links);
+  const result = buildDiag(page, 'desktop-horizontal', book);
+  assert.ok(result);
+  const copy = 'face.fl-diag.desktop-horizontal.css';
+  assert.equal(readFileSync(result.file, 'utf8'), links.replaceAll('face.css', copy));
+  assert.equal(readFileSync(join(styles, copy), 'utf8'), css);
+  assert.equal(readFileSync(join(literal, copy), 'utf8'), 'p{color:red}');
+  assert.equal(readFileSync(join(styles, 'face.css'), 'utf8'), css + bad);
+});
+
+test('buildDiag：带编码的越界、不可解码和远程样式表不写副本', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'fl-reader-invalid-sheet-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const book = join(root, 'book');
+  mkdirSync(book);
+  writeFileSync(join(root, 'outside.css'), '@font-face{font-family:M;src:url(absent.ttf)}');
+  const page = join(book, 'ch.html');
+  mkdirSync(join(book, 'not-a-file.css'));
+  const hrefs = [
+    '%2e%2e/outside.css?x', '%FF.css', 'https://example.invalid/face.css', '//example.invalid/face.css', 'not-a-file.css',
+  ];
+  writeFileSync(page, hrefs.map((href) => `<link rel="stylesheet" href="${href}">`).join(''));
+  assert.equal(buildDiag(page, 'desktop-horizontal', book), null);
+  assert.equal(existsSync(join(root, 'outside.fl-diag.desktop-horizontal.css')), false);
+});
+
 test('redact 与 bucket：去掉路径 / URL，计数只给量级', () => {
   const s = redact('读不到 C:\\books\\a.html，又见 /home/u/书.epub 与 file:///tmp/x.html 和 https://fushi.local/f.woff2');
   assert.doesNotMatch(s, /books|home|tmp|fushi\.local|a\.html|书/);
