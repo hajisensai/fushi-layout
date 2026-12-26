@@ -625,6 +625,39 @@ fn native_fragment_uses_first_fragment_and_id_before_named_anchor() {
 }
 
 #[test]
+fn native_fragment_uses_positive_overlap_at_the_outer_page_edge() {
+    let body = concat!(
+        "<p>text</p>",
+        "<a id='left' style='position:absolute;left:-15px;top:10px;width:20px;height:10px'></a>",
+        "<a id='right' style='position:absolute;right:-15px;top:10px;width:20px;height:10px'></a>",
+        "<a id='edge' style='position:absolute;left:-20px;top:10px;width:20px;height:10px'></a>",
+        "<a id='scale' style='position:absolute;top:20px;left:80px;width:30px;height:10px;transform:scaleX(0)'></a>",
+    );
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let mut req = chapter(body, 1);
+        req["view"] = settings(mode, 16);
+        let doc = call(&mut host, req).unwrap();
+        let first_page = native(&mut host, &doc, by_page(0)).unwrap();
+        let fragment = |name: &str| json!({"kind":"fragment","chapter":"v1/3","fragment":name});
+        for name in ["left", "right"] {
+            let landed = native(&mut host, &doc, fragment(name)).unwrap();
+            assert_eq!(landed.metadata["page"], 0, "{mode} {name}");
+            assert_eq!(landed.png, first_page.png, "{mode} {name}");
+        }
+        for name in ["edge", "scale"] {
+            assert!(
+                matches!(
+                    native(&mut host, &doc, fragment(name)),
+                    Err(Error::InvalidRange)
+                ),
+                "{mode} {name}"
+            );
+        }
+    }
+}
+
+#[test]
 fn native_split_paragraph_does_not_cover_another_page_fragment() {
     for mode in ["horizontal-tb", "vertical-rl"] {
         let mut host = Endpoint::package(Arc::new(Pack));
