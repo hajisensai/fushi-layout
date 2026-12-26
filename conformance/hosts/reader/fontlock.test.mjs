@@ -91,6 +91,31 @@ test('诊断不应删除首项失败但后备字体存在的规则', () => {
   }
 });
 
+test('字体 URL 引号内的括号属于文件名，锁定和诊断均保留可用的书内后备', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-reader (书) '));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [quote, file] of [
+    ['"', '正文 (修订).woff2'],
+    ["'", '正文 (修订).woff2'],
+    ['"', "O'Brien (修订).woff2"],
+    ["'", '甲&amp;乙 (修订).woff2'],
+  ]) {
+    writeFileSync(join(dir, file), Buffer.from('wOF2xxxx'));
+    const local = `url( ${quote}${file}?v=1#face${quote} ) format("woff2")`;
+    const css = `@font-face{font-family:Book;src:url(https://example.invalid/a),${local}}`;
+    const embedded = embeddedFamilies(css);
+    assert.deepEqual([...embedded], ['book']);
+    assert.match(lockCss('p{font-family:Book,serif}', embedded, JA), /font-family:Book,/);
+    assert.deepEqual(stripEngineUnloadableFontFaces(css, dir), { css, problems: {} });
+  }
+  const remote = '@font-face{font-family:Remote;src:url("https://example.invalid/a(b).woff2")}';
+  const missing = '@font-face{font-family:Absent;src:url("缺失 (1).woff2")}';
+  assert.deepEqual([...embeddedFamilies(remote)], []);
+  assert.deepEqual(stripEngineUnloadableFontFaces(remote + missing, dir), {
+    css: '', problems: { remote: 1, missing: 1 },
+  });
+});
+
 test('引用公共锁定字体，保留扩展 B–F/I 的码位限定，路径相对当前文档', () => {
   const dir = mkdtempSync(join(tmpdir(), 'fl-reader-stack-'));
   try {

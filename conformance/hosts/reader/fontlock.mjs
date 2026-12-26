@@ -110,6 +110,16 @@ function unquote(f) {
 }
 
 /**
+ * 锁定和诊断共用同一组候选。带引号的 URL 读到匹配的引号，文件名中的右括号仍属于路径。
+ * @param {string} text
+ * @returns {string[]}
+ */
+function fontUrls(text) {
+  const urls = text.matchAll(/url\(\s*(?:"([^"]+)"|'([^']+)'|([^'")]+))\s*\)/gi);
+  return Array.from(urls, (m) => m[1] ?? m[2] ?? m[3]);
+}
+
+/**
  * 从 CSS 文本收集「书自带字体」族名：@font-face 的 src 含指向本地文件的 url()（非 http(s)）。
  * @param {string} css
  * @returns {Set<string>} 小写族名
@@ -119,9 +129,10 @@ export function embeddedFamilies(css) {
   for (const m of css.matchAll(/@font-face\s*{([^}]*)}/gi)) {
     const body = m[1];
     const fam = body.match(/font-family\s*:\s*([^;]+)/i);
-    const src = body.match(/src\s*:\s*([^;]+)/i);
+    // 引号内的分号（例如路径中的字面量 &amp;）不结束 src 描述符。
+    const src = body.match(/src\s*:\s*((?:"[^"]*"|'[^']*'|[^;"'])+)/i);
     if (!fam || !src) continue;
-    const urls = [...src[1].matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi)].map((u) => u[2]);
+    const urls = fontUrls(src[1]);
     if (urls.some((u) => !/^(https?:|\/\/)/i.test(u))) out.add(unquote(fam[1]).toLowerCase());
   }
   return out;
@@ -256,8 +267,8 @@ export function dirOf(p) {
  */
 export function engineFontFaceProblem(block, cssDir, bookRoot = cssDir) {
   let error = null;
-  for (const m of block.matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi)) {
-    const href = m[2].trim();
+  for (const url of fontUrls(block)) {
+    const href = url.trim();
     if (/^data:/i.test(href)) return null;
     if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href)) {
       error = 'remote';
