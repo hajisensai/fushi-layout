@@ -675,9 +675,9 @@ fn selection(
         }
         value.push_str(part);
         offsets.push([range.start, range.end]);
-        for span in &text.spans[lo..hi] {
-            for r in &span.rects {
-                if paged && !crate::text::page_owns(b, r) {
+        for i in lo..hi {
+            for r in text.range_rects(i, range) {
+                if paged && !crate::text::page_owns(b, &r) {
                     continue;
                 }
                 let x = (r.x - b.x).max(0.);

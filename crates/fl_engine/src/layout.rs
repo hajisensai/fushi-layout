@@ -433,6 +433,7 @@ struct LayoutContext<'a> {
     /// 都已被前一兄弟占据。
     anonymous_after_sibling: bool,
     text_clusters: BTreeMap<NodeId, TextNodeClusters>,
+    ligature_parts: BTreeMap<(NodeId, usize), (usize, usize)>,
     /// Blink 文本片段项：每个文本节点按片段顺序记录组成各项的字素簇矩形下标 `(簇, 第几个矩形)`。
     /// 只存下标，取用时再求并集，平移、分栏与变换对字素簇矩形的修改自动生效。
     text_items: BTreeMap<NodeId, Vec<client_rects::TextItem>>,
@@ -1111,7 +1112,7 @@ fn layout_run(
     };
     let mut scene = ctx.finish_paint(root_id, doc_width, doc_height, env.dpr, env.mode);
     // 一般变换的 L1 几何在绘制之后才映射：绘制始终使用变换前的局部坐标。
-    let hit_map = ctx.map_general_geometry(
+    let mut hit_map = ctx.map_general_geometry(
         root_id,
         &std::mem::take(&mut scene.paint_order),
         env.source_len,
@@ -1119,6 +1120,8 @@ fn layout_run(
     // 生成内容节点接在源 DOM 之后编号，脚本几何只保留源 DOM 的节点。逐片段矩形与 fl-tree/2 的
     // `fragments` 是同一份（client_rects.rs，已经过一般变换映射），这里只复制一份给脚本按节点查。
     let source_len = env.source_len;
+    ctx.ligature_parts.retain(|&(node, _), _| node < source_len);
+    hit_map.ligature_parts = ctx.ligature_parts;
     let script_geometry = export::ScriptGeometry {
         fragments: ctx
             .tracks
@@ -1729,6 +1732,17 @@ fn distribute_glyph_advances(
     rtl: bool,
     vertical: bool,
 ) -> Vec<f64> {
+    distribute_and_record_advances(owner, glyphs, ranges, rtl, vertical, |_| {})
+}
+
+fn distribute_and_record_advances(
+    owner: impl Fn(usize) -> NodeId,
+    glyphs: &[crate::text::ShapedGlyph],
+    ranges: &[(usize, usize)],
+    rtl: bool,
+    vertical: bool,
+    mut shared: impl FnMut(std::ops::Range<usize>),
+) -> Vec<f64> {
     let n = ranges.len();
     let mut advs = vec![0.0_f64; n];
     if n == 0 || glyphs.is_empty() {
@@ -1765,6 +1779,9 @@ fn distribute_glyph_advances(
         // 连字可以跨文本节点整形，但归第一个文本片段绘制。后续节点没有自己的
         // 字形，不应分走前进宽度。只在第一个节点内按非空字素分配插入位置。
         let first = owner(start_pos);
+        if total_adv > 0. && owner(end_pos - 1) != first {
+            shared(start_pos..end_pos);
+        }
         let spanned: Vec<usize> = (start_pos..end_pos.min(n))
             .filter(|&p| ranges[p].0 < ranges[p].1)
             .take_while(|&p| owner(p) == first)

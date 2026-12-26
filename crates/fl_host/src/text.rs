@@ -1,7 +1,9 @@
 //! 在布局转储与源 DOM 间建立文本映射。宿主偏移与 DOM Range 一样按 UTF-16 计数。
 use crate::{Error, Session, Version};
 use fl_engine::dom::{DomTree, NodeId, NodeKind};
+use fl_engine::layout::LayoutOutput;
 use fl_engine::style::{ComputedStyle, Direction, TextCombineUpright, UserSelect, Visibility};
+use fl_engine::transform3d::HitMap;
 use fl_tree::{BoxNode, Rect};
 use std::collections::BTreeMap;
 use std::{collections::HashMap, ops::Range};
@@ -58,6 +60,7 @@ pub struct Text {
     paragraphs: Vec<Range<usize>>,
     sentences: Vec<Range<usize>>,
     paragraph_byte_start: usize,
+    ligature_parts: BTreeMap<usize, (usize, usize)>,
 }
 
 impl Text {
@@ -241,13 +244,61 @@ impl Text {
             return None;
         }
         let start = self.spans.partition_point(|s| s.range.end <= range.start);
+        let end = self.spans.partition_point(|s| s.range.start < range.end);
         Some(
-            self.spans[start..]
-                .iter()
-                .take_while(|s| s.range.start < range.end)
-                .flat_map(|s| s.rects.iter().cloned())
+            (start..end)
+                .flat_map(|i| self.range_rects(i, &range))
                 .collect(),
         )
+    }
+
+    /// 复制选区和搜索高亮共用同一范围几何，原始字素矩形仍供点击和定位使用。
+    pub(crate) fn range_rects(
+        &self,
+        i: usize,
+        range: &Range<usize>,
+    ) -> impl Iterator<Item = Rect> + '_ {
+        let part = self.ligature_part(i, range);
+        let raw = if part.is_some() {
+            &[][..]
+        } else {
+            self.spans[i].rects.as_slice()
+        };
+        part.into_iter().chain(raw.iter().copied())
+    }
+
+    // 整个合字仍按原来的字形所有者返回。局部范围与节点内合字一样，按逻辑字素均分。
+    fn ligature_part(&self, i: usize, range: &Range<usize>) -> Option<Rect> {
+        let &(part, count) = self.ligature_parts.get(&i)?;
+        let start = i.checked_sub(part)?;
+        let spans = self.spans.get(start..start + count)?;
+        if range.start <= spans.first()?.range.start && range.end >= spans.last()?.range.end {
+            return None;
+        }
+        let mut rect = *spans.first()?.rects.first()?;
+        if rect.width <= 0. || spans.last()?.rects.first()?.width != 0. {
+            return None;
+        }
+        let mut right = rect.x;
+        for (n, span) in spans.iter().enumerate() {
+            let [r] = span.rects.as_slice() else {
+                return None;
+            };
+            if self.ligature_parts.get(&(start + n)) != Some(&(n, count))
+                // 跨片段取整至多相差一个 LayoutUnit。变换或折行后的分离矩形不能拼接。
+                || (r.x - right).abs() > 1. / 64.
+                || r.y != rect.y
+                || r.height != rect.height
+            {
+                return None;
+            }
+            right = right.max(r.x + r.width);
+        }
+        let step = (right - rect.x) / count as f64;
+        let end = rect.x + (part + 1) as f64 * step;
+        rect.x += part as f64 * step;
+        rect.width = end - rect.x;
+        Some(rect)
     }
 }
 
@@ -284,7 +335,7 @@ impl Model {
 
     pub(crate) fn build(
         dom: &DomTree,
-        root: &BoxNode,
+        layout: &LayoutOutput,
         styles: &BTreeMap<NodeId, ComputedStyle>,
     ) -> Self {
         let mut model = Self::default();
@@ -292,9 +343,9 @@ impl Model {
             model.walk(
                 dom,
                 id,
-                root,
+                &layout.layout_dump.root,
                 crate::semantics::Context::default(),
-                styles,
+                (styles, &layout.hit_map),
                 Selection::Text,
             );
         }
@@ -310,9 +361,10 @@ impl Model {
         id: NodeId,
         node: &'a BoxNode,
         parent: crate::semantics::Context<'a>,
-        styles: &BTreeMap<NodeId, ComputedStyle>,
+        inputs: (&BTreeMap<NodeId, ComputedStyle>, &HitMap),
         inherited: Selection,
     ) {
+        let (styles, geometry) = inputs;
         let style = styles.get(&id);
         let selection = match style.map(|s| s.user_select) {
             Some(UserSelect::None) => Selection::None,
@@ -392,12 +444,12 @@ impl Model {
                     if dom.attr(child, "data-fl-matrix-layer-order").is_none() =>
                 {
                     if let Some(next) = elements.next() {
-                        self.walk(dom, child, next, ctx, styles, selection)
+                        self.walk(dom, child, next, ctx, inputs, selection)
                     }
                 }
                 NodeKind::Text(_) if visible => {
                     if let Some(run) = runs.next_if(|run| run.node_index as usize == index) {
-                        for cluster in &run.clusters {
+                        for (i, cluster) in run.clusters.iter().enumerate() {
                             if cluster.rects.is_empty() || cluster.text.is_empty() {
                                 continue;
                             }
@@ -407,6 +459,9 @@ impl Model {
                             } else {
                                 &mut self.body
                             };
+                            if let Some(part) = geometry.ligature_part(child, i) {
+                                text.ligature_parts.insert(text.spans.len(), part);
+                            }
                             text.push(
                                 &cluster.text,
                                 Position {

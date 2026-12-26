@@ -436,10 +436,22 @@ pub struct HitRegion {
 /// 条目按绘制顺序排列，后绘制的在上层。
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
+    /// 横排跨节点合字的逻辑分段。保留实际命中区域和首文本节点的全部前进宽度。
+    pub(crate) ligature_parts:
+        std::collections::BTreeMap<(crate::dom::NodeId, usize), (usize, usize)>,
     regions: Vec<HitRegion>,
 }
 
 impl HitMap {
+    /// 按源文本节点和字素下标查找跨节点合字的逻辑序号及总字素数，供范围高亮使用。
+    pub fn ligature_part(
+        &self,
+        node: crate::dom::NodeId,
+        cluster: usize,
+    ) -> Option<(usize, usize)> {
+        self.ligature_parts.get(&(node, cluster)).copied()
+    }
+
     /// `to_viewport` 把局部平面映射到视口；`clips` 是祖先 `overflow` 裁剪（各自的局部到视口矩阵与内边距盒）。
     pub(crate) fn push(
         &mut self,

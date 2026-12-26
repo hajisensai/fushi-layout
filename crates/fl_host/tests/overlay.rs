@@ -28,6 +28,121 @@ fn overlay_box_rects(cmds: &[Command]) -> Vec<Rect> {
 }
 
 #[test]
+fn partial_ligature_highlights_keep_the_original_hit_owner() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    for (content, word, hit_offset) in [
+        ("f<span>i</span>", "fi", 0),
+        ("f<span>l</span>", "fl", 0),
+        ("ff<span>i</span>", "ffi", 1),
+        ("f<span>fi</span>", "ffi", 0),
+        ("f<span>f</span>i", "ffi", 0),
+    ] {
+        let html = format!(
+            r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>body{{font:40px var(--fl-font-latin)}}span{{color:red}}</style><a href="entry://word">{content}</a>"#
+        );
+        let mut session = Session::default();
+        let v = session.load(&html, &root, View::default()).unwrap();
+        let snapshot = session.snapshot(v).unwrap();
+        let body = &snapshot.text.body;
+        assert_eq!(body.value, word);
+        assert_eq!(glyph_ids(&snapshot.frame).len(), 1);
+        let end = word.len();
+        let full = body.rects(0..end).unwrap();
+        assert_eq!(full.last().unwrap().width, 0.);
+        let left = full[0].x;
+        let right = full.iter().map(|r| r.x + r.width).fold(left, f64::max);
+        let ranges = body.find_ranges(&word[end - 1..]);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0], end - 1..end);
+        let layer = Highlight {
+            track: Track::Body,
+            ranges,
+            color: [81, 178, 235, 105],
+        };
+        let layers = [layer];
+        let extra = session.overlay_commands(v, &layers).unwrap();
+        let marked = session.highlighted_frame(v, &layers).unwrap();
+        assert_eq!(
+            marked.commands[..snapshot.frame.commands.len()],
+            snapshot.frame.commands
+        );
+        let boxes = overlay_box_rects(&extra);
+        assert_eq!(boxes.len(), 1, "{content}");
+        let part = boxes[0];
+        assert!((part.x + part.width - right).abs() < 0.02);
+        assert!((part.width - (right - left) / end as f64).abs() < 0.02);
+        let mut x = left;
+        for i in 0..end {
+            let r = body.rects(i..i + 1).unwrap()[0];
+            assert!((r.x - x).abs() < 0.02 && r.width > 0., "{content}");
+            x = r.x + r.width;
+        }
+        assert!((x - right).abs() < 0.02);
+        let hit = session
+            .hit(v, part.x + part.width / 2., part.y + part.height / 2.)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.position, body.position(hit_offset));
+        assert_eq!(hit.href, Some("entry://word"));
+        assert_eq!(body.spans.last().unwrap().rects[0].width, 0.);
+    }
+}
+
+#[test]
+fn ordinary_glyphs_and_zero_width_controls_keep_their_own_geometry() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    for (mode, content) in [
+        ("horizontal-tb", "fi"),
+        ("vertical-rl", "fi"),
+        ("vertical-rl", "f<span>i</span>"),
+        (
+            "horizontal-tb",
+            "f<span style='font-variant-ligatures:none'>i</span>",
+        ),
+        ("horizontal-tb", "a<span>&#x200b;</span>"),
+    ] {
+        let html = format!(
+            r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>body{{font:40px var(--fl-font-latin);writing-mode:{mode}}}span{{color:red}}</style><p>{content}</p>"#
+        );
+        let mut session = Session::default();
+        let v = session.load(&html, &root, View::default()).unwrap();
+        let body = &session.snapshot(v).unwrap().text.body;
+        let last = body.rects(1..2).unwrap();
+        assert_eq!(last, body.spans[1].rects, "{mode} {content}");
+        if body.value.ends_with('\u{200b}') {
+            assert_eq!(last[0].width, 0.);
+        } else {
+            assert!(last[0].width > 0. && last[0].height > 0.);
+        }
+    }
+}
+
+#[test]
+fn split_script_clusters_do_not_become_latin_ligature_parts() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    for (lang, font, first, rest) in [
+        ("my", "myanmar", "စ", "ာ"),
+        ("ja", "japanese", "か", "\u{3099}"),
+        ("fr", "latin", "e", "\u{301}"),
+        ("und", "emoji", "👩", "\u{200d}💻"),
+    ] {
+        let html = format!(
+            r#"<!doctype html><html lang="{lang}"><link rel="stylesheet" href="fonts.css"><style>body{{font:40px var(--fl-font-{font})}}</style><p>{first}<span style="color:red">{rest}</span></p>"#
+        );
+        let mut session = Session::default();
+        let v = session.load(&html, &root, View::default()).unwrap();
+        let text = &session.snapshot(v).unwrap().text.body;
+        let end = text.value.encode_utf16().count();
+        let full = text.rects(0..end).unwrap();
+        assert!(full[0].width > 0. && full.len() > 1);
+        assert!(full[1..].iter().all(|r| r.width == 0.), "{lang}");
+        if let Some(part) = text.rects(first.encode_utf16().count()..end) {
+            assert!(part.iter().all(|r| r.width == 0.), "{lang}");
+        }
+    }
+}
+
+#[test]
 fn highlight_uses_real_vertical_and_horizontal_ruby_geometry() {
     for mode in ["horizontal-tb", "vertical-rl"] {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");

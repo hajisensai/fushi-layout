@@ -113,9 +113,10 @@ impl<'a> LayoutContext<'a> {
             // 文本项按样式/字体分段；原子盒与 `<br>` 各自成段（逻辑顺序）。
             let mut run_pieces: Vec<PlacedVisualPiece> = Vec::new();
             let mut text_group: Vec<usize> = Vec::new();
-            let flush_text = |ctx: &Self,
-                              group: &mut Vec<usize>,
-                              out: &mut Vec<PlacedVisualPiece>| {
+            let mut ligature_parts = BTreeMap::new();
+            let mut flush = |ctx: &Self,
+                             group: &mut Vec<usize>,
+                             out: &mut Vec<PlacedVisualPiece>| {
                 if group.is_empty() {
                     return;
                 }
@@ -190,12 +191,34 @@ impl<'a> LayoutContext<'a> {
                         false,
                         bidi_run.rtl,
                     );
-                    let item_advs = distribute_glyph_advances(
+                    let item_advs = distribute_and_record_advances(
                         |pos| line_items[sub.item_indices[pos]].paint_owner(),
                         &shaped.glyphs,
                         &sub.local_ranges,
                         bidi_run.rtl,
                         false,
+                        |group| {
+                            // 只记录横排拉丁字母的跨节点合字，避免把组合字素或软连字符拆成独立分段。
+                            if bidi_run.rtl
+                                || !group.clone().all(|p| {
+                                    let (a, b) = sub.local_ranges[p];
+                                    b == a + 1 && sub.text.as_bytes()[a].is_ascii_alphabetic()
+                                })
+                            {
+                                return;
+                            }
+                            let count = group.len();
+                            for (i, p) in group.enumerate() {
+                                if let InlinePayload::Text {
+                                    text_node_id,
+                                    cluster_idx,
+                                    ..
+                                } = line_items[sub.item_indices[p]].payload
+                                {
+                                    ligature_parts.insert((text_node_id, cluster_idx), (i, count));
+                                }
+                            }
+                        },
                     );
                     // 整形跨越无边距的行内边界，绘制仍按各自的颜色和装饰拆分。
                     // 连字只绘一次，字素几何继续由整段的 cluster 分配。
@@ -288,7 +311,7 @@ impl<'a> LayoutContext<'a> {
             for &li in &run_indices {
                 match line_items[li].payload {
                     InlinePayload::Atomic { elem_id } => {
-                        flush_text(self, &mut text_group, &mut run_pieces);
+                        flush(self, &mut text_group, &mut run_pieces);
                         let w = self
                             .atomic_boxes
                             .get(&elem_id)
@@ -301,7 +324,7 @@ impl<'a> LayoutContext<'a> {
                         });
                     }
                     InlinePayload::ForcedBreak { .. } => {
-                        flush_text(self, &mut text_group, &mut run_pieces);
+                        flush(self, &mut text_group, &mut run_pieces);
                         run_pieces.push(PlacedVisualPiece {
                             edges: [line_items[li].edge_width(3), line_items[li].edge_width(1)],
                             kind: PieceKind::Break(li),
@@ -310,7 +333,7 @@ impl<'a> LayoutContext<'a> {
                         });
                     }
                     InlinePayload::ListMarker { width } => {
-                        flush_text(self, &mut text_group, &mut run_pieces);
+                        flush(self, &mut text_group, &mut run_pieces);
                         run_pieces.push(PlacedVisualPiece {
                             edges: [line_items[li].edge_width(3), line_items[li].edge_width(1)],
                             kind: PieceKind::ListMarker,
@@ -320,7 +343,7 @@ impl<'a> LayoutContext<'a> {
                     }
                     // 保留的制表符：按制表位前进，不绘制字形（见 `tab_stops`）。
                     _ if tab_stops::is_preserved_tab(&line_items[li]) => {
-                        flush_text(self, &mut text_group, &mut run_pieces);
+                        flush(self, &mut text_group, &mut run_pieces);
                         let owner = line_items[li].owner_elem;
                         let style = self.style(owner);
                         let font_family = self
@@ -351,7 +374,8 @@ impl<'a> LayoutContext<'a> {
                     _ => text_group.push(li),
                 }
             }
-            flush_text(self, &mut text_group, &mut run_pieces);
+            flush(self, &mut text_group, &mut run_pieces);
+            self.ligature_parts.extend(ligature_parts);
             if bidi_run.rtl {
                 run_pieces.reverse();
             }

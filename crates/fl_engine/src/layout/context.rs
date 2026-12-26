@@ -64,6 +64,7 @@ impl<'a> LayoutContext<'a> {
             vertical_baselines: BTreeMap::new(),
             anonymous_after_sibling: false,
             text_clusters: BTreeMap::new(),
+            ligature_parts: BTreeMap::new(),
             text_items: BTreeMap::new(),
             split_lines: BTreeMap::new(),
             display_items: PaintRuns::default(),

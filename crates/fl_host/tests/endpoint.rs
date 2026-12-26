@@ -87,6 +87,73 @@ fn reject_unsupported_protocol_and_root_override() {
 }
 
 #[test]
+fn search_marks_the_last_letter_of_a_cross_node_ligature() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut host = Endpoint::new(&root).unwrap();
+    let html = r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>body{font:40px var(--fl-font-latin)}</style><p>of<span style="color:red">fi</span>ce</p>"#;
+    let loaded = call(
+        &mut host,
+        json!({"op":"load","html":html,"view":settings(40,"horizontal-tb")}),
+    )
+    .unwrap();
+    let v = json!({"document":loaded.metadata["document"],"revision":0});
+    let mark = call(&mut host, json!({"op":"search","version":v,"query":"i"})).unwrap();
+    assert_eq!(mark.metadata["matches"], 1);
+    let rect = &mark.metadata["overlay"][1]["rect"];
+    assert!(rect["width"].as_f64().unwrap() > 0.);
+    let direct = call(
+        &mut host,
+        json!({"op":"highlight","version":v,"start":3,"end":4,"color":[81,178,235,105]}),
+    )
+    .unwrap();
+    assert_eq!(mark.metadata["overlay"], direct.metadata["overlay"]);
+}
+
+#[test]
+fn copying_and_searching_part_of_a_split_ligature_use_the_same_rects() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut host = Endpoint::new(&root).unwrap();
+    for lang in ["en", "fr"] {
+        let html = format!(
+            r#"<!doctype html><html lang="{lang}"><link rel="stylesheet" href="fonts.css"><style>body{{font:40px var(--fl-font-latin)}}.skip{{user-select:none}}</style><p><span class="skip">of</span><span>fi</span><span class="skip">ce</span></p>"#
+        );
+        let page = call(
+            &mut host,
+            json!({"op":"load_chapter","html":html,"chapter":"book/ch","units":3,"view":settings(40,"horizontal-tb")}),
+        )
+        .unwrap();
+        let v = json!({"document":page.metadata["document"],"revision":0});
+        let copied = call(
+            &mut host,
+            json!({"op":"flow_select","version":v,"origin":{"kind":"head"},"focus":{"kind":"tail"}}),
+        )
+        .unwrap();
+        let selection = &copied.metadata["selection"];
+        assert_eq!(selection["text"], "fi");
+        assert_eq!(selection["ranges"], json!([[2, 4]]));
+        let search = call(&mut host, json!({"op":"search","version":v,"query":"fi"})).unwrap();
+        assert_eq!(search.metadata["matches"], 1);
+        let boxes = |m: &Value| {
+            m["overlay"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|cmd| cmd.get("rect").cloned())
+                .collect::<Vec<_>>()
+        };
+        let pair = boxes(&search.metadata);
+        assert_eq!(pair.len(), 2);
+        assert_eq!(selection["rects"], json!(pair));
+        let repeated = call(&mut host, json!({"op":"search","version":v,"query":"f"})).unwrap();
+        assert_eq!(repeated.metadata["matches"], 2);
+        let both = boxes(&repeated.metadata);
+        assert_eq!(both.len(), 2);
+        assert_ne!(both[0], both[1]);
+        assert_eq!(both[1], pair[0]);
+    }
+}
+
+#[test]
 fn scrolling_updates_geometry_pixels_and_rejects_stale_coordinates() {
     let mut host = Endpoint::new(Path::new(".")).unwrap();
     let html = r#"<!doctype html><style>body{margin:0}div{height:600px;background:red}section{height:180px;background:green}</style><div></div><section></section>"#;

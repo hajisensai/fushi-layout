@@ -321,7 +321,7 @@ fn render(
         layout_revision: version.revision,
         rasters,
         scroll_plan,
-        text: text::Model::build(&parsed.dom, &layout.layout_dump.root, &styles),
+        text: text::Model::build(&parsed.dom, &layout, &styles),
         version,
         view,
         layout,
