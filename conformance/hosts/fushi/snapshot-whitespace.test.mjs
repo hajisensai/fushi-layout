@@ -4,34 +4,16 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Cdp, EXTRACT_JS, createPageTarget, evaluateString, launch } from '../../reference/extract.mjs';
-import { freezeDocument } from './snapshot.mjs';
+import { EXTRACT_JS } from '../../reference/extract.mjs';
+import { openSnapshotTestPage } from './snapshot-test-page.mjs';
 
 const chrome = process.env.CHROME ?? '';
 const engine = process.env.FL_ENGINE ?? '';
 
-/** @param {import('node:test').TestContext} t */
-async function browserPage(t) {
-  const { transport, proc, profile } = await launch(chrome, 30000);
-  const cdp = await Cdp.connect(transport, 30000);
-  t.after(async () => {
-    cdp.ws.close();
-    proc.kill();
-    if (proc.exitCode === null && proc.signalCode === null) await new Promise((ok) => proc.once('exit', ok));
-    try { rmSync(profile, { recursive: true, force: true }); } catch { /* Windows 子进程可能尚未释放目录。 */ }
-  });
-  const targetId = await createPageTarget(cdp);
-  const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-  const ev = (/** @type {string} */ js) => evaluateString(cdp, sid, js);
-  const mount = (/** @type {string} */ html) => ev('document.open(); document.write(' + JSON.stringify(html) + '); document.close(); "ok"');
-  const freeze = () => ev('(' + freezeDocument.toString() + ')({}, "", [], false, "data-fl-matrix-layer-order")');
-  return { ev, mount, freeze };
-}
-
 test('快照保留 pre、listing 和 textarea 的首换行，不向嵌套元素或注释前补行', {
   skip: !existsSync(chrome) && '需要 CHROME',
 }, async (t) => {
-  const { ev, mount, freeze } = await browserPage(t);
+  const { ev, mount, freeze } = await openSnapshotTestPage(t, chrome);
   const tags = ['pre', 'listing', 'textarea'];
   const sources = ['A', '\nA', '\n\nA', '\r\n\r\n\r\nA', 'A&#13;B', '&#13;&#10;C', '&amp;#13;'];
   const samples = tags.map((tag) => sources
@@ -88,7 +70,7 @@ test('快照保留 pre、listing 和 textarea 的首换行，不向嵌套元素�
 test('快照保留动态正文和属性中的回车，原始文本不引入字符引用', {
   skip: !existsSync(chrome) && '需要 CHROME',
 }, async (t) => {
-  const { ev, mount, freeze } = await browserPage(t);
+  const { ev, mount, freeze } = await openSnapshotTestPage(t, chrome);
   await mount('<!doctype html><style>/* &#13; */ div{white-space:pre}</style><body>' +
     '<div title="A&#13;B &amp;#13;"></div><xmp>&#13;</xmp>');
   await ev('document.querySelector("div").textContent = "A\\rB\\r\\nC"; "ok"');
