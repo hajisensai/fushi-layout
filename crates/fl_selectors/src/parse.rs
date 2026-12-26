@@ -43,6 +43,37 @@ fn err<T>(msg: impl Into<String>) -> PResult<T> {
 /// 函数式伪类参数允许的最大嵌套层数（防止恶意输入递归耗尽调用栈）。
 const MAX_DEPTH: usize = 32;
 
+/// 单个 CSS 名称。保留 token 类型，交给调用方判断保留字。
+pub enum CssName {
+    Quoted(String),
+    Identifiers(Vec<String>),
+}
+
+/// 按 token 读取逗号分隔的名称。字符串内及转义的逗号都是名称的一部分。
+pub fn parse_name_list(input: &str) -> Option<Vec<CssName>> {
+    let mut cursor = Cursor::new(input);
+    let mut names = Vec::new();
+    loop {
+        cursor.skip_ws();
+        let name = if matches!(cursor.peek(), Some('"' | '\'')) {
+            CssName::Quoted(cursor.consume_string()?)
+        } else {
+            let mut parts = vec![cursor.try_ident()?];
+            while cursor.skip_ws() && cursor.starts_ident() {
+                parts.push(cursor.consume_ident());
+            }
+            CssName::Identifiers(parts)
+        };
+        names.push(name);
+        cursor.skip_ws();
+        match cursor.bump() {
+            None => return Some(names),
+            Some(',') => {}
+            _ => return None,
+        }
+    }
+}
+
 /// 解析一个（不宽容的）选择器列表。
 pub fn parse_selector_list(input: &str, opts: &ParseOptions) -> PResult<Vec<Complex>> {
     let mut p = Parser {

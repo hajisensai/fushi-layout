@@ -63,6 +63,93 @@ fn same_family_respects_source_order_and_retains_the_selected_file() {
 }
 
 #[test]
+fn font_face_name_decodes_css_escapes_and_joins_identifiers() {
+    for (descriptor, expected) in [
+        ("Book   Family", "Book Family"),
+        ("Book\tFamily", "Book Family"),
+        (r"Book\ Family", "Book Family"),
+        (r"Book\20 Family", "Book Family"),
+        (r#""Book\000020Family""#, "Book Family"),
+        (r"'Book\20 Family'", "Book Family"),
+        (r"Book\, Wide", "Book, Wide"),
+        (r#""Book, Wide""#, "Book, Wide"),
+        (r#""Book \"Wide\"""#, "Book \"Wide\""),
+        (r#""Book  Family""#, "Book  Family"),
+    ] {
+        let fonts = registry(&format!(
+            r#"@font-face {{font-family:{descriptor};src:url("ahem.woff")}}"#
+        ));
+        assert_eq!(
+            fonts.get(expected).map(|f| f.family.as_str()),
+            Some(expected),
+            "{descriptor}"
+        );
+        if expected == "Book  Family" {
+            assert!(fonts.get("Book Family").is_none());
+        }
+    }
+}
+
+#[test]
+fn font_face_name_matches_the_same_spelling_in_a_fallback_list() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/assets");
+    for (spelling, expected) in [
+        ("Book   Family", "Book Family"),
+        (r"Book\ Family", "Book Family"),
+        (r#""Book\20 Family""#, "Book Family"),
+        (r"Book\, Wide", "Book, Wide"),
+        (r#""Book  Family""#, "Book  Family"),
+    ] {
+        let dom = DomTree::parse(&format!(
+            r#"<style>@font-face {{font-family:{spelling};src:url("ahem.woff")}}
+            p {{font-family:"", Missing, {spelling}, Fallback}}</style><p id=sample>A</p>"#
+        ));
+        let mut fonts = FontRegistry::new();
+        let engine = load_document_styles(&dom, &root, None, &mut fonts).unwrap();
+        let styles = engine.compute_tree_with_viewport(&dom, 420., 420.);
+        let (_, style) = styles
+            .iter()
+            .find(|(id, _)| dom.attr(**id, "id") == Some("sample"))
+            .unwrap();
+        assert_eq!(
+            style.font_family,
+            ["Missing", expected, "Fallback"],
+            "{spelling}"
+        );
+        assert_eq!(
+            fonts
+                .resolve_for_char(&style.font_family, 'A')
+                .unwrap()
+                .family,
+            expected
+        );
+    }
+}
+
+#[test]
+fn font_face_name_rejects_lists_and_invalid_overrides() {
+    for invalid in [
+        "One, Two",
+        "Other !important",
+        "''",
+        "Book 123",
+        r#""Book" Family"#,
+        "var(--family)",
+        "inherit",
+        "default",
+        r"De\66 ault",
+        "serif",
+    ] {
+        let fonts = registry(&format!(
+            r#"@font-face {{font-family:Keep;font-family:{invalid};src:url("ahem.woff")}}"#
+        ));
+        assert!(fonts.get("Keep").is_some(), "{invalid}");
+    }
+    let fonts = registry(r#"@font-face {font-family:"serif";src:url("ahem.woff")}"#);
+    assert!(fonts.get("serif").is_some());
+}
+
+#[test]
 fn invalid_range_list_does_not_override_previous_valid_descriptor() {
     for invalid in [
         "U+40-20",
