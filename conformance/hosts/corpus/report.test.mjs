@@ -54,6 +54,32 @@ test('段数相同但断行位置不同，缺失、重复及隐藏锚点均不�
   for (const bad of [[], [0, 0], [0, 3], [0, 4]]) assert.throws(() => starts(bad));
 });
 
+test('一个断点三元组只能对应一个有矩形的字素簇', () => {
+  const clusters = [
+    { offset: 0, text: '甲', rects: [{}] },
+    { offset: 0, text: '乙', rects: [{}] },
+    { offset: 2, text: '丙', rects: [{}] },
+  ];
+  const tree = { root: { path: '1', texts: [{ node_index: 0, clusters }] } };
+  assert.throws(() => breaks([['1', 0, 0]], tree), /输入或证据无效/);
+  assert.throws(() => breaks([['1', 0, 2], ['1', 0, 0]], tree), /输入或证据无效/);
+  // 其他偏移的歧义不影响当前锚点。
+  assert.deepEqual(breaks([['1', 0, 2]], tree), [JSON.stringify(['1', 0, 2])]);
+});
+
+test('多矩形按一簇计，隐藏簇不计，同偏移的不同路径和节点下标各自独立', () => {
+  const run = { node_index: 0, clusters: [
+    { offset: 0, rects: [{ width: 0 }, { width: 5 }] },
+    { offset: 0, rects: [] },
+  ] };
+  const tree = { root: {
+    path: '1', texts: [run, { ...run, node_index: 1 }],
+    children: [{ path: '1/0', texts: [run] }],
+  } };
+  const starts = [['1', 0, 0], ['1', 1, 0], ['1/0', 0, 0]];
+  assert.deepEqual(breaks(starts, tree), starts.map(row => JSON.stringify(row)));
+});
+
 test('清单必须在指定根内，拒绝越界、目录和非本机清单', t => {
   const dir = mkdtempSync(join(tmpdir(), 'fl-corpus-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

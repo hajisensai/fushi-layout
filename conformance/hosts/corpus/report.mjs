@@ -83,18 +83,22 @@ function executable(requested) {
 // 独立证据以每行/栏起始字素的三元组表示。未取到时不能把几何候选算成通过。
 export function breaks(value, tree) {
   requireValid(Array.isArray(value) && value.length > 0);
-  const keys = new Set();
+  const result = value.map(row => JSON.stringify(row));
+  const counts = new Map(result.map(key => [key, 0]));
+  requireValid(counts.size === result.length);
   function visit(box) {
     for (const run of box.texts ?? []) {
       for (const c of run.clusters) {
-        if (c.rects.length) keys.add(JSON.stringify([box.path, run.node_index, c.offset]));
+        if (!c.rects.length) continue;
+        // 只统计证据引用的锚点。一个字素即使跨行有多个矩形，也只算一次。
+        const key = JSON.stringify([box.path, run.node_index, c.offset]);
+        if (counts.has(key)) counts.set(key, counts.get(key) + 1);
       }
     }
     for (const child of box.children ?? []) visit(child);
   }
   visit(tree.root);
-  const result = value.map(row => JSON.stringify(row));
-  requireValid(result.every(k => keys.has(k)) && new Set(result).size === result.length);
+  requireValid(result.every(key => counts.get(key) === 1));
   return result;
 }
 
