@@ -1,9 +1,9 @@
 // 阶段 5 C 泳道排版美学并排对比工作台（typography_workbench.mjs）单元测试。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 
 import {
   analyzeLayoutDump,
@@ -332,6 +332,49 @@ test('renderWorkbenchHtml 生成自包含交互式 SVG 叠加层报告并严格�
   assert.ok(!html.includes('<bad>'));
   assert.ok(html.includes('&lt;script&gt;alert(&quot;title&quot;)&lt;/script&gt;'));
   assert.ok(html.includes(escapeHtml('日文小说 <img src=x onerror=alert(2)>')));
+});
+
+test('工作台禁止报告覆盖输入文件和别名，允许其他目录中的同名目标', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-wb-output-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const files = [
+    ['--baseline-json', 'a.json', JSON.stringify(createBaselineDump())],
+    ['--publication-json', 'b.json', JSON.stringify(createPublicationDump())],
+    ['--baseline-frame', 'a.frame.json', JSON.stringify(createPublicationFrame())],
+    ['--publication-frame', 'b.frame.json', JSON.stringify(createPublicationFrame())],
+    ['--baseline-png', 'a.png', readFileSync(new URL('../bindings/flutter/example/assets/horizontal.png', import.meta.url))],
+    ['--publication-png', 'b.png', readFileSync(new URL('../bindings/flutter/example/assets/vertical.png', import.meta.url))],
+  ];
+  const args = files.flatMap(([flag, name, bytes]) => {
+    const path = join(dir, name);
+    writeFileSync(path, bytes);
+    return [flag, path];
+  });
+  for (const [, name, bytes] of files) {
+    const path = join(dir, name);
+    assert.throws(() => runCli([...args, '--out', path]), /--out.*覆盖输入/);
+    assert.deepEqual(readFileSync(path), Buffer.from(bytes));
+  }
+  const source = join(dir, 'a.json');
+  const alias = join(dir, 'report.html');
+  linkSync(source, alias);
+  assert.throws(() => runCli([...args, '--out', alias]), /--out.*覆盖输入/);
+  assert.throws(() => runCli([...args, '--out', relative(process.cwd(), source)]), /--out.*覆盖输入/);
+  assert.equal(readFileSync(source, 'utf8'), JSON.stringify(createBaselineDump()));
+
+  const input = join(dir, 'case.html');
+  writeFileSync(input, '<p>待排版</p>');
+  assert.throws(() => runCli([
+    '--run-fl-engine', join(dir, 'missing-engine'), '--case', input, '--out', input,
+  ]), /--out.*覆盖输入/);
+  assert.equal(readFileSync(input, 'utf8'), '<p>待排版</p>');
+
+  mkdirSync(join(dir, 'reports'));
+  const output = join(dir, 'reports', 'a.json');
+  writeFileSync(output, '旧报告');
+  runCli([...args, '--out', output]);
+  assert.match(readFileSync(output, 'utf8'), /^<!doctype html>/);
+  assert.equal(readFileSync(source, 'utf8'), JSON.stringify(createBaselineDump()));
 });
 
 test('parseCliArgs 与离线 runCli 端到端生成报告并在结束时清理临时目录', () => {

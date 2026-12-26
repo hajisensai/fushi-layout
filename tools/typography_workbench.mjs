@@ -7,7 +7,7 @@
 // - `parseCliArgs(argv)` / `runCli(argv)`：命令行入口支持离线 JSON/PNG 对比与直接驱动 `fl-engine` 双模式渲染。
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -975,9 +975,34 @@ function readOptionalPngBase64(filePath) {
   return filePath ? readFileSync(filePath).toString('base64') : null;
 }
 
+/**
+ * 写已有文件时会截断其内容。跟随符号链接，并用文件标识识别硬链接和路径别名。
+ * @param {string} output
+ * @param {ReturnType<typeof parseCliArgs>} opts
+ * @returns {void}
+ */
+function checkReportOutput(output, opts) {
+  const target = statSync(output, { bigint: true, throwIfNoEntry: false });
+  if (!target) return;
+  const inputs = opts.runFlEngine ? [resolve(opts.caseFile)] : [
+    opts.baselineJson, opts.publicationJson, opts.baselineFrame, opts.publicationFrame,
+    opts.baselinePng, opts.publicationPng,
+  ];
+  for (const path of inputs) {
+    if (!path) continue;
+    const source = statSync(path, { bigint: true });
+    const same = source.ino && target.ino
+      ? source.dev === target.dev && source.ino === target.ino
+      : realpathSync.native(path) === realpathSync.native(output);
+    if (same) throw new Error(`--out 不能覆盖输入文件：${path}`);
+  }
+}
+
 /** 执行 CLI 工作流并写出单文件自包含 HTML 报告。 */
 export function runCli(argv) {
   const opts = parseCliArgs(argv);
+  const outPath = resolve(opts.out);
+  checkReportOutput(outPath, opts);
   let caseItem;
 
   if (opts.runFlEngine) {
@@ -1053,7 +1078,6 @@ export function runCli(argv) {
   }
 
   const html = renderWorkbenchHtml({ title: opts.title, cases: [caseItem] });
-  const outPath = resolve(opts.out);
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, html, 'utf8');
   return outPath;
