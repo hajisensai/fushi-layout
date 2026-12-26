@@ -29,11 +29,12 @@
 //
 // 退出码：0 全部通过，1 有步骤失败，2 参数或环境错误。各步日志在 target/preverify/logs/。
 import { spawn, spawnSync } from 'node:child_process';
-import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { dirname, isAbsolute, join, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveExecutable } from '../conformance/reference/proc.mjs';
+import { pipeResult, withStepLog } from './preverify_log.mjs';
 
 const isWin = process.platform === 'win32';
 /** 去掉 Windows verbatim 前缀，避免 cargo 把 `\\?\` 路径烤进 CARGO_MANIFEST_DIR。 @param {string} p @returns {string} */
@@ -168,7 +169,7 @@ const slug = (s) => s.replace(/[^\w.-]+/g, '_').slice(0, 60);
 
 /**
  * 跟踪一个子进程到结束，stderr（及可选的 stdout）写进日志；返回退出码。
- * @param {import('node:child_process').ChildProcess} p @param {import('node:fs').WriteStream} log @param {boolean} stdoutToLog
+ * @param {import('node:child_process').ChildProcess} p @param {import('node:stream').Writable} log @param {boolean} stdoutToLog
  * @returns {Promise<number>}
  */
 function track(p, log, stdoutToLog) {
@@ -184,10 +185,11 @@ function track(p, log, stdoutToLog) {
 /**
  * 启动一个子进程，输出写进日志文件；返回退出码。
  * @param {string} cmd @param {string[]} args
- * @param {{ cwd?: string, env?: NodeJS.ProcessEnv, log: import('node:fs').WriteStream }} o
+ * @param {{ cwd?: string, env?: NodeJS.ProcessEnv, log: import('node:stream').Writable }} o
  * @returns {Promise<number>}
  */
 function exec(cmd, args, o) {
+  if (aborted || o.log.destroyed || o.log.writableEnded) return Promise.resolve(1);
   const exe = bin(cmd);
   o.log.write(`$ ${exe} ${args.join(' ')}\n`);
   return track(spawn(exe, args, { cwd: o.cwd ?? repo, env: o.env ?? process.env, windowsHide: true }), o.log, true);
@@ -203,8 +205,7 @@ function pipeInto(log, [c1, a1], [c2, a2]) {
   log.write(`$ ${e1} ${a1.join(' ')} | ${e2} ${a2.join(' ')}\n`);
   const p1 = spawn(e1, a1, { cwd: repo, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   const p2 = spawn(e2, a2, { cwd: repo, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-  p1.stdout.pipe(/** @type {import('node:stream').Writable} */ (p2.stdin));
-  return Promise.all([track(p1, log, false), track(p2, log, true)]).then(([a, b]) => a || b);
+  return pipeResult(p1.stdout, p2.stdin, track(p1, log, false), track(p2, log, true), log);
 }
 
 /** 终端显示宽度：CJK 与全角字符占两列。 @param {string} s @returns {number} */
@@ -221,18 +222,16 @@ function tail(file, n) {
  * @returns {Promise<{ code: number, note?: string }>}
  */
 async function attempt(body, logFile, append) {
-  const log = createWriteStream(logFile, { flags: append ? 'a' : 'w' });
-  /** @type {{ code: number, note?: string }} */
-  let result;
-  try {
-    const r = await body({ log, logFile, run: (cmd, args, ro = {}) => exec(cmd, args, { ...ro, log }) });
-    result = typeof r === 'number' ? { code: r } : r;
-  } catch (e) {
-    log.write(`\n${e instanceof Error ? e.stack : String(e)}\n`);
-    result = { code: 1 };
-  }
-  await new Promise((r) => log.end(r));
-  return result;
+  return withStepLog(logFile, append, async (log, output) => {
+    if (aborted) return { code: 1 };
+    try {
+      const r = await body({ log, logFile, run: (cmd, args, ro = {}) => exec(cmd, args, { ...ro, log: output }) });
+      return typeof r === 'number' ? { code: r } : r;
+    } catch (e) {
+      log.write(`\n${e instanceof Error ? e.stack : String(e)}\n`);
+      return { code: 1 };
+    }
+  });
 }
 
 /**
@@ -245,7 +244,13 @@ async function attemptWithRetries(lane, name, body, logFile, retries) {
   // 第 n 次失败且像网络抖动、还有重试次数时才进行第 n + 1 次。
   /** @param {number} n 已重试次数 @param {boolean} append @returns {Promise<{ code: number, note?: string }>} */
   const run = async (n, append) => {
-    const result = await attempt(body, logFile, append);
+    let result;
+    try {
+      result = await attempt(body, logFile, append);
+    } catch (e) {
+      // 日志本身不完整，不能再据其内容决定重试。
+      return { code: 1, note: `日志写入失败：${e instanceof Error ? e.message : String(e)}` };
+    }
     if (result.code === 0 || aborted || n >= retries || !NETWORK_ERROR.test(tail(logFile, 80))) return result;
     console.log(`[${lane}] ↻ ${name}：疑似网络抖动，第 ${n + 1} 次重试`);
     return run(n + 1, true);
