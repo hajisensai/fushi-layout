@@ -339,6 +339,25 @@ const WAIT_STABLE_JS = String.raw`(async () => {
 })()`;
 
 /**
+ * 与活页 L1 一起采样。静态 HTML 不携带滚动位置，只记录是否出现非零偏移。
+ * @returns {boolean}
+ */
+export function hasScrollOffset() {
+  // 表单中同名控件可能遮蔽属性，不能把元素对象误判为偏移。
+  const nonzero = (/** @type {number} */ n) => Number.isFinite(n) && n !== 0;
+  if (nonzero(window.scrollX) || nonzero(window.scrollY)) return true;
+  /** @param {Document | ShadowRoot} root @returns {boolean} */
+  function scrolled(root) {
+    for (const el of root.querySelectorAll('*')) {
+      if (nonzero(el.scrollLeft) || nonzero(el.scrollTop)) return true;
+      if (el.shadowRoot instanceof ShadowRoot && scrolled(el.shadowRoot)) return true;
+    }
+    return false;
+  }
+  return scrolled(document);
+}
+
+/**
  * 页面里执行的定格序列化器（主文档与 iframe 文档共用）。frames：data-fl-frame-idx → 已定格的 iframe 文档。
  * @param {Record<string, string>} frames
  * @param {string} lockCss
@@ -767,6 +786,7 @@ async function renderOne(cdp, job) {
     await ev('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))', true);
 
     // 原页面 L1（与参考端同一个提取脚本），取在 Fushi 真实 DOM 上。
+    const scrolled = await ev('(' + hasScrollOffset.toString() + ')()');
     const tree = await evaluateString(cdp, sid, EXTRACT_JS);
     // 之后才做解析器等价化（补 <tbody>）。补出来的元素在 Fushi DOM 里没有对应，保真比对时从快照 L1 里
     // 摘掉（子节点上提）再比；补完不在活页面上重新取几何（Blink 对动态插入的行组不重算折叠边框几何）。
@@ -794,7 +814,7 @@ async function renderOne(cdp, job) {
     mkdirSync(dirname(job.outLive), { recursive: true });
     writeFileSync(job.outLive, JSON.stringify(dump));
     mkdirSync(dirname(job.outFeatures), { recursive: true });
-    writeFileSync(job.outFeatures, JSON.stringify({ stable: { ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors, restoredAnchors, cssomStyles }, features, scCss }));
+    writeFileSync(job.outFeatures, JSON.stringify({ stable: { ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors, restoredAnchors, cssomStyles, scrolled }, features, scCss }));
     return { ok: true };
   } finally {
     offFetch();

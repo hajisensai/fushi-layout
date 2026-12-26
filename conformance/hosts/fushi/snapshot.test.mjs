@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { Cdp, EXTRACT_JS, createPageTarget, evaluateString, launch } from '../../reference/extract.mjs';
 import { dictionaryPaths } from './run.mjs';
 import { restoreExpression, validateGroups } from './offline.mjs';
-import { buildHostHtml, freezeDocument, isOfflineSnapshot, loadJobs, parserNormalize } from './snapshot.mjs';
+import { buildHostHtml, freezeDocument, hasScrollOffset, isOfflineSnapshot, loadJobs, parserNormalize } from './snapshot.mjs';
 
 test('正式版与测试版数据库、词典目录必须成对识别，禁止跨目录混搭', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'fl-data-'));
@@ -52,9 +52,9 @@ test('离线行组清单只允许唯一的数字路径，不接受表达式、�
 });
 
 const chrome = process.env.CHROME ?? '';
-test('三层动态锚点回放保持原路径、样式与字素几何，不重放宿主脚本', {
-  skip: !existsSync(chrome) && '需要 CHROME',
-}, async (t) => {
+
+/** @param {import('node:test').TestContext} t */
+async function browserPage(t) {
   const { transport, proc, profile } = await launch(chrome, 30000);
   const cdp = await Cdp.connect(transport, 30000);
   t.after(async () => {
@@ -67,6 +67,41 @@ test('三层动态锚点回放保持原路径、样式与字素几何，不重�
   const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const ev = (/** @type {string} */ js) => evaluateString(cdp, sid, js);
   const mount = (/** @type {string} */ html) => ev('document.open(); document.write(' + JSON.stringify(html) + '); document.close(); "ok"');
+  return { ev, mount };
+}
+
+test('识别嵌套与单轴滚动，伪元素滚动时即使 L1 完全相同也有偏移', {
+  skip: !existsSync(chrome) && '需要 CHROME',
+}, async (t) => {
+  const { ev, mount } = await browserPage(t);
+  const scrolled = () => ev('String((' + hasScrollOffset.toString() + ')())');
+  await mount('<!doctype html><style>div{width:100px;height:60px;overflow:auto}' +
+    'section{width:240px;height:170px}#inner::before,#inner::after{display:block;content:"";width:240px}' +
+    '#inner::before{height:30px;background:red}#inner::after{height:200px;background:blue}</style>' +
+    '<div id="outer"><section><div id="inner"></div></section></div>');
+  assert.equal(await scrolled(), 'false');
+  const origin = await ev(EXTRACT_JS);
+  for (const [x, y] of [[60, 0], [0, 40], [60, 40]]) {
+    await ev('document.getElementById("inner").scrollTo(' + x + ',' + y + '); "ok"');
+    assert.equal(await scrolled(), 'true');
+    assert.equal(await ev(EXTRACT_JS), origin);
+  }
+  await ev('document.getElementById("outer").scrollTop = 20; "ok"');
+  const offsets = () => ev('JSON.stringify([...document.querySelectorAll("div")].map(e => [e.scrollLeft,e.scrollTop]))');
+  assert.equal(await offsets(), '[[0,20],[60,40]]');
+  assert.equal(await scrolled(), 'true');
+  const html = await ev('(' + freezeDocument.toString() + ')({}, "", [], false, "data-fl-matrix-layer-order")');
+  assert.equal(await offsets(), '[[0,20],[60,40]]');
+  await mount(html);
+  assert.equal(await offsets(), '[[0,0],[0,0]]');
+  assert.equal(await scrolled(), 'false');
+  assert.equal(await ev(EXTRACT_JS), origin);
+});
+
+test('三层动态锚点回放保持原路径、样式与字素几何，不重放宿主脚本', {
+  skip: !existsSync(chrome) && '需要 CHROME',
+}, async (t) => {
+  const { ev, mount } = await browserPage(t);
   await mount('<!doctype html><head><style>a a {display:inline-block; padding:4px} a a a {font-size:28px}</style>' +
     '<script data-fl-host-shim>window.__ran = true</script></head><body><a href="#outer">L<span>text</span>R</a></body>');
   await ev('const span = document.querySelector("span"); const inner = document.createElement("a");' +

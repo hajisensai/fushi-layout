@@ -184,6 +184,17 @@ export function isRowGroupOnly(mismatches, hoisted, maxDelta = ROWGROUP_MAX_DELT
 }
 
 /**
+ * L1 不含滚动位置。仅伪元素等绘制内容滚动时，两份布局树可能完全相同。
+ * @param {Pick<CaseResult, 'fidelity' | 'fidelityKinds'>} result
+ * @param {boolean} [scrolled]
+ */
+export function accountForScroll(result, scrolled) {
+  if (!scrolled) return;
+  result.fidelity = 'mismatch';
+  result.fidelityKinds.scroll_offset = 1;
+}
+
+/**
  * engine 步骤：用本仓库的 fl_engine / fl_conformance。
  * @param {{ work: string, only: string[], chrome: string, concurrency: number, pixels?: boolean, painter?: string, offline?: boolean, glyphMetrics?: string | null }} opt
  * @returns {Promise<number>} 工具级失败数（参考端进程崩溃、diff 出错）；引擎渲染失败属于基线结果，不计入
@@ -326,6 +337,7 @@ export async function runEngine(opt) {
           );
         }
       }
+      accountForScroll(res, stable.scrolled);
       const caseId = JSON.parse(readFileSync(ref, 'utf8')).meta.case_id;
       const act = join(opt.work, 'engine', hostKey, `${j.id}.json`);
       mkdirSync(dirname(act), { recursive: true });
