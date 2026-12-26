@@ -354,6 +354,9 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
             containerPath: bucket.path,
           });
         }
+      } else {
+        // 仅含保留空白的行没有正文，后续正文仍按实际坐标计算基线间距。
+        continue;
       }
 
       // `<ruby>` 柱内的基文均分留白（`space-around` / `center`）按整柱外框计边，
@@ -364,7 +367,8 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
         : it.rect.x + it.rect.width);
 
       const bodyItems = nonSpaceItems.filter((it) => !hangingSet.has(it));
-      const measureItems = bodyItems.length > 0 ? bodyItems : raw.items;
+      // 全是悬挂标点时回退到标点自身，仍排除首尾空白。
+      const measureItems = bodyItems.length > 0 ? bodyItems : nonSpaceItems;
       const startX = Math.min(...measureItems.map(slotLeft));
       const endX = Math.max(...measureItems.map(slotRight));
       const inkStartX = Math.min(...raw.items.map(slotLeft));
@@ -394,16 +398,16 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
 
       // 估算本行 1em 参考尺寸，用于字距拉伸热力分级。
       const charSizes = nonSpaceItems.map((it) => Math.max(it.rect.width, it.rect.height * 0.8));
-      const emSize = charSizes.length > 0 ? median(charSizes) : 16;
+      const emSize = median(charSizes);
       const nominalSpace = Math.max(2, emSize * 0.3);
 
       // 1) 词间空格簇宽度（两端对齐拉伸空格或河流效应）。
-      for (let i = 0; i < raw.items.length; i++) {
+      // 仅检查首尾非空白簇之间的空格，排除连续缩进和尾随空格。
+      const firstIndex = raw.items.indexOf(nonSpaceItems[0]);
+      const lastIndex = raw.items.lastIndexOf(nonSpaceItems.at(-1));
+      for (let i = firstIndex + 1; i < lastIndex; i++) {
         const cur = raw.items[i];
         if (!cur.isSpace) continue;
-        const hasLeft = i > 0;
-        const hasRight = i + 1 < raw.items.length;
-        if (!hasLeft || !hasRight) continue;
         const { level, stretchRatio } = classifyStretchLevel('space', cur.rect.width, emSize, nominalSpace);
         spacingGaps.push({
           lineIndex,

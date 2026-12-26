@@ -279,6 +279,50 @@ test('analyzeLayoutDump 兼容旧版 DisplayList 基线输入并识别 <rtc> 副
   assert.equal(rtcOverhangs[1].overhangPx, 10);
 });
 
+test('保留空格的空行不影响正文填充率，基线保留实际间距', () => {
+  const analyze = (middle) => analyzeLayoutDump({ root: {
+    tag: 'p', rect: { x: 0, y: 0, width: 100, height: 90 },
+    texts: [{ clusters: [
+      makeCluster(0, '松', 0, 0, 20), ...middle, makeCluster(5, '石', 0, 60, 20),
+    ] }],
+  } });
+  const blank = [0, 1, 2, 3].map((i) => makeCluster(i + 1, ' ', i * 4, 30, 4));
+  const actual = analyze(blank);
+  assert.equal(actual.metrics.avgFillRatio, 0.2);
+  assert.deepEqual(actual.lineSteps, [60]);
+  assert.deepEqual(actual.spacingGaps, []);
+  assert.deepEqual(actual, analyze([makeCluster(1, '\u200b', 0, 30, 0)]));
+});
+
+test('词间空格两侧须有正文，保留连续词间空格，排除首尾空格和纯空白行', () => {
+  const analyze = (text) => analyzeLayoutDump({ root: {
+    tag: 'p', rect: { x: 0, y: 0, width: 200, height: 30 },
+    texts: [{ clusters: Array.from(text, (c, i) => makeCluster(i, c, i * 20, 0, 20)) }],
+  } });
+  const result = analyze('　　松　　石　　');
+  assert.deepEqual(result.spacingGaps.map((gap) => gap.x), [60, 80]);
+  assert.equal(result.metrics.avgFillRatio, 0.4);
+  assert.deepEqual(analyze('  松  ').spacingGaps, []);
+  const blank = analyze('　　　');
+  assert.equal(blank.metrics.lineCount, 0);
+  assert.equal(blank.metrics.avgFillRatio, 0);
+  assert.equal(blank.metrics.maxStretchPx, 0);
+});
+
+test('仅有悬挂标点时按标点自身回退测宽，首尾保留空格不计入正文', () => {
+  const result = analyzeLayoutDump({ root: {
+    tag: 'p', rect: { x: 20, y: 0, width: 100, height: 30 },
+    texts: [{ clusters: [
+      makeCluster(0, ' ', 5, 0, 5), makeCluster(1, '「', 10, 0, 20), makeCluster(2, ' ', 30, 0, 5),
+    ] }],
+  } });
+  assert.equal(result.metrics.hangingCount, 1);
+  assert.equal(result.metrics.avgFillRatio, 0.2);
+  const [line] = result.lines;
+  assert.deepEqual([line.startX, line.endX], [10, 30]);
+  assert.deepEqual([line.inkStartX, line.inkEndX], [5, 35]);
+});
+
 test('analyzeLayoutDump 拒绝旧版 schema 或缺失 root 的转储', () => {
   assert.throws(() => analyzeLayoutDump(null), /缺少 root/);
   assert.throws(() => analyzeLayoutDump({ schema: 'fl-tree/1', root: {} }), /fl-tree\/2/);
