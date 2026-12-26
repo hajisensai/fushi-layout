@@ -3056,6 +3056,59 @@ fn parse_unicode_ranges(value: &str) -> Option<Vec<(u32, u32)>> {
         .collect()
 }
 
+pub(crate) const GENERIC_FAMILIES: &[&str] = &[
+    "serif",
+    "sans-serif",
+    "monospace",
+    "cursive",
+    "fantasy",
+    "system-ui",
+    "math",
+    "emoji",
+    "fangsong",
+    "ui-serif",
+    "ui-sans-serif",
+    "ui-monospace",
+    "ui-rounded",
+    "-webkit-body",
+];
+
+/// CSS Fonts 4 §2.1：注册与查找使用相同的族名。字符串保留内部空白，
+/// 标识符之间以一个空格连接。保留引号信息以区分通用族和同名的自定义族。
+fn font_families(value: &str) -> Option<Vec<(String, bool)>> {
+    use fl_selectors::parse::{parse_name_list, CssName};
+    parse_name_list(value)?
+        .into_iter()
+        .map(|name| match name {
+            CssName::Quoted(s) => Some((s, true)),
+            CssName::Identifiers(parts) => {
+                if parts.iter().any(|part| {
+                    matches!(
+                        part.to_ascii_lowercase().as_str(),
+                        "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "default"
+                    )
+                }) {
+                    return None;
+                }
+                Some((parts.join(" "), false))
+            }
+        })
+        .collect()
+}
+
+/// CSS Fonts 4 §4.2：描述符只接受一个非通用族名。
+fn font_face_family(value: &str) -> Option<String> {
+    let mut names = font_families(value)?;
+    let (name, quoted) = names.pop()?;
+    if name.is_empty()
+        || !names.is_empty()
+        || (!quoted && GENERIC_FAMILIES.contains(&name.to_ascii_lowercase().as_str()))
+    {
+        return None;
+    }
+    Some(name)
+}
+
 /// 按 CSS Fonts 4 §4.3 / §4.5 解析单个 `@font-face` 规则：
 /// 依次尝试 `src` 列表中的各个 `url(...)` 候选源，遇到远程 URL、文件缺失或不支持格式时跳过
 /// 并尝试下一个源；全部失败时视为该 face 不可用（不注册、不覆盖已有面、不中断文档渲染）。
@@ -3078,9 +3131,8 @@ fn load_font_face_rule(
         {
             descriptors[slot] = Some(d.value);
         } else if d.key == "font-family" {
-            let unq = unquote(&d.value);
-            if !unq.is_empty() {
-                family = Some(unq.to_owned());
+            if let Some(name) = font_face_family(&d.value) {
+                family = Some(name);
             }
         } else if d.key == "src" {
             src_val = Some(d.value);
@@ -3623,15 +3675,16 @@ fn apply_writing_and_font_declaration(
                 style.font_monospace = parent.font_monospace;
                 return true;
             }
-            let tokens = split_top_level(val, b',');
-            let stack: Vec<String> = tokens
-                .iter()
-                .map(|s| unquote(s).to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !stack.is_empty() {
-                style.font_family = stack;
-                style.font_monospace = font_size::is_monospace(&tokens);
+            if let Some(names) =
+                font_families(val).filter(|names| names.iter().any(|(name, _)| !name.is_empty()))
+            {
+                style.font_monospace =
+                    matches!(names.as_slice(), [(name, false)] if font_size::is_monospace(&[name]));
+                style.font_family = names
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .filter(|name| !name.is_empty())
+                    .collect();
             }
         }
         "font-style" => {

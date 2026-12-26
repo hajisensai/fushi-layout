@@ -519,22 +519,6 @@ fn overflow_keyword(o: Overflow) -> &'static str {
 
 /// 字体族名序列化：通用族与合法标识符原样，其余（含空格等）加双引号（Blink 的 font-family 序列化）。
 fn font_family(families: &[String]) -> String {
-    const GENERIC: &[&str] = &[
-        "serif",
-        "sans-serif",
-        "monospace",
-        "cursive",
-        "fantasy",
-        "system-ui",
-        "math",
-        "emoji",
-        "fangsong",
-        "ui-serif",
-        "ui-sans-serif",
-        "ui-monospace",
-        "ui-rounded",
-        "-webkit-body",
-    ];
     families
         .iter()
         .map(|f| {
@@ -542,7 +526,7 @@ fn font_family(families: &[String]) -> String {
                 && !f.starts_with(|c: char| c.is_ascii_digit())
                 && f.chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii());
-            if GENERIC.contains(&f.as_str()) || ident {
+            if crate::style::GENERIC_FAMILIES.contains(&f.as_str()) || ident {
                 f.clone()
             } else {
                 format!("\"{}\"", f.replace('\\', "\\\\").replace('"', "\\\""))
