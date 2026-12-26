@@ -2,10 +2,23 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { test } from 'node:test';
 import { EXTRACT_JS } from '../../reference/extract.mjs';
+import { accountForCanvas } from './engine.mjs';
 import { openSnapshotTestPage } from './snapshot-test-page.mjs';
 import { monitorCanvas, observeCanvas } from './snapshot.mjs';
 
 const chrome = process.env.CHROME ?? '';
+
+test('画布状态不能被相同 L1 或表格行组豁免掩盖，无观察记录时保持原判定', () => {
+  for (const fidelity of /** @type {const} */ (['exact', 'table-rowgroup', 'mismatch'])) {
+    const result = { fidelity, fidelityKinds: { box_rect: 1 } };
+    accountForCanvas(result);
+    accountForCanvas(result, false);
+    assert.equal(result.fidelity, fidelity);
+    accountForCanvas(result, true);
+    assert.equal(result.fidelity, 'mismatch');
+    assert.deepEqual(result.fidelityKinds, { box_rect: 1, canvas_context: 1 });
+  }
+});
 
 test('默认画布无观察记录，取得上下文或清空后仍保守计入', {
   skip: !existsSync(chrome) && '需要 CHROME',

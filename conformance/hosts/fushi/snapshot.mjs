@@ -826,6 +826,7 @@ async function renderOne(cdp, job) {
 
     // 原页面 L1（与参考端同一个提取脚本），取在 Fushi 真实 DOM 上。
     const tree = await evaluateString(cdp, sid, EXTRACT_JS);
+    stable.canvasContextObserved = await canvas.hasObservedContext(frameTree.frame.id) || canvasContextObserved;
     // 之后才做解析器等价化（补 <tbody>）。补出来的元素在 Fushi DOM 里没有对应，保真比对时从快照 L1 里
     // 摘掉（子节点上提）再比；补完不在活页面上重新取几何（Blink 对动态插入的行组不重算折叠边框几何）。
     const parserFixes = await ev(`(${parserNormalize.toString()})(${JSON.stringify(LAYER_ORDER_ATTR)}, ${Boolean(job.offline)})`);
@@ -840,7 +841,6 @@ async function renderOne(cdp, job) {
     const html = await evaluateString(cdp, sid, `(${freezeDocument.toString()})(${JSON.stringify(frames)}, '', [], false, ${JSON.stringify(LAYER_ORDER_ATTR)})`);
     cssomStyles += Number(await ev('window.__flFreezeStats?.cssom ?? 0'));
     const restoredAnchors = Number(await ev('window.__flFreezeStats.restoredAnchors'));
-    stable.canvasContextObserved = await canvas.hasObservedContext(frameTree.frame.id) || canvasContextObserved;
     if (job.offline && !isOfflineSnapshot(html)) throw new Error('快照未满足离线限制，拒绝写出');
     mkdirSync(dirname(job.outSnapshot), { recursive: true });
     writeFileSync(job.outSnapshot, html);

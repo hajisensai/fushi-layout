@@ -184,17 +184,6 @@ export function isRowGroupOnly(mismatches, hoisted, maxDelta = ROWGROUP_MAX_DELT
 }
 
 /**
- * L1 不含画布位图。成功取得绘图上下文或移交离屏可以确认绘图接口已启用，无法证明仍有笔迹。
- * @param {Pick<CaseResult, 'fidelity' | 'fidelityKinds'>} result
- * @param {boolean} [canvasContextObserved]
- */
-export function accountForCanvas(result, canvasContextObserved) {
-  if (!canvasContextObserved) return;
-  result.fidelity = 'mismatch';
-  result.fidelityKinds.canvas_context = 1;
-}
-
-/**
  * engine 步骤：用本仓库的 fl_engine / fl_conformance。
  * @param {{ work: string, only: string[], chrome: string, concurrency: number, pixels?: boolean, painter?: string, offline?: boolean, glyphMetrics?: string | null }} opt
  * @returns {Promise<number>} 工具级失败数（参考端进程崩溃、diff 出错）；引擎渲染失败属于基线结果，不计入
@@ -401,6 +390,17 @@ export async function runEngine(opt) {
   assertReferencesFound(results);
   const toolFailures = results.filter((r) => r.engineError === 'diff-failed').length + refCrashes;
   return toolFailures;
+}
+
+/**
+ * L1 不含画布位图。成功取得绘图上下文或移交离屏可以确认绘图接口已启用，无法证明仍有笔迹。
+ * @param {Pick<CaseResult, 'fidelity' | 'fidelityKinds'>} result
+ * @param {boolean} [canvasContextObserved]
+ */
+export function accountForCanvas(result, canvasContextObserved) {
+  if (!canvasContextObserved) return;
+  result.fidelity = 'mismatch';
+  result.fidelityKinds.canvas_context = 1;
 }
 
 /**
