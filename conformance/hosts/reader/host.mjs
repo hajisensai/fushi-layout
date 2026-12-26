@@ -1242,6 +1242,14 @@ export function buildSummary(manifest, load) {
   };
   const modeOf = (mode) => ['horizontal-tb', 'vertical-rl', 'vertical-lr'].includes(mode) ? mode : undefined;
   const groupOf = new Map(manifest.profiles.map((/** @type {any} */ p) => [p.id, p.group]));
+  // 诊断允许自定义组合和子集，但已登记的组合不能跨组计数。
+  const groups = new Map(expandProfiles([]).map((p) => [p.id, p.group]));
+  if (!groupOf.size || groupOf.size !== manifest.profiles.length ||
+      [...groupOf].some(([id, group]) => typeof id !== 'string' || !id ||
+        !['primary', 'paged-reference'].includes(group) ||
+        (groups.has(id) && groups.get(id) !== group))) {
+    throw new Error('清单组合重复或分组无效');
+  }
   /** @type {any[]} */
   const rows = [];
   for (const b of manifest.books) {
@@ -1384,8 +1392,9 @@ export function assertSameRender(info, base) {
 export function allPrimaryPassed(result) {
   const group = result.byGroup.primary;
   if (!group?.cases || group.judged !== group.cases || group.strictPass !== group.cases) return false;
-  return expandProfiles([]).filter((p) => p.group === 'primary').every(({ id }) =>
-    result.byProfile[id]?.strictPass === group.chapters);
+  const required = expandProfiles([]).filter((p) => p.group === 'primary');
+  return group.cases === required.length * group.chapters && required.every(({ id }) =>
+    result.byProfile[id]?.group === 'primary' && result.byProfile[id].strictPass === group.chapters);
 }
 
 /** @param {string[]} argv @param {boolean} check @returns {void} */

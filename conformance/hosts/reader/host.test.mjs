@@ -287,3 +287,46 @@ test('只将外部样式表的诊断副本写入当前解包目录', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('主组与分页组不得错置，不能折叠重复 ID，也不能缺分组', () => {
+  const full = expandProfiles([]);
+  const served = Object.fromEntries(full.map(({ id }) => [id, {}]));
+  const books = [{ id: 'b01', chapters: [{ index: 0, served }] }];
+  for (const profiles of [
+    full.map((p) => p.id === 'phone-dark' ? { ...p, group: 'paged-reference' } : p),
+    full.map((p) => p.id === 'phone-paged' ? { ...p, group: 'primary' } : p),
+    full.map((p) => p.id === 'desktop-dark' ? { id: p.id } : p),
+    full.map((p) => p.id === 'phone-dark' ? { ...p, id: [p.id] } : p),
+    [...full, full[0]], [],
+  ]) {
+    assert.throws(() => buildSummary({ profiles, books }, () => assert.fail('不应加载结果')), /组合重复或分组无效/);
+  }
+});
+
+test('六个主组合逐章验收，分页组独立，合法子集仍可诊断', () => {
+  const full = expandProfiles([]);
+  const served = Object.fromEntries(full.map(({ id }) => [id, {}]));
+  const books = [{ id: 'b01', chapters: [{ index: 1, served }, { index: 3, served }] }];
+  const primary = full.filter((p) => p.group === 'primary');
+  const paged = full.filter((p) => p.group === 'paged-reference');
+  for (const profiles of [full, primary, paged, primary.slice(1), [primary[0], paged[0]]]) {
+    const result = buildSummary({ profiles, books }, (_, __, id) => ({
+      info: { ok: true, reference: 'ok' }, base: { strict: { pass: !id.endsWith('-paged') } },
+    }));
+    assert.equal(result.rows.length, profiles.length * 2);
+    const count = profiles.filter((p) => p.group === 'primary').length;
+    assert.equal(result.byGroup.primary?.strictPass ?? 0, count * 2);
+    assert.equal(allPrimaryPassed(result), count === 6);
+  }
+});
+
+test('额外的诊断组合不能扩大主组分母', () => {
+  const profiles = [...expandProfiles([]), { id: 'extra', group: 'primary' }];
+  const served = Object.fromEntries(profiles.map(({ id }) => [id, {}]));
+  const books = [{ id: 'b01', chapters: [{ index: 0, served }] }];
+  const result = buildSummary({ profiles, books }, () => ({
+    info: { ok: true, reference: 'ok' }, base: { strict: { pass: true } },
+  }));
+  assert.equal(result.byGroup.primary.strictPass, 7);
+  assert.equal(allPrimaryPassed(result), false);
+});
