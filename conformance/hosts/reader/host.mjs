@@ -55,12 +55,12 @@ import {
 import { waitEmulatedMetrics, Cdp, createPageTarget, EXTRACT_JS, evaluateString, launch, navigateAndWaitLoad, unlockedFonts } from '../../reference/extract.mjs';
 import {
   collectEmbedded,
+  stageReaderFonts,
   supplementalFamilies,
   lockCssFiles,
   lockHtml,
   lockStack,
   lockedFontFaces,
-  stageReaderFonts,
   stripEngineUnloadableFontFaces,
 } from './fontlock.mjs';
 import { commandLine, resolveExecutable } from '../../reference/proc.mjs';
@@ -387,10 +387,10 @@ function prepare(argv) {
  * @param {ReturnType<typeof expandProfiles>} profiles
  * @param {string[]} files
  * @param {string} out
- * @param {string} staged
+ * @param {string} fontsDir 本批已核验的字体副本
  * @returns {void}
  */
-function exportBooks(o, profiles, files, out, staged) {
+function exportBooks(o, profiles, files, out, fontsDir) {
   const fushiDir = join(o.codehibiki, 'fushi');
   // 每次独立解包，不删除用户已有目录；跨批次也不会复用旧的章节和差异。
   const runRoot = mkdtempSync(join(out, 'run-'));
@@ -455,7 +455,7 @@ function exportBooks(o, profiles, files, out, staged) {
     lockCssFiles(cssFiles, stack, embedded);
     for (const c of book.chapters) {
       for (const [pid, sv] of Object.entries(c.served)) {
-        const faces = lockedFontFaces(staged, extractDir, dirname(sv.file));
+        const faces = lockedFontFaces(fontsDir, extractDir, dirname(sv.file));
         let html = lockHtml(readFileSync(sv.file, 'utf8'), embedded, stack, faces);
         // 原始文档模式（Fushi 以 text/html 下发时 WebView 实际进入的模式），各组合同一份源，记一次即可。
         c.sourceMode ??= htmlDocumentMode(html);
