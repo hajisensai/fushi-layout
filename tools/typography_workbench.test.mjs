@@ -334,6 +334,175 @@ test('renderWorkbenchHtml 生成自包含交互式 SVG 叠加层报告并严格�
   assert.ok(html.includes(escapeHtml('日文小说 <img src=x onerror=alert(2)>')));
 });
 
+test('相邻段落的字形基线只匹配本行横向范围，与帧命令顺序无关', () => {
+  const rect = { x: 0, y: 0, width: 200, height: 80 };
+  const children = [[10, 0], [120, 4], [10, 44], [120, 40]].map(([x, y], i) => ({
+    tag: 'p', path: String(i), rect,
+    texts: [{ node_index: 0, clusters: [makeCluster(0, '風', x, y, 20)] }],
+  }));
+  const dump = { schema: 'fl-tree/2', root: { tag: 'body', rect, children } };
+  const commands = [[10, 15, 20], [120, 19, 20], [10, 59, 16], [120, 57, 24], [10, 46, 10]]
+    .map(([x, y, font_size]) => ({ op: 'glyph_run', font_size, glyphs: [{ x, y, x_advance: 20 }] }));
+  for (const order of [commands, [...commands].reverse()]) {
+    const result = analyzeLayoutDump(dump, { schema: 'fl-display/2', dpr: 2, commands: order });
+    assert.deepEqual(result.lines.map(l => [l.containerPath, l.baselineY]),
+      [['0', 15], ['1', 19], ['3', 57], ['2', 59]]);
+  }
+});
+
+test('紧密双栏按各段的绘制基线计算步长，不把右栏首行配给左栏次行', () => {
+  // 精确度量 Noto Serif 20px/30px，段内均为 A<br>A。保留字素框宽和字形前进量的精度差。
+  const children = [[0, 1], [120, 13]].map(([x, y], i) => ({
+    tag: 'p', path: '1/' + i, rect: { x, y, width: 100, height: 60 },
+    texts: [y + 1, y + 31].map((top, j) => ({
+      node_index: j * 2, clusters: [makeCluster(0, 'A', x, top, 14.109375, 27)],
+    })),
+  }));
+  const root = { tag: 'body', rect: { x: 0, y: 0, width: 240, height: 0 }, children };
+  // 左栏次行框 y = 32…59，同时包含右栏首行基线 35 和自身基线 53。
+  const commands = [[0, 23], [0, 53], [120, 35], [120, 65]].map(([x, y]) => ({
+    op: 'glyph_run', font_size: 20, glyphs: [{ x, y, x_advance: 14.1, y_advance: 0 }],
+  }));
+  const result = analyzeLayoutDump({ root }, { schema: 'fl-display/2', dpr: 2, commands });
+  assert.deepEqual(result.lineSteps, [30, 30]);
+  // 仅靠字素框估计也会得到等距步长，须确认匹配到了真实原点。
+  assert.deepEqual(result.baselineYs, [23, 35, 53, 65]);
+});
+
+test('局部变换与嵌套裁剪不干扰组外横排行的基线匹配', () => {
+  const rect = { x: 10, y: 0, width: 20, height: 20 };
+  const root = { tag: 'p', rect, texts: [{ clusters: [makeCluster(0, '海', 10, 0, 20)] }] };
+  const commands = [
+    { op: 'push_transform', matrix: [1, 0, 0, 0, 1, 120, 0, 0, 1] },
+    { op: 'push' }, { op: 'push_path' }, { op: 'pop' }, { op: 'pop' },
+    { op: 'glyph_run', font_size: 32, glyphs: [{ x: 10, y: 11 }] },
+    { op: 'pop' },
+    { op: 'glyph_run', font_size: 20, glyphs: [{ x: 10, y: 15 }] },
+    { op: 'glyph_run', font_size: 24, glyphs: [{ x: 80, y: 18 }] },
+  ];
+  assert.deepEqual(analyzeLayoutDump({ root }, { commands }).baselineYs, [15]);
+});
+
+test('横向相接不算重叠，缺少横坐标的帧保留纵向匹配', () => {
+  const rect = { x: 10, y: 0, width: 20, height: 20 };
+  const root = { tag: 'p', rect, texts: [{ clusters: [makeCluster(0, '海', 10, 0, 20)] }] };
+  const baseline = glyphs => analyzeLayoutDump({ root },
+    { commands: [{ op: 'glyph_run', font_size: 20, glyphs }] }).baselineYs;
+  assert.deepEqual(baseline([{ x: 0, y: 13, x_advance: 10 }, { x: 30, y: 13, x_advance: 10 }]), [16]);
+  assert.deepEqual(baseline([{ x: 5, y: 13, x_advance: 10 }]), [13]);
+  assert.deepEqual(baseline([{ x: 35, y: 13, x_advance: -10 }]), [13]);
+  assert.deepEqual(baseline([{ x: 10, y: 13 }]), [13]);
+  assert.deepEqual(baseline([{ x: 30, y: 13, x_advance: 0 }]), [16]);
+  assert.deepEqual(baseline([{ y: 13 }]), [13]);
+});
+
+test('嵌套平移和正向缩放按父子顺序合成，裁剪和弹栈不改变其他行', () => {
+  const rect = { x: 0, y: 0, width: 280, height: 180 };
+  const children = [[10, 0], [120, 80], [202, 80]].map(([x, y], i) => ({
+    tag: 'p', path: String(i), rect,
+    texts: [{ node_index: 0, clusters: [makeCluster(0, '風', x, y, 20)] }],
+  }));
+  const dump = { schema: 'fl-tree/2', root: { tag: 'body', rect, children } };
+  const commands = [
+    { op: 'push_transform', matrix: [2, 0, 100, 0, 1.5, 70, 0, 0, 1] },
+    { op: 'push' },
+    { op: 'push_transform', matrix: [1, 0, 4, 0, 1, 5, 0, 0, 1] },
+    // 局部 [0, 8) 投影为 [108, 124)，与第二行相交。基线 11 投影到 94。
+    { op: 'glyph_run', font_size: 20, glyphs: [{ x: 0, y: 11, x_advance: 8 }] },
+    { op: 'pop' }, { op: 'pop' },
+    { op: 'glyph_run', font_size: 20, glyphs: [{ x: 51, y: 18, x_advance: 10 }] },
+    { op: 'pop' },
+    { op: 'glyph_run', font_size: 20, glyphs: [{ x: 10, y: 15 }] },
+  ];
+  const frame = { schema: 'fl-display/2', dpr: 2, commands };
+  const saved = structuredClone(frame);
+  const result = analyzeLayoutDump(dump, frame);
+  assert.deepEqual(result.lines.map(l => [l.containerPath, l.baselineY]), [['0', 15], ['1', 94], ['2', 97]]);
+  assert.deepEqual(frame, saved);
+});
+
+test('分组内已展平的轮廓缩放不重复作用于原点，非水平字形保持估计', () => {
+  const rect = { x: 110, y: 90, width: 20, height: 20 };
+  const root = { tag: 'p', rect, texts: [{ clusters: [makeCluster(0, '海', 110, 90, 20)] }] };
+  const commands = [
+    { op: 'push_transform', matrix: [1, 0, 100, 0, 1, 90, 0, 0, 1] },
+    { op: 'glyph_run', font_size: 20, linear: [1.5, 0, 0, 1.25], glyphs: [{ x: 10, y: 14 }] },
+    { op: 'pop' },
+  ];
+  assert.deepEqual(analyzeLayoutDump({ root }, { commands }).baselineYs, [104]);
+  commands[1].linear = [0, 1, -1, 0];
+  assert.deepEqual(analyzeLayoutDump({ root }, { commands }).baselineYs, [106]);
+  commands[1].linear = [1, 0, 0, 1];
+  commands[1].glyphs[0].y_advance = 20;
+  assert.deepEqual(analyzeLayoutDump({ root }, { commands }).baselineYs, [106]);
+});
+
+test('跳过旋转、斜切、透视、翻转和异常矩阵的子树，弹栈后恢复基线匹配', () => {
+  const rect = { x: 10, y: 0, width: 20, height: 20 };
+  const root = { tag: 'p', rect, texts: [{ clusters: [makeCluster(0, '海', 10, 0, 20)] }] };
+  for (const matrix of [
+    [0, -1, 0, 1, 0, 0, 0, 0, 1], [1, 0.1, 0, 0, 1, 0, 0, 0, 1],
+    [1, 0, 0, 0, 1, 0, 0.01, 0, 1], [-1, 0, 40, 0, 1, 0, 0, 0, 1],
+    [1, 0, 0, 0, 0, 0, 0, 0, 1], [1, 0, 0, 0, Infinity, 0, 0, 0, 1], [], null,
+  ]) {
+    const commands = [
+      { op: 'push_transform', matrix },
+      { op: 'push_transform', matrix: [1, 0, 0, 0, 1, 1, 0, 0, 1] },
+      { op: 'glyph_run', font_size: 20, glyphs: [{ x: 10, y: 12 }] },
+      { op: 'pop' }, { op: 'pop' },
+    ];
+    assert.deepEqual(analyzeLayoutDump({ root }, { commands }).baselineYs, [16]);
+    commands.push({ op: 'glyph_run', font_size: 16, glyphs: [{ x: 10, y: 14 }] });
+    assert.deepEqual(analyzeLayoutDump({ root }, { commands }).baselineYs, [14]);
+  }
+});
+
+test('非整数平移不舍入，嵌套后的每一条正文基线均保留小数', () => {
+  const rect = { x: 0, y: 0, width: 100, height: 120 };
+  const root = { tag: 'p', rect, texts: [{ clusters:
+    [0, 36, 72].map((y, i) => makeCluster(i, '海', 0.42, y + 0.78, 18)) }] };
+  const commands = [
+    { op: 'push_transform', matrix: [1, 0, 0.23, 0, 1, 0.37, 0, 0, 1] },
+    { op: 'push_transform', matrix: [1, 0, 0.19, 0, 1, 0.41, 0, 0, 1] },
+    ...[16, 52, 88].map(y => ({ op: 'glyph_run', font_size: 18, glyphs: [{ x: 0, y, x_advance: 18 }] })),
+    { op: 'pop' }, { op: 'pop' },
+  ];
+  const result = analyzeLayoutDump({ root }, { schema: 'fl-display/2', commands });
+  assert.deepEqual(result.baselineYs, [16.78, 52.78, 88.78]);
+  assert.deepEqual(result.lineSteps, [36, 36]);
+  assert.equal(result.baselineCoverage, undefined);
+});
+
+test('正文与旋转侧栏并存时保留全量行距，单列有帧依据的连续段内步长', () => {
+  const rect = { x: 0, y: 0, width: 300, height: 130 };
+  const children = [[10, [0, 36, 72]], [220, [20, 24]]].map(([x, ys], i) => ({
+    tag: 'p', path: String(i), rect,
+    texts: [{ clusters: ys.map((y, j) => makeCluster(j, '文', x, y, 18)) }],
+  }));
+  const dump = { root: { tag: 'body', rect, children } };
+  const commands = [
+    ...[15, 51, 87].map(y => ({ op: 'glyph_run', font_size: 18, glyphs: [{ x: 10, y, x_advance: 18 }] })),
+    { op: 'push_transform', matrix: [0, -1, 237, 1, 0, 20, 0, 0, 1] },
+    { op: 'glyph_run', font_size: 26, glyphs: [{ x: 0, y: 17 }, { x: 4, y: 17 }] },
+    { op: 'pop' },
+  ];
+  const result = analyzeLayoutDump(dump, { commands });
+  assert.deepEqual(result.lineSteps, [36, 36, 4]);
+  assert.equal(result.metrics.lineCount, 5);
+  assert.ok(result.metrics.lineStepStdDev > 15);
+  assert.deepEqual(result.baselineCoverage, {
+    matchedLines: 3, estimatedLines: 2, matchedSteps: [36, 36], matchedStepStdDev: 0,
+  });
+  const html = renderWorkbenchHtml({ cases: [{ baseline: { dump }, publication: { analysis: result } }] });
+  assert.match(html, /估计 2 行/);
+  assert.match(html, /段内实测步长 2 个/);
+  assert.match(html, /基线覆盖不完整/);
+  const broken = analyzeLayoutDump(dump, { commands: commands.filter(c => c.glyphs?.[0]?.y !== 51) });
+  assert.equal(broken.lineSteps.length, 3);
+  assert.deepEqual(broken.baselineCoverage.matchedSteps, []);
+  assert.equal(broken.baselineCoverage.matchedStepStdDev, null);
+});
+
 test('parseCliArgs 与离线 runCli 端到端生成报告并在结束时清理临时目录', () => {
   assert.throws(() => parseCliArgs([]), /--out/);
   assert.throws(() => parseCliArgs(['--out', 'a.html', '--unknown']), /未知参数/);
