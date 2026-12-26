@@ -199,6 +199,50 @@ function createPublicationFrame() {
   };
 }
 
+test('悬挂候选不含整行缩进、超宽词及脱离边界的标点，行宽仍计入这些标点', () => {
+  const rect = { x: 40, y: 0, width: 80, height: 160 };
+  const clusters = [
+    makeCluster(0, '「', 0, 0, 20), makeCluster(1, '春', 20, 0, 20), makeCluster(2, '雨', 40, 0, 20),
+    makeCluster(3, 'W', 110, 30, 20), makeCluster(4, '.', 130, 30, 5),
+    // 标点贴边，但正文与标点重叠且也越界。
+    makeCluster(5, '「', 20, 60, 20), makeCluster(6, '春', 35, 60, 20),
+    makeCluster(7, '雨', 105, 90, 20), makeCluster(8, '。', 120, 90, 20),
+    // 单独移出容器的标点不贴边。
+    makeCluster(9, '「', 0, 120, 20), makeCluster(10, '春', 40, 120, 20), makeCluster(11, '。', 140, 120, 20),
+  ];
+  const root = { tag: 'p', rect, texts: [{ node_index: 0, clusters }] };
+  const analysis = analyzeLayoutDump({ schema: 'fl-tree/2', root });
+  assert.equal(analysis.hangingBoxes.length, 0);
+  assert.deepEqual(analysis.lines.map((line) => line.contentWidth), [60, 25, 35, 35, 160]);
+});
+
+test('悬挂候选分侧判断，较早的宽簇溢出右边缘时仍可识别行首悬挂', () => {
+  const rect = { x: 40, y: 0, width: 80, height: 20 };
+  const clusters = [
+    makeCluster(0, '「', 20, 0, 20), makeCluster(1, '春', 40, 0, 90),
+    makeCluster(2, '雨', 100, 0, 20), makeCluster(3, '。', 120, 0, 20),
+  ];
+  const root = { tag: 'p', rect, texts: [{ node_index: 0, clusters }] };
+  const analysis = analyzeLayoutDump({ schema: 'fl-tree/2', root });
+  assert.deepEqual(analysis.hangingBoxes.map((box) => box.side), ['start']);
+  assert.equal(analysis.lines[0].contentWidth, 100);
+});
+
+test('悬挂候选允许部分及整字探出，报告不声称已知作者样式', () => {
+  const rect = { x: 40, y: 0, width: 80, height: 20 };
+  const clusters = [
+    makeCluster(0, '「', 20, 0, 20), makeCluster(1, '春', 40, 0, 20),
+    makeCluster(2, '雨', 98, 0, 20), makeCluster(3, '。', 118, 0, 20),
+  ];
+  const root = { tag: 'p', rect, texts: [{ node_index: 0, clusters }] };
+  const analysis = analyzeLayoutDump({ schema: 'fl-tree/2', root });
+  assert.deepEqual(analysis.hangingBoxes.map((box) => box.overhangPx), [20, 18]);
+  assert.equal(analysis.lines[0].contentWidth, 78);
+  const html = renderWorkbenchHtml({ cases: [{ baseline: { analysis }, publication: { analysis } }] });
+  assert.match(html, /<title>悬挂候选/);
+  assert.match(html, /2 处悬挂候选/);
+});
+
 test('analyzeLayoutDump 精确区分归档基线行距抖动与出版级零方差行网格，并识别探出框、悬挂框与字距热力', () => {
   const base = analyzeLayoutDump(createBaselineDump());
   const pub = analyzeLayoutDump(createPublicationDump(), createPublicationFrame());

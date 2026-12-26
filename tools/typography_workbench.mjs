@@ -2,7 +2,7 @@
 //
 // 核心纯函数模块导出：
 // - `analyzeLayoutDump(dump, displayListOrFrame)`：解析 `fl-tree/2` 布局转储（及可选显示列表 / fl-display 帧），
-//   提取行基线节奏、行距均匀度标准差（`lineStepStdDev`）、行填满率、字距拉伸热力分级、Ruby 探出与悬挂标点区间；
+//   提取行基线节奏、行距均匀度标准差（`lineStepStdDev`）、行填满率、字距拉伸热力分级、Ruby 探出与悬挂标点候选区间；
 // - `renderWorkbenchHtml({ title, cases })`：生成单文件自包含交互式并排对比 HTML 报告（含 SVG 叠加层开关与 V2 指标表）；
 // - `parseCliArgs(argv)` / `runCli(argv)`：命令行入口支持离线 JSON/PNG 对比与直接驱动 `fl-engine` 双模式渲染。
 
@@ -33,6 +33,26 @@ const HANGING_END_CHARS = new Set([
 ]);
 
 const NOISE_EPS = 1e-12;
+
+/**
+ * 转储没有作者样式。仅记录接触物理边界、且同侧正文未越界的悬挂候选。
+ * @param {{ isSpace: boolean, rect: {x: number, width: number} }[]} items
+ * @param {{ isSpace: boolean, rect: {x: number, width: number} }} item
+ * @param {Set<object>} hangingSet
+ * @param {object[]} hangingBoxes
+ * @param {{side: 'start' | 'end', rect: {x: number, width: number}, containerRect: {x: number, width: number}}} candidate
+ * @returns {void}
+ */
+function recordHangingCandidate(items, item, hangingSet, hangingBoxes, candidate) {
+  const left = candidate.side === 'start';
+  const { x, width } = candidate.containerRect;
+  const boundary = left ? x - 0.5 : x + width + 0.5;
+  const touches = left ? item.rect.x + item.rect.width >= boundary : item.rect.x <= boundary;
+  if (!touches || !items.every((other) => other === item || other.isSpace ||
+    (left ? other.rect.x >= boundary : other.rect.x + other.rect.width <= boundary))) return;
+  hangingSet.add(item);
+  hangingBoxes.push(candidate);
+}
 
 /** 严格转义 HTML 文本与属性值，防止报告中注入任意标签或脚本。 */
 export function escapeHtml(value) {
@@ -327,8 +347,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
       if (nonSpaceItems.length > 0) {
         const first = nonSpaceItems[0];
         if (HANGING_OPEN_CHARS.has(first.text) && first.rect.x < containerLeft - 0.5) {
-          hangingSet.add(first);
-          hangingBoxes.push({
+          recordHangingCandidate(raw.items, first, hangingSet, hangingBoxes, {
             char: first.text,
             side: 'start',
             rect: first.rect,
@@ -344,8 +363,7 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
           HANGING_END_CHARS.has(last.text) &&
           lastRight > containerRight + 0.5
         ) {
-          hangingSet.add(last);
-          hangingBoxes.push({
+          recordHangingCandidate(raw.items, last, hangingSet, hangingBoxes, {
             char: last.text,
             side: 'end',
             rect: last.rect,
@@ -602,7 +620,7 @@ function renderOverlaySvg(analysis, hasBackdropPng) {
     );
   }
 
-  // 图层 3：Ruby 基文/注音盒、探出区间与悬挂标点边界框。
+  // 图层 3：Ruby 基文/注音盒、探出区间与悬挂候选框。
   const annParts = [];
   for (const ruby of analysis.rubyBoxes ?? []) {
     const br = ruby.baseRect;
@@ -624,7 +642,7 @@ function renderOverlaySvg(analysis, hasBackdropPng) {
   }
   for (const hang of analysis.hangingBoxes ?? []) {
     const r = hang.rect;
-    const title = escapeHtml(`悬挂标点「${hang.char}」(${hang.side}) 探出 ${fmtNum(hang.overhangPx, 2)}px`);
+    const title = escapeHtml(`悬挂候选「${hang.char}」(${hang.side}) 探出 ${fmtNum(hang.overhangPx, 2)}px`);
     annParts.push(
       `<rect x="${fmtNum(r.x)}" y="${fmtNum(r.y)}" width="${fmtNum(r.width)}" height="${fmtNum(r.height)}" class="hanging-box"><title>${title}</title></rect>`,
     );
@@ -712,9 +730,9 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
             <td>${deltaBadge(bm.maxStretchPx, pm.maxStretchPx, true)}</td>
           </tr>
           <tr>
-            <td>Ruby 探出区间 / 悬挂标点（overhang / hanging）</td>
-            <td>${bm.overhangCount} 处探出 / ${bm.hangingCount} 处悬挂</td>
-            <td>${pm.overhangCount} 处探出 / ${pm.hangingCount} 处悬挂</td>
+            <td>Ruby 探出区间 / 悬挂候选（仅据几何判断）</td>
+            <td>${bm.overhangCount} 处探出 / ${bm.hangingCount} 处悬挂候选</td>
+            <td>${pm.overhangCount} 处探出 / ${pm.hangingCount} 处悬挂候选</td>
             <td><span class="badge neutral">行数 ${bm.lineCount} → ${pm.lineCount}</span></td>
           </tr>
         </tbody>
@@ -858,13 +876,13 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
         <span><i class="swatch" style="background:#eb9800"></i>偏松字距 (loose)</span>
         <span><i class="swatch" style="background:#d92d20"></i>过松字距 (overstretched)</span>
         <span><i class="swatch" style="background:#a21caf"></i>Ruby 探出区间</span>
-        <span><i class="swatch" style="background:#0e7490"></i>悬挂标点框</span>
+        <span><i class="swatch" style="background:#0e7490"></i>悬挂候选框</span>
       </div>
     </div>
     <div class="controls" role="group" aria-label="可视化图层开关">
       <label><input type="checkbox" checked data-toggle="grid" /> 行网格基线辅助线</label>
       <label><input type="checkbox" checked data-toggle="heatmap" /> 字距拉伸热力图</label>
-      <label><input type="checkbox" checked data-toggle="annotations" /> Ruby 探出与悬挂标点边界框</label>
+      <label><input type="checkbox" checked data-toggle="annotations" /> Ruby 探出与悬挂候选框</label>
     </div>
   </div>
   <main>
