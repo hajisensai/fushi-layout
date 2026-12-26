@@ -29,10 +29,11 @@
 //
 // 退出码：0 全部通过，1 有步骤失败，2 参数或环境错误。各步日志在 target/preverify/logs/。
 import { spawn, spawnSync } from 'node:child_process';
-import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { dirname, isAbsolute, join, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { nodeWorktreeFiles } from './preverify_node_files.mjs';
 import { resolveExecutable } from '../conformance/reference/proc.mjs';
 
 const isWin = process.platform === 'win32';
@@ -523,10 +524,8 @@ async function nodeLane(opt, fonts, debugDone) {
     run(process.execPath, [join(repo, 'third_party/check_vendor.mjs')]), { retries: 2 });
   await step(L, '第三方许可声明（third_party_notices --check）', ({ run }) =>
     run(process.execPath, [join(repo, 'tools/third_party_notices.mjs'), '--check']));
-  const mjs = gitList(['ls-files', '*.mjs']);
+  const { mjs, tests } = nodeWorktreeFiles(gitList, (f) => lstatSync(join(repo, f), { throwIfNoEntry: false })?.isFile() ?? false);
   await step(L, `.mjs 语法检查（${mjs.length} 个）`, async ({ run }) => ((await checkSyntax(mjs, Math.min(8, opt.jobs), run)) ? 1 : 0));
-  // 真浏览器测试（*.browser.test.mjs）需要锁定版本的 Chrome / WebKit 宿主，留给 CI 的 reference / webkit-host job。
-  const tests = gitList(['ls-files', '*.test.mjs']).filter((f) => !f.endsWith('.browser.test.mjs'));
   // 有的单测会自己 cargo build 出 debug 版 fl-conformance（compare_refs）；与 cargo 道的 debug 测试共用 target 时，
   // Windows 上正在运行的 exe 无法被覆盖。等 cargo 道的 debug 阶段结束再跑。
   await debugDone;
