@@ -143,6 +143,33 @@ test('人工跟踪的用例只维护一条机器人评论，不自动关闭人�
   assert.ok(issues.every((i) => i.number < 200), '人工单覆盖的页面不另建机器人单');
 });
 
+test('本轮 L1 交互步按页面连续，允许乱序、不同前缀长度和单组合', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-l1-steps-'));
+  try {
+    const ids = ['dict/mdx/a.html', 'dict/mdx/b.html'];
+    const write = (name, data) => writeFileSync(join(dir, name), JSON.stringify(data));
+    write('engine-batch-report.json', { total_runs: 2, passed_runs: 2, failed_runs: 0,
+      failures: [], case_errors: [] });
+    const run = (steps) => {
+      const results = ids.flatMap((id, i) => [0, ...steps[i]].map((step) => ({
+        level: 'L1', group: step ? 'interaction' : 'dict', id, pass: true,
+        variant: VARIANTS[0] + (step ? '-step' + step : ''),
+      })));
+      write('engine-checks.json', { complete: true, failures: [],
+        scope: { variants: [VARIANTS[0]] }, results: results.reverse() });
+      return buildReport(dir, ids);
+    };
+    assert.equal(run([[], []]).pages.length, 2);
+    const ten = Array.from({ length: 10 }, (_, i) => i + 1);
+    assert.equal(run([ten, [1]]).pages.length, 13);
+    assert.throws(() => run([[2], [1]]), /交互步骤断号.*a\.html#step2/);
+    assert.throws(() => run([[1, 3], [1, 2]]), /交互步骤断号.*a\.html#step3/);
+    assert.throws(() => run([[...ten.slice(0, 8), 10], []]), /交互步骤断号.*a\.html#step10/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('交互步作为独立行，缺测的交互步保留到复测', async () => {
   const { report, own, api } = fixture();
   report.pages.push({ id: 'dict/mdx/jquery-entry.html#step3', results: [{}, { box_rect: 2, cluster_rect: 1 }, {}] });
