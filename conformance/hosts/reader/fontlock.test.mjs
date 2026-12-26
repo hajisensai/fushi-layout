@@ -52,7 +52,8 @@ test('font 数字字重不能吃掉字号、行高或其他前置属性', () => 
   for (const lead of [
     '24px', 'normal 24px', '700 24px', '700 24px/36px', 'italic 650.5 1.2em / 1.6',
     '500 small-caps 120%/normal', 'oblique 12deg 600 large / 150%',
-    '700 0/0', 'var(--weight) 24px/36px', '700 var(--size)/1.5', '700 calc(1em + 2px)/calc(1.5em + 1px)',
+    '700 0/0', '700 +0/0', '700 -0/0', '700 -0px/0', '700 -0%/0',
+    'var(--weight) 24px/36px', '700 var(--size)/1.5', '700 calc(1em + 2px)/calc(1.5em + 1px)',
   ]) {
     const input = `p{font:${lead} "Book, Serif", serif !important;color:red}`;
     assert.equal(lockCss(input, new Set(['book, serif']), JA),

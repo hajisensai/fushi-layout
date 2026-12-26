@@ -183,9 +183,14 @@ function shorthandFamilyStart(value) {
     if (/^(?:normal|italic|oblique|small-caps|bold(?:er)?|lighter)$/i.test(token)) continue;
     if (/^(?:(?:ultra|extra|semi)-)?(?:condensed|expanded)$/i.test(token)) continue;
     if (/^[+-]?[\d.]+(?:deg|grad|rad|turn)$/i.test(token)) continue;
-    const number = /^(\+?(?:\d*\.)?\d+(?:e[+-]?\d+)?)([a-z]+|%)?$/i.exec(token);
-    if (number && !number[2] && Number(number[1]) > 0) continue;
-    if (number || /^(?:x{1,2}-small|small|medium|(?:x{1,3}-)?large|smaller|larger|math)$/i.test(token)) size = i;
+    const number = /^([+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?)([a-z]+|%)?$/i.exec(token);
+    if (number) {
+      const amount = Number(number[1]);
+      if (!number[2] && amount > 0) continue;
+      if (amount >= 0) size = i;
+    } else if (/^(?:x{1,2}-small|small|medium|(?:x{1,3}-)?large|smaller|larger|math)$/i.test(token)) {
+      size = i;
+    }
     break;
   }
   if (size < 0) return -1;
