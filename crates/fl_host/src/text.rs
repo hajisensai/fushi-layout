@@ -210,7 +210,7 @@ impl Text {
             .map(|s| s.range.start)
     }
 
-    /// 精确查找，不跨段落，不把代理对或组合字素切开。返回的范围可直接用于高亮。
+    /// 从左到右精确查找不重叠的范围，不跨段落，不把代理对或组合字素切开。
     pub fn find_ranges(&self, query: &str) -> Vec<Range<usize>> {
         if query.is_empty() {
             return Vec::new();
@@ -219,17 +219,62 @@ impl Text {
         let mut byte = 0;
         let mut offset = 0;
         let length = query.encode_utf16().count();
-        for (pos, _) in self.value.match_indices(query) {
+        let mut paragraphs = self.paragraphs.iter().peekable();
+        let mut accept = |pos: usize| {
             offset += self.value[byte..pos].encode_utf16().count();
             byte = pos;
             let end = offset + length;
-            if self.paragraph(offset).is_some_and(|p| end <= p.end)
+            while paragraphs.peek().is_some_and(|p| p.end < end) {
+                paragraphs.next();
+            }
+            if paragraphs.peek().is_some_and(|p| p.start <= offset)
+                && self.position(offset).is_some()
                 && (end == self.len || self.position(end).is_some())
             {
                 matches.push(offset..end);
+                true
+            } else {
+                false
+            }
+        };
+        for (pos, _) in self.value.match_indices(query) {
+            if !accept(pos) && pos + query.len() < self.value.len() {
+                // match_indices 会跳过与无效候选重叠的起点。仅此时才需要保留前缀。
+                Self::resume_search(&self.value, query, pos + query.len(), accept);
+                break;
             }
         }
         matches
+    }
+
+    // KMP 只在合法命中后清空前缀，跨段或切开字素时复用后缀，避免重复扫描长查询。
+    fn resume_search(value: &str, query: &str, from: usize, mut accept: impl FnMut(usize) -> bool) {
+        let q = query.as_bytes();
+        let advance = |mut n: usize, b: u8, prefix: &[usize]| {
+            while n > 0 && q[n] != b {
+                n = prefix[n - 1];
+            }
+            n + usize::from(q[n] == b)
+        };
+        let mut prefix = vec![0; q.len()];
+        for i in 1..q.len() {
+            prefix[i] = advance(prefix[i - 1], q[i], &prefix);
+        }
+        let overlap = prefix[q.len() - 1];
+        if overlap == 0 {
+            // 查询本身不能重叠，后续候选仍可用标准库批量查找。
+            for (pos, _) in value[from..].match_indices(query) {
+                accept(from + pos);
+            }
+            return;
+        }
+        let mut n = overlap;
+        for (i, b) in value.bytes().enumerate().skip(from) {
+            n = advance(n, b, &prefix);
+            if n == q.len() {
+                n = if accept(i + 1 - n) { 0 } else { overlap };
+            }
+        }
     }
 
     pub fn rects(&self, range: Range<usize>) -> Option<Vec<Rect>> {
