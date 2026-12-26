@@ -31,7 +31,9 @@ export function table(reports) {
     valid(types.has(report.category) && !byType.has(report.category));
     valid(natural(report.errors) && Array.isArray(report.groups) && report.groups.length);
     checkCounts(report);
-    for (const g of report.groups) {
+    // publicSummary 按清单顺序从零编号，仅核对总计会漏掉计数相同的重复组。
+    for (const [index, g] of report.groups.entries()) {
+      valid(g.index === index);
       checkCounts(g);
       valid(natural(g.minimum) && g.minimum > 0);
     }
