@@ -247,6 +247,31 @@ test('analyzeLayoutDump 精确区分归档基线行距抖动与出版级零方�
   );
 });
 
+/** 每段宽 100px，每行用一个字素簇表示占用宽度。 */
+function paragraphDump(widthsByParagraph) {
+  let y = 0;
+  const children = widthsByParagraph.map((widths, index) => {
+    const rect = { x: 0, y, width: 100, height: widths.length * 24 };
+    const clusters = widths.map((width, i) => makeCluster(i, '文', 0, y + i * 24, width));
+    y += rect.height;
+    return { path: String(index), tag: 'p', rect, texts: [{ node_index: 0, clusters }] };
+  });
+  return { schema: 'fl-tree/2', root: { tag: 'body', rect: { x: 0, y: 0, width: 100, height: y }, children } };
+}
+
+test('非末行填充率逐段排除末行，按行加权，不计单行标题', () => {
+  const dump = paragraphDump([[20], [100, 80, 10], [60, 30]]);
+  const result = analyzeLayoutDump(dump);
+  assert.equal(result.metrics.lineCount, 6);
+  // 有效行宽为 100、80、60，两个段落的非末行数量不同。
+  assert.ok(Math.abs(result.metrics.avgFillRatio - 0.8) < 1e-9);
+});
+
+test('全为单行段落时填充率取所有行的平均值，空页为零', () => {
+  assert.equal(analyzeLayoutDump(paragraphDump([[25], [75]])).metrics.avgFillRatio, 0.5);
+  assert.equal(analyzeLayoutDump(paragraphDump([])).metrics.avgFillRatio, 0);
+});
+
 test('analyzeLayoutDump 兼容旧版 DisplayList 基线输入并识别 <rtc> 副注音探出框', () => {
   const dump = createPublicationDump();
   // 在已有 <ruby> 下补充一个更宽的 <rtc> 副注音盒（左探出 8px、右探出 10px）。
