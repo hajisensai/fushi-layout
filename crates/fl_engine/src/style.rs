@@ -3068,7 +3068,16 @@ fn load_font_face_rule(
 ) {
     let decls = parse_declarations(body);
     let mut family: Option<String> = None;
-    let mut src_val: Option<String> = None;
+    // CSS Fonts 4 §4.3.1：最后一条解析成功的 src 整体覆盖前面的列表。
+    // 在尝试资源之前选定描述符，加载失败只能回退到该列表内的下一项。
+    let Some(urls) = decls
+        .iter()
+        .rev()
+        .filter(|d| d.key == "src" && !d.important)
+        .find_map(|d| extract_src_urls(&d.value))
+    else {
+        return;
+    };
     let mut ranges = Vec::new();
     let mut descriptors: [Option<String>; 3] = [None, None, None];
     for d in decls {
@@ -3082,15 +3091,13 @@ fn load_font_face_rule(
             if !unq.is_empty() {
                 family = Some(unq.to_owned());
             }
-        } else if d.key == "src" {
-            src_val = Some(d.value);
         } else if d.key == "unicode-range" {
             if let Some(parsed) = parse_unicode_ranges(&d.value) {
                 ranges = parsed;
             }
         }
     }
-    let (Some(fam), Some(src)) = (family, src_val) else {
+    let Some(fam) = family else {
         return;
     };
     let [weight, stretch, font_style] = &descriptors;
@@ -3099,7 +3106,7 @@ fn load_font_face_rule(
         stretch.as_deref(),
         font_style.as_deref(),
     );
-    for url in extract_src_urls(&src) {
+    for url in urls {
         if is_data_url(&url) {
             if let Ok(data) = parse_data_url(&url) {
                 if fonts
@@ -5970,30 +5977,126 @@ fn find_matching_paren(s: &str) -> Option<usize> {
     None
 }
 
-/// 从 `@font-face` 的 `src` 描述符中按顺序提取全部候选 `url(...)`：跳过 `local(...)`，并按
-/// CSS Fonts 4 §4.3.1 丢弃 `format()` 提示不受支持的条目（字体数据本身解不开时由调用方回退到下一个条目）。
-fn extract_src_urls(v: &str) -> Vec<String> {
-    let mut urls: Vec<String> = Vec::new();
+/// CSS Fonts 4 §4.3.1：列表中无有效项为 None。local() 有效但离线不加载系统字体，
+/// 因此仅含 local() 的列表是 Some(空列表)，仍可覆盖之前的描述符。
+fn extract_src_urls(v: &str) -> Option<Vec<String>> {
+    let mut urls = Vec::new();
+    let mut valid = false;
     for item in split_top_level(v, b',') {
-        let trimmed = item.trim();
-        if let Some(fmt) = extract_top_level_func_arg(trimmed, b"format(") {
-            if !is_supported_font_format(fmt) {
+        let item = item.trim();
+        if let Some((name, "")) = take_src_function(item, "local(") {
+            valid |= if name.starts_with(['"', '\'']) {
+                src_url_token(name).is_some()
+            } else {
+                is_unquoted_local_font_name(name)
+            };
+            continue;
+        }
+        let Some((arg, mut rest)) = take_src_function(item, "url(") else {
+            continue;
+        };
+        let Some(url) = src_url_token(arg) else {
+            continue;
+        };
+        if let Some((format, tail)) = take_src_function(rest, "format(") {
+            if !is_supported_font_format(format) {
                 continue;
             }
+            rest = tail;
         }
-        if let Some(raw_u) = extract_top_level_func_arg(trimmed, b"url(") {
-            let unq = unquote(raw_u);
-            if !unq.is_empty() {
-                urls.push(unq.to_owned());
+        if let Some((tech, tail)) = take_src_function(rest, "tech(") {
+            if !tech.split(',').all(supports::font_tech_supported) {
+                continue;
+            }
+            rest = tail;
+        }
+        if rest.is_empty() {
+            // 空 URL 语法有效，但没有可打开的文件。
+            valid = true;
+            if !url.is_empty() {
+                urls.push(url.to_owned());
             }
         }
     }
-    urls
+    valid.then_some(urls)
+}
+
+/// CSS Fonts 4 §4.3.3.1：未加引号的 local() 名称由自定义标识符组成。
+fn is_unquoted_local_font_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split_ascii_whitespace().all(|word| {
+            word != "-"
+                && query_cond::is_ident(word)
+                && !matches!(
+                    word.to_ascii_lowercase().as_str(),
+                    "inherit"
+                        | "initial"
+                        | "unset"
+                        | "revert"
+                        | "revert-layer"
+                        | "default"
+                        | "serif"
+                        | "sans-serif"
+                        | "system-ui"
+                        | "cursive"
+                        | "fantasy"
+                        | "math"
+                        | "monospace"
+                        | "ui-serif"
+                        | "ui-sans-serif"
+                        | "ui-monospace"
+                        | "ui-rounded"
+                        | "caption"
+                        | "icon"
+                        | "menu"
+                        | "message-box"
+                        | "small-caption"
+                        | "status-bar"
+                )
+        })
+}
+
+/// 参数须是单个字符串或不含未转义空白、括号和引号的 URL。
+fn src_url_token(arg: &str) -> Option<&str> {
+    let quote = arg
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(|c| matches!(c, b'"' | b'\''));
+    let value = match quote {
+        Some(q) => arg[1..].strip_suffix(char::from(q))?,
+        None => arg,
+    };
+    let mut bytes = value.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'\\' {
+            bytes.next()?;
+        } else if quote == Some(b)
+            || matches!(b, b'\n' | b'\r' | b'\x0c')
+            || (quote.is_none()
+                && (b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'(' | b')')))
+        {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+/// 从候选首部消费一个完整函数，返回参数和剩余部分。禁止跳过非法前缀或尾缀。
+fn take_src_function<'a>(s: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
+    let inner = strip_prefix_ci(s, prefix)?;
+    let end = find_matching_paren(inner)?;
+    Some((inner[..end].trim(), inner[end + 1..].trim_start()))
 }
 
 fn is_supported_font_format(fmt: &str) -> bool {
+    let format = unquote(fmt).to_ascii_lowercase();
+    // CSS Fonts 4 §4.3.1 的旧式可变字体格式名仅作为字符串使用。
+    if format.ends_with("-variations") && !fmt.trim().starts_with(['"', '\'']) {
+        return false;
+    }
     matches!(
-        unquote(fmt).to_ascii_lowercase().as_str(),
+        format.as_str(),
         "truetype"
             | "opentype"
             | "woff"
@@ -6069,6 +6172,81 @@ fn unquote(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn registers_probe_font(descriptors: &str) -> bool {
+        let html =
+            format!("<!doctype html><style>@font-face{{font-family:Probe;{descriptors}}}</style>");
+        let dom = DomTree::parse(&html);
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/assets");
+        let mut fonts = FontRegistry::new();
+        load_document_styles(&dom, &base, None, &mut fonts).unwrap();
+        fonts.get("Probe").is_some()
+    }
+
+    #[test]
+    fn font_src_invalid_descriptor_preserves_earlier_source() {
+        for invalid in [
+            "invalid",
+            "local()",
+            "local(123)",
+            "local(a,b)",
+            "local(-)",
+            "local(inherit)",
+            "local(SERIF)",
+            "local(default)",
+            "url(name space.ttf)",
+            "url('a' 'b')",
+            "url(absent.ttf) format(woff2-variations)",
+            "url(absent.ttf) format('svg')",
+            "url(absent.ttf) format()",
+            "url(absent.ttf) invalid",
+            "url(absent.ttf) !important",
+            "broken, url(absent.ttf) format('unsupported')",
+            "url(absent.ttf) tech(unknown)",
+        ] {
+            let css = format!("src:url(ahem.woff2);src:{invalid}");
+            assert!(registers_probe_font(&css), "{css}");
+        }
+    }
+
+    #[test]
+    fn font_src_valid_descriptor_replaces_earlier_list_even_when_loading_fails() {
+        for later in [
+            "url(absent.ttf)",
+            "invalid, url(absent.ttf)",
+            "url(absent.ttf), invalid",
+            "url(ahem.woff2) format('svg'), url(absent.ttf)",
+            "local('Missing Local Face')",
+            "local(Missing Local Face)",
+            "local('serif')",
+            "local('')",
+            "url()",
+            "url('')",
+            "url('name space.ttf')",
+            "url(absent.ttf) format('woff2-variations')",
+            "url(data:font/ttf;base64,AA==)",
+            "url(absent.ttf) format(woff2) tech(variations)",
+        ] {
+            let css = format!("src:url(ahem.woff);src:{later}");
+            assert!(!registers_probe_font(&css), "{css}");
+        }
+        assert!(registers_probe_font(
+            "src:url(absent.ttf);src:url(ahem.woff2)"
+        ));
+    }
+
+    #[test]
+    fn font_src_fallback_stays_within_selected_descriptor() {
+        assert!(registers_probe_font(
+            "src:url(absent.ttf);src:local('X; url(absent.ttf)'),url(data:font/woff2;base64,AA==),url(ahem.woff) FORMAT('woff')"
+        ));
+        assert!(!registers_probe_font(
+            "src:url(absent.ttf);src:url(ahem.woff2) invalid"
+        ));
+        assert!(!registers_probe_font(
+            "src:url(absent.ttf);src:url(ahem.woff2) !important"
+        ));
+    }
 
     #[test]
     fn text_combine_uses_effective_decorations_up_to_atomic_boxes() {
