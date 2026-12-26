@@ -46,6 +46,37 @@ test('正文保留重复和顺序，不计没有矩形的隐藏文字', () => {
   assert.notDeepEqual(visibleRuns(box), original);
 });
 
+test('可见文本拼接相同也要区分字素拆分、合并和边界漂移', () => {
+  const box = (texts) => ({ path: '1', texts: [{ node_index: 2,
+    clusters: texts.map(text => ({ text, rects: [{ width: 0 }] })),
+  }] });
+  for (const [left, right] of [
+    [['e\u0301'], ['e', '\u0301']],
+    [['\r\n'], ['\r', '\n']],
+    [['👩‍💻'], ['👩', '\u200d', '💻']],
+    [['甲', '乙丙'], ['甲乙', '丙']],
+  ]) {
+    assert.deepEqual(visibleRuns(box(left)), visibleRuns(box(right)));
+    assert.notDeepEqual(visibleRuns(box(left), { preserveClusters: true }),
+      visibleRuns(box(right), { preserveClusters: true }));
+  }
+});
+
+test('可见字素按有无矩形取舍，保留零宽换行和空白，多矩形只计一次', () => {
+  const box = { path: '1', texts: [{ node_index: 2, clusters: [
+    { text: ' ', rects: [{}] }, { text: '隐', rects: [] }, { text: ' ', rects: [] },
+    { text: '\n', rects: [{ width: 0 }] }, { text: '\u00ad', rects: [{}, {}] },
+  ] }] };
+  const collect = () => visibleRuns(box, { preserveClusters: true });
+  assert.deepEqual(collect(), [['1', 2, [' ', '\n', '\u00ad']]]);
+  box.texts[0].clusters[3].rects = [];
+  assert.deepEqual(collect(), [['1', 2, [' ', '\u00ad']]]);
+  box.texts[0].clusters = [{ text: '隐', rects: [] }];
+  assert.deepEqual(collect(), []);
+  box.texts[0].clusters = [{ text: '', rects: [{}] }];
+  assert.throws(collect, /输入或证据无效/);
+});
+
 test('段数相同但断行位置不同，缺失、重复及隐藏锚点均不能放行', () => {
   const tree = { root: { path: '1', texts: [{ node_index: 0, clusters:
     [0, 1, 2, 3].map(offset => ({ offset, rects: offset === 3 ? [] : [{}] })) }] } };

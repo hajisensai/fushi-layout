@@ -18,12 +18,18 @@ function read(path) {
 
 // 不跨节点拼接或去重。只比较有矩形的字素，重复片段和节点内次序均保留。
 // fl-tree/2 不含最终遮挡或颜色，文本完整仍须 Q3 复核。
-export function visibleRuns(root) {
+// 默认保留原有节点文本接口。Q0 逐簇比较，拼接会掩盖组合字符、CRLF 等的拆分。
+export function visibleRuns(root, { preserveClusters = false } = {}) {
   const runs = [];
   function visit(box) {
     for (const run of box.texts ?? []) {
-      const text = run.clusters.filter(c => c.rects.length > 0).map(c => c.text).join('');
-      if (text.length) runs.push([box.path, run.node_index, text]);
+      const texts = [];
+      for (const c of run.clusters) {
+        if (c.rects.length === 0) continue;
+        requireValid(typeof c.text === 'string' && c.text.length > 0);
+        texts.push(c.text);
+      }
+      if (texts.length) runs.push([box.path, run.node_index, preserveClusters ? texts : texts.join('')]);
     }
     for (const child of box.children ?? []) visit(child);
   }
@@ -112,9 +118,10 @@ export function measure(binary, root, sample, expectedVariant) {
   requireValid(!child.error && [0, 1].includes(child.status));
   const quality = JSON.parse(child.stdout);
   requireValid(typeof quality.q1_geometry === 'boolean' && quality.q2 === (child.status === 0));
-  const expected = visibleRuns(r.root);
+  const options = { preserveClusters: true };
+  const expected = visibleRuns(r.root, options);
   requireValid(expected.length > 0);
-  const q0Text = JSON.stringify(expected) === JSON.stringify(visibleRuns(a.root));
+  const q0Text = JSON.stringify(expected) === JSON.stringify(visibleRuns(a.root, options));
   const q1Geometry = quality.q1_geometry;
   let q1 = q1Geometry ? null : false;
   if (sample.breaks != null) {
