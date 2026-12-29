@@ -42,6 +42,12 @@ Android 16 x86_64 模拟器，1,080 × 2,340，440 dpi，设备像素比 2.75。
 
 按 [CSS Overflow 3 §3.3](https://www.w3.org/TR/css-overflow-3/#overflow-propagation) 从原始文档确定视口的溢出来源，避免匿名栏组改变滚动归属。分数 DPR 下按设备格线统一直角盒、边框内外沿与裁剪。先前 `available-size-001` 在 1.5 倍下有 90 个像素露出底色。新增测试还覆盖相邻奇偶宽色块、不同缩放、共享边框与裁剪。
 
+### 字体接口复核
+
+[族名参数](../crates/fl_engine/README.md#字体族名的公共接口)按字面接收，CSS 层单独处理语法引号。10 项端到端字体回归在修正前有 7 项失败，修正后全部通过。112 px 宽的样段使用锁定的无衬线与衬线字体分别占 60 和 90 px。对调注册顺序、请求带字面引号的名称或改用 Unicode 大小写等价形式时，字素位置、断行、`1ch` 和 CPU 位图需与各自的独立对照一致。
+
+重新提取 Chrome 159 的核心参考后，1,731 份布局文件逐字节一致。两种原生表单进度控件的 5 张截图出现波动。全部 3,561 个检查项的通过状态均未变。与 [9c2af24f](https://github.com/hajisensai/fushi-layout/commit/9c2af24ffa68c3e15b851d827bc4ac6d3c4aac9d) 比较，Windows 确定性转储中的 3,858 张 PNG 与 3,858 份布局文件不变，186 份绘制帧仅内部字体键改变。跨平台仍比较未经改写的完整产物。
+
 ## 复测
 
 从仓库根目录运行。四层标准和跨平台检查见[对照文档](conformance.md)，Windows 打包见 [Flutter 绑定](../bindings/flutter/README.md)。
@@ -56,10 +62,12 @@ cargo build --locked --release -p fl_host --example fl_view_host
 将 `FUSHI_LAYOUT_ROOT` 设为本仓绝对路径，然后在备好应用依赖的 Fushi 检出内进入 `fushi/`，运行下列 PowerShell 命令。测试从本地读取锁定字体和已构建的宿主，调用应用的组词、阅读器学习单位计算及绘制绑定。缺少宿主会失败。
 
 ```powershell
-dart tool/heavy.dart -- flutter test --no-pub -r expanded `
+dart tool/heavy.dart --no-cache -- flutter test --no-pub -r expanded `
   "--dart-define=FUSHI_LAYOUT_ROOT=$env:FUSHI_LAYOUT_ROOT" `
   "$env:FUSHI_LAYOUT_ROOT/conformance/hosts/fushi/desktop_trial_test.dart"
 ```
+
+宿主程序位于应用源码树之外，重建后可能沿用相同路径。显式禁用本次命令的结果缓存，确保真正加载新编译的宿主。六类内容的同机离屏计时另见 [Windows 复测](windows-device.md)。
 
 ## 放行前还缺的共同证据
 
