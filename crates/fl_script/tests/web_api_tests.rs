@@ -1188,6 +1188,30 @@ fn toggle_event_exposes_read_only_state_and_an_optional_element_source() {
 }
 
 #[test]
+fn details_group_insertion_does_not_invoke_page_array_iteration() {
+    let mut s = session("<details id=a name=g open></details><div id=box></div>");
+    let state = eval(
+        &mut s,
+        r#"
+        var box = document.getElementById('box');
+        var original = Array.prototype[Symbol.iterator], calls = 0;
+        Array.prototype[Symbol.iterator] = function () {
+            calls++;
+            return original.call(this);
+        };
+        try {
+            box.innerHTML = '<details id=b name=g open></details><details id=c name=q open></details>' +
+                            '<details id=d name=q open></details>';
+        } finally {
+            Array.prototype[Symbol.iterator] = original;
+        }
+        calls + ':' + ['a','b','c','d'].map(id => Number(document.getElementById(id).open)).join('')
+        "#,
+    );
+    assert_eq!(state, "0:1010");
+}
+
+#[test]
 fn details_groups_resolve_before_inserted_scripts_and_observers() {
     let mut s = session("<details id=first name=g open></details><div id=box></div>");
     let state = eval(

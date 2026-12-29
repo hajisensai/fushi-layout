@@ -2882,6 +2882,7 @@ function installWebApis(api) {
 
   // 新插入或改名加入组时方向相反：保留组内已展开的项，即使插入位置在它之前。
   // 一批中首次出现的组按插入树序保留第一项，跨文档片段移动时只查询目标树。
+  // 两份列表来自宿主。按下标读取，避免在组状态尚未确定时调用页面可改写的数组迭代器。
   function reconcileDetails(added) {
     if (!added.length) return;
     const names = new NativeMap();

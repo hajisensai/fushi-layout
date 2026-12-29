@@ -877,6 +877,44 @@ impl LayoutContext<'_> {
         last
     }
 
+    /// 先记录内容自身的高度需求，再按作者给出的尺寸补齐留白。
+    /// 补出的空排参与定位，但不能反过来增加外层平衡排版时的最小内容高度。
+    fn finalize_row_sizes(
+        &self,
+        g: &Group,
+        rows: &Rows<'_>,
+        bands: &mut Vec<Row>,
+        pass: &mut Pass,
+    ) {
+        let parent = rows.parent;
+        let open = parent.open(bands[0].outer);
+        let avoid = parent.avoid_inside(self.style(g.id), bands[0].outer);
+        let mut needs = Vec::new();
+        if open {
+            let lead = self.lead_extent(g.id, parent.wm);
+            pass.probe.note_solid(bands[0].outer, lead + rows.foot);
+            for row in bands.iter() {
+                rows.settle_used(row.outer, row.used);
+                needs.push(row.used.min(rows.widest_space(row.outer)));
+            }
+        } else if pass.dry {
+            for row in bands.iter() {
+                pass.probe
+                    .note_solid(row.outer, row.solid + rows.head + rows.foot);
+            }
+        }
+        rows.extend_sized(bands);
+        for (row, need) in bands.iter().zip(needs) {
+            pass.probe.note_slack(row.outer, row.used - need);
+            let solid = if avoid {
+                need
+            } else {
+                row.solid.min(need) + rows.head
+            };
+            pass.probe.note_solid(row.outer, solid + rows.foot);
+        }
+    }
+
     fn place_rows(
         &mut self,
         g: &Group,
@@ -889,40 +927,15 @@ impl LayoutContext<'_> {
         let flow = parent.flow;
         let rect = self.box_rects[&g.id];
         let mut pieces = Vec::new();
-        let open = parent.open(bands[0].outer);
-        let avoid = parent.avoid_inside(self.style(g.id), bands[0].outer);
-        let mut needs = Vec::new();
-        if open {
-            let lead = self.lead_extent(g.id, parent.wm);
-            pass.probe.note_solid(bands[0].outer, lead + rows.foot);
-            for row in &bands {
-                rows.settle_used(row.outer, row.used);
-                needs.push(row.used.min(rows.widest_space(row.outer)));
-            }
-        }
-        if pass.dry && !open {
-            for row in &bands {
-                pass.probe
-                    .note_solid(row.outer, row.solid + rows.head + rows.foot);
-            }
-        }
-        rows.extend_sized(&mut bands);
-        for (row, need) in bands.iter().zip(needs) {
-            pass.probe.note_slack(row.outer, row.used - need);
-            let solid = if avoid {
-                need
-            } else {
-                row.solid.min(need) + rows.head
-            };
-            pass.probe.note_solid(row.outer, solid + rows.foot);
-        }
+        self.finalize_row_sizes(g, rows, &mut bands, pass);
         for (i, row) in bands.iter().enumerate() {
+            let last = i + 1 == bands.len();
             let top = if i == 0 {
                 flow.start(rect) + g.first.dy
             } else {
                 parent.top
             };
-            let end = if i + 1 == bands.len() {
+            let end = if last {
                 rows.start(row.outer) + row.used + g.after
             } else {
                 // 平衡外层栏高的首次试排不限高，强制断点前的一段只占实际用到的高度。
@@ -935,7 +948,7 @@ impl LayoutContext<'_> {
             };
             // 只有最后一排确定整个多栏盒之后的源坐标变换。浮动在主流之后定位，
             // 需要和普通兄弟使用完全相同的末页、块向偏移。
-            if i + 1 == bands.len() {
+            if last {
                 let next = Offset {
                     column: row.outer,
                     dy: end - flow.start(rect) - flow.size(rect),
@@ -956,11 +969,7 @@ impl LayoutContext<'_> {
                 };
                 if !row.rules.is_empty() {
                     let before = rows.start(row.outer) - top;
-                    let after = if i + 1 == bands.len() {
-                        g.after
-                    } else {
-                        rows.foot
-                    };
+                    let after = if last { g.after } else { rows.foot };
                     self.record_rules(g.id, (i, piece), [before, after], row.rules.iter().copied());
                 }
                 pieces.push(piece);

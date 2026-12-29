@@ -88,6 +88,31 @@ fn partial_ligature_highlights_keep_the_original_hit_owner() {
     }
 }
 
+fn assert_ligature_halves(
+    full: fl_tree::Rect,
+    parts: [fl_tree::Rect; 2],
+    vertical: bool,
+    reversed: bool,
+    transform: &str,
+) {
+    let along = |r: fl_tree::Rect| {
+        if vertical {
+            (r.y, r.height)
+        } else {
+            (r.x, r.width)
+        }
+    };
+    let (x, w) = along(full);
+    for (r, tail) in parts.into_iter().zip([false, true]) {
+        let (u, v) = along(r);
+        let start = if tail ^ reversed { x + w / 2. } else { x };
+        assert!(
+            (u - start).abs() < 0.02 && (v - w / 2.).abs() < 0.02,
+            "{transform}，原始 {full:?}，切片 {r:?}"
+        );
+    }
+}
+
 #[test]
 fn transformed_ligatures_are_sliced_in_the_owner_plane_before_clipping() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
@@ -111,22 +136,7 @@ fn transformed_ligatures_are_sliced_in_the_owner_plane_before_clipping() {
         let full = text.spans[0].rects[0];
         let first = text.rects(0..1).unwrap()[0];
         let last = text.rects(1..2).unwrap()[0];
-        let along = |r: fl_tree::Rect| {
-            if vertical {
-                (r.y, r.height)
-            } else {
-                (r.x, r.width)
-            }
-        };
-        let (x, w) = along(full);
-        for (r, tail) in [(first, false), (last, true)] {
-            let (u, v) = along(r);
-            let start = if tail ^ reversed { x + w / 2. } else { x };
-            assert!(
-                (u - start).abs() < 0.02 && (v - w / 2.).abs() < 0.02,
-                "{transform}，原始 {full:?}，切片 {r:?}"
-            );
-        }
+        assert_ligature_halves(full, [first, last], vertical, reversed, transform);
         let mut frame = snap.frame.clone();
         frame.commands = s
             .overlay_commands(
