@@ -960,17 +960,20 @@ function installDom(global, native, options) {
     }
   }
   function setOpen(id, flag) {
-    if (native.hasAttr(id, 'open') === flag) return;
+    const changed = native.hasAttr(id, 'open') !== flag;
     if (flag) native.setAttr(id, 'open', '');
-    else native.removeAttr(id, 'open');
-    scheduleCallback(() => emit(wrapNode(id), 'toggle', false), 0, false, []);
+    else if (changed) native.removeAttr(id, 'open');
+    // details 的通知由原生属性入口排队，避免 clearTimeout 取消折叠通知。
+    if (changed && jsonParse(native.getNodeInfoJson(id)).tag !== 'details') {
+      scheduleCallback(() => emit(wrapNode(id), 'toggle', false), 0, false, []);
+    }
   }
 
   class HTMLElement extends Element {
     focus() { focusElement(this); }
     blur() { if (activeElement === this) focusElement(null); }
-    get open() { return native.hasAttr(this._id, 'open'); }
-    set open(flag) { setOpen(this._id, Boolean(flag)); }
+    get open() { return native.hasAttr(thisId(this), 'open'); }
+    set open(flag) { setOpen(thisId(this), intrinsicBoolean(flag)); }
   }
 
   /* HOST_CARD_COMMAND */
@@ -3113,7 +3116,7 @@ function installDom(global, native, options) {
     pastNamesDetachingChildren,
     pastNamesRecheck,
     controlCollection,
-    radioGroupOf,
+    radioGroupOf, treeRoot, treeQuery,
   });
 
   // ---------- 调用栈不暴露垫片函数 ----------
@@ -3797,6 +3800,7 @@ function installDom(global, native, options) {
     dispatchDetails(id) {
       setOpen(id, !native.hasAttr(id, 'open'));
     },
+    deliverToggle: webHooks.deliverToggle,
     dispatchValue(id, value) {
       const target = wrapNode(id);
       webHooks.setControlValue(target, intrinsicString(value));

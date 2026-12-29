@@ -220,6 +220,15 @@ fn syntax_err(e: String) -> boa_engine::JsError {
 
 type BoaFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 
+/// 本基准只装入顶层文档。与生产的 arg_realm 和 AgentState::window 一致，
+/// 同源顶层的窗口代理就是全局对象，其他编号不能借此取得顶层窗口。
+fn boa_window(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    if a_num(args, 0, ctx)? != 0.0 {
+        return Err(JsNativeError::range().with_message("无效框架编号").into());
+    }
+    Ok(ctx.global_object().into())
+}
+
 fn boa_get_attr(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let id = a_node(args, 0, ctx)?;
     let name = a_str(args, 1, ctx)?;
@@ -644,7 +653,8 @@ fn boa_bridge(ctx: &mut Context, sources: [&'static str; 2]) -> JsObject {
         ("topRealm", |_, _, _| Ok(JsValue::from(0))),
         ("frameRealm", |_, _, _| Ok(JsValue::from(-1))),
         ("childRealmsJson", |_, _, _| Ok(s_val("[]"))),
-        ("realmWindow", |_, _, c| Ok(c.global_object().into())),
+        ("realmWindow", boa_window),
+        ("windowOf", boa_window),
         ("realmOrigin", |_, _, _| Ok(s_val("null"))),
         ("frameElement", |_, _, _| Ok(JsValue::null())),
         // 单框架下没有跨框架投递；jQuery 端到端流程不调用 postMessage，这里不排任务。
@@ -1109,6 +1119,21 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn window_id_is_limited_to_the_single_top_level_realm() {
+        let mut ctx = Context::default();
+        let window =
+            |args: &[JsValue], ctx: &mut Context| boa_window(&JsValue::undefined(), args, ctx);
+        assert_eq!(
+            window(&[JsValue::from(0)], &mut ctx).unwrap(),
+            JsValue::from(ctx.global_object())
+        );
+        for id in [-1., 0.5, 1., f64::NAN, f64::INFINITY] {
+            assert!(window(&[JsValue::from(id)], &mut ctx).is_err());
+        }
+        assert!(window(&[], &mut ctx).is_err());
+    }
+
     /// 两端在相同的无布局配置下执行同一脚本，同时核对可观察值与控制台报告。
     #[test]
     fn engines_share_document_and_style_semantics() {
@@ -1117,6 +1142,9 @@ mod tests {
             const detached = document.createElement('style');
             const button = document.getElementById('btn');
             const check = (ok, name) => { if (!ok) throw new Error(name); };
+            check(window === self && window === top && window === parent, 'top window');
+            check(document.defaultView === window && window.frameElement === null, 'document window');
+            check(document.createElement('iframe').contentWindow === null, 'detached frame');
             check(!sheet.disabled, 'enabled');
             sheet.disabled = true;
             check(sheet.disabled && !sheet.hasAttribute('disabled'), 'sheet');

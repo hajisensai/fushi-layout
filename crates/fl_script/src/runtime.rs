@@ -231,8 +231,8 @@ pub struct ScriptConfig {
     pub max_errors: usize,
     /// 错误列表的 UTF-8 字节总量上限；单条超出剩余额度时截断。读取（take）后额度恢复。
     pub max_error_bytes: usize,
-    /// 待触发定时器（`setTimeout` / `setInterval` / `requestAnimationFrame`）个数上限；
-    /// 超限时这些函数抛 `QuotaExceededError`。
+    /// 待触发任务（定时器、消息、折叠通知）个数上限。脚本创建定时器或发送消息
+    /// 超限时抛 `QuotaExceededError`，折叠通知超限时报告错误，保留同步的互斥状态。
     pub max_timers: usize,
     /// 整个页面（全部框架）排队待投递的 `postMessage` 消息（结构化克隆的序列化结果与来源串）UTF-8
     /// 字节总量上限：消息投递（或随框架销毁丢弃）后额度归还。超限时 `postMessage` 与 Chrome 的
@@ -356,7 +356,7 @@ struct ClockState {
     now_ms: u64,
     /// 下一个脚本可见的定时器 id（`setTimeout` / `setInterval` 的返回值，只由定时器消耗）。
     next_timer_id: u64,
-    /// 下一个任务的全局排队序号（定时器注册与 `postMessage` 发送都消耗；同刻任务按它排先后）。
+    /// 下一个任务的全局排队序号（定时器、消息及折叠通知共用，同刻任务按它排先后）。
     /// 与定时器 id 分开计数：发送消息不改变页面看到的定时器 id（参考端在发送时刻无从同步得知
     /// 一次调用，只能从目标窗口消息队列里的先后还原排队顺序，见「脚本时间模型」postMessage）。
     next_seq: u64,
@@ -402,7 +402,7 @@ impl SharedClock {
         })
     }
 
-    /// 排一个非定时器任务（`postMessage` 的消息任务）：只取全局排队序号。
+    /// 排一个非定时器任务（消息或折叠通知）：只取全局排队序号。
     fn take_seq(&self) -> u64 {
         self.with(|c| {
             let seq = c.next_seq;
@@ -1103,6 +1103,7 @@ impl ScriptSession {
     }
 
     /// 执行第 `index` 步（从 0 起）声明的交互，不结算（[`ScriptConfig::host_driven`]）。
+    /// 首次开始回放时固定声明序列，后续每步仍在当时的 DOM 上查找目标。
     /// 选择器未命中、元素类型不符等步骤错误以内层 `Err` 返回。
     pub fn run_step(&mut self, index: usize) -> Result<Result<(), String>, String> {
         match self.call(Request::Step(index))? {
@@ -1532,14 +1533,23 @@ type Envelope = (usize, Request, mpsc::Sender<Result<Reply, String>>);
 
 #[derive(Debug, Clone)]
 struct TimerEntry {
-    /// 脚本可见的定时器 id（消息任务为 0，`clearTimeout` 取消不到）。
-    handle: u64,
     fire_at_ms: u64,
-    interval_ms: u64,
-    repeat: bool,
-    /// `postMessage` 排进目标窗口事件循环的消息任务（不是定时器回调）：与定时器同一条队列，
-    /// 按（到期时刻, 全局排队序号）交错，到期时刻是发送那一刻的虚拟时间。
-    message: Option<MessageTask>,
+    task: QueuedTask,
+}
+
+/// 消息、折叠通知与页面定时器共用虚拟时钟和配额，但只有页面定时器持有可取消的 id。
+#[derive(Debug, Clone)]
+enum QueuedTask {
+    Timer {
+        handle: u64,
+        interval_ms: Option<u64>,
+    },
+    Message(MessageTask),
+    Details {
+        target: NodeHandle,
+        was_open: bool,
+        open: bool,
+    },
 }
 
 /// 一条待投递的 `message` 事件（HTML `window.postMessage` 的「排队一个全局任务」）。
@@ -1932,6 +1942,8 @@ struct HostInner {
     timers: BTreeMap<u64, TimerEntry>,
     /// 定时器 id → 排队序号（`clearTimeout` / `clearInterval` 按 id 取消）。
     timer_handles: HashMap<u64, u64>,
+    /// 每个 details 最多有一条待投递的 toggle，键含节点代际。
+    pending_toggles: HashMap<NodeHandle, u64>,
     /// 已开始执行（或按规范不应再执行）的 `<script>` 元素。
     started_scripts: HashSet<NodeId>,
     /// 动态插入、待异步执行的外链 `<script src>`。
@@ -1984,26 +1996,28 @@ impl HostInner {
         })
     }
 
-    /// 清空并返回错误列表（含丢弃汇总），额度随之恢复。
-    /// 从队列取出将要触发的定时器：一次性的移除，周期性的从当前时刻起按周期重排。
-    fn dequeue_timer(&mut self, seq: u64, entry: &TimerEntry) {
-        if entry.repeat {
-            let now = self.clock.now_ms();
-            if let Some(slot) = self.timers.get_mut(&seq) {
-                slot.fire_at_ms = now.saturating_add(entry.interval_ms);
-            }
-        } else {
-            self.remove_task(seq);
+    /// 取出将要触发的任务。派发前清掉对应登记，回调中再次切换会另起一轮。
+    fn dequeue_task(&mut self, seq: u64) -> Option<QueuedTask> {
+        let entry = self.timers.get_mut(&seq)?;
+        if let QueuedTask::Timer {
+            interval_ms: Some(ms),
+            ..
+        } = entry.task
+        {
+            entry.fire_at_ms = self.clock.now_ms().saturating_add(ms);
+            return Some(entry.task.clone());
         }
-    }
-
-    /// 移出一个任务（连同它的定时器 id 登记）。
-    fn remove_task(&mut self, seq: u64) {
-        if let Some(entry) = self.timers.remove(&seq) {
-            if entry.message.is_none() {
-                self.timer_handles.remove(&entry.handle);
+        let task = self.timers.remove(&seq)?.task;
+        match task {
+            QueuedTask::Timer { handle, .. } => {
+                self.timer_handles.remove(&handle);
             }
+            QueuedTask::Details { target, .. } => {
+                self.pending_toggles.remove(&target);
+            }
+            QueuedTask::Message(_) => {}
         }
+        Some(task)
     }
 
     /// 按脚本可见的定时器 id 取消定时器（消息任务没有 id，取消不到）。
@@ -2127,6 +2141,7 @@ struct HostEntry {
     dispatch_click: Persistent<Function<'static>>,
     dispatch_focus: Persistent<Function<'static>>,
     dispatch_details: Persistent<Function<'static>>,
+    deliver_toggle: Persistent<Function<'static>>,
     dispatch_value: Persistent<Function<'static>>,
     scroll_to: Persistent<Function<'static>>,
     host_scroll_input: Option<Persistent<Function<'static>>>,
@@ -2156,11 +2171,13 @@ enum ExecError {
     Fatal(String),
 }
 
-/// 字段按声明顺序析构：持久化的 JS 引用必须先于 `Context` / `Runtime` 释放。
+mod details;
 mod dom_gaps;
 
+/// 字段按声明顺序析构：持久化的 JS 引用必须先于 `Context` / `Runtime` 释放。
 struct Worker {
     gaps: BTreeMap<&'static str, usize>,
+    replay_steps: Option<Rc<[Step]>>,
     entry: HostEntry,
     context: Context,
     runtime: Runtime,
@@ -2623,8 +2640,13 @@ impl Worker {
         let document = dom.document;
         dom.mark_exposed(document);
         // 解析器插入的脚本由 run_document_scripts 按序执行，先标记为已开始，避免被移动时重复执行。
-        let started_scripts: HashSet<NodeId> =
-            dom.script_elements_in(dom.document).into_iter().collect();
+        let parsed = details::normalize_parsed(&mut dom, document);
+        if config.scripting && parsed.opened.len() > config.max_timers {
+            return Err(format!(
+                "初始折叠通知超过待触发任务上限 {}",
+                config.max_timers
+            ));
+        }
 
         let runtime = match &base {
             Some(base) => base.runtime.clone(),
@@ -2663,7 +2685,8 @@ impl Worker {
                 clock,
                 timers: BTreeMap::new(),
                 timer_handles: HashMap::new(),
-                started_scripts,
+                pending_toggles: HashMap::new(),
+                started_scripts: parsed.scripts,
                 pending_external: VecDeque::new(),
                 activation: None,
                 viewport_size: [360., 640.],
@@ -2675,6 +2698,18 @@ impl Worker {
                 anim: crate::anim::AnimState::default(),
             }),
         });
+        // 解析器的折叠组归一化、事件排队随输入增长，必须在独立的垫片安装预算之外。
+        if !parsed.opened.is_empty() {
+            let mut inner = shared.state.borrow_mut();
+            let mut poll = interrupt::Poller::new();
+            for id in parsed.opened {
+                if poll.tick() {
+                    break;
+                }
+                let open = inner.dom.has_attr(id, "open");
+                inner.queue_details_toggle(id, false, open);
+            }
+        }
         if base.is_none() {
             // 中断回调属于整个运行时，子框架 realm 共用主框架的执行预算与墙钟守卫。
             bind_budget(&runtime, &shared);
@@ -2778,6 +2813,7 @@ impl Worker {
         }
         Ok(Self {
             gaps: BTreeMap::new(),
+            replay_steps: None,
             entry,
             context,
             runtime,
@@ -2931,7 +2967,7 @@ impl Worker {
                 Ok(Reply::Count(0))
             }
             Request::StepCount => Ok(Reply::StepCount(
-                crate::steps::read(&self.shared.state.borrow().dom).map(|steps| steps.len()),
+                self.declared_steps().map(|steps| steps.len()),
             )),
             Request::Settle => self.settle_timers().map(Reply::Count),
             Request::AdvanceFrame(ms) => self.advance_frame(ms).map(Reply::NextFrame),
@@ -3105,16 +3141,31 @@ impl Worker {
         self.call_entry_strings(func, args, &strings)
     }
 
-    /// 定时器队列里到期的一项：定时器回调，或 `postMessage` 排队的消息任务。
-    fn run_task(&mut self, handle: u64, message: Option<MessageTask>) -> Result<(), String> {
-        match message {
-            None => {
+    /// 执行虚拟时钟队列里到期的一项。
+    fn run_task(&mut self, task: QueuedTask) -> Result<(), String> {
+        match task {
+            QueuedTask::Timer { handle, .. } => {
                 let func = self.entry.invoke_timer.clone();
                 self.call_entry(&func, &[handle as f64])
             }
-            Some(task) => {
+            QueuedTask::Message(task) => {
                 let func = self.entry.deliver_message.clone();
                 self.call_entry_strings(&func, &[task.source as f64], &[&task.data, &task.origin])
+            }
+            QueuedTask::Details {
+                target,
+                was_open,
+                open,
+            } => {
+                // 已交给脚本的节点即使脱离文档仍可收到事件。未暴露节点可能已被替换回收。
+                if self.shared.state.borrow().dom.resolve(target).is_err() {
+                    return Ok(());
+                }
+                let func = self.entry.deliver_toggle.clone();
+                self.call_entry(
+                    &func,
+                    &[target as f64, f64::from(was_open), f64::from(open)],
+                )
             }
         }
     }
@@ -3291,13 +3342,23 @@ impl Worker {
         }
     }
 
+    fn declared_steps(&self) -> Result<Rc<[Step]>, String> {
+        if let Some(steps) = &self.replay_steps {
+            return Ok(Rc::clone(steps));
+        }
+        crate::steps::read(&self.shared.state.borrow().dom).map(Rc::from)
+    }
+
     fn run_steps(&mut self, count: usize) -> Result<Result<bool, String>, String> {
-        let steps = match crate::steps::read(&self.shared.state.borrow().dom) {
+        let steps = match self.declared_steps() {
             Ok(steps) => steps,
             Err(e) => return Ok(Err(e)),
         };
         if count > steps.len() {
             return Ok(Err(format!("请求第 {count} 步，只有 {} 步", steps.len())));
+        }
+        if count != 0 {
+            self.replay_steps.get_or_insert_with(|| Rc::clone(&steps));
         }
         for (i, step) in steps.iter().take(count).enumerate() {
             let before = {
@@ -3318,17 +3379,19 @@ impl Worker {
     }
 
     fn run_step(&mut self, index: usize) -> Result<Result<bool, String>, String> {
-        let steps = match crate::steps::read(&self.shared.state.borrow().dom) {
+        let steps = match self.declared_steps() {
             Ok(steps) => steps,
             Err(e) => return Ok(Err(e)),
         };
         let Some(step) = steps.get(index) else {
             return Ok(Err(format!(
                 "请求第 {} 步，只有 {} 步",
-                index + 1,
+                index.saturating_add(1),
                 steps.len()
             )));
         };
+        // 与参考端一致，交互脚本改写 fl-steps 元素不能改变尚未执行的动作。
+        self.replay_steps.get_or_insert_with(|| Rc::clone(&steps));
         Ok(match self.interact(step, false)? {
             Ok(true) => Ok(true),
             Ok(false) => Err(format!("第 {} 步未匹配元素", index + 1)),
@@ -3418,6 +3481,7 @@ impl Worker {
             let mut inner = self.shared.state.borrow_mut();
             inner.timers.clear();
             inner.timer_handles.clear();
+            inner.pending_toggles.clear();
             return None;
         }
         self.shared
@@ -3433,16 +3497,9 @@ impl Worker {
     /// 触发一个定时器（时钟已推进到它的到期时刻）：一次性的移出队列，周期性的按当前时刻重排。
     /// 已被取消的什么都不做。
     fn fire_queued_timer(&mut self, seq: u64) -> Result<(), String> {
-        let due = {
-            let mut inner = self.shared.state.borrow_mut();
-            let entry = inner.timers.get(&seq).cloned();
-            if let Some(entry) = &entry {
-                inner.dequeue_timer(seq, entry);
-            }
-            entry
-        };
+        let due = self.shared.state.borrow_mut().dequeue_task(seq);
         match due {
-            Some(entry) => self.run_task(entry.handle, entry.message),
+            Some(task) => self.run_task(task),
             None => Ok(()),
         }
     }
@@ -4420,6 +4477,7 @@ fn install_shim<'js>(
         dispatch_click: get_fn("dispatchClick")?,
         dispatch_focus: get_fn("dispatchFocus")?,
         dispatch_details: get_fn("dispatchDetails")?,
+        deliver_toggle: get_fn("deliverToggle")?,
         dispatch_value: get_fn("dispatchValue")?,
         // 在页面脚本运行前保存原始 scrollTo，页面重写全局绑定不能改变宿主操作。
         scroll_to: Persistent::save(ctx, ctx.globals().get::<_, Function>("scrollTo")?),
@@ -4635,7 +4693,14 @@ fn native_set_attr<'js>(ctx: &Ctx<'js>, sh: &Shared, args: &[Value<'js>]) -> JsR
         None
     };
     let r = with_node(ctx, sh, h, |inner, id| {
-        inner.dom.set_attribute_data(id, &name, &val, entries)
+        let opens = name.eq_ignore_ascii_case("open")
+            && inner.dom.tag_name(id) == Some("details")
+            && !inner.dom.has_attr(id, "open");
+        inner.dom.set_attribute_data(id, &name, &val, entries)?;
+        if opens {
+            inner.queue_details_toggle(id, false, true);
+        }
+        Ok(())
     })?;
     unit_or_dom_error(ctx, r)
 }
@@ -4647,7 +4712,15 @@ fn native_remove_attr<'js>(
 ) -> JsResult<Value<'js>> {
     let h = arg_node(ctx, args, 0)?;
     let name = arg_str(ctx, args, 1)?;
-    with_node(ctx, sh, h, |inner, id| inner.dom.remove_attr(id, &name))?;
+    with_node(ctx, sh, h, |inner, id| {
+        let closes = name.eq_ignore_ascii_case("open")
+            && inner.dom.tag_name(id) == Some("details")
+            && inner.dom.has_attr(id, "open");
+        inner.dom.remove_attr(id, &name);
+        if closes {
+            inner.queue_details_toggle(id, true, false);
+        }
+    })?;
     Ok(Value::new_undefined(ctx.clone()))
 }
 
@@ -4712,17 +4785,16 @@ fn native_set_inner_html<'js>(
 ) -> JsResult<Value<'js>> {
     let h = arg_node(ctx, args, 0)?;
     let html = arg_str(ctx, args, 1)?;
-    let r = with_node(ctx, sh, h, |inner, id| {
-        inner.dom.set_inner_html(id, &html).map(|inserted| {
-            // innerHTML 插入的脚本按规范永不执行（即使之后被移动）。
-            for root in inserted {
-                for s in inner.dom.script_elements_in(root) {
-                    inner.started_scripts.insert(s);
-                }
-            }
-        })
+    let result = with_node(ctx, sh, h, |inner, id| {
+        let inserted = inner.dom.set_inner_html(id, &html)?;
+        if let Some(template) = inner.dom.existing_template_content(id) {
+            let parsed = details::normalize_parsed(&mut inner.dom, template);
+            inner.started_scripts.extend(parsed.scripts);
+            return Ok(Vec::new());
+        }
+        Ok(inserted)
     })?;
-    unit_or_dom_error(ctx, r)
+    finish_insertion(ctx, sh, args, result, true)
 }
 
 fn native_get_outer_html<'js>(
@@ -4787,29 +4859,73 @@ fn native_get_children_json<'js>(
 
 /// 插入类原生函数的公共尾部：变更成功后同步执行新连入文档的内联 `<script>`，
 /// 外链脚本排入异步队列。返回值交给垫片（`undefined` 或 `"Name:message"`）。
+/// 实际插入的是文档片段的子节点。成功后、动态脚本执行前让垫片处理同名折叠组，
+/// 由常规属性入口派发变更记录和 toggle。回调来自垫片私有参数，不在窗口上暴露。
 fn finish_insertion<'js>(
     ctx: &Ctx<'js>,
     sh: &Shared,
+    args: &[Value<'js>],
     result: Result<Vec<NodeId>, DomError>,
+    inner_html: bool,
 ) -> JsResult<Value<'js>> {
     let inserted = match result {
         Ok(v) => v,
         Err(e) => return dom_error_to_js(ctx, &e),
     };
-    let to_run = with_inner(ctx, sh, |inner| {
-        let mut out = Vec::new();
+    let (to_run, details) = with_inner(ctx, sh, |inner| {
+        let dom = &inner.dom;
+        let mut scripts = Vec::new();
+        let mut details = Vec::new();
+        let mut parsed_open = Vec::new();
+        let mut templates = Vec::new();
+        let mut poll = interrupt::Poller::new();
         for root in inserted {
-            if !inner.dom.is_connected(root) {
-                continue;
+            if poll.tick() {
+                break;
             }
-            for s in inner.dom.script_elements_in(root) {
-                if inner.started_scripts.insert(s) {
-                    out.push(s);
+            let connected = !inner_html && dom.is_connected(root);
+            dom.walk_descendant_elements(root, true, &mut |id| match dom.tag_name(id) {
+                // innerHTML 插入的脚本标记为已启动，移动到文档中也不执行。
+                Some("script") if inner_html => {
+                    inner.started_scripts.insert(id);
                 }
-            }
+                Some("script") if connected && inner.started_scripts.insert(id) => scripts.push(id),
+                Some("template") if inner_html => {
+                    templates.extend(dom.existing_template_content(id))
+                }
+                Some("details") if dom.has_attr(id, "open") => {
+                    if inner_html {
+                        parsed_open.push(id);
+                    }
+                    if dom.attr(id, "name").is_some_and(|s| !s.is_empty()) {
+                        details.push(dom.handle_of(id));
+                    }
+                }
+                _ => {}
+            });
         }
-        out
+        for template in templates {
+            if poll.tick() {
+                break;
+            }
+            details::normalize_parsed(&mut inner.dom, template);
+        }
+        // innerHTML 中的 open 来自解析。移动同一个节点不会重新产生展开任务。
+        for id in parsed_open {
+            if poll.tick() {
+                break;
+            }
+            inner.queue_details_toggle(id, false, true);
+        }
+        (scripts, details)
     })?;
+    if !details.is_empty() {
+        let notify = args
+            .last()
+            .and_then(Value::as_function)
+            .ok_or_else(|| Exception::throw_type(ctx, "缺少折叠组插入回调"))?;
+        notify.call::<_, ()>((json_value(ctx, &details, "[]")?,))?;
+    }
     for script_id in to_run {
         let source = with_inner(ctx, sh, |inner| {
             // 前一个动态脚本可能已把它移出文档。
@@ -4861,7 +4977,7 @@ fn native_append_child<'js>(
     let result = with_nodes(ctx, sh, [parent, child], |inner, [p, c]| {
         inner.dom.append_child(p, c)
     })?;
-    finish_insertion(ctx, sh, result)
+    finish_insertion(ctx, sh, args, result, false)
 }
 
 fn native_insert_before<'js>(
@@ -4882,7 +4998,7 @@ fn native_insert_before<'js>(
             inner.dom.insert_before(p, c, Some(r))
         })?
     };
-    finish_insertion(ctx, sh, result)
+    finish_insertion(ctx, sh, args, result, false)
 }
 
 fn native_remove_child<'js>(
@@ -4909,7 +5025,7 @@ fn native_replace_child<'js>(
     let result = with_nodes(ctx, sh, [parent, new_c, old_c], |inner, [p, n, o]| {
         inner.dom.replace_child(p, n, o)
     })?;
-    finish_insertion(ctx, sh, result)
+    finish_insertion(ctx, sh, args, result, false)
 }
 
 fn native_clone_node<'js>(
@@ -5251,11 +5367,11 @@ fn native_schedule_timer<'js>(
         inner.timers.insert(
             seq,
             TimerEntry {
-                handle: id,
                 fire_at_ms,
-                interval_ms: delay_ms.max(16),
-                repeat,
-                message: None,
+                task: QueuedTask::Timer {
+                    handle: id,
+                    interval_ms: repeat.then_some(delay_ms.max(16)),
+                },
             },
         );
         Some(id)
@@ -5565,11 +5681,8 @@ fn native_post_message<'js>(
             inner.timers.insert(
                 seq,
                 TimerEntry {
-                    handle: 0,
                     fire_at_ms: at,
-                    interval_ms: 0,
-                    repeat: false,
-                    message: Some(MessageTask {
+                    task: QueuedTask::Message(MessageTask {
                         data,
                         origin: source_origin.serialize().to_owned(),
                         source,
