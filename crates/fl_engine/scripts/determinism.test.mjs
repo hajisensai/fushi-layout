@@ -3,7 +3,43 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { compareDirs, compareManifests, firstDifference, manifestOf, renderRequest } from './determinism.mjs';
+import { assertRenderOutputs, compareDirs, compareManifests, firstDifference, listHtml, manifestOf, renderRequest } from './determinism.mjs';
+
+test('确定性转储逐组检查语料，其他组有用例也不能掩盖缺失或空组', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'fl-det-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const corpus = join(root, 'corpus');
+  const regression = join(root, 'regression');
+  mkdirSync(corpus);
+  writeFileSync(join(corpus, 'a.html'), '');
+  const cases = () => [corpus, regression].flatMap(listHtml);
+  assert.throws(cases, /regression.*没有用例/);
+  mkdirSync(join(regression, 'nested'), { recursive: true });
+  writeFileSync(join(regression, 'README.md'), '');
+  assert.throws(cases, /regression.*没有用例/);
+  writeFileSync(join(regression, 'nested', 'b.html'), '');
+  assert.deepEqual(cases(), ['a.html', 'nested/b.html']);
+});
+
+test('发布确定性摘要前逐项核实渲染计划，三类产物均须完整且只出现一次', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-det-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const stem = 'default/v/corpus/x';
+  mkdirSync(join(dir, 'default/v/corpus'), { recursive: true });
+  writeFileSync(join(dir, 'render-plan.json'), JSON.stringify([stem]));
+  for (const ext of ['.l1.json', '.frame.json', '.png']) {
+    assert.throws(() => assertRenderOutputs(dir, [stem]), /缺失或重复/);
+    writeFileSync(join(dir, stem + ext), '');
+    assert.throws(() => assertRenderOutputs(dir, [stem]), /产物为空/);
+    writeFileSync(join(dir, stem + ext), 'data');
+  }
+  assertRenderOutputs(dir, [stem]);
+  assert.throws(() => assertRenderOutputs(dir, []), /缺少渲染计划/);
+  assert.throws(() => assertRenderOutputs(dir, [stem, stem]), /缺失或重复/);
+  assert.throws(() => assertRenderOutputs(dir, [stem, 'directwrite/v/corpus/x']), /缺失或重复/);
+  writeFileSync(join(dir, 'old.png'), 'data');
+  assert.throws(() => assertRenderOutputs(dir, [stem]), /多出/);
+});
 
 test('首处差异给出偏移、行号和两边的行', () => {
   assert.equal(firstDifference(Buffer.from('a\nb\n'), Buffer.from('a\nb\n')), null);

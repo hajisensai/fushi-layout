@@ -8,6 +8,7 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { isEntryPoint } from '../../../conformance/reference/common.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
@@ -54,10 +55,52 @@ function byCodeUnit(a, b) {
 
 /** 必须出现在摘要里的初始态页面（不含交互步）。 @returns {string[]} */
 export function caseIds() {
-  return [
-    ...SUITES.flatMap((suite) => htmlCases(join(corpus, suite), suite + '/')),
-    ...htmlCases(regressionRoot, 'regression/'),
-  ].sort(byCodeUnit);
+  return [...SUITES, 'regression'].flatMap((suite) => {
+    const dir = suite === 'regression' ? regressionRoot : join(corpus, suite);
+    const files = htmlCases(dir, suite + '/');
+    if (!files.length) throw new Error('缺少必跑语料组：' + suite);
+    return files;
+  }).sort(byCodeUnit);
+}
+
+/**
+ * 从本次检出的语料和排版前读取的交互步数重建任务。即使整批末步、某组的全部像素记录
+ * 都没有留下结果，也不能把剩下的连续编号当成完整执行。历史摘要不含执行计划，仍由 validate 核对。
+ * @param {object} checks @param {string[]} expected @param {boolean} pixels @returns {void}
+ */
+export function verifyRunPlan(checks, expected, pixels) {
+  const { variants, stepCounts } = checks.scope;
+  const dictionary = expected.filter((id) => id.startsWith('dict/'));
+  if (!stepCounts || Array.isArray(stepCounts) || Object.keys(stepCounts).length !== variants.length) {
+    throw new Error('交互计划缺少组合或含多余组合，请重新运行对照');
+  }
+  const key = (level, group, id, variant) => JSON.stringify([level, group, id, variant]);
+  const pending = new Set();
+  for (const v of variants) {
+    const counts = stepCounts[v];
+    if (!counts || typeof counts !== 'object' || Array.isArray(counts) || Object.keys(counts).length !== dictionary.length) {
+      throw new Error('交互计划与词典用例不符：' + v);
+    }
+    for (const path of expected) {
+      const group = path.split('/')[0];
+      const id = group === 'regression' ? path.slice('regression/'.length) : path;
+      const count = group === 'dict' ? counts[id] : 0;
+      if (!Number.isSafeInteger(count) || count < 0 || count > checks.results.length) {
+        throw new Error('交互计划的步数无效或超出结果范围：' + id);
+      }
+      for (let step = 0; step <= count; step++) {
+        const variant = step ? v + '-step' + step : v;
+        pending.add(key('L1', step ? 'interaction' : group, id, variant));
+        if (pixels) pending.add(key('L2', step ? 'interaction' : group, id, variant));
+      }
+    }
+  }
+  for (const row of checks.results) {
+    if (row.level !== 'L1' && !(pixels && row.level === 'L2')) continue;
+    const k = key(row.level, row.group, row.id, row.variant);
+    if (typeof row.pass !== 'boolean' || !pending.delete(k)) throw new Error('意外、重复或无效的检查记录：' + k);
+  }
+  if (pending.size) throw new Error('对照漏跑计划内的检查：' + pending.values().next().value);
 }
 
 /**
@@ -65,6 +108,11 @@ export function caseIds() {
  * @param {string} text @returns {Counts}
  */
 export function diffCounts(text) {
+  return parseDiff(text).counts;
+}
+
+/** @param {string} text @returns {{counts: Counts, first: object}} */
+function parseDiff(text) {
   const body = text.trimEnd();
   const cut = body.lastIndexOf('\n');
   if (cut < 0) throw new Error('差异报告缺少摘要行');
@@ -84,7 +132,7 @@ export function diffCounts(text) {
     if (!kinds.has(item?.kind)) throw new Error('对照环境不匹配或差异类型未知：' + String(item?.kind));
     counts[item.kind] = (counts[item.kind] ?? 0) + 1;
   }
-  return counts;
+  return { counts, first: items[0] };
 }
 
 /**
@@ -127,35 +175,56 @@ function validatePage(page, width, seen) {
 
 /**
  * 逐页 L1 结果与 fl-conformance batch 的格子统计必须互相印证（批量只覆盖语料初始态）。
- * @param {Report} report @param {object} batch @returns {void}
+ * @param {Report} report @param {object} batch @param {Map<Counts, object>} [firstByCounts] @returns {void}
  */
-export function checkBatch(report, batch) {
-  const rows = report.pages.filter((p) => !p.id.startsWith('regression/') && !p.id.includes('#'))
-    .flatMap((p) => p.results);
-  const failures = rows.filter((counts) => Object.keys(counts).length).length;
+export function checkBatch(report, batch, firstByCounts) {
+  const runKey = (id, variant) => JSON.stringify([id, variant]);
+  const remaining = new Map();
+  let total = 0;
+  for (const page of report.pages) {
+    if (page.id.startsWith('regression/') || page.id.includes('#')) continue;
+    total += page.results.length;
+    page.results.forEach((counts, index) => {
+      if (Object.keys(counts).length) remaining.set(runKey(page.id, report.variants[index]), counts);
+    });
+  }
   if (!batch || !Array.isArray(batch.case_errors) || !Array.isArray(batch.failures)
-      || batch.case_errors.length || batch.failures.some((f) => f.error != null)
-      || batch.total_runs !== rows.length || batch.failed_runs !== failures
-      || batch.passed_runs !== rows.length - failures || batch.failures.length !== failures) {
+      || batch.case_errors.length || batch.total_runs !== total || batch.failed_runs !== remaining.size
+      || batch.passed_runs !== total - remaining.size || batch.failures.length !== remaining.size) {
     throw new Error('批量报告有工具错误或与逐页结果不一致，本轮不发布');
+  }
+  // 每条失败只匹配一次。相同的失败总数不能证明用例路径、组合或差异内容相同。
+  for (const failure of batch.failures) {
+    const key = runKey(failure?.case_id, failure?.variant);
+    const counts = remaining.get(key);
+    if (!counts || failure.error != null || failure.passed !== false
+        || failure.mismatch_count !== Object.values(counts).reduce((sum, n) => sum + n, 0)
+        || !Object.hasOwn(counts, failure.first_mismatch?.kind)
+        || (firstByCounts && !isDeepStrictEqual(firstByCounts.get(counts), failure.first_mismatch))) {
+      throw new Error('批量报告与逐项差异不一致，本轮不发布');
+    }
+    remaining.delete(key);
   }
 }
 
 /**
  * 把一条 L1 记录计入对应页面的对应组合。
  * @param {Map<string, {id: string, results: (Counts|null)[]}>} pages @param {object} row @param {string[]} variants @param {string} dir
- * @returns {void}
+ * @param {Map<Counts, object>} firstByCounts @returns {void}
  */
-function addRow(pages, row, variants, dir) {
-  const [, base, step] = /^(.*?)(?:-step([1-9]\d*))?$/.exec(String(row.variant));
+function addRow(pages, row, variants, dir, firstByCounts) {
+  if (typeof row.variant !== 'string') throw new Error('L1 组合编号无效');
+  const [, base, step] = /^(.*?)(?:-step([1-9]\d*))?$/.exec(row.variant);
   const column = variants.indexOf(base);
   const regression = row.group === 'regression';
   const interaction = row.group === 'interaction';
-  const grouped = regression || interaction || String(row.id).startsWith(row.group + '/');
+  const grouped = regression || (interaction ? String(row.id).startsWith('dict/')
+    : SUITES.includes(row.group) && String(row.id).startsWith(row.group + '/'));
   if (column < 0 || typeof row.id !== 'string' || !row.id.endsWith('.html') || interaction !== Boolean(step) || !grouped) {
     throw new Error('无法识别的 L1 记录：' + JSON.stringify(row));
   }
   const id = (regression ? 'regression/' : '') + row.id + (step ? '#step' + step : '');
+  if (!PAGE.test(id) || !VARIANT.test(base)) throw new Error('L1 记录路径或组合无效：' + id);
   const page = pages.get(id) ?? { id, results: variants.map(() => null) };
   pages.set(id, page);
   if (page.results[column]) throw new Error('重复的 L1 记录：' + id + ' ' + row.variant);
@@ -165,7 +234,14 @@ function addRow(pages, row, variants, dir) {
   if (existsSync(report) === row.pass) {
     throw new Error((row.pass ? '通过的组合留有差异报告：' : '缺少差异报告：') + report);
   }
-  page.results[column] = row.pass ? {} : diffCounts(readFileSync(report, 'utf8'));
+  if (row.pass) {
+    page.results[column] = {};
+  } else {
+    const { counts, first } = parseDiff(readFileSync(report, 'utf8'));
+    page.results[column] = counts;
+    // 仅在本地交叉核对，摘要不携带差异明细。
+    if (!regression && !interaction) firstByCounts.set(counts, first);
+  }
 }
 
 /**
@@ -182,15 +258,26 @@ export function buildReport(dir, expected = caseIds()) {
   const variants = checks.scope?.variants;
   if (!Array.isArray(variants)) throw new Error('engine-checks.json 缺少组合列表');
   const pages = new Map();
+  const firstByCounts = new Map();
   for (const row of checks.results) {
-    if (row?.level === 'L1') addRow(pages, row, variants, dir);
+    if (row?.level === 'L1') addRow(pages, row, variants, dir, firstByCounts);
   }
   for (const page of pages.values()) {
     if (page.results.some((r) => !r)) throw new Error('页面缺少组合：' + page.id);
   }
+  // conformance.mjs 从初始态逐步记录到最后一步。仅检查本轮输入，历史摘要允许保留缺测步骤。
+  for (const id of pages.keys()) {
+    const match = /^(.*)#step([1-9]\d*)$/.exec(id);
+    if (!match) continue;
+    const step = Number(match[2]);
+    if (!Number.isSafeInteger(step) || (step > 1 && !pages.has(match[1] + '#step' + (step - 1)))) {
+      throw new Error('交互步骤断号：' + id);
+    }
+  }
   const report = { variants, pages: [...pages.values()].sort((a, b) => byCodeUnit(a.id, b.id)) };
   validate(report, expected);
-  checkBatch(report, JSON.parse(readFileSync(join(dir, 'engine-batch-report.json'), 'utf8')));
+  verifyRunPlan(checks, expected, false);
+  checkBatch(report, JSON.parse(readFileSync(join(dir, 'engine-batch-report.json'), 'utf8')), firstByCounts);
   if (Buffer.byteLength(JSON.stringify(report)) > MAX_REPORT_BYTES) throw new Error('差异摘要过大，超出作业输出容量');
   return report;
 }

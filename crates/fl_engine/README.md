@@ -8,10 +8,13 @@
 
 ```sh
 node conformance/fonts/fetch_fonts.mjs
+node crates/fl_engine/scripts/conformance.mjs --wpt-only --full --jobs 2
 node crates/fl_engine/scripts/conformance.mjs --chrome <chrome> --jobs 3
 cargo run -p fl_conformance -- ratchet check conformance/ratchet.json conformance/out/engine-results.json
 node crates/fl_engine/scripts/conformance.mjs --chrome <chrome> --full --jobs 4 --results conformance/out/full/results.json
 ```
+
+`--wpt-only` 用 Exact 和同一份 WPT 清单离线自绘测试页及参考页。默认跑核心组合，加 `--full` 跑全部两两覆盖组合。每次在 `conformance/out/wpt-self-*/` 下生成独立图像与 `self-rendered.json`。退出码 0 表示全部逐像素相等，1 表示存在实际差异，2 表示工具、输入或完整性错误。该模式不依赖 Chromium，不写 L1、L2 或主验收报告。
 
 - 默认读取 [matrix.toml](../../conformance/matrix.toml) 的三组核心组合。第二组是竖排深色，第三组是纸色和 1.25 倍缩放。`--full` 展开所有两两覆盖组合。未声明 `data-fl-flow="neutral"` 的页面保留作者指定的方向。
 - `--concurrency` 控制参考端，默认串行。`--jobs` 并发运行相互独立的引擎组合，按矩阵原顺序汇总。只在浏览器、字体、样例、注入方式都未变化时用 `--skip-extract` 复用参考结果。`--extract-only` 只提取参考答案、不运行引擎，配合 `--shard i/n` 只提取矩阵第 i 片（从 0 计）组合，供多台机器分别提取后合并到同一 `--reference` 目录，再用 `--skip-extract` 对全部组合比对；分片不改变任一组合的提取参数。

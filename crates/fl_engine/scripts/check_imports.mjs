@@ -15,9 +15,8 @@
 //
 // 不依赖 nm / dumpbin：直接解析 ELF（.dynsym 里未定义的符号）、PE（导入目录）、Mach-O（LC_SYMTAB 里
 // 未定义的外部符号）。退出码 0 通过，1 有禁用导入，2 工具错误。
+import { isEntryPoint } from '../../../tools/entry_point.mjs';
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
 
 const MATH = [
   'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'atan2', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh',
@@ -285,7 +284,7 @@ function main(args) {
   return bad ? 1 : 0;
 }
 
-if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
+if (isEntryPoint(import.meta.url)) {
   try {
     process.exitCode = main(process.argv.slice(2));
   } catch (error) {

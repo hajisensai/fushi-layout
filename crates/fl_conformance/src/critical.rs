@@ -120,9 +120,7 @@ impl CriticalManifest {
 pub struct EngineChecksFile {
     #[serde(default)]
     pub complete: bool,
-    #[serde(default)]
     pub failures: Vec<serde_json::Value>,
-    #[serde(default)]
     pub results: Vec<EngineCheckRow>,
 }
 
@@ -162,6 +160,15 @@ pub struct CriticalViolation {
     pub reason: String,
 }
 
+/// 通过的阻断项也要保留身份，才能在离线重放时核实每一个零差异结论。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PassedCheck {
+    pub level: CriticalLevel,
+    pub group: String,
+    pub case_id: String,
+    pub variant: String,
+}
+
 /// 单列追踪的未通过条目汇总。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UnpassedEntryReport {
@@ -177,6 +184,7 @@ pub struct UnpassedEntryReport {
     pub passed_variants: usize,
     pub failed_variants: usize,
     pub missing_variants: usize,
+    pub pixels_by_variant: BTreeMap<String, u64>,
     pub promotion_ready: bool,
 }
 
@@ -206,6 +214,7 @@ pub struct CriticalCheckReport {
     pub unpassed_still_failing: usize,
     pub unpassed_now_passing: usize,
     pub fatal_errors: Vec<String>,
+    pub passed_checks: Vec<PassedCheck>,
     pub regressions: Vec<CriticalViolation>,
     pub missing: Vec<CriticalViolation>,
     pub unpassed_entries: Vec<UnpassedEntryReport>,
@@ -317,9 +326,13 @@ pub fn validate_manifest(
     let matrix_text = fs::read_to_string(conformance_dir.join("matrix.toml"))
         .map_err(|e| format!("读不到 matrix.toml：{e}"))?;
     let matrix_cfg = matrix::MatrixConfig::from_toml(&matrix_text)?;
-    let valid_variants: BTreeSet<String> = matrix::expand(&matrix_cfg, false)?
-        .into_iter()
-        .map(|v| v.id)
+    let expanded = matrix::expand(&matrix_cfg, false)?;
+    let valid_variants: BTreeSet<&str> = expanded.iter().map(|v| v.id.as_str()).collect();
+    // 即使运行报告和结果同时漏掉整个核心组合，独立清单仍须能发现缺项。
+    let mut uncovered_core: BTreeSet<&str> = expanded
+        .iter()
+        .filter(|v| v.core)
+        .map(|v| v.id.as_str())
         .collect();
 
     let wpt_text = fs::read_to_string(conformance_dir.join("corpus/wpt/wpt.toml"))
@@ -372,6 +385,7 @@ pub fn validate_manifest(
 
         let mut local_variants: BTreeSet<&str> = BTreeSet::new();
         for variant in &entry.variants {
+            uncovered_core.remove(variant.as_str());
             if !local_variants.insert(variant.as_str()) {
                 errors.push(format!("条目 {} 包含重复组合：{variant}", entry.id));
             }
@@ -404,6 +418,10 @@ pub fn validate_manifest(
                 .entry(entry.category.as_str())
                 .or_insert(0) += 1;
         }
+    }
+
+    for variant in uncovered_core {
+        errors.push(format!("关键回归清单未覆盖核心组合：{variant}"));
     }
 
     for &cat in REQUIRED_CATEGORIES {
@@ -542,8 +560,19 @@ pub fn check_results(
 
     let mut index: BTreeMap<(&str, &str, &str, &str), &EngineCheckRow> = BTreeMap::new();
     for row in &checks.results {
-        if row.level != "L2" && row.level != "L3" {
+        if row.level == "L1" {
             continue;
+        }
+        if row.level != "L2" && row.level != "L3" {
+            fatal_errors.push(format!("engine-checks.json 未知检查层级：{}", row.level));
+            continue;
+        }
+        // 追踪项可以有实际像素差异，但缺少像素数或判定与像素数相反属于工具错误。
+        if row.failed_pixels.is_none() || row.pass != (row.failed_pixels == Some(0)) {
+            fatal_errors.push(format!(
+                "engine-checks.json 像素统计缺失或与结论矛盾：{} / {} / {} @ {}",
+                row.level, row.group, row.id, row.variant
+            ));
         }
         let key = (
             row.level.as_str(),
@@ -559,6 +588,7 @@ pub fn check_results(
         }
     }
 
+    let mut passed_checks = Vec::new();
     let mut regressions: Vec<CriticalViolation> = Vec::new();
     let mut missing: Vec<CriticalViolation> = Vec::new();
     let mut unpassed_entries: Vec<UnpassedEntryReport> = Vec::new();
@@ -608,6 +638,10 @@ pub fn check_results(
         let mut entry_passed: usize = 0;
         let mut entry_failed: usize = 0;
         let mut entry_missing: usize = 0;
+        let mut pixels_by_variant = BTreeMap::new();
+        if entry.variants.is_empty() {
+            fatal_errors.push(format!("关键条目 {} 缺少检查组合", entry.id));
+        }
 
         for variant in &entry.variants {
             match entry.status {
@@ -627,7 +661,8 @@ pub fn check_results(
                 entry.case_id.as_str(),
                 variant.as_str(),
             );
-            let Some(row) = index.get(&key) else {
+            // 同一记录只能证明一个登记项。独立运行 check 时也不能重复领取同一结果。
+            let Some(row) = index.remove(&key) else {
                 entry_missing += 1;
                 cat_summary.missing += 1;
                 missing.push(CriticalViolation {
@@ -647,6 +682,9 @@ pub fn check_results(
                 continue;
             };
 
+            if let (CriticalStatus::Unpassed, Some(pixels)) = (entry.status, row.failed_pixels) {
+                pixels_by_variant.insert(variant.clone(), pixels);
+            }
             let row_passed = row.pass && row.failed_pixels == Some(0);
             if row_passed {
                 entry_passed += 1;
@@ -654,6 +692,12 @@ pub fn check_results(
                     CriticalStatus::Pass => {
                         blocking_passed += 1;
                         cat_summary.blocking_passed += 1;
+                        passed_checks.push(PassedCheck {
+                            level: entry.level,
+                            group: entry.group.clone(),
+                            case_id: entry.case_id.clone(),
+                            variant: variant.clone(),
+                        });
                     }
                     CriticalStatus::Unpassed => {
                         unpassed_now_passing += 1;
@@ -714,6 +758,7 @@ pub fn check_results(
                 passed_variants: entry_passed,
                 failed_variants: entry_failed,
                 missing_variants: entry_missing,
+                pixels_by_variant,
                 promotion_ready,
             });
         }
@@ -727,6 +772,9 @@ pub fn check_results(
     }
     categories.extend(cat_map.into_values());
 
+    if blocking_total == 0 {
+        fatal_errors.push("关键清单未登记任何阻断项".to_owned());
+    }
     let ok = fatal_errors.is_empty() && regressions.is_empty() && missing.is_empty();
 
     CriticalCheckReport {
@@ -739,6 +787,7 @@ pub fn check_results(
         unpassed_still_failing,
         unpassed_now_passing,
         fatal_errors,
+        passed_checks,
         regressions,
         missing,
         unpassed_entries,

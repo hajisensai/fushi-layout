@@ -8,9 +8,8 @@
 //   变更文件列表（NUL 分隔）从标准输入读，由 workflow 生成；非 pull_request 事件或拿不到差异时
 //   workflow 传 `--all`，跑全矩阵。脚本本身不调用外部命令、不按参数打开文件。
 //   输出：把 `engine=true|false` 追加到 $GITHUB_OUTPUT（未设置时打印到标准输出）。
+import { isEntryPoint } from '../../../tools/entry_point.mjs';
 import { appendFileSync, readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
 
 /** 触发全矩阵的路径（POSIX 相对路径的正则）。 */
 export const ENGINE_PATHS = Object.freeze([
@@ -64,4 +63,4 @@ function main() {
   else process.stdout.write(line);
 }
 
-if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) main();
+if (isEntryPoint(import.meta.url)) main();
