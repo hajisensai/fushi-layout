@@ -14,6 +14,10 @@ import { createHash } from 'node:crypto';
 import { closeSync, copyFileSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { assertLockedFontHash, parseLockedFaces } from '../../reference/font_coverage.mjs';
+import { decodeCssText, familyTokens, maskCssValues, trimCssEnd } from '../../reference/font_families.mjs';
+import { foldFamily } from '../../reference/family_fold.mjs';
+
+export { decodeCssText, maskCssValues } from '../../reference/font_families.mjs';
 
 // 字体与字重只登记在公共字体清单及其样式表。Ahem 仅用于 WPT。
 const registry = JSON.parse(readFileSync(new URL('../../fonts/fonts.json', import.meta.url), 'utf8')).files;
@@ -29,7 +33,7 @@ const sheets = Object.fromEntries(
 export const supplementalFamilies = (() => {
   const m = sheets['supplemental.css'].match(/--fl-font-supplemental\s*:\s*([^;}]+)/);
   if (!m) throw new Error('supplemental.css 缺 --fl-font-supplemental');
-  return [...m[1].matchAll(/"([^"]+)"|'([^']+)'/g)].map((q) => q[1] ?? q[2]);
+  return [...familyTokens(m[1])].map(f => f.name);
 })();
 // 两份样式表的 @font-face 都要读到：emoji 族在 fonts.css，数学 / 符号 / 遍黑体在 supplemental.css。
 const rules = Object.values(sheets).flatMap((css) =>
@@ -42,7 +46,7 @@ export const LOCK_DIR = '__fl_fonts';
 // 前缀和优先级取公共样式表。未被主字体覆盖的码点也必须走登记字体，不能落到系统字体。
 const stacks = new Map([...sheets['fonts.css'].matchAll(/--fl-font-([a-z-]+)\s*:\s*([^;}]+)/g)]
   .filter(([, key]) => key !== 'ahem')
-  .map(([, key, value]) => [key, splitFamilies(value).map(unquote)]));
+  .map(([, key, value]) => [key, [...familyTokens(value)].map(f => f.name)]));
 const otherFamilies = [...stacks.values()].flat();
 const scripts = new Map(Object.entries({
   Arab: 'arabic', Armn: 'armenian', Beng: 'bengali', Deva: 'devanagari', Ethi: 'ethiopic',
@@ -135,117 +139,10 @@ export function prepareLockedFontFaces(fontsDir, extractDir) {
   });
 }
 
-/**
- * 从当前记号起跳过整段注释、转义或字符串。字符串内转义的引号不结束字符串。
- * @param {string} css @param {number} start @param {string} kind @returns {number}
- */
-function cssTokenEnd(css, start, kind) {
-  if (kind === '/*') {
-    const end = css.indexOf('*/', start + 2);
-    return end < 0 ? css.length : end + 2;
-  }
-  if (kind === '\\') return Math.min(start + 2, css.length);
-  let i = start + 1;
-  if (kind !== '"' && kind !== "'") return i;
-  while (i < css.length) {
-    const ch = css[i++];
-    if (ch === kind || ch === '\n' || ch === '\r' || ch === '\f') break;
-    if (ch === '\\' && i < css.length) i += css.startsWith('\r\n', i) ? 2 : 1;
-  }
-  return i;
-}
-
-/**
- * 只返回最外层的逗号、注释、转义、字符串和函数参数区间。括号用深度计数，
- * 不递归处理嵌套函数，也不让长字符串或多兆字节 data URL 消耗调用栈。
- * @param {string} css @returns {Generator<{kind:string,start:number,end:number}>}
- */
-function* cssParts(css) {
-  const symbols = /\/\*|["'\\(),]/g;
-  let depth = 0;
-  let args = 0;
-  let m;
-  while ((m = symbols.exec(css))) {
-    const kind = m[0];
-    symbols.lastIndex = cssTokenEnd(css, m.index, kind);
-    if (kind === '(') {
-      if (!depth) args = symbols.lastIndex;
-      depth++;
-    } else if (kind === ')' && depth) {
-      depth--;
-      if (!depth) yield { kind: '(', start: args, end: m.index };
-    } else if (!depth && kind !== ')') {
-      yield { kind, start: m.index, end: symbols.lastIndex };
-    }
-  }
-  if (depth) yield { kind: '(', start: args, end: css.length };
-}
-
-/**
- * 只在最外层按逗号切分 font-family 列表，注释作为词间空白。
- * @param {string} list
- * @returns {string[]}
- */
-function splitFamilies(list) {
-  /** @type {string[]} */
-  const out = [];
-  let cur = '';
-  let last = 0;
-  for (const { kind, start, end } of cssParts(list)) {
-    if (kind !== ',' && kind !== '/*') continue;
-    cur += list.slice(last, start);
-    if (kind === ',') {
-      out.push(cur.trim());
-      cur = '';
-    } else {
-      cur += ' ';
-    }
-    last = end;
-  }
-  const tail = (cur + list.slice(last)).trim();
-  if (tail) out.push(tail);
-  return out;
-}
-
-/**
- * CSS Syntax §4.3.6–7。URL 保留原始空格，裸写族名中的普通空白合为一个空格。
- * @param {string} text
- * @param {boolean} [foldSpaces]
- * @returns {string}
- */
-export function decodeCssText(text, foldSpaces = false) {
-  return text.replace(/\\(?:([\da-f]{1,6})(?:\r\n|[ \t\r\n\f])?|\r\n|.)|[ \t\r\n\f]+/gisu, (part, hex) => {
-    if (hex) {
-      const cp = Number.parseInt(hex, 16);
-      return cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? '\ufffd' : String.fromCodePoint(cp);
-    }
-    if (part.startsWith('\\')) return /[\r\n\f]/.test(part[1]) ? '' : part.slice(1);
-    return foldSpaces ? ' ' : part;
-  });
-}
-
-/**
- * 等长屏蔽字符串、转义和函数内的标点，保留最外层括号，让声明、URL 及导入共用原文索引。
- * @param {string} css
- * @returns {string}
- */
-export function maskCssValues(css) {
-  let last = 0;
-  let out = '';
-  for (const { kind, start, end } of cssParts(css)) {
-    if (kind === ',') continue;
-    const fill = kind === '/*' ? ' ' : '_';
-    out += css.slice(last, start) + fill.repeat(end - start);
-    last = end;
-  }
-  return out + css.slice(last);
-}
-
-/** @param {string} f @returns {string} */
-function unquote(f) {
-  const t = f.trim();
-  const quoted = (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"));
-  return quoted ? decodeCssText(t.slice(1, -1)) : decodeCssText(t, true);
+/** @param {string} raw @returns {string} */
+function urlText(raw) {
+  const quoted = raw.length >= 2 && (raw[0] === '"' || raw[0] === "'") && raw.at(-1) === raw[0];
+  return decodeCssText(quoted ? raw.slice(1, -1) : raw);
 }
 
 /**
@@ -262,7 +159,7 @@ function sourceUrls(value, masked) {
     if (src[1].toLowerCase() !== 'url') continue;
     const end = src.index + src[0].length - 1;
     const raw = value.slice(end - src[2].length, end).trim();
-    const href = /^["']/.test(raw) ? unquote(raw) : decodeCssText(raw);
+    const href = urlText(raw);
     if (href) urls.push(href);
   }
   return urls;
@@ -278,12 +175,12 @@ function fontDescriptors(block) {
   /** @type {string[]} */
   let urls = [];
   const masked = maskCssValues(block);
-  for (const m of masked.matchAll(/(?:^|[;{])\s*(font-family|src)\s*:\s*([^;{}]+)/gi)) {
+  for (const m of masked.matchAll(/(?:^|[;{])[ \t\r\n\f]*(font-family|src)[ \t\r\n\f]*:[ \t\r\n\f]*([^;{}]+)/gi)) {
     const start = m.index + m[0].length - m[2].length;
     const value = block.slice(start, start + m[2].length);
     if (m[1].toLowerCase() === 'font-family') {
-      const names = splitFamilies(value);
-      if (names.length === 1) family = unquote(names[0]);
+      const [first, extra] = familyTokens(value);
+      if (!extra && first.named) family = first.name;
     } else {
       urls = sourceUrls(value, m[2]) ?? urls;
     }
@@ -297,14 +194,14 @@ const facePattern = /@font-face\s*{[^{}]*}/gi;
 /**
  * 只将书内相对 URL 和 data URL 视作书自带字体来源。
  * @param {string} css
- * @returns {Set<string>} 小写族名
+ * @returns {Set<string>} 按 Unicode 默认完整折叠的具体族名
  */
 export function embeddedFamilies(css) {
   const out = new Set();
   for (const m of maskCssValues(css).matchAll(facePattern)) {
     const { family, urls } = fontDescriptors(css.slice(m.index, m.index + m[0].length));
     if (family && urls.some(u => /^data:/i.test(u) || !/^(?:[a-z][a-z0-9+.-]*:|[\\/])/i.test(u.trim()))) {
-      out.add(family.toLowerCase());
+      out.add(foldFamily(family));
     }
   }
   return out;
@@ -319,12 +216,12 @@ export function embeddedFamilies(css) {
  * @returns {string}
  */
 function rewriteFamilyList(value, embedded, stack, quote) {
-  const bare = value.trim();
-  if (/^(?:inherit|initial|unset|revert|revert-layer)$|^var\(/i.test(bare)) return value;
-  const kept = splitFamilies(bare).filter((f) => embedded.has(unquote(f).toLowerCase()));
-  const lockedNames = stack.map((s) => `${quote}${s}${quote}`);
-  const merged = [...kept, ...lockedNames.filter((n) => !kept.includes(n))];
-  return merged.join(', ');
+  const names = [...familyTokens(value)];
+  if ((names.length === 1 && names[0].wide) || /^var\(/i.test(names[0].css)) return value;
+  const kept = names.filter(f => f.named && embedded.has(foldFamily(f.name)));
+  const keys = new Set(kept.map(f => foldFamily(f.name)));
+  const locked = stack.filter(name => !keys.has(foldFamily(name))).map(name => quote + name + quote);
+  return [...kept.map(f => f.css), ...locked].join(', ');
 }
 
 /**
@@ -366,7 +263,7 @@ function fontTokenKind(token) {
  * @returns {number}
  */
 function shorthandFamilyStart(value) {
-  const tokens = [...value.matchAll(/[^\s/]+|\//g)];
+  const tokens = [...value.matchAll(/[^ \t\r\n\f/]+|\//g)];
   let size = -1;
   for (const [i, m] of tokens.entries()) {
     const kind = fontTokenKind(m[0]);
@@ -394,8 +291,8 @@ function lockDeclarations(css, masked, embedded, stack, quote) {
   // 原文只替换族名区间，保留前置属性、注释和末尾优先级。
   let out = '';
   let last = 0;
-  for (const m of masked.matchAll(/(?:^|[;{])\s*(font(?:-family)?)\s*:\s*([^;{}]+)/gi)) {
-    const value = m[2].trimEnd().replace(/!\s*important$/i, '').trimEnd();
+  for (const m of masked.matchAll(/(?:^|[;{])[ \t\r\n\f]*(font(?:-family)?)[ \t\r\n\f]*:[ \t\r\n\f]*([^;{}]+)/gi)) {
+    const value = trimCssEnd(trimCssEnd(m[2]).replace(/![ \t\r\n\f]*important$/i, ''));
     const offset = m[1].toLowerCase() === 'font' ? shorthandFamilyStart(value) : 0;
     if (offset < 0 || !value) continue;
     const valueStart = m.index + m[0].length - m[2].length;

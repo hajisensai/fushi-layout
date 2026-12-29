@@ -7,6 +7,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 
 import { LAYER_ORDER_ATTR, MATRIX_DEFAULTS, formatVariantId, validateMatrixOptions } from './matrix_inject.mjs';
+import { FAMILY_SYNTAX_JS } from './font_families.mjs';
+import { FOLD_FAMILY_JS } from './family_fold.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const corpusRoot = resolve(here, '..', 'corpus');
@@ -249,21 +251,32 @@ export const FONT_ERRORS_JS = `document.fonts.ready.then(() => [...document.font
  * 可移植。这里按静态规则判定：凡是含行内级内容（非空白文字或行内级子元素）的元素，其计算后的
  * font-family 第一个族必须是已加载的 @font-face 锁定族（不认通用族与系统字体，宁可误红）。
  * @param {Map<string, Array<[string, boolean]>>} generated 宿主元素路径 → 伪元素名、是否有实际字形
+ * @param {boolean} [serialized] WebKit 返回序列化的 FontFace.family，Chromium 返回解码后的字面名。
  * @returns {string}
  */
-export function buildPrimaryFontErrorsJs(generated) {
+export function buildPrimaryFontErrorsJs(generated, serialized = false) {
   return String.raw`(() => {
   const generated = new Map(${JSON.stringify([...generated])});
-  const locked = new Set([...document.fonts].filter((f) => f.status === 'loaded').map((f) => f.family.replace(/^["']|["']$/g, '')));
+  const { familyTokens, serializedFaceName } = ${FAMILY_SYNTAX_JS};
+  const fold = ${FOLD_FAMILY_JS};
+  const locked = new Set();
+  for (const face of document.fonts) {
+    if (face.status !== 'loaded') continue;
+    const name = ${serialized ? 'serializedFaceName(face.family)' : 'face.family'};
+    if (name) locked.add(fold(name));
+  }
   const skip = new Set(['HEAD', 'SCRIPT', 'STYLE', 'TITLE', 'TEMPLATE', 'NOSCRIPT', 'META', 'LINK']);
-  const firstFamily = (list) => {
-    const m = /^\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^,]+))/.exec(list);
-    return m ? (m[1] ?? m[2] ?? m[3]).trim() : '';
-  };
   const bad = new Set();
+  const first = new Map();
   const check = (label, style) => {
-    const family = firstFamily(style.fontFamily);
-    if (!locked.has(family)) bad.add(label + '（' + family + '）');
+    const list = style.fontFamily;
+    if (!first.has(list)) {
+      const [family] = familyTokens(list);
+      const valid = family.named && locked.has(fold(family.name));
+      first.set(list, valid ? null : family.name);
+    }
+    const missing = first.get(list);
+    if (missing !== null) bad.add(label + '（' + missing + '）');
   };
   const visit = (el, path, parent) => {
     if (skip.has(el.tagName)) return;
@@ -306,7 +319,8 @@ export function buildPrimaryFontErrorsJs(generated) {
 })()`;
 }
 
-export const PRIMARY_FONT_ERRORS_JS = buildPrimaryFontErrorsJs(new Map());
+// WebKit 使用静态主字体检查。Chromium 带上实际生成内容，在调用时构造对应脚本。
+export const PRIMARY_FONT_ERRORS_JS = buildPrimaryFontErrorsJs(new Map(), true);
 
 /**
  * 被拦截的外网请求非空即抛错。

@@ -87,6 +87,43 @@ test('书内字体按 CSS 转义后的名称匹配，输出保留作者写法与
     'font-family:"FL Noto Sans JP", "FL Noto Serif"');
 });
 
+test('书内具体族名做默认完整折叠，保留引号、空格、组合字符与作者回退顺序', () => {
+  const names = ['Straße', 'ΣΟΣ', 'İ', 'e\u0301', ' Brand ', "'Quoted'", 'A,B', 'A\\22 B', 'x\\1 y'];
+  const embedded = embeddedFamilies(names.map(name => '@font-face{font-family:"' + name + '";src:url(a.ttf)}').join(''));
+  const kept = ['STRASSE', 'σοσ', 'i\u0307', 'e\u0301', '" Brand "', '"\'Quoted\'"', 'A\\,B', '"A\\"B"', 'x\\1 y'];
+  const absent = ['StraßeX', 'i', 'ı', 'é', 'Brand', 'Quoted', 'A', 'B', 'xy'];
+  const list = [...absent, ...kept].join(', ');
+  const tail = [...kept, '"Locked"'].join(', ');
+  for (const prefix of ['font-family:', 'font:italic 16px/2 ']) {
+    assert.equal(lockCss(prefix + list, embedded, ['Locked']), prefix + tail);
+  }
+});
+
+test('裸标识符中的不换行空格与转义尾空格保留到声明末尾', () => {
+  const embedded = embeddedFamilies('@font-face{font-family:\u00a0Book\u00a0;src:url(a.ttf)}' +
+    '@font-face{font-family:"Tail ";src:url(f.woff)}');
+  assert.deepEqual([...embedded], ['\u00a0book\u00a0', 'tail ']);
+  for (const name of ['\u00a0Book\u00a0', 'Tail\\ ']) {
+    for (const prefix of ['font-family:', 'font:16px ']) {
+      assert.equal(lockCss(prefix + name + ' !important', embedded, ['Locked']),
+        prefix + name + ', "Locked" !important');
+    }
+  }
+  assert.equal(lockCss('font-family:Book, Tail', embedded, ['Locked']), 'font-family:"Locked"');
+});
+
+test('书内字体即使与裸通用族折叠后同名，也不能保留系统通用族', () => {
+  const css = '@font-face{font-family:"ſerif";src:url(a.ttf)}' +
+    '@font-face{font-family:"inherit";src:url(b.ttf)}' +
+    '@font-face{font-family:s\\61 ns-serif;src:url(c.ttf)}';
+  const embedded = embeddedFamilies(css);
+  assert.deepEqual([...embedded], ['serif', 'inherit']);
+  assert.equal(lockCss('font-family:serif, SeRiF, s\\65 rif, ſerif, "SERIF", "inherit"', embedded, ['Locked']),
+    'font-family:ſerif, "SERIF", "inherit", "Locked"');
+  assert.equal(lockCss('font-family:in\\68 erit', embedded, ['Locked']), 'font-family:in\\68 erit');
+  assert.equal(lockCss('font-family:"ſerif", serif', embedded, ['Serif', 'Other']), 'font-family:"ſerif", "Other"');
+});
+
 test('font 简写只改族名部分；@font-face 描述符不动；inherit 不动', () => {
   const css = '@font-face{font-family:"X";src:url(a.ttf)} h1{font: bold 1.2em/1.5 sans-serif} b{font-family: inherit}';
   const out = lockCss(css, new Set(['x']), JA);

@@ -16,6 +16,8 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 
 import { LAYER_ORDER_ATTR } from './matrix_inject.mjs';
+import { familyTokens, maskCssValues, serializedFaceName } from './font_families.mjs';
+import { foldFamily } from './family_fold.mjs';
 
 /** @typedef {{ family: string, file: string, ranges: Array<[number, number]> | null }} LockedFace */
 /** @typedef {{ families: string, text: string, where: string }} TextUsage */
@@ -155,16 +157,29 @@ export function parseUnicodeRange(v) {
  * @returns {LockedFace[]}
  */
 export function parseLockedFaces(css, baseDir) {
-  const text = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  // 屏蔽后只取声明边界。族名内部的引号、注释形文本及分隔符均从原文解码。
+  const masked = maskCssValues(css);
   /** @type {LockedFace[]} */
   const faces = [];
-  for (const m of text.matchAll(/@font-face\s*\{([^}]*)\}/g)) {
-    const body = m[1];
-    const family = /font-family\s*:\s*(["'])(.*?)\1/.exec(body)?.[2];
-    const url = /src\s*:\s*url\(\s*(["']?)(.*?)\1\s*\)/.exec(body)?.[2];
-    const range = /unicode-range\s*:\s*([^;]+)/.exec(body)?.[1];
-    if (!family || !url) throw new Error(`fonts.css 的 @font-face 缺少 font-family 或 src：${body.trim()}`);
-    faces.push({ family, file: resolve(baseDir, url), ranges: range ? parseUnicodeRange(range) : null });
+  for (const m of masked.matchAll(/@font-face\s*\{([^{}]*)\}/g)) {
+    const block = m[1];
+    const start = m.index + m[0].length - block.length - 1;
+    const body = css.slice(start, start + block.length);
+    /** @param {RegExp} pattern @returns {string} */
+    const value = pattern => {
+      const field = pattern.exec(block);
+      if (!field) return '';
+      const end = field.index + field[0].length;
+      return body.slice(end - field[1].length, end);
+    };
+    const [name, extra] = familyTokens(value(/(?:^|;)\s*font-family\s*:\s*([^;]+)/));
+    const src = value(/(?:^|;)\s*src\s*:\s*([^;]+)/);
+    const url = /^url\(\s*(["']?)(.*?)\1\s*\)/.exec(src)?.[2];
+    const range = /(?:^|;)\s*unicode-range\s*:\s*([^;]+)/.exec(block)?.[1];
+    if (extra || !name.quoted || !name.name || !url) {
+      throw new Error(`fonts.css 的 @font-face 缺少 font-family 或 src：${body.trim()}`);
+    }
+    faces.push({ family: name.name, file: resolve(baseDir, url), ranges: range ? parseUnicodeRange(range) : null });
   }
   return faces;
 }
@@ -183,7 +198,7 @@ export function assertLockedFontHash(file, actual, expected) {
 }
 
 /**
- * 锁定字体覆盖表：族名（小写）→ 若干 { cmap, ranges }。
+ * 锁定字体覆盖表：族名（Unicode 默认完整折叠）→ 若干 { cmap, ranges }。
  * @typedef {{ cmap: Set<number>, emojiVariants?: Set<number>, ranges: Array<[number, number]> | null }} FaceCoverage
  * @typedef {Map<string, FaceCoverage[]>} Coverage
  */
@@ -221,7 +236,7 @@ export function loadLockedCoverage(fontsCssPath) {
         throw new Error(`锁定字体文件不存在：${f.file}（先跑 node conformance/fonts/fetch_fonts.mjs）`);
       }
       assertLockedFontHash(f.file, createHash('sha256').update(buf).digest('hex'), entry.sha256);
-      const key = f.family.toLowerCase();
+      const key = foldFamily(f.family);
       const list = cov.get(key) ?? [];
       const emojiVariants = new Set();
       list.push({ cmap: parseCmap(buf, emojiVariants), emojiVariants, ranges: f.ranges });
@@ -238,13 +253,7 @@ export function loadLockedCoverage(fontsCssPath) {
  * @returns {string[]}
  */
 export function splitFontFamilies(v) {
-  /** @type {string[]} */
-  const out = [];
-  for (const m of v.matchAll(/\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^,]+))\s*(?:,|$)/g)) {
-    const name = (m[1] ?? m[2] ?? m[3] ?? '').replace(/\\(.)/g, '$1').trim();
-    if (name) out.push(name);
-  }
-  return out;
+  return [...familyTokens(v)].map(f => f.name).filter(Boolean);
 }
 
 // 不需要字形的码位：控制字符、默认可忽略字符（ZWJ / ZWNJ / 变体选择符 / 双向控制符等）、软连字符。
@@ -305,6 +314,23 @@ function loadedSegments(locked, declared) {
 }
 
 /**
+ * 一页中相同的计算字体栈只解析一次，逐簇检查仍按作者次序逐个尝试。
+ * @param {Coverage} cov @returns {(list:string) => Array<{name:string, key:string, faces?:FaceCoverage[]}>}
+ */
+function familyLookup(cov) {
+  const cache = new Map();
+  return list => {
+    if (cache.has(list)) return cache.get(list);
+    const families = [...familyTokens(list)].map(({ name, named }) => {
+      const key = foldFamily(name);
+      return { name, key, faces: named ? cov.get(key) : undefined };
+    });
+    cache.set(list, families);
+    return families;
+  };
+}
+
+/**
  * 按静态模型找出会落到非锁定字体的字素簇；返回问题列表（空 = 通过）。
  * @param {PageFontReport} report 页面侧 PAGE_FONT_REPORT_JS 的结果
  * @param {Coverage} cov
@@ -317,8 +343,9 @@ export function findFontProblems(report, cov) {
   // 各族用到的码位及其是否需要 VS16，重复出现只核对一次。
   /** @type {Map<string, Map<number, boolean>>} */
   const usedLocked = new Map();
+  const lookup = familyLookup(cov);
   for (const u of report.usages) {
-    const families = splitFontFamilies(u.families);
+    const families = lookup(u.families);
     for (const { segment } of seg.segment(u.text)) {
       const cps = [...segment]
         .map((ch) => (ch === ' ' ? 0x20 : /** @type {number} */ (ch.codePointAt(0))))
@@ -331,8 +358,7 @@ export function findFontProblems(report, cov) {
       const firstVariant = taggedVariants[0]?.index === 0 ? clusterVariants[0] : undefined;
       const shown = JSON.stringify(segment);
       let resolved = false;
-      for (const name of families) {
-        const faces = cov.get(name.toLowerCase());
+      for (const { name, key, faces } of families) {
         if (!faces) {
           problems.add(`${u.where}：${shown} 先遇到非锁定字体「${name}」（font-family: ${u.families}）`);
           resolved = true;
@@ -345,9 +371,8 @@ export function findFontProblems(report, cov) {
           ? clusterVariants.filter((cp) => cp === firstVariant)
           : clusterVariants;
         if (variants.some((cp) => !faces.some((f) => f.emojiVariants?.has(cp) && familyCovers([f], cp)))) continue;
-        const family = name.toLowerCase();
-        const used = usedLocked.get(family) ?? new Map();
-        usedLocked.set(family, used);
+        const used = usedLocked.get(key) ?? new Map();
+        usedLocked.set(key, used);
         const missing = cps.filter((cp) => !familyCovers(faces, cp));
         if (missing.length > 0) {
           const hex = missing.map((cp) => `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`).join(' ');
@@ -364,8 +389,15 @@ export function findFontProblems(report, cov) {
       }
     }
   }
+  const byFamily = new Map();
+  for (const face of report.faces) {
+    const key = foldFamily(serializedFaceName(face.family));
+    const list = byFamily.get(key) ?? [];
+    list.push(face);
+    byFamily.set(key, list);
+  }
   for (const [fam, used] of usedLocked) {
-    const faces = report.faces.filter((f) => f.family.replace(/^["']|["']$/g, '').toLowerCase() === fam);
+    const faces = byFamily.get(fam) ?? [];
     if (!faces.some((f) => f.status === 'loaded')) {
       problems.add(`锁定字体「${fam}」没有以 @font-face 加载（status: ${faces.map((f) => f.status).join('/') || '未声明'}），会被当作本地字体名查找`);
       continue;

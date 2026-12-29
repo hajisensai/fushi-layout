@@ -1,13 +1,15 @@
 // 在 fetch_fonts.mjs 后运行，设置 CHROME 时同时验证 Chromium 的实际字体使用。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { HOST_LOCK_CSS } from '../hosts/fushi/snapshot.mjs';
+import { buildPrimaryFontErrorsJs } from './common.mjs';
+import { Cdp, closeBrowser, createPageTarget, evaluateString, launchReference, navigateAndWaitLoad } from './extract.mjs';
 import { findFontProblems, loadLockedCoverage } from './font_coverage.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -45,6 +47,31 @@ test('锁定字体覆盖词典常见标记、emoji 和扩展 B 全段及 C–F/I
   assert.deepEqual(extension.ranges, ranges);
   for (const [lo, hi] of ranges) {
     for (let cp = lo; cp <= hi; ++cp) assert.ok(extension.cmap.has(cp), '缺字 U+' + cp.toString(16));
+  }
+});
+
+test('Chromium：已加载的字面族名与计算样式分别解码，裸泛型和首尾空格不冒充主字体', { skip: !process.env.CHROME }, async () => {
+  const font = readFileSync(resolve(here, '../../crates/fl_engine/tests/corpus/assets/ahem.woff')).toString('base64');
+  const families = ['"A, B"', '"\\22 Book\\22 "', '"Line\\a Break"', '"serif"', '"Of\\27 fice"', '"Base"'];
+  const css = families.map((family, i) => '@font-face{font-family:' + family + ';src:url(data:font/woff;base64,' +
+    font + ')} #f' + i + '{font-family:' + family + '}').join('\n');
+  const html = '<!doctype html><meta charset="utf-8"><style>' + css + '</style>' +
+    families.map((_, i) => '<p id="f' + i + '">A</p>').join('') +
+    '<div style="font-family:Book, Base">A</div><div style="font-family:serif">A</div>' +
+    '<div style="font-family:&quot; Base &quot;, Base">A</div><div style="font-family:BASE">A</div>';
+  const browser = await launchReference(process.env.CHROME, 30000);
+  let cdp;
+  try {
+    cdp = await Cdp.connect(browser.transport, 30000);
+    const targetId = await createPageTarget(cdp);
+    const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    await cdp.send('Page.enable', {}, sid);
+    await navigateAndWaitLoad(cdp, sid, 'data:text/html;charset=utf-8,' + encodeURIComponent(html));
+    const result = await evaluateString(cdp, sid, 'document.fonts.ready.then(() => JSON.stringify(' +
+      buildPrimaryFontErrorsJs(new Map()) + '))', { awaitPromise: true });
+    assert.deepEqual(JSON.parse(result), ['div（ Base ）', 'div（Book）', 'div（serif）']);
+  } finally {
+    await closeBrowser(cdp, browser);
   }
 });
 

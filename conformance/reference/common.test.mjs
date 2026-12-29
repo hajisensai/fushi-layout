@@ -69,6 +69,38 @@ test('主字体脚本能识别带逗号的引号族名，并按空白模式区�
   assert.deepEqual(errors(), []);
 });
 
+test('两端主字体只解码 CSS 写法，不能剥掉真实引号、首尾空格或命中裸通用族', () => {
+  const chromium = buildPrimaryFontErrorsJs(new Map());
+  const style = { display: 'block', fontFamily: '' };
+  const face = { family: '', status: 'loaded' };
+  const context = {
+    document: { documentElement: { tagName: 'P', childNodes: [{ nodeType: 3, data: 'A' }] }, fonts: [face] },
+    getComputedStyle: () => style,
+  };
+  for (const [literal, serialized, use, pass] of [
+    ['Straße', '"Straße"', 'STRASSE', true],
+    ['ΣΟΣ', 'ΣΟΣ', 'σοσ', true],
+    ['İ', 'İ', 'i', false],
+    ['é', 'é', '"e\u0301"', false],
+    ['"Book"', '"\\"Book\\""', '"\\22 Book\\22 "', true],
+    ['"Book"', '"\\"Book\\""', 'Book', false],
+    [' A ', '" A "', 'A', false],
+    ['A', 'A', '" A "', false],
+    ['A,B\nC', '"A,B\\a C"', '"A\\2c B\\a C"', true],
+    ['Book\\Face', '"Book\\\\Face"', '"Book\\\\Face"', true],
+    ['serif', '"serif"', 's\\65 rif', false],
+    ['serif', '"serif"', 'SeRiF', false],
+    ['serif', '"serif"', 'ſerif', true],
+    ['serif', '"serif"', '"SERIF"', true],
+  ]) {
+    style.fontFamily = use + ', serif';
+    for (const [script, family] of [[chromium, literal], [PRIMARY_FONT_ERRORS_JS, serialized]]) {
+      face.family = family;
+      assert.equal(runInNewContext(script, context).length === 0, pass, family + ' / ' + use);
+    }
+  }
+});
+
 test('parseCli + validateMatrixCli：承接全部 7 个矩阵维度', () => {
   const opt = matrixCliDefaults('/tmp/out');
   parseCli(

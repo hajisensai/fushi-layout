@@ -65,6 +65,8 @@ import {
   prepareLockedFontFaces,
 } from './fontlock.mjs';
 import { ACTIVE_IMPORTS_JS, diagnoseStyles, parseActiveImports, unusedCopyPath } from './font_imports.mjs';
+import { FAMILY_SYNTAX_JS } from '../../reference/font_families.mjs';
+import { foldFamily, FOLD_FAMILY_JS } from '../../reference/family_fold.mjs';
 import { commandLine, resolveExecutable } from '../../reference/proc.mjs';
 import { anchorExpression, compareStudy, validImageChapter, validBookmarks, validWindows, resumeBoot, restoredFromDisk } from './anchors.mjs';
 import {
@@ -471,6 +473,17 @@ const BRIDGE_STUB = `(() => {
 // 每个元素的机制特征（与 EXTRACT_JS 同一套路径规则），用于把 diff 归到机制。
 const FEATURES_JS = String.raw`(() => {
   const out = {};
+  const { familyTokens } = ${FAMILY_SYNTAX_JS};
+  const fold = ${FOLD_FAMILY_JS};
+  const locked = new Set(${JSON.stringify(completeLockStack().map(foldFamily))});
+  const bookFonts = new Map();
+  const isBookFont = list => {
+    if (!bookFonts.has(list)) {
+      const [first] = familyTokens(list);
+      bookFonts.set(list, first.named && !locked.has(fold(first.name)));
+    }
+    return bookFonts.get(list);
+  };
   const vert = (cs) => cs.writingMode.startsWith('vertical') || cs.writingMode.startsWith('sideways');
   const walk = (el, path, inMulticol) => {
     const cs = getComputedStyle(el);
@@ -493,8 +506,7 @@ const FEATURES_JS = String.raw`(() => {
       const c = getComputedStyle(el, pe).content;
       if (c && c !== 'none' && c !== 'normal') { f.push('generated-content'); break; }
     }
-    const first = cs.fontFamily.split(',')[0].replace(/["']/g, '').trim();
-    if (!first.startsWith('FL Noto')) f.push('book-font');
+    if (isBookFont(cs.fontFamily)) f.push('book-font');
     out[path] = f;
     let i = 0;
     for (const c of el.children) {

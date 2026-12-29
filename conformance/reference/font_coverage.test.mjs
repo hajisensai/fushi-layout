@@ -105,6 +105,30 @@ const loaded = [
   { family: '"FL CJK"', status: 'loaded' },
 ];
 
+test('CSS 族名中的转义逗号、分号、引号和空白不改变列表或声明边界', () => {
+  const font = '" A,\\22 B\\22 ;} /*C*/ "';
+  const [face] = parseLockedFaces('@font-face {font-family:' + font + ';src:url(files/t.woff)}', '/base');
+  assert.equal(face.family, ' A,"B";} /*C*/ ');
+  assert.deepEqual(splitFontFamilies(font + ', X\\,Y, Book\\20  Family, End\\ , \u00a0A\u00a0, A\\1 B'),
+    [face.family, 'X,Y', 'Book  Family', 'End ', '\u00a0A\u00a0', 'A\u0001B']);
+  assert.throws(() => parseLockedFaces('@font-face{font-family:"A","B";src:url(a.ttf)}', '/base'));
+});
+
+test('覆盖、已加载分段和具体族名共用完整折叠，泛型、引号或空格不同不能借用覆盖', () => {
+  const faces = [{ family: '"Straße"', status: 'loaded' }, { family: '"serif"', status: 'loaded' }];
+  const coverage = new Map([['strasse', cov.get('fl latin')], ['serif', cov.get('fl latin')]]);
+  const problems = families => findFontProblems({ usages: [{ families, text: 'X', where: 'p' }],
+    faces, unknown: [] }, coverage);
+  for (const name of ['STRASSE', '"Stra\\df e"', 'ſerif', '"serif"']) assert.deepEqual(problems(name), []);
+  for (const name of ['" STRASSE "', '"\\22 STRASSE\\22 "', 'serif', 'S\\45 RIF']) {
+    assert.match(problems(name + ', STRASSE').join(), /先遇到非锁定字体/);
+  }
+  faces[0].family = '"\\22 Straße\\22 "';
+  assert.match(problems('STRASSE').join(), /没有以 @font-face 加载/);
+  faces[0].family = ' Straße ';
+  assert.match(problems('STRASSE').join(), /没有以 @font-face 加载/);
+});
+
 test('findFontProblems：按 font-family 顺序找首个覆盖族', () => {
   const ok = findFontProblems(
     {
