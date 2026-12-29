@@ -387,6 +387,16 @@ export async function launch(chrome, timeoutMs, { staticImages = false, uiLangua
   return { proc, transport, profile };
 }
 
+/** 只由本地请求计时器产生。协议错误、管道断开及页面异常均不能伪装成某条命令超时。 */
+class CdpCommandTimeout extends Error {
+  /** @param {string} method @param {number} timeoutMs */
+  constructor(method, timeoutMs) {
+    super(`CDP 调用 ${method} 超时（${timeoutMs}ms）`);
+    this.name = 'CdpCommandTimeout';
+    this.method = method;
+  }
+}
+
 /** 极简 CDP 客户端（flatten 会话，支持超时、断连清理与事件监听）。 */
 export class Cdp {
   /** @param {PipeTransport} ws @param {number} defaultTimeoutMs */
@@ -470,7 +480,7 @@ export class Cdp {
     return new Promise((ok, fail) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        fail(new Error(`CDP 调用 ${method} 超时（${timeoutMs}ms）`));
+        fail(new CdpCommandTimeout(method, timeoutMs));
       }, timeoutMs);
       this.pending.set(id, { ok, fail, timer });
       try {
@@ -766,6 +776,16 @@ async function runStep(cdp, sid, step, k) {
  */
 async function snapshot(cdp, sid, caseId, variant, ctx) {
   const contextId = await isolatedContext(cdp, sid);
+  const tree = await settledTree(cdp, sid, contextId);
+  const dump = buildDump({ ...ctx, caseId, variant }, JSON.parse(tree));
+  await repaintWholeView(cdp, sid, contextId);
+  const png = await captureSurface(cdp, sid, contextId, tree, `${caseId} @ ${variant}`);
+  await ctx.inspectSnapshot?.(sid, contextId);
+  return { dump, png };
+}
+
+/** @param {Cdp} cdp @param {string} sid @param {number} contextId @returns {Promise<string>} */
+async function settledTree(cdp, sid, contextId) {
   const settled = await cdp.send(
     'Runtime.evaluate',
     { expression: SETTLE_JS, awaitPromise: true, returnByValue: true, contextId },
@@ -777,12 +797,43 @@ async function snapshot(cdp, sid, caseId, variant, ctx) {
     throw new Error(`取样时仍有动画在播放（结算后又出现的动画，没有确定的静止状态）：[${running.join(', ')}]`);
   }
   await assertLockedFonts(cdp, sid);
-  const tree = await evaluateString(cdp, sid, EXTRACT_JS);
-  const dump = buildDump({ ...ctx, caseId, variant }, JSON.parse(tree));
-  await repaintWholeView(cdp, sid, contextId);
-  const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sid);
-  await ctx.inspectSnapshot?.(sid, contextId);
-  return { dump, png: Buffer.from(shot.data, 'base64') };
+  return evaluateString(cdp, sid, EXTRACT_JS);
+}
+
+/**
+ * 合成器丢失截图回执后，只在原文档的原隔离世界里重新请求一次整屏绘制。
+ * 旧请求号已从 pending 移除，迟到的回复不能成为新帧。不重新导航、执行交互或推进虚拟时钟。
+ * 重绘前取得的 L1 必须在替代截图的前后都能逐字节重现，原有网络与子框架检查始终有效。
+ * @param {Cdp} cdp @param {string} sid @param {number} contextId
+ * @param {string} tree @param {string} label @returns {Promise<Buffer>}
+ */
+async function captureSurface(cdp, sid, contextId, tree, label) {
+  const capture = async () => {
+    const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sid);
+    const png = Buffer.from(shot.data, 'base64');
+    // 传输必须给出有首尾的 PNG。像素解码与逐页比较仍由原流程负责。
+    if (png.length < 45 || png.readBigUInt64BE(0) !== 0x89504e470d0a1a0an ||
+        png.readUInt32BE(png.length - 12) !== 0 || png.readBigUInt64BE(png.length - 8) !== 0x49454e44ae426082n) {
+      throw new Error('截图回复缺少完整的 PNG 首尾');
+    }
+    return png;
+  };
+  try {
+    return await capture();
+  } catch (error) {
+    if (!(error instanceof CdpCommandTimeout) || error.method !== 'Page.captureScreenshot') throw error;
+    console.warn(`${label}：${error.message}，正在原页面重绘并复核截图`);
+    const verify = async () => {
+      if (await settledTree(cdp, sid, contextId) !== tree) {
+        throw new Error('截图超时后布局发生变化，禁止拼接不同状态的参考结果', { cause: error });
+      }
+    };
+    await repaintWholeView(cdp, sid, contextId);
+    await verify();
+    const replacement = await capture();
+    await verify();
+    return replacement;
+  }
 }
 
 /**

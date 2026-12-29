@@ -10,6 +10,7 @@ import { PassThrough } from 'node:stream';
 import { lockedFontHints } from './preload_fonts.mjs';
 
 import {
+  Cdp,
   PipeTransport,
   waitEmulatedMetrics,
   assertNoBlockedRequests,
@@ -189,6 +190,19 @@ test('caseIdFor：显式 --case-root 时取相对路径，根外用例判失败�
   } finally {
     rmSync(a, { recursive: true, force: true });
   }
+});
+
+test('CDP 截图超时单独标识，旧请求的迟到回复不能完成下一次截图', async () => {
+  const incoming = new PassThrough();
+  const cdp = new Cdp(new PipeTransport(new PassThrough(), incoming), 1000);
+  const method = 'Page.captureScreenshot';
+  await assert.rejects(cdp.send(method, {}, 's1', 10), { name:'CdpCommandTimeout', method });
+  assert.equal(cdp.pending.size, 0);
+  const next = cdp.send(method, {}, 's1');
+  incoming.write(JSON.stringify({ id:1, result:{ data:'stale' } }) + '\0');
+  incoming.write(JSON.stringify({ id:2, result:{ data:'fresh' } }) + '\0');
+  assert.deepEqual(await next, { data:'fresh' });
+  assert.equal(cdp.pending.size, 0);
 });
 
 test('PipeTransport：按 NUL 切分消息，跨 chunk 拼接，多条消息同 chunk 也能拆开', async () => {
