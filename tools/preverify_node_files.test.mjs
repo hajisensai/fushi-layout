@@ -10,6 +10,7 @@ test('本地 Node 预检只补充明确范围内的新文件，语法和单测�
     'conformance/hosts/fushi/local.test.mjs',
     'bindings/flutter/native/mobile.test.mjs', 'conformance/reference/feature.test.mjs',
     'conformance/hosts/corpus/summary.test.mjs', 'conformance/hosts/srs/card.test.mjs',
+    'conformance/hosts/device/windows/report.test.mjs',
   ];
   const files = nodeWorktreeFiles((args) => {
     if (!args.includes('--others')) {
@@ -19,6 +20,7 @@ test('本地 Node 预检只补充明确范围内的新文件，语法和单测�
     for (const flag of ['--exclude-standard', '--exclude=target/', '--exclude=node_modules/']) assert.ok(args.includes(flag));
     assert.deepEqual(args.filter((a) => a.startsWith(':(glob)')).sort(), [
       ':(glob)bindings/flutter/native/*.mjs', ':(glob)conformance/hosts/corpus/*.mjs',
+      ':(glob)conformance/hosts/device/*.mjs', ':(glob)conformance/hosts/device/windows/*.mjs',
       ':(glob)conformance/hosts/fushi/*.mjs', ':(glob)conformance/hosts/reader/*.mjs',
       ':(glob)conformance/hosts/srs/*.mjs', ':(glob)conformance/reference/*.mjs',
       ':(glob)crates/fl_engine/scripts/*.mjs', ':(glob)tools/*.mjs',

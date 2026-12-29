@@ -74,8 +74,8 @@ const inside = (path, parent) => !parent || path === parent || path.startsWith(p
 function indexScopes(scopes, dump, issues) {
   const roots = new Map();
   for (const [path, kind] of scopes) {
-    const box = path && path.split('/').reduce((b, k) => b?.children?.[k], dump.root);
-    if (!box?.path || box.path !== path || roots.has(path) || !['atomic', 'annotation'].includes(kind)) {
+    const box = path?.split('/').reduce((b, k) => b?.children?.[k], dump.root);
+    if (!path || box?.path !== path || roots.has(path) || !['atomic', 'annotation'].includes(kind)) {
       issues.add('行归属缺少唯一的源元素');
     } else roots.set(path, kind);
   }

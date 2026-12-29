@@ -106,7 +106,7 @@ test('托管和本机门都运行语料、阅读器、字体覆盖和宿主测�
     assert.ok(source.includes('for f in conformance/reference/*.test.mjs conformance/hosts/reader/*.test.mjs; do'));
     assert.ok(source.includes('*.browser.test.mjs|*.locked.test.mjs|*/compare_refs.test.mjs) continue'));
     const offline = source.split('\n').find((line) => line.includes('node --test') && line.includes('offline[@]'));
-    for (const dir of ['conformance/hosts/corpus', 'conformance/hosts/srs', 'bindings/flutter/native',
+    for (const dir of ['conformance/hosts/corpus', 'conformance/hosts/srs', 'conformance/hosts/device/windows', 'bindings/flutter/native',
       'conformance/fonts', 'crates/fl_engine/scripts', 'conformance/corpus/epub']) {
       assert.ok(offline?.includes(dir + '/*.test.mjs'), '普通测试未覆盖 ' + dir);
     }

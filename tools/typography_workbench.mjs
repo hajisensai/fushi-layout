@@ -932,7 +932,8 @@ function measureLineSpacing(items, { firstIndex, lastIndex }, emSize, lineIndex,
     const left = items[i];
     const right = items[i + 1];
     if (left.isSpace || right.isSpace) continue;
-    if (left.ruby && right.ruby && left.ruby.path === right.ruby.path) continue;
+    const rubyPath = left.ruby?.path;
+    if (rubyPath !== undefined && rubyPath === right.ruby?.path) continue;
     // 即使空隙低于热力标注阈值，也已有一项可用字距观测。
     spacingSampleCount++;
     const leftEdge = slotRight(left);

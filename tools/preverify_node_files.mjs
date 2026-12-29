@@ -4,9 +4,9 @@ import { posix } from 'node:path';
 // fushi 目录按 *.mjs 检查语法，单测由 CI 点名，不能自动执行新增的本机脚本。
 const TEST_DIRS = new Set([
   'tools', 'bindings/flutter/native', 'crates/fl_engine/scripts', 'conformance/reference',
-  'conformance/hosts/reader', 'conformance/hosts/corpus', 'conformance/hosts/srs',
+  'conformance/hosts/reader', 'conformance/hosts/corpus', 'conformance/hosts/srs', 'conformance/hosts/device/windows',
 ]);
-const SYNTAX_DIRS = new Set([...TEST_DIRS, 'conformance/hosts/fushi']);
+const SYNTAX_DIRS = new Set([...TEST_DIRS, 'conformance/hosts/fushi', 'conformance/hosts/device']);
 
 /**
  * 保留已跟踪的项目脚本，按工作区现状补充未忽略的新文件并排除删除项。

@@ -533,13 +533,13 @@ node --check conformance/reference/extract_webkit.mjs
 node --check conformance/reference/compare_refs.mjs
 node --check conformance/reference/font_coverage.mjs
 node --test conformance/reference/compare_refs.test.mjs
-for f in conformance/reference/*.mjs conformance/fonts/*.mjs conformance/hosts/{fushi,reader,corpus,srs}/*.mjs bindings/flutter/native/*.mjs crates/fl_engine/scripts/*.mjs conformance/corpus/epub/*.mjs; do node --check "$f"; done
+for f in conformance/reference/*.mjs conformance/fonts/*.mjs conformance/hosts/{fushi,reader,corpus,srs,device,device/windows}/*.mjs bindings/flutter/native/*.mjs crates/fl_engine/scripts/*.mjs conformance/corpus/epub/*.mjs; do node --check "$f"; done
 offline=()
 for f in conformance/reference/*.test.mjs conformance/hosts/reader/*.test.mjs; do
   case "$f" in *.browser.test.mjs|*.locked.test.mjs|*/compare_refs.test.mjs) continue ;; esac
   offline+=("$f")
 done
-node --test "\${offline[@]}" conformance/fonts/*.test.mjs conformance/hosts/fushi/classify.test.mjs conformance/hosts/corpus/*.test.mjs conformance/hosts/srs/*.test.mjs bindings/flutter/native/*.test.mjs crates/fl_engine/scripts/*.test.mjs conformance/corpus/epub/*.test.mjs
+node --test "\${offline[@]}" conformance/fonts/*.test.mjs conformance/hosts/fushi/classify.test.mjs conformance/hosts/corpus/*.test.mjs conformance/hosts/srs/*.test.mjs conformance/hosts/device/windows/*.test.mjs bindings/flutter/native/*.test.mjs crates/fl_engine/scripts/*.test.mjs conformance/corpus/epub/*.test.mjs
 setup_chrome
 node tools/ci_browser_tests.mjs conformance/reference/matrix_inject.browser.test.mjs
 node tools/ci_browser_tests.mjs conformance/reference/steps.browser.test.mjs
