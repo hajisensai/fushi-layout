@@ -410,9 +410,9 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr, ma
   const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr']);
   const RAW = new Set(['style', 'script', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext', 'noscript']);
   // HTML 在解析字符引用前就把 CR 和 CRLF 归一为 LF。先转义原有 &，再用字符引用保留 DOM 中的 CR。
-  const escCommon = (s) => s.replace(/&/g, '&amp;').replace(/\r/g, '&#13;').replace(/ /g, '&nbsp;');
-  const escText = (s) => escCommon(s).replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const escAttr = (s) => escCommon(s).replace(/"/g, '&quot;');
+  const escCommon = (s) => s.replaceAll('&', '&amp;').replaceAll('\r', '&#13;').replaceAll('\u00a0', '&nbsp;');
+  const escText = (s) => escCommon(s).replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  const escAttr = (s) => escCommon(s).replaceAll('"', '&quot;');
   // <style> 一律保留原始文本（引擎要测的正是对原始 CSS 的解析容错）。只有页面脚本经 CSSOM
   // （insertRule / deleteRule）改过、原文本已经表达不了当前规则时，才退回 CSSOM 序列化并计数。
   const adoptedChanged = () => {
@@ -562,7 +562,8 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr, ma
       return;
     }
     if (lower === 'style') {
-      out.push(`<style${styleAttrs(el)}>${cssOf(el).replace(/<\/style/gi, '<\\/style')}</style>`);
+      const css = cssOf(el).replace(/<\/style/gi, String.raw`<\/style`);
+      out.push(`<style${styleAttrs(el)}>${css}</style>`);
       return;
     }
     if (lower === 'iframe') {
@@ -970,7 +971,7 @@ async function renderOne(cdp, job) {
         stats: window.__flFreezeStats,
       })`, false, contextId);
       if (typeof html !== 'string' || !Number.isSafeInteger(stats?.cssom) || !Number.isSafeInteger(stats.restoredAnchors)) {
-        throw new Error('未能取得完整的快照记录');
+        throw new TypeError('未能取得完整的快照记录');
       }
       stable.cssomStyles += stats.cssom;
       if (!child) stable.restoredAnchors = stats.restoredAnchors;

@@ -103,6 +103,66 @@ export function verifySnapshots(work, jobs, offline, pixels = false) {
   return digest(source);
 }
 
+/** @typedef {import('./engine.mjs').CaseResult} CaseResult */
+
+/** @param {CaseResult} r */
+function validateUnscored(r) {
+  if (!r.referenceError || r.referenceError === 'missing' || r.fidelity !== null || r.pass !== null ||
+      r.pixels || r.snapshotFailedPixels !== undefined) {
+    throw new Error('缺少参考答案时不能计分');
+  }
+}
+
+/** @param {CaseResult} r */
+function validateFidelity(r) {
+  const kinds = Object.entries(r.fidelityKinds ?? {});
+  if (!['exact', 'table-rowgroup', 'mismatch'].includes(r.fidelity ?? '') ||
+      (r.fidelity === 'exact') !== (kinds.length === 0) ||
+      kinds.some(([, count]) => !Number.isSafeInteger(count) || Number(count) <= 0) ||
+      (r.fidelity === 'table-rowgroup' && kinds.some(([kind]) => !['box_rect', 'fragment_rect', 'cluster_rect'].includes(kind)))) {
+    throw new Error('宿主页保真结论与失真种类不符');
+  }
+}
+
+/** @param {CaseResult} r */
+function validateGeometry(r) {
+  const rendered = r.engineExit === 0;
+  if (r.referenceError || (r.engineExit !== null && !Number.isSafeInteger(r.engineExit)) ||
+      typeof r.pass !== 'boolean' || !Number.isSafeInteger(r.mismatchCount) || r.mismatchCount < 0 ||
+      !Array.isArray(r.mismatches) || r.mismatches.length !== Math.min(400, r.mismatchCount) ||
+      Boolean(r.engineError) !== !rendered || (!rendered && r.mismatchCount !== 0) ||
+      r.pass !== (rendered && r.mismatchCount === 0)) {
+    throw new Error('宿主对照结果与 L1 差异不符');
+  }
+}
+
+/** @param {CaseResult} r @param {boolean} pixels */
+function validateLivePixels(r, pixels) {
+  const live = r.snapshotFailedPixels;
+  if (live === undefined) {
+    if (r.fidelityKinds?.live_pixels || (pixels && r.fidelity !== 'mismatch')) {
+      throw new Error('宿主 L2 缺少快照像素保真记录');
+    }
+    return;
+  }
+  if (!pixels || !Number.isSafeInteger(live) || live < 0 || (live > 0) !== (r.fidelity === 'mismatch') ||
+      (live > 0) !== (r.fidelityKinds?.live_pixels === 1)) {
+    throw new Error('宿主对照结果与快照像素保真不符');
+  }
+}
+
+/** @param {CaseResult} r @param {boolean} pixels */
+function validateEnginePixels(r, pixels) {
+  const measured = r.pixels;
+  const expected = pixels && r.fidelity === 'exact' && measuredDirection(r);
+  if (Boolean(measured) !== expected ||
+      (measured && (!['tiny-skia', 'windows-skia'].includes(measured.painter) ||
+       (measured.failedPixels !== null && (!Number.isSafeInteger(measured.failedPixels) || measured.failedPixels < 0)) ||
+       measured.pass !== (measured.failedPixels === 0) || (r.engineExit !== 0 && measured.failedPixels !== null)))) {
+    throw new Error('宿主对照结果与 L2 记录不符');
+  }
+}
+
 /**
  * @param {HostJob[]} jobs
  * @param {any[]} results
@@ -117,42 +177,12 @@ export function validateResults(jobs, results, pixels) {
       throw new Error('宿主对照用例重复、缺失或与清单不符');
     }
     if (!r.reference) {
-      if (!r.referenceError || r.referenceError === 'missing' || r.fidelity !== null || r.pass !== null ||
-          r.pixels || r.snapshotFailedPixels !== undefined) {
-        throw new Error('缺少参考答案时不能计分');
-      }
+      validateUnscored(r);
       continue;
     }
-    const kinds = Object.entries(r.fidelityKinds ?? {});
-    if (!['exact', 'table-rowgroup', 'mismatch'].includes(r.fidelity) ||
-        (r.fidelity === 'exact') !== (kinds.length === 0) ||
-        kinds.some(([, count]) => !Number.isSafeInteger(count) || Number(count) <= 0) ||
-        (r.fidelity === 'table-rowgroup' && kinds.some(([kind]) => !['box_rect', 'fragment_rect', 'cluster_rect'].includes(kind)))) {
-      throw new Error('宿主页保真结论与失真种类不符');
-    }
-    const rendered = r.engineExit === 0;
-    if (r.referenceError || (r.engineExit !== null && !Number.isSafeInteger(r.engineExit)) ||
-        typeof r.pass !== 'boolean' || !Number.isSafeInteger(r.mismatchCount) || r.mismatchCount < 0 ||
-        !Array.isArray(r.mismatches) || r.mismatches.length !== Math.min(400, r.mismatchCount) ||
-        Boolean(r.engineError) !== !rendered || (!rendered && r.mismatchCount !== 0) ||
-        r.pass !== (rendered && r.mismatchCount === 0)) {
-      throw new Error('宿主对照结果与 L1 差异不符');
-    }
-    const live = r.snapshotFailedPixels;
-    if (live !== undefined) {
-      if (!pixels || !Number.isSafeInteger(live) || live < 0 || (live > 0) !== (r.fidelity === 'mismatch') ||
-          (live > 0) !== (r.fidelityKinds?.live_pixels === 1)) {
-        throw new Error('宿主对照结果与快照像素保真不符');
-      }
-    } else if (r.fidelityKinds?.live_pixels || (pixels && r.fidelity !== 'mismatch')) {
-      throw new Error('宿主 L2 缺少快照像素保真记录');
-    }
-    const measured = r.pixels;
-    if (Boolean(measured) !== (pixels && r.fidelity === 'exact' && measuredDirection(r)) ||
-        (measured && (!['tiny-skia', 'windows-skia'].includes(measured.painter) ||
-         (measured.failedPixels !== null && (!Number.isSafeInteger(measured.failedPixels) || measured.failedPixels < 0)) ||
-         measured.pass !== (measured.failedPixels === 0) || (r.engineExit !== 0 && measured.failedPixels !== null)))) {
-      throw new Error('宿主对照结果与 L2 记录不符');
-    }
+    validateFidelity(r);
+    validateGeometry(r);
+    validateLivePixels(r, pixels);
+    validateEnginePixels(r, pixels);
   }
 }

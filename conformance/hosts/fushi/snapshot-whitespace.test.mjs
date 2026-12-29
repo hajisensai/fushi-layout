@@ -93,3 +93,21 @@ test('快照保留动态正文和属性中的回车，原始文本不引入字�
   assert.ok(raw.includes('<xmp>X\rY</xmp>'));
   assert.ok(raw.includes('<style>/* A\rB */</style>'));
 });
+
+test('快照分别转义重复的正文、属性和样式结束符，再次定格不重复编码', {
+  skip: !existsSync(chrome) && '需要 CHROME',
+}, async (t) => {
+  const { ev, mount, freeze } = await openSnapshotTestPage(t, chrome);
+  await mount('<!doctype html><style></style><body><div></div>');
+  const value = '&amp;\r\u00a0<">'.repeat(2);
+  await ev('document.querySelector("style").textContent = "/* </style></style> */";' +
+    'document.querySelector("div").title = document.querySelector("div").textContent = ' + JSON.stringify(value) + '; "ok"');
+  const html = await freeze();
+  assert.ok(html.includes('<style>/* ' + String.raw`<\/style>`.repeat(2) + ' */</style>'));
+  assert.ok(html.includes('title="' + '&amp;amp;&#13;&nbsp;<&quot;>'.repeat(2) + '"'));
+  assert.ok(html.includes('&amp;amp;&#13;&nbsp;&lt;"&gt;'.repeat(2)));
+  await mount(html);
+  assert.equal(await ev('document.querySelector("div").textContent'), value);
+  assert.equal(await ev('document.querySelector("div").title'), value);
+  assert.equal(await freeze(), html);
+});

@@ -23,11 +23,11 @@ const collect = '(' + function collect(root, attr) {
     paths.set(el, box.path);
     let child = 0;
     for (const c of el.children) if (!c.hasAttribute(attr)) indexTree(c, box.children[child++]);
-    if (child !== (box.children?.length ?? 0)) throw Error('源子树与转储不符');
+    if (child !== (box.children?.length ?? 0)) throw new Error('源子树与转储不符');
   }
   indexTree(document.documentElement, root);
   function visit(el, box) {
-    if (el.localName !== box.tag) throw Error('源元素与转储不符');
+    if (el.localName !== box.tag) throw new Error('源元素与转储不符');
     const css = getComputedStyle(el);
     // 注音与行内原子盒各自建立行序列。只用本端的计算样式，不读取另一端的分组。
     if (css.display === 'ruby-text') scopes.push([box.path, 'annotation']);
@@ -75,7 +75,7 @@ function indexScopes(scopes, dump, issues) {
   const roots = new Map();
   for (const [path, kind] of scopes) {
     const box = path && path.split('/').reduce((b, k) => b?.children?.[k], dump.root);
-    if (!box || box.path !== path || roots.has(path) || !['atomic', 'annotation'].includes(kind)) {
+    if (!box?.path || box.path !== path || roots.has(path) || !['atomic', 'annotation'].includes(kind)) {
       issues.add('行归属缺少唯一的源元素');
     } else roots.set(path, kind);
   }
@@ -169,19 +169,14 @@ function isLeadingAtomic(records, at, first, scope, index) {
   return start < at && records[start] === first && key(first.start) === key(first.at);
 }
 
-export function nativeRows({ trace, dump }) {
-  const issues = new Set(), rows = [], nodes = new Map(), all = [];
-  const elements = new Map(trace.elements), scopes = new Map();
-  if (elements.size !== (trace.elements ?? []).length || new Set(elements.values()).size !== elements.size) {
-    issues.add('源元素编号与路径不是一一对应');
-  }
-  function boundary(id, kind) {
-    const path = elements.get(id);
-    if (!path || (scopes.has(path) && scopes.get(path) !== kind)) {
-      issues.add('嵌套行的归属待确认');
-    } else scopes.set(path, kind);
-    return path;
-  }
+/**
+ * 在读取行之前按源序建立字素索引。不可见项保留空位，避免后续下标偏移。
+ * @param {{ nodes: [number, string, number][], sources: number }} trace
+ * @param {{ root: any }} dump @param {Set<string>} issues
+ * @returns {{ nodes: Map<number, (Point|null)[]>, all: Point[] }}
+ */
+function indexSourceNodes(trace, dump, issues) {
+  const nodes = new Map(), all = [];
   for (const [id, path, index] of trace.nodes) {
     if (!Number.isSafeInteger(id) || id < 0 || id >= trace.sources || nodes.has(id)) {
       issues.add('源文本节点编号非法或重复');
@@ -194,33 +189,58 @@ export function nativeRows({ trace, dump }) {
     }
     nodes.set(id, run.clusters.map(c => {
       if (!c.rects.some(r => r.width > 0 && r.height > 0)) return null;
+      /** @type {Point} */
       const point = [path, index, c.offset];
       all.push(point);
       return point;
     }));
   }
-  function visit(items, row) {
-    for (const item of items) {
-      if (item.text) {
-        const [node, cluster] = item.text;
-        if (node >= trace.sources) continue; // 伪元素生成内容没有源文本锚点。
-        const point = nodes.get(node)?.[cluster];
-        if (point === undefined) issues.add('源字素无法定位');
-        if (point) row.push(point);
-      } else if (item.ruby) {
-        visit(item.ruby.base, row);
-        for (const name of ['rt', 'rtc']) {
-          const part = item.ruby[name];
-          if (!part.length) continue;
-          const owner = boundary(item.ruby[name + '_elem'], 'annotation');
-          const track = readLine(part);
-          if (owner && track.some(p => !inside(p[0], owner))) issues.add('注音不属于声明的轨道');
-        }
-      } else if (item.atomic !== undefined) {
-        boundary(item.atomic, 'atomic');
-      } else if (item !== 'marker') issues.add('未知行内项');
+  return { nodes, all };
+}
+
+export function nativeRows({ trace, dump }) {
+  const issues = new Set(), rows = [];
+  const elements = new Map(trace.elements), scopes = new Map();
+  if (elements.size !== (trace.elements ?? []).length || new Set(elements.values()).size !== elements.size) {
+    issues.add('源元素编号与路径不是一一对应');
+  }
+  const { nodes, all } = indexSourceNodes(trace, dump, issues);
+  /** @param {number} id @param {string} kind @returns {string|undefined} */
+  function boundary(id, kind) {
+    const path = elements.get(id);
+    if (!path || (scopes.has(path) && scopes.get(path) !== kind)) {
+      issues.add('嵌套行的归属待确认');
+    } else scopes.set(path, kind);
+    return path;
+  }
+  /** @param {[number, number]} text @param {Point[]} row @returns {void} */
+  function readText([node, cluster], row) {
+    if (node >= trace.sources) return; // 伪元素生成内容没有源文本锚点。
+    const point = nodes.get(node)?.[cluster];
+    if (point === undefined) issues.add('源字素无法定位');
+    if (point) row.push(point);
+  }
+  /** @param {any} ruby @param {Point[]} row @returns {void} */
+  function readRuby(ruby, row) {
+    visit(ruby.base, row);
+    for (const name of ['rt', 'rtc']) {
+      const part = ruby[name];
+      if (!part.length) continue;
+      const owner = boundary(ruby[name + '_elem'], 'annotation');
+      const track = readLine(part);
+      if (owner && track.some(p => !inside(p[0], owner))) issues.add('注音不属于声明的轨道');
     }
   }
+  /** @param {any[]} items @param {Point[]} row @returns {void} */
+  function visit(items, row) {
+    for (const item of items) {
+      if (item.text) readText(item.text, row);
+      else if (item.ruby) readRuby(item.ruby, row);
+      else if (item.atomic !== undefined) boundary(item.atomic, 'atomic');
+      else if (item !== 'marker') issues.add('未知行内项');
+    }
+  }
+  /** @param {any[]} items @returns {Point[]} */
   function readLine(items) {
     const row = [];
     visit(items, row);
@@ -279,7 +299,7 @@ export function popupCargoPath(env = process.env) {
 /** @param {NodeJS.ProcessEnv} env @returns {string[]} */
 export function probeFlags(env) {
   const profile = env.FL_POPUP_PROFILE ?? 'debug';
-  if (!['debug', 'release'].includes(profile)) throw Error('FL_POPUP_PROFILE 只接受 debug 或 release');
+  if (!['debug', 'release'].includes(profile)) throw new Error('FL_POPUP_PROFILE 只接受 debug 或 release');
   return profile === 'release' ? ['--release'] : [];
 }
 

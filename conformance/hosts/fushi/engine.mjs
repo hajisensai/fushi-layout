@@ -305,8 +305,293 @@ export async function runEngine(opt) {
 }
 
 /**
+ * @typedef {Parameters<typeof runEngine>[0]} EngineOptions
+ * @typedef {ReturnType<typeof loadJobs>['jobs'][number]} HostJob
+ * @typedef {{
+ *   opt: EngineOptions, hostKey: keyof typeof HOSTS, viewport: string, variant: string, refDir: string,
+ *   engine: string, differ: string, glyphMetrics: string, hyphenData: string
+ * }} HostContext
+ * @typedef {{error: string, fallback: string[]}} ReferenceFailure
+ * @typedef {HostJob & {snap: string, live: string, featuresFile: string, rowGroups?: string}} Snapshot
+ * @typedef {Snapshot & {ref: string, meta: {case_id: string, engine: string}, stable: Record<string, any>}} Replay
+ */
+
+/**
+ * 离线模式逐页核实行组路径，参考端和引擎使用同一份清单。
+ * @param {string} featuresFile
+ * @returns {string | undefined}
+ */
+function readRowGroups(featuresFile) {
+  const { stable } = JSON.parse(readFileSync(featuresFile, 'utf8'));
+  const paths = stable?.parserFixes;
+  if (paths == null || (Array.isArray(paths) && !paths.length)) return undefined;
+  if (!stable.offline || !Array.isArray(paths) || paths.some((p) => typeof p !== 'string' || p.includes(','))) {
+    throw new Error('宿主行组清单格式无效');
+  }
+  return validateGroups(paths.join(',')).join(',');
+}
+
+/**
+ * @param {EngineOptions} opt
+ * @param {HostJob} job
+ * @returns {Snapshot}
+ */
+function prepareSnapshot(opt, job) {
+  const { hostKey, id } = job;
+  const snap = join(opt.work, 'snapshots', hostKey, id + '.html');
+  if (!existsSync(snap)) throw new Error('缺少对应快照，请先完成 snapshot');
+  if (opt.offline && !isOfflineSnapshot(readFileSync(snap, 'utf8'))) {
+    throw new Error('离线对照拒绝不含严格离线策略的快照，请用 --offline 重新执行 snapshot');
+  }
+  const live = join(opt.work, 'live', hostKey, id + '.json');
+  const featuresFile = join(opt.work, 'features', hostKey, id + '.json');
+  const rowGroups = opt.offline ? readRowGroups(featuresFile) : undefined;
+  return { ...job, snap, live, featuresFile, rowGroups };
+}
+
+/**
+ * 带行组的快照必须单独提取，其余快照受命令行长度限制，每批最多 100 个。
+ * @param {Snapshot[]} pages
+ * @returns {Generator<{files: string[], groups?: string}>}
+ */
+function* referenceBatches(pages) {
+  let files = [];
+  for (const { snap, rowGroups } of pages) {
+    if (files.length === 100 || (files.length && rowGroups)) {
+      yield { files };
+      files = [];
+    }
+    if (rowGroups) yield { files: [snap], groups: rowGroups };
+    else files.push(snap);
+  }
+  if (files.length) yield { files };
+}
+
+/**
+ * @param {string} stderr
+ * @param {Map<string, ReferenceFailure>} failures
+ */
+function recordReferenceFailures(stderr, failures) {
+  for (const line of stderr.split('\n')) {
+    const match = /^✗ external\/(.+?)-[0-9a-f]{8}\.html：(.*)$/.exec(line.trim());
+    if (match) failures.set(match[1], { error: classifyReferenceError(match[2]), fallback: fallbackFontsOf(match[2]) });
+  }
+}
+
+/**
+ * @param {HostContext} context
+ * @param {Snapshot[]} pages
+ * @returns {{failures: Map<string, ReferenceFailure>, crashes: number}}
+ */
+function extractReferences({ opt, hostKey, viewport, refDir }, pages) {
+  // 每轮清空参考答案目录：快照内容变了 case_id（内容哈希）也变，旧答案留着只会混淆。
+  rmSync(refDir, { recursive: true, force: true });
+  const failures = new Map();
+  let crashes = 0;
+  let done = 0;
+  for (const { files, groups } of referenceBatches(pages)) {
+    const r = spawnSync(
+      process.execPath,
+      [
+        join(repo, 'conformance', 'reference', 'extract.mjs'),
+        '--chrome', opt.chrome, '--out', refDir, '--viewport', viewport, '--dpr', String(MATRIX.dpr),
+        '--font-size', String(MATRIX.fontSize), '--line-height', MATRIX.lineHeight,
+        '--writing-mode', MATRIX.writingMode, '--theme', MATRIX.theme, '--ui-scale', String(MATRIX.uiScale),
+        '--concurrency', String(opt.concurrency), '--timeout', '60000',
+        ...(groups ? ['--host-row-groups', groups] : []),
+        ...files,
+      ],
+      { encoding: 'utf8', maxBuffer: 64 << 20 },
+    );
+    // 退出码 1 是「有用例失败」；其他非零退出码是参考端本身出错。
+    if (r.status !== 0 && r.status !== 1) {
+      crashes++;
+      console.error(`[engine] ${hostKey} 参考端异常退出（${r.status}）：${(r.error?.message ?? r.stderr ?? '').slice(-400)}`);
+    }
+    recordReferenceFailures(r.stderr ?? '', failures);
+    done += files.length;
+    console.log(`[engine] ${hostKey} 参考端 ${done}/${pages.length}`);
+  }
+  return { failures, crashes };
+}
+
+/**
+ * 对已在参考端重放的行组不做二次修正。其它快照只在活页比对副本中摘掉解析器补出的 tbody。
+ * @param {string} work
+ * @param {Replay} page
+ * @returns {{path: string, hoisted: string[]}}
+ */
+function fidelityReference(work, { ref, rowGroups, stable, hostKey, id }) {
+  const fixes = stable.parserFixes ?? [];
+  if (rowGroups || !fixes.length) return { path: ref, hoisted: [] };
+  /** @type {string[]} */
+  const hoisted = [];
+  const dump = JSON.parse(readFileSync(ref, 'utf8'));
+  dump.root = unwrapPaths(dump.root, new Set(fixes), hoisted);
+  const path = join(work, 'ref-unwrapped', hostKey, id + '.json');
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(dump));
+  return { path, hoisted };
+}
+
+/**
+ * 同一 Chromium 对原页、静态页的严格保真复核，独立于引擎与 Chromium 的 L2 诊断。
+ * @param {string} differ
+ * @param {Replay} page
+ * @param {CaseResult} result
+ * @returns {Promise<void>}
+ */
+async function compareLivePixels(differ, { meta, stable, live, ref }, result) {
+  if (meta.engine !== 'chromium/' + stable.liveImage?.browser?.split('/')[1]) throw new Error('活页与快照的浏览器版本不同');
+  const check = await run(differ, ['pixel-diff', live.replace(/\.json$/, '.png'), ref.replace(/\.json$/, '.png'), '--exact'], 180000);
+  result.snapshotFailedPixels = failedPixels(check, 'l3-exact');
+  if (result.snapshotFailedPixels > 0) {
+    result.fidelity = 'mismatch';
+    result.fidelityKinds.live_pixels = 1;
+  }
+}
+
+/**
+ * @param {HostContext} context
+ * @param {Replay} page
+ * @param {CaseResult} result
+ * @returns {Promise<void>}
+ */
+async function compareLivePage({ opt, differ }, page, result) {
+  const { live, stable } = page;
+  const { path, hoisted } = fidelityReference(opt.work, page);
+  const differences = geometryDifferences(await run(differ, ['diff', path, live], 120000));
+  result.fidelity = snapshotFidelity(differences.length ? differences : undefined, hoisted);
+  accountForRuntime(result, stable);
+  for (const { kind } of differences) result.fidelityKinds[kind] = (result.fidelityKinds[kind] ?? 0) + 1;
+  if (differences.length && result.fidelity === 'mismatch' && stable.nestedAnchors > 0) {
+    result.nestedAnchorSplit = hasNestedAnchorSplit(
+      JSON.parse(readFileSync(live, 'utf8')).root,
+      JSON.parse(readFileSync(path, 'utf8')).root,
+    );
+  }
+  if (opt.pixels && result.fidelity !== 'mismatch') await compareLivePixels(differ, page, result);
+}
+
+/**
+ * @param {HostContext} context
+ * @param {Replay} page
+ * @returns {string[]}
+ */
+function engineArguments({ viewport, glyphMetrics, hyphenData }, { snap, meta, rowGroups, stable }) {
+  // 快照的词典样式与媒体已内联，外链仅指向仓库锁定字体。显式限定这个根，
+  // 避免 Windows 跨盘时被默认的文档卷根挡下，也不开放用户目录中的其它文件。
+  const args = [
+    snap, '--case-id', meta.case_id, '--viewport', viewport, '--dpr', String(MATRIX.dpr),
+    '--resource-root', join(repo, 'conformance', 'fonts'),
+    '--font-size', String(MATRIX.fontSize), '--line-height', MATRIX.lineHeight,
+    '--matrix-injection', 'layer', '--glyph-metrics', glyphMetrics,
+  ];
+  if (rowGroups) args.push('--host-row-groups', rowGroups);
+  if (stable.restoredAnchors) args.push('--restore-nested-anchors', String(stable.restoredAnchors));
+  if (existsSync(hyphenData)) args.push('--hyphen-data', hyphenData);
+  return args;
+}
+
+/**
+ * 绘制失败不能抹掉可用的 L1 结果。独立渲染到同一份 L1 输入旁的副本。
+ * @param {HostContext} context
+ * @param {string} ref
+ * @param {string[]} args
+ * @param {NonNullable<CaseResult['pixels']>} pixels
+ * @returns {Promise<void>}
+ */
+async function compareEnginePixels({ opt, hostKey, refDir, engine, differ }, ref, args, pixels) {
+  // 像素守卫按目录和文件名校验用例 + 变体；使用同一参考文件的相对路径。
+  const frame = join(opt.work, 'frames', hostKey, relative(refDir, ref).replace(/\.json$/, '.png'));
+  const paint = await run(engine, [...args, '--out', frame + '.json', '--painter', pixels.painter, '--png-out', frame], 180000);
+  if (paint.timedOut || paint.code !== 0) return;
+  const check = await run(differ, ['pixel-diff', ref.replace(/\.json$/, '.png'), frame, '--layout', ref], 180000);
+  pixels.pass = check.code === 0;
+  pixels.failedPixels = failedPixels(check);
+}
+
+/**
+ * @param {string} differ
+ * @param {Replay} page
+ * @param {string} act
+ * @param {CaseResult} result
+ * @returns {Promise<void>}
+ */
+async function compareEngineGeometry(differ, { ref, featuresFile }, act, result) {
+  const d = await run(differ, ['diff', ref, act], 180000);
+  if (d.timedOut || (d.code !== 0 && d.code !== 1)) {
+    result.engineError = 'diff-failed';
+    result.pass = false;
+    return;
+  }
+  const mismatches = geometryDifferences(d);
+  result.pass = mismatches.length === 0;
+  result.mismatchCount = mismatches.length;
+  result.mismatches = mismatches.slice(0, 400).map(slimMismatch);
+  result.cause = findCause(mismatches);
+  if (result.pass || !existsSync(featuresFile)) return;
+  const roots = contentRoots(JSON.parse(readFileSync(featuresFile, 'utf8')).features);
+  if (roots.length > 0) {
+    result.content = contentDiff(JSON.parse(readFileSync(ref, 'utf8')).root, JSON.parse(readFileSync(act, 'utf8')).root, roots);
+  }
+}
+
+/**
+ * @param {HostContext} context
+ * @param {Replay} page
+ * @param {CaseResult} result
+ * @returns {Promise<void>}
+ */
+async function compareEnginePage(context, page, result) {
+  const { opt, engine, differ } = context;
+  const act = join(opt.work, 'engine', page.hostKey, page.id + '.json');
+  mkdirSync(dirname(act), { recursive: true });
+  const args = engineArguments(context, page);
+  if (opt.pixels && result.fidelity === 'exact' && measuredDirection(result)) {
+    result.pixels = { painter: opt.painter ?? 'tiny-skia', pass: false, failedPixels: null };
+  }
+  const e = await run(engine, [...args, '--out', act], 180000);
+  result.engineExit = e.timedOut ? -1 : e.code;
+  if (e.timedOut || e.code !== 0) {
+    if (e.timedOut) result.engineError = 'timeout';
+    else if (e.code === 2) result.engineError = classifyEngineError(e.stderr);
+    else result.engineError = e.code === 101 ? 'panic' : 'crash';
+    result.pass = false;
+    return;
+  }
+  if (result.pixels) await compareEnginePixels(context, page.ref, args, result.pixels);
+  await compareEngineGeometry(differ, page, act, result);
+}
+
+/**
+ * @param {HostContext} context
+ * @param {Snapshot} page
+ * @param {CaseResult} result
+ * @param {ReferenceFailure | undefined} failure
+ * @returns {Promise<void>}
+ */
+async function compareSnapshot(context, page, result, failure) {
+  const { snap, live, featuresFile, hostKey } = page;
+  const ref = findReference(context.refDir, snap, context.variant);
+  if (!ref) {
+    result.referenceError = failure?.error ?? 'missing';
+    if (failure?.fallback.length) result.referenceFallbackFonts = failure.fallback;
+    return;
+  }
+  result.reference = true;
+  const stable = existsSync(featuresFile) ? JSON.parse(readFileSync(featuresFile, 'utf8')).stable : null;
+  if (!existsSync(live) || !stable) throw new Error('缺少活页对照或快照特征，请重跑 snapshot');
+  if (HOSTS[hostKey].article) result.articleWritingMode = stable.articleWritingMode;
+  const meta = JSON.parse(readFileSync(ref, 'utf8')).meta;
+  const replay = { ...page, ref, stable, meta };
+  await compareLivePage(context, replay, result);
+  await compareEnginePage(context, replay, result);
+}
+
+/**
  * 完整重放本轮快照。CI 使用同一套已构建的引擎与比对工具，CLI 由 runEngine 负责构建。
- * @param {Parameters<typeof runEngine>[0]} opt
+ * @param {EngineOptions} opt
  * @param {string} engine
  * @param {string} differ
  * @returns {Promise<number>}
@@ -319,189 +604,29 @@ export async function compareSnapshots(opt, engine, differ) {
   const hyphenData = join(dirname(opt.chrome), 'hyphen-data');
   // 参考端由本机 Chrome 在本步骤内提取，引擎按本机平台的字体后端对齐（见 glyph_metrics.mjs）。
   const glyphMetrics = resolveGlyphMetrics({ explicit: opt.glyphMetrics, env: process.env.FL_GLYPH_METRICS, referencePlatform: process.platform });
+  const concurrency = Math.min(opt.concurrency, Math.max(1, availableParallelism() - 1));
   /** @type {CaseResult[]} */
   const results = [];
   let refCrashes = 0;
 
   for (const hostKey of /** @type {(keyof typeof HOSTS)[]} */ (Object.keys(HOSTS))) {
-    const hostJobs = jobs.filter((j) => j.hostKey === hostKey);
-    if (hostJobs.length === 0) continue;
+    const pages = jobs.filter((j) => j.hostKey === hostKey).map((job) => prepareSnapshot(opt, job));
+    if (!pages.length) continue;
     const viewport = HOSTS[hostKey].viewport;
-    const variant = variantOf(viewport);
-    const snapDir = join(opt.work, 'snapshots', hostKey);
     const refDir = join(opt.work, 'ref', hostKey);
-    const files = hostJobs.map((j) => join(snapDir, `${j.id}.html`)).filter((f) => existsSync(f));
-    if (opt.offline && files.some((file) => !isOfflineSnapshot(readFileSync(file, 'utf8')))) {
-      throw new Error('离线对照拒绝不含严格离线策略的快照，请用 --offline 重新执行 snapshot');
-    }
-    // 每轮清空参考答案目录：快照内容变了 case_id（内容哈希）也变，旧答案留着只会混淆。
-    rmSync(refDir, { recursive: true, force: true });
-    // 参考端：分批调 extract.mjs（命令行长度有限）。失败的用例照常落盘其余结果，逐条记失败原因。
-    /** @type {Record<string, string>} */
-    const refErrors = {};
-    /** @type {Record<string, string[]>} */
-    const refFallback = {};
-    // 结构清单逐页校验，不能把一页的路径应用于其它页面。
-    const replay = new Map();
-    if (opt.offline) {
-      for (const j of hostJobs) {
-        const info = JSON.parse(readFileSync(join(opt.work, 'features', hostKey, j.id + '.json'), 'utf8'));
-        const paths = info.stable?.parserFixes;
-        if (!paths?.length) continue;
-        if (!info.stable.offline || !Array.isArray(paths) || paths.some((p) => typeof p !== 'string' || p.includes(','))) {
-          throw new Error('宿主行组清单格式无效');
-        }
-        const groups = validateGroups(paths.join(',')).join(',');
-        replay.set(join(snapDir, j.id + '.html'), groups);
-      }
-    }
-    for (let i = 0; i < files.length;) {
-      const groups = replay.get(files[i]);
-      const batch = [files[i++]];
-      // 带行组的快照单独提取；其余快照每批最多 100 个。
-      if (!groups) {
-        while (batch.length < 100 && i < files.length && !replay.has(files[i])) batch.push(files[i++]);
-      }
-      const r = spawnSync(
-        process.execPath,
-        [
-          join(repo, 'conformance', 'reference', 'extract.mjs'),
-          '--chrome', opt.chrome, '--out', refDir, '--viewport', viewport, '--dpr', String(MATRIX.dpr),
-          '--font-size', String(MATRIX.fontSize), '--line-height', MATRIX.lineHeight,
-          '--writing-mode', MATRIX.writingMode, '--theme', MATRIX.theme, '--ui-scale', String(MATRIX.uiScale),
-          '--concurrency', String(opt.concurrency), '--timeout', '60000',
-          ...(groups ? ['--host-row-groups', groups] : []),
-          ...batch,
-        ],
-        { encoding: 'utf8', maxBuffer: 64 << 20 },
-      );
-      // 退出码 1 是「有用例失败」（逐条记在 refErrors）；其他退出码是参考端本身出错。
-      if (r.status !== 0 && r.status !== 1) {
-        refCrashes++;
-        console.error(`[engine] ${hostKey} 参考端异常退出（${r.status}）：${(r.error?.message ?? r.stderr).slice(-400)}`);
-      }
-      for (const line of r.stderr.split('\n')) {
-        const m = /^✗ external\/(.+?)-[0-9a-f]{8}\.html：(.*)$/.exec(line.trim());
-        if (m) {
-          refErrors[m[1]] = classifyReferenceError(m[2]);
-          refFallback[m[1]] = fallbackFontsOf(m[2]);
-        }
-      }
-      console.log(`[engine] ${hostKey} 参考端 ${i}/${files.length}`);
-    }
-
-    await pool(hostJobs, Math.min(opt.concurrency, Math.max(1, availableParallelism() - 1)), async (j) => {
+    const context = { opt, hostKey, viewport, variant: variantOf(viewport), refDir, engine, differ, glyphMetrics, hyphenData };
+    const { failures, crashes } = extractReferences(context, pages);
+    refCrashes += crashes;
+    await pool(pages, concurrency, async (page) => {
       /** @type {CaseResult} */
-      const res = {
-        id: j.id, host: hostKey, format: j.format, snapshot: false, reference: false,
+      const result = {
+        id: page.id, host: hostKey, format: page.format, snapshot: true, reference: false,
         fidelity: null, fidelityKinds: {}, engineExit: null, pass: null, mismatchCount: 0, mismatches: [],
       };
-      results.push(res);
-      const snap = join(snapDir, `${j.id}.html`);
-      if (!existsSync(snap)) throw new Error('缺少对应快照，请先完成 snapshot');
-      res.snapshot = true;
-      const ref = findReference(refDir, snap, variant);
-      if (!ref) {
-        res.referenceError = refErrors[j.id] ?? 'missing';
-        if (refFallback[j.id]?.length) res.referenceFallbackFonts = refFallback[j.id];
-        return;
-      }
-      res.reference = true;
-      // 快照保真：参考端（快照）vs 原宿主页面。
-      const live = join(opt.work, 'live', hostKey, `${j.id}.json`);
-      const featuresFile = join(opt.work, 'features', hostKey, `${j.id}.json`);
-      const stable = existsSync(featuresFile) ? JSON.parse(readFileSync(featuresFile, 'utf8')).stable : null;
-      if (!existsSync(live) || !stable) throw new Error('缺少活页对照或快照特征，请重跑 snapshot');
-      if (HOSTS[hostKey].article) res.articleWritingMode = stable.articleWritingMode;
-      // 快照里解析器补出的 <tbody> 在 Fushi 真实 DOM 里没有，摘掉（子节点上提）后再比。
-      const rowGroups = replay.get(snap);
-      const fixes = rowGroups ? [] : stable.parserFixes ?? [];
-      let refForFidelity = ref;
-      /** @type {string[]} */
-      const hoisted = [];
-      if (fixes.length > 0) {
-        const dump = JSON.parse(readFileSync(ref, 'utf8'));
-        dump.root = unwrapPaths(dump.root, new Set(fixes), hoisted);
-        refForFidelity = join(opt.work, 'ref-unwrapped', hostKey, `${j.id}.json`);
-        mkdirSync(dirname(refForFidelity), { recursive: true });
-        writeFileSync(refForFidelity, JSON.stringify(dump));
-      }
-      const ms = geometryDifferences(await run(differ, ['diff', refForFidelity, live], 120000));
-      res.fidelity = snapshotFidelity(ms.length ? ms : undefined, hoisted);
-      accountForRuntime(res, stable);
-      if (ms.length) {
-        for (const m of ms) res.fidelityKinds[m.kind] = (res.fidelityKinds[m.kind] ?? 0) + 1;
-        if (res.fidelity === 'mismatch' && stable.nestedAnchors > 0) {
-          res.nestedAnchorSplit = hasNestedAnchorSplit(
-            JSON.parse(readFileSync(live, 'utf8')).root,
-            JSON.parse(readFileSync(refForFidelity, 'utf8')).root,
-          );
-        }
-      }
-      const refMeta = JSON.parse(readFileSync(ref, 'utf8')).meta;
-      const caseId = refMeta.case_id;
-      // 这是同一 Chromium 对原页、静态页的严格保真复核，独立于引擎与 Chromium 的 L2 诊断。
-      if (opt.pixels && res.fidelity !== 'mismatch') {
-        if (refMeta.engine !== 'chromium/' + stable.liveImage?.browser?.split('/')[1]) throw new Error('活页与快照的浏览器版本不同');
-        const check = await run(differ, ['pixel-diff', live.replace(/\.json$/, '.png'), ref.replace(/\.json$/, '.png'), '--exact'], 180000);
-        res.snapshotFailedPixels = failedPixels(check, 'l3-exact');
-        if (res.snapshotFailedPixels > 0) {
-          res.fidelity = 'mismatch';
-          res.fidelityKinds.live_pixels = 1;
-        }
-      }
-      const act = join(opt.work, 'engine', hostKey, `${j.id}.json`);
-      mkdirSync(dirname(act), { recursive: true });
-      // 快照的词典样式与媒体已内联，外链仅指向仓库锁定字体。显式限定这个根，
-      // 避免 Windows 跨盘时被默认的文档卷根挡下，也不开放用户目录中的其它文件。
-      const args = [
-        snap, '--case-id', caseId, '--viewport', viewport, '--dpr', String(MATRIX.dpr),
-        '--resource-root', join(repo, 'conformance', 'fonts'),
-        '--font-size', String(MATRIX.fontSize), '--line-height', MATRIX.lineHeight,
-        '--matrix-injection', 'layer', '--glyph-metrics', glyphMetrics, '--out', act,
-      ];
-      if (rowGroups) args.push('--host-row-groups', rowGroups);
-      if (stable.restoredAnchors) args.push('--restore-nested-anchors', String(stable.restoredAnchors));
-      if (existsSync(hyphenData)) args.push('--hyphen-data', hyphenData);
-      // 像素守卫按目录和文件名校验用例 + 变体；使用同一参考文件的相对路径。
-      const frame = join(opt.work, 'frames', hostKey, relative(refDir, ref).replace(/\.json$/, '.png'));
-      if (opt.pixels && res.fidelity === 'exact' && measuredDirection(res)) {
-        res.pixels = { painter: opt.painter ?? 'tiny-skia', pass: false, failedPixels: null };
-      }
-      const e = await run(engine, args, 180000);
-      res.engineExit = e.timedOut ? -1 : e.code;
-      if (e.timedOut || e.code !== 0) {
-        res.engineError = e.timedOut ? 'timeout' : e.code === 2 ? classifyEngineError(e.stderr) : e.code === 101 ? 'panic' : 'crash';
-        res.pass = false;
-        return;
-      }
-      if (res.pixels) {
-        // 绘制失败不能抹掉可用的 L1 结果。独立渲染到同一份 L1 输入旁的副本。
-        const paint = await run(engine, [...args.map((arg) => arg === act ? frame + '.json' : arg), '--painter', opt.painter ?? 'tiny-skia', '--png-out', frame], 180000);
-        if (!paint.timedOut && paint.code === 0) {
-          const check = await run(differ, ['pixel-diff', ref.replace(/\.json$/, '.png'), frame, '--layout', ref], 180000);
-          res.pixels = { painter: opt.painter ?? 'tiny-skia', pass: check.code === 0, failedPixels: failedPixels(check) };
-        }
-      }
-      const d = await run(differ, ['diff', ref, act], 180000);
-      if (d.timedOut || (d.code !== 0 && d.code !== 1)) {
-        res.engineError = 'diff-failed';
-        res.pass = false;
-        return;
-      }
-      const mismatches = geometryDifferences(d);
-      res.pass = mismatches.length === 0;
-      res.mismatchCount = mismatches.length;
-      res.mismatches = mismatches.slice(0, 400).map(slimMismatch);
-      res.cause = findCause(mismatches);
-      if (!res.pass && existsSync(featuresFile)) {
-        const roots = contentRoots(JSON.parse(readFileSync(featuresFile, 'utf8')).features);
-        if (roots.length > 0) {
-          res.content = contentDiff(JSON.parse(readFileSync(ref, 'utf8')).root, JSON.parse(readFileSync(act, 'utf8')).root, roots);
-        }
-      }
+      results.push(result);
+      await compareSnapshot(context, page, result, failures.get(page.id));
     });
-    console.log(`[engine] ${hostKey} 完成 ${hostJobs.length} 个`);
+    console.log(`[engine] ${hostKey} 完成 ${pages.length} 个`);
   }
   assertReferencesFound(results);
   const toolFailures = results.filter((r) => r.engineError === 'diff-failed').length + refCrashes;

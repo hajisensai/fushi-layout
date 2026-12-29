@@ -161,3 +161,45 @@ test('两层 iframe 的控件、画布、样式、滚动与顶层状态汇总到
     assert.equal(readFileSync(reportOut, 'utf8'), saved);
   });
 });
+
+test('离线比对逐页恢复脚本生成的表格行，不把相邻页的行组路径用于其它快照', {
+  skip: (!existsSync(chrome) || !existsSync(engine)) && '需要 CHROME 与 FL_ENGINE',
+}, async (t) => {
+  const opt = { ...syntheticPopup(t), offline: true };
+  const counts = { q001: 0, q002: 1, q003: 2, q004: 0 };
+  for (const [id, tables] of Object.entries(counts)) {
+    writeFileSync(join(opt.work, 'export', 'cases', id + '.json'), JSON.stringify({
+      dictionaries: [], popupJson: JSON.stringify([{ tables }]), media: {}, assets: {},
+    }));
+  }
+  const popup = join(opt.work, 'fushi', 'assets', 'popup');
+  writeFileSync(join(popup, 'popup.css'), 'table > tr > td { width:20px; height:16px; background:blue; padding:0 }');
+  writeFileSync(join(popup, 'popup.js'), `
+    window.renderPopup = function () {
+      for (let i = 0; i < lookupEntries[0].tables; i++) {
+        const table = document.createElement('table');
+        const row = document.createElement('tr');
+        row.append(document.createElement('td'));
+        table.append(row);
+        document.getElementById('entries-container').append(table);
+      }
+      flutter_inappwebview.callHandler('popupRendered', null, 1);
+    };`);
+  assert.equal(await runSnapshots(opt), 0);
+  assert.equal(await compareSnapshots(opt, engine, differ), 0);
+  const results = JSON.parse(readFileSync(join(opt.work, 'results.local.json'), 'utf8'));
+  assert.deepEqual(results.map((row) => row.id), Object.keys(counts));
+  for (const row of results) {
+    const { stable } = JSON.parse(readFileSync(join(opt.work, 'features', 'popup', row.id + '.json'), 'utf8'));
+    assert.equal(stable.parserFixes.length, counts[row.id]);
+    assert.equal(row.fidelity, 'exact');
+    assert.equal(row.snapshotFailedPixels, 0);
+    assert.equal(row.engineExit, 0);
+    assert.equal(row.pass, true);
+    assert.equal(row.pixels.failedPixels, 0);
+    const dump = JSON.parse(readFileSync(join(opt.work, 'engine', 'popup', row.id + '.json'), 'utf8'));
+    const tables = dump.root.children[1].children[0].children ?? [];
+    assert.equal(tables.length, counts[row.id]);
+    for (const table of tables) assert.equal(table.children[0].tag, 'tr');
+  }
+});

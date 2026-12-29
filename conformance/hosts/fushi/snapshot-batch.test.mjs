@@ -155,3 +155,35 @@ test('独立报告复核每个宿主、计分与本轮状态，拒绝旧引擎�
   assert.throws(report, /运行时失真/);
   assert.equal(readFileSync(reportOut, 'utf8'), original);
 });
+
+test('逐页区分参考端失败、行组偏差和引擎失败，只有实际渲染后才允许报告像素数', (t) => {
+  const { jobs, rows } = sample(t);
+  const unscored = { ...rows[0], reference: false, referenceError: 'font-fallback', fidelity: null, pass: null, engineExit: null };
+  const group = { ...rows[1], fidelity: 'table-rowgroup', fidelityKinds: { box_rect: 1 }, snapshotFailedPixels: 0 };
+  const failed = {
+    ...rows[1], engineExit: 101, engineError: 'panic', pass: false, snapshotFailedPixels: 0,
+    pixels: { painter: 'tiny-skia', pass: false, failedPixels: null },
+  };
+  validateResults(jobs, [unscored, group], true);
+  validateResults(jobs, [unscored, failed], true);
+  for (const delta of [{ referenceError: 'missing' }, { pass: false }, { snapshotFailedPixels: 0 }, { pixels: failed.pixels }]) {
+    assert.throws(() => validateResults(jobs, [{ ...unscored, ...delta }, group], true), /缺少参考答案/);
+  }
+  for (const fidelityKinds of [{ scroll_offset: 1 }, { box_rect: 0 }, { fragment_rect: 1.5 }]) {
+    assert.throws(() => validateResults(jobs, [unscored, { ...group, fidelityKinds }], true), /失真种类/);
+  }
+  const scored = { ...failed.pixels, failedPixels: 2 };
+  assert.throws(() => validateResults(jobs, [unscored, { ...group, pixels: scored }], true), /L2/);
+  assert.throws(() => validateResults(jobs, [unscored, { ...failed, pixels: scored }], true), /L2/);
+  assert.throws(() => validateResults(jobs, [unscored, { ...failed, engineError: undefined }], true), /L1/);
+});
+
+test('L1 保留完整差异总数和前 400 条摘要，拒绝短缺或越界', (t) => {
+  const { jobs, rows } = sample(t);
+  const mismatches = Array.from({ length: 401 }, (_, index) => ({ kind: 'cluster_rect', index }));
+  const row = { ...rows[1], mismatchCount: mismatches.length, pass: false };
+  validateResults(jobs, [rows[0], { ...row, mismatches: mismatches.slice(0, 400) }], false);
+  for (const length of [399, 401]) {
+    assert.throws(() => validateResults(jobs, [rows[0], { ...row, mismatches: mismatches.slice(0, length) }], false), /L1/);
+  }
+});

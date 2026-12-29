@@ -156,6 +156,20 @@ async function toggle(host, frame, disclosure) {
   return result;
 }
 
+/**
+ * @param {ReturnType<typeof pipe>} host @param {{name:string,words:string[],vertical:boolean}} page
+ * @param {ReturnType<typeof versionOf>} version @returns {Promise<void>}
+ */
+async function checkSearches(host, page, version) {
+  for (const query of page.words) {
+    const result = await host.call({op:'search', version, query});
+    checkVersion(result, version);
+    check(isCount(result.matches) && result.matches > 0, '搜索没有匹配项');
+    const boxes = selectionBoxes(result);
+    if (page.name.startsWith('manga-')) checkProgression(page, query, boxes);
+  }
+}
+
 export async function exercise(host, page) {
   const initial = await host.call({
     op:'load_resilient', html:page.html, scripts:page.scripts,
@@ -172,15 +186,7 @@ export async function exercise(host, page) {
   const { count, rect } = page.disclosure ? checkContent(frame, page) : loaded;
   const { css } = loaded;
   const version = versionOf(frame);
-  for (const query of page.words) {
-    const result = await host.call({op:'search', version, query});
-    checkVersion(result, version);
-    check(isCount(result.matches) && result.matches > 0, '搜索没有匹配项');
-    const boxes = selectionBoxes(result);
-    if (page.name.startsWith('manga-')) {
-      checkProgression(page, query, boxes);
-    }
-  }
+  await checkSearches(host, page, version);
   const x = (Math.max(0,rect.x) + Math.min(view.width,rect.x + rect.width)) / 2;
   const y = (Math.max(0,rect.y) + Math.min(view.height,rect.y + rect.height)) / 2;
   const hit = await host.call({ op:'hit', version, x, y });

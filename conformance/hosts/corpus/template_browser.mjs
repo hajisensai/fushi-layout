@@ -28,50 +28,59 @@ export function response(page, base, request, type, loaded) {
   return null;
 }
 
-// 浏览器侧只返回布尔值、数量以及第一个样本的矩形。跨标签拆成多个字素的 OCR
-// 仍按实际文本节点创建 Range，不依赖内联标签数或应用私有选择器。
-async function inspect(words, select, disclosure, action) {
-  if (disclosure) {
-    // 卡面会用 ::before 输出本地化标题，textContent 本身只有计数。
-    const hasLabel = summary => [summary, ...summary.querySelectorAll('*')].some(el => {
-      if (getComputedStyle(el).visibility !== 'visible' || !el.getClientRects().length) return false;
-      return el.textContent.includes(disclosure.label) || ['::before', '::after'].some(pseudo =>
-        getComputedStyle(el, pseudo).content === JSON.stringify(disclosure.label));
-    });
-    const labels = [...document.querySelectorAll('details > summary')].filter(hasLabel);
-    if (labels.length !== 1) throw Error('找不到唯一的可见折叠标题');
-    const summary = labels[0], owner = summary.parentElement;
-    if (owner.querySelector(':scope > summary') !== summary || owner.open !== (action === 'close')) {
-      throw Error('折叠标题的归属或初始状态错误');
-    }
-    if (action !== 'initial') summary.click();
-    if (owner.open !== (action === 'open')) throw Error('折叠状态未改变');
+/** @param {{label:string}} disclosure @param {'initial'|'open'|'close'} action @returns {void} */
+function setDisclosure(disclosure, action) {
+  // 卡面会用 ::before 输出本地化标题，textContent 本身只有计数。
+  const hasLabel = summary => [summary, ...summary.querySelectorAll('*')].some(el => {
+    if (getComputedStyle(el).visibility !== 'visible' || !el.getClientRects().length) return false;
+    return el.textContent.includes(disclosure.label) || ['::before', '::after'].some(pseudo =>
+      getComputedStyle(el, pseudo).content === JSON.stringify(disclosure.label));
+  });
+  const labels = [...document.querySelectorAll('details > summary')].filter(hasLabel);
+  if (labels.length !== 1) throw new Error('找不到唯一的可见折叠标题');
+  const summary = labels[0], owner = summary.parentElement;
+  if (owner.querySelector(':scope > summary') !== summary || owner.open !== (action === 'close')) {
+    throw new Error('折叠标题的归属或初始状态错误');
   }
+  if (action !== 'initial') summary.click();
+  if (owner.open !== (action === 'open')) throw new Error('折叠状态未改变');
+}
+
+/** @param {Node} node @param {Range} range @returns {boolean} */
+function visibleText(node, range) {
+  if (node.parentElement.closest('style,script,noscript,template')) return false;
+  // 强制测量在部分浏览器里能取得折叠内容的矩形，仍须逐层检查所属槽位。
+  for (let el = node.parentElement; el; el = el.parentElement) {
+    if (el.localName === 'details' && !el.open &&
+        !el.querySelector(':scope > summary')?.contains(node)) return false;
+  }
+  if (getComputedStyle(node.parentElement).visibility !== 'visible') return false;
+  range.selectNodeContents(node);
+  return [...range.getClientRects()].some(r => r.width > 0 && r.height > 0);
+}
+
+/**
+ * 浏览器侧只返回布尔值、数量以及样本的矩形。跨标签拆成多个字素的 OCR
+ * 仍按实际文本节点创建 Range，不依赖内联标签数或应用私有选择器。
+ * @param {typeof setDisclosure} toggle @param {typeof visibleText} visible
+ * @param {string[]} words @param {boolean} select @param {{label:string, hidden:string[]}|null} disclosure
+ * @param {'initial'|'open'|'close'} action @returns {Promise<string>}
+ */
+async function inspect(toggle, visible, words, select, disclosure, action) {
+  if (disclosure) toggle(disclosure, action);
   await document.fonts.ready;
   await new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)));
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   const runs = [];
   const range = new Range();
   let text = '';
-  // 强制测量在部分浏览器里能取得折叠内容的矩形，仍须逐层检查所属槽位。
-  function collapsed(node) {
-    for (let el = node.parentElement; el; el = el.parentElement) {
-      if (el.localName === 'details' && !el.open &&
-          !el.querySelector(':scope > summary')?.contains(node)) return true;
-    }
-    return false;
-  }
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (node.parentElement.closest('style,script,noscript,template')) continue;
-    if (collapsed(node)) continue;
-    if (getComputedStyle(node.parentElement).visibility !== 'visible') continue;
-    range.selectNodeContents(node);
-    if (![...range.getClientRects()].some(r => r.width > 0 && r.height > 0)) continue;
+    if (!visible(node, range)) continue;
     runs.push({ node, start:text.length });
     text += node.data;
   }
   if (disclosure && action !== 'open' && disclosure.hidden.some(word => text.includes(word))) {
-    throw Error('折叠内容仍被读取');
+    throw new Error('折叠内容仍被读取');
   }
   function point(at) {
     const run = runs.findLast(item => item.start <= at);
@@ -178,7 +187,8 @@ async function pageResult(cdp, page) {
     const select = page.name.startsWith('manga-');
     const inspectState = async (words, action) => {
       const args = JSON.stringify([words, select, page.disclosure, action]);
-      const js = '(' + inspect.toString() + ')(...' + args + ')';
+      // 在同一次页面执行中切换、等待字体和取样，显式传入浏览器端依赖。
+      const js = `(${inspect})(${setDisclosure}, ${visibleText}, ...${args})`;
       const result = JSON.parse(await evaluateString(cdp, sid, js, {awaitPromise:true}));
       check(result.present && result.hit && result.nodes > 0, '浏览器缺少样本或命中目标');
       check(result.fonts === 0, '浏览器字体异常');
