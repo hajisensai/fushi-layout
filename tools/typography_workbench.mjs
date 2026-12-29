@@ -2,15 +2,15 @@
 //
 // 核心纯函数模块导出：
 // - `analyzeLayoutDump(dump, displayListOrFrame)`：解析 `fl-tree/2` 布局转储（及可选显示列表 / fl-display 帧），
-//   提取行基线节奏、行距均匀度标准差（`lineStepStdDev`）、行填满率、字距拉伸热力分级、Ruby 探出与悬挂标点区间；
+//   提取行基线节奏、行距均匀度标准差（`lineStepStdDev`）、行填满率、字距拉伸热力分级、Ruby 探出与悬挂标点候选区间；
 // - `renderWorkbenchHtml({ title, cases })`：生成单文件自包含交互式并排对比 HTML 报告（含 SVG 叠加层开关与 V2 指标表）；
 // - `parseCliArgs(argv)` / `runCli(argv)`：命令行入口支持离线 JSON/PNG 对比与直接驱动 `fl-engine` 双模式渲染。
 
+import { isEntryPoint } from './entry_point.mjs';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 const BLOCK_TAGS = new Set([
   'article', 'aside', 'blockquote', 'body', 'dd', 'div', 'dt',
@@ -33,6 +33,115 @@ const HANGING_END_CHARS = new Set([
 ]);
 
 const NOISE_EPS = 1e-12;
+
+/**
+ * 转储没有作者样式。仅记录接触物理边界、且同侧正文未越界的悬挂候选。
+ * @param {{ isSpace: boolean, rect: {x: number, width: number} }[]} items
+ * @param {{ isSpace: boolean, rect: {x: number, width: number} }} item
+ * @param {Set<object>} hangingSet
+ * @param {object[]} hangingBoxes
+ * @param {{side: 'start' | 'end', rect: {x: number, width: number}, containerRect: {x: number, width: number}}} candidate
+ * @returns {void}
+ */
+function recordHangingCandidate(items, item, hangingSet, hangingBoxes, candidate) {
+  const left = candidate.side === 'start';
+  const { x, width } = candidate.containerRect;
+  const boundary = left ? x - 0.5 : x + width + 0.5;
+  const touches = left ? item.rect.x + item.rect.width >= boundary : item.rect.x <= boundary;
+  if (!touches || !items.every((other) => other === item || other.isSpace ||
+    (left ? other.rect.x >= boundary : other.rect.x + other.rect.width <= boundary))) return;
+  hangingSet.add(item);
+  hangingBoxes.push(candidate);
+}
+
+/**
+ * @param {{x:number,y:number,width:number,height:number}} a
+ * @param {{x:number,y:number,width:number,height:number}} b
+ * @returns {{x:number,y:number,width:number,height:number}}
+ */
+function intersectRects(a, b) {
+  const x = Math.max(a.x, b.x);
+  const y = Math.max(a.y, b.y);
+  return {
+    x, y,
+    width: Math.max(0, Math.min(a.x + a.width, b.x + b.width) - x),
+    height: Math.max(0, Math.min(a.y + a.height, b.y + b.height) - y),
+  };
+}
+
+/**
+ * 只限制截图上的词间热力色块。帧没有 DOM 路径，必须能唯一配对空格簇和字形。
+ * @param {object[]} gaps
+ * @param {object|null} frame
+ * @returns {Map<object, object|null>}
+ */
+function wordGapClips(gaps, frame) {
+  const clips = new Map();
+  if ((frame?.schema !== 'fl-display/1' && frame?.schema !== 'fl-display/2') ||
+      !Array.isArray(frame.commands) || Array.isArray(frame.items) ||
+      !frame.commands.some(c => c?.clip?.rect)) return clips;
+
+  const byLeft = new Map();
+  for (const gap of gaps) {
+    if (gap.kind !== 'space') continue;
+    if (!byLeft.has(gap.x)) byLeft.set(gap.x, { list: [], maxHeight: 0 });
+    const group = byLeft.get(gap.x);
+    group.list.push(gap);
+    group.maxHeight = Math.max(group.maxHeight, gap.height);
+  }
+  if (!byLeft.size) return clips;
+  // 等宽段落可有上万行空格落在同一个 x。按纵坐标限定搜索区间，保留重叠行的全部候选。
+  for (const { list } of byLeft.values()) list.sort((a, b) => a.y - b.y);
+
+  // null 表示没有裁剪，undefined 表示无法从当前图层可靠推断矩形。
+  const stack = [null];
+  for (const cmd of frame.commands) {
+    const parent = stack.at(-1);
+    if (/^push(?:_|$)/.test(cmd?.op)) {
+      const clip = cmd.clip;
+      const square = clip?.radii == null || (Array.isArray(clip.radii) && clip.radii.length === 4 &&
+        clip.radii.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(v => v === 0)));
+      if (parent === undefined || cmd.op !== 'push' || clip?.transform || !square) {
+        stack.push(undefined);
+      } else if (!clip) {
+        stack.push(parent);
+      } else if (isFiniteRect(clip.rect) && clip.rect.width >= 0 && clip.rect.height >= 0) {
+        stack.push(parent ? intersectRects(parent, clip.rect) : clip.rect);
+      } else {
+        stack.push(undefined);
+      }
+    } else if (cmd?.op === 'pop') {
+      if (stack.length === 1) return new Map();
+      stack.pop();
+    } else if (cmd?.op === 'glyph_run' && Array.isArray(cmd.glyphs)) {
+      const linear = cmd.linear;
+      const horizontal = linear === undefined || (Array.isArray(linear) && linear.length === 4 &&
+        Number.isFinite(linear[0]) && linear[0] > 0 && linear[1] === 0 && linear[2] === 0 &&
+        Number.isFinite(linear[3]) && linear[3] > 0);
+      for (const g of cmd.glyphs) {
+        if (!Number.isFinite(g?.x) || !Number.isFinite(g.y) || !Number.isFinite(g.x_advance) || g.x_advance <= 0) continue;
+        // 对应 horizontal_line.rs 中字素簇左右边界的 floor_layout_unit / ceil_layout_unit。
+        // 只用于关联转储，度量和热力分级仍取原始布局数据。
+        const left = Math.floor(g.x * 64) / 64;
+        const group = byLeft.get(left);
+        if (!group) continue;
+        const right = Math.ceil((g.x + g.x_advance) * 64) / 64;
+        const { list, maxHeight } = group;
+        const hits = [];
+        for (let i = lowerBound(list, 'y', g.y - maxHeight); i < list.length; i++) {
+          const gap = list[i];
+          if (gap.y > g.y) break;
+          if (gap.x + gap.width === right && g.y < gap.y + gap.height) hits.push(gap);
+        }
+        for (const gap of hits) {
+          const unique = hits.length === 1 && !clips.has(gap);
+          clips.set(gap, unique && horizontal && !g.y_advance ? parent ?? null : null);
+        }
+      }
+    }
+  }
+  return stack.length === 1 ? clips : new Map();
+}
 
 /** 严格转义 HTML 文本与属性值，防止报告中注入任意标签或脚本。 */
 export function escapeHtml(value) {
@@ -77,7 +186,86 @@ function dedupSorted(values, tol = 1e-3) {
   return out;
 }
 
-/** 从可选的旧版 `DisplayList` 或 `fl-display/2` `Frame` JSON 中提取字形基线列表。 */
+/**
+ * 帧里没有字形到 DOM 块的归属。纵中横也会产生两轴前进量，因此只报告绘制证据，
+ * 不从字形、矩形长宽或矩阵 variant 推断某个块的 CSS writing-mode。
+ * @param {object|null} frame
+ * @returns {'unverified'|'horizontal-advances'|'vertical-advances'|'mixed-advances'|'nonhorizontal-glyph-axis'}
+ */
+function inspectFlow(frame) {
+  const legacy = Array.isArray(frame?.items);
+  const commands = legacy ? frame.items : frame?.commands;
+  if (!Array.isArray(commands)) return 'unverified';
+  const stack = [];
+  let horizontal = false;
+  let vertical = false;
+  // 旧版列表没有字形旋转矩阵，仅有水平前进量时无法排除竖排侧转。
+  let incomplete = legacy;
+  for (const item of commands) {
+    const op = item?.op;
+    // push_transform 和其他图层共用 pop，只有分组内的文字受变换影响。
+    if (op === 'push' || (typeof op === 'string' && op.startsWith('push_'))) {
+      const m = item.matrix;
+      const changed = op === 'push_transform' && (!Array.isArray(m) || m.length !== 9 ||
+        m[1] !== 0 || m[3] !== 0 || m[6] !== 0 || m[7] !== 0 ||
+        !(m[0] > 0 && m[4] > 0 && m[8] > 0));
+      stack.push(changed || Boolean(stack.at(-1)));
+      continue;
+    }
+    if (op === 'pop') {
+      if (!stack.length) incomplete = true;
+      stack.pop();
+      continue;
+    }
+    if (op !== 'glyph_run' && op !== 'glyph_stroke') continue;
+    if (!Array.isArray(item.glyphs) || !item.glyphs.length) continue;
+    const linear = item.linear;
+    // 变换分组内的前进量是局部坐标，不能当成视口中的文字轴。
+    if (stack.at(-1)) {
+      incomplete = true;
+      continue;
+    }
+    const hasLinear = Array.isArray(linear) && linear.length === 4 && linear.every(Number.isFinite);
+    if (!hasLinear) incomplete = true;
+    for (const glyph of item.glyphs) {
+      const x = glyph?.x_advance;
+      const y = glyph?.y_advance;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        incomplete = true;
+        continue;
+      }
+      if (x === 0 && y === 0) continue;
+      // 斜体的横向剪切 c 不改变行进轴，侧转字形的 b 则非零。
+      if (hasLinear && linear[1] !== 0) return 'nonhorizontal-glyph-axis';
+      if (x !== 0) horizontal = true;
+      if (y !== 0) vertical = true;
+    }
+  }
+  if (vertical) return horizontal ? 'mixed-advances' : 'vertical-advances';
+  return horizontal && !incomplete && !stack.length ? 'horizontal-advances' : 'unverified';
+}
+
+/** @typedef {{sx: number, sy: number, tx: number, ty: number}} BaselineTransform */
+
+/**
+ * 行主序矩阵作用于 CSS 像素列向量。只合成正向轴对齐变换，子组继承父组的限制。
+ * @param {BaselineTransform | null} parent
+ * @param {number[]} matrix
+ * @returns {BaselineTransform | null}
+ */
+function composeBaselineTransform(parent, matrix) {
+  if (!parent || !Array.isArray(matrix) || matrix.length !== 9 || !matrix.every(Number.isFinite)) return null;
+  const [a, c, e, b, d, f, p, q, w] = matrix;
+  if (a <= 0 || d <= 0 || b !== 0 || c !== 0 || p !== 0 || q !== 0 || w !== 1) return null;
+  const sx = parent.sx * a;
+  const sy = parent.sy * d;
+  const tx = parent.sx * e + parent.tx;
+  const ty = parent.sy * f + parent.ty;
+  if (sx <= 0 || sy <= 0 || ![sx, sy, tx, ty].every(Number.isFinite)) return null;
+  return { sx, sy, tx, ty };
+}
+
+/** 从旧版 DisplayList 或 fl-display 帧提取横排基线及对应的字形横向区间。 */
 function extractGlyphBaselines(displayListOrFrame) {
   if (!displayListOrFrame || typeof displayListOrFrame !== 'object') {
     return [];
@@ -90,20 +278,71 @@ function extractGlyphBaselines(displayListOrFrame) {
     items = displayListOrFrame.commands;
   }
 
+  // 普通图层和变换组共用 pop。局部坐标无法可靠换算时，跳过该组直到弹栈。
+  const identity = { sx: 1, sy: 1, tx: 0, ty: 0 };
+  const stack = [identity];
   for (const item of items) {
-    if (item?.op !== 'glyph_run') continue;
+    const transform = stack.at(-1);
+    if (/^push(?:_|$)/.test(item?.op)) {
+      stack.push(item.op === 'push_transform' ? composeBaselineTransform(transform, item.matrix) : transform);
+      continue;
+    }
+    if (item?.op === 'pop') {
+      if (stack.length > 1) stack.pop();
+      continue;
+    }
+    if (!transform || item?.op !== 'glyph_run') continue;
     const fontSize = Number.isFinite(item.font_size) ? item.font_size : 0;
     if (Number.isFinite(item.baseline_y)) {
-      runs.push({ baselineY: item.baseline_y, fontSize });
-    } else if (Array.isArray(item.glyphs) && item.glyphs.length > 0) {
-      // fl-display/2 的横向 glyph_run 每个字形原点 y 即行基线坐标。
-      const ys = item.glyphs.map((g) => g?.y).filter(Number.isFinite);
-      if (ys.length > 0) {
-        runs.push({ baselineY: median(ys), fontSize });
-      }
+      // 旧版 DisplayList 的字形坐标可能相对 run 原点，保留显式基线。
+      if (transform === identity) runs.push({ baselineY: item.baseline_y, fontSize, order: runs.length });
+      continue;
     }
+    if (!Array.isArray(item.glyphs) || !item.glyphs.length) continue;
+    // linear 只作用于轮廓。排除旋转、翻转及竖向前进的字形，不能把它再乘到原点。
+    if (item.linear && (item.linear[1] !== 0 || !(item.linear[0] > 0 && item.linear[3] > 0))) continue;
+    if (item.glyphs.some(g => g?.y_advance)) continue;
+
+    // 原点是当前坐标系中的 CSS 像素。只映射每个字形自身的前进区间，不累加或乘 DPR。
+    const { sx, sy, tx, ty } = transform;
+    const ys = [];
+    const spans = [];
+    for (const glyph of item.glyphs) {
+      if (!Number.isFinite(glyph?.y)) continue;
+      const y = glyph.y * sy + ty;
+      if (!Number.isFinite(y)) continue;
+      if (Number.isFinite(glyph.x)) {
+        const x = glyph.x * sx + tx;
+        const end = Number.isFinite(glyph.x_advance) ? x + glyph.x_advance * sx : x;
+        if (!Number.isFinite(x) || !Number.isFinite(end)) continue;
+        spans.push({ left: Math.min(x, end), right: Math.max(x, end) });
+      } else if (transform !== identity) {
+        continue;
+      }
+      ys.push(y);
+    }
+    if (ys.length) runs.push({ baselineY: median(ys), fontSize, spans, order: runs.length });
   }
-  return runs;
+  return runs.sort((a, b) => a.baselineY - b.baselineY);
+}
+
+/**
+ * 在有序列表中找到第一个不小于下界的元素，找不到时返回数组长度。
+ * @template T
+ * @param {T[]} entries
+ * @param {keyof T} key
+ * @param {number} min
+ * @returns {number}
+ */
+function lowerBound(entries, key, min) {
+  let lo = 0;
+  let hi = entries.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (entries[mid][key] < min) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 /** 根据像素间距与参考字宽判定字距拉伸热力等级（`normal` / `loose` / `overstretched`）。 */
@@ -128,9 +367,157 @@ function classifyStretchLevel(kind, gapPx, emSize, nominalSpace) {
   return { level: 'normal', stretchRatio: ratio };
 }
 
+/** @typedef {{ x:number, y:number, width:number, height:number }} WorkbenchRect */
+/** @typedef {{ rect:WorkbenchRect, ruby?:{rect:WorkbenchRect,path:string}|null, isSpace:boolean, text:string }} LineItem */
+
+/** @param {WorkbenchRect} r @returns {boolean} */
+function hasArea(r) {
+  return isFiniteRect(r) && r.width > 0 && r.height > 0;
+}
+
+/** @param {{rect:WorkbenchRect,fragments?:WorkbenchRect[]}} node @returns {WorkbenchRect[]} */
+function inlineRects(node) {
+  if (Array.isArray(node.fragments) && node.fragments.length > 1 && node.fragments.every(hasArea)) {
+    return node.fragments;
+  }
+  return hasArea(node.rect) ? [node.rect] : [];
+}
+
+/**
+ * 跨行的 Ruby 并集框可能覆盖整段。仅把当前基文片段计入对应行。
+ * 同序分片的注音按片段配对，其余只使用唯一相交的基文；不猜测歧义项的探出量。
+ * @param {WorkbenchRect[]} parts
+ * @param {WorkbenchRect} rect
+ * @param {number} [index]
+ * @returns {WorkbenchRect | null}
+ */
+function rubyFragment(parts, rect, index) {
+  if (parts.length === 1) return parts[0];
+  const paired = parts[index];
+  if (paired && paired.x < rect.x + rect.width && rect.x < paired.x + paired.width) return paired;
+  let match = null;
+  for (const part of parts) {
+    if (part.x >= rect.x + rect.width || rect.x >= part.x + part.width) continue;
+    if (part.y >= rect.y + rect.height || rect.y >= part.y + part.height) continue;
+    if (match) return null;
+    match = part;
+  }
+  return match;
+}
+
+/** Ruby 的基文按整柱外框计边，避免把柱内均分留白误判为字距拉伸。
+ * @param {LineItem} item @returns {number}
+ */
+function slotLeft(item) {
+  return item.ruby ? Math.min(item.rect.x, item.ruby.rect.x) : item.rect.x;
+}
+
+/** @param {LineItem} item @returns {number} */
+function slotRight(item) {
+  const right = item.rect.x + item.rect.width;
+  return item.ruby ? Math.max(right, item.ruby.rect.x + item.ruby.rect.width) : right;
+}
+
+/**
+ * 在互不重叠的显式栏片段中按实际占用区间定位。整字悬挂可以恰好贴在栏外。
+ * 字素向外取整或标点越界时还须同一行内有独立的栏内正文作证。
+ * @param {LineItem} item
+ * @param {WorkbenchRect[]} byX
+ * @returns {WorkbenchRect | null}
+ */
+function columnFor(item, byX) {
+  const left = slotLeft(item);
+  const right = slotRight(item);
+  const i = lowerBound(byX, 'x', left);
+  const prev = byX[i - 1];
+  const next = byX[i];
+  if (prev && prev.x + prev.width > left) {
+    if (next && right > next.x) return null;
+    return prev;
+  }
+  if (next && right > next.x) {
+    if (byX[i + 1] && right > byX[i + 1].x) return null;
+    return next;
+  }
+  if (next && right === next.x && HANGING_OPEN_CHARS.has(item.text)) return next;
+  if (prev && left === prev.x + prev.width && HANGING_END_CHARS.has(item.text)) return prev;
+  return null;
+}
+
+/**
+ * 片段互相重叠、字素横跨多栏或一整行没有明确归属时，调用方以块的并集框重新聚行。
+ * @param {LineItem[]} sorted
+ * @param {WorkbenchRect} container
+ * @param {WorkbenchRect[]} [fragments]
+ * @returns {{rect:WorkbenchRect,anchorY:number,items:LineItem[],anchored:boolean}[] | null}
+ */
+function groupLines(sorted, container, fragments) {
+  let byX;
+  if (fragments) {
+    if (!fragments.every(hasArea)) return null;
+    byX = [...fragments].sort((a, b) => a.x - b.x);
+    for (let i = 1; i < byX.length; i++) {
+      if (byX[i - 1].x + byX[i - 1].width > byX[i].x) return null;
+    }
+  }
+  const lastByRect = new Map();
+  const rows = [];
+  for (const item of sorted) {
+    const rect = byX ? columnFor(item, byX) : container;
+    if (!rect || (byX && (item.rect.y < rect.y || item.rect.y + item.rect.height > rect.y + rect.height))) {
+      return null;
+    }
+    // 同一块内仍按视觉顺序聚行，每栏独立维护 2px 的行首锚点。
+    let row = lastByRect.get(rect);
+    if (!row || Math.abs(item.rect.y - row.anchorY) > 2.0) {
+      row = { rect, anchorY: item.rect.y, items: [], anchored: !byX };
+      rows.push(row);
+      lastByRect.set(rect, row);
+    }
+    row.items.push(item);
+    if (!item.isSpace && slotLeft(item) >= rect.x && slotRight(item) <= rect.x + rect.width) {
+      row.anchored = true;
+    }
+  }
+  return rows.some(row => !row.anchored && row.items.some(item => !item.isSpace)) ? null : rows;
+}
+
+/**
+ * 物理边界包含全部保留空格与悬挂标点，正文指标另按首尾非空白位置计算。
+ * 长预格式化行可能超过函数实参数量上限，逐簇计边。
+ * @param {LineItem[]} items 按横向坐标排序的可见字素矩形
+ * @returns {{topY:number,bottomY:number,startX:number,endX:number,contentWidth:number,
+ *   firstIndex:number,lastIndex:number,rightX:number} | null}
+ */
+export function measureLineBounds(items) {
+  if (!items.length) return null;
+  let topY = Infinity;
+  let bottomY = -Infinity;
+  let startX = Infinity;
+  let endX = -Infinity;
+  let firstIndex = -1;
+  let lastIndex = -1;
+  let rightX = -Infinity;
+  for (const [i, item] of items.entries()) {
+    topY = Math.min(topY, item.rect.y);
+    bottomY = Math.max(bottomY, item.rect.y + item.rect.height);
+    startX = Math.min(startX, slotLeft(item));
+    endX = Math.max(endX, slotRight(item));
+    if (item.isSpace) continue;
+    if (firstIndex === -1) firstIndex = i;
+    lastIndex = i;
+    rightX = Math.max(rightX, item.rect.x + item.rect.width);
+  }
+  return {
+    topY, bottomY, startX, endX, contentWidth: endX - startX,
+    firstIndex, lastIndex, rightX: firstIndex === -1 ? endX : rightX,
+  };
+}
+
 /**
  * 解析 `fl-tree/2` 布局转储 JSON（及可选 `DisplayList` / `fl-display/2` 帧 JSON），
- * 返回结构化的排版美学诊断数据。
+ * flowEvidence 只说明字形前进量和字形轴。横排假设与绘制证据冲突时，
+ * metrics 及行距统计为 null，保留物理块框。方向未核实时保留横排估算。
  */
 export function analyzeLayoutDump(dump, displayListOrFrame = null) {
   if (!dump || typeof dump !== 'object' || !dump.root || typeof dump.root !== 'object') {
@@ -154,14 +541,17 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
     viewport,
   };
 
-  const glyphRuns = extractGlyphBaselines(displayListOrFrame);
+  const flowEvidence = inspectFlow(displayListOrFrame);
+  const unsupported = flowEvidence !== 'horizontal-advances' && flowEvidence !== 'unverified';
 
   /** 按块容器路径归集正文可见字素簇。 */
   const containerBuckets = new Map();
+  const blockFragments = new Map();
   const rubyBoxes = [];
   const overhangSpans = [];
   const hangingBoxes = [];
   const blockRects = [];
+  let spacingSampleCount = 0;
 
   function ensureBucket(containerPath, containerRect) {
     if (!containerBuckets.has(containerPath)) {
@@ -175,62 +565,44 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
   }
 
   function collectRubyDetails(rubyNode) {
-    const baseRect = isFiniteRect(rubyNode.rect) ? rubyNode.rect : null;
+    const baseRects = inlineRects(rubyNode);
+    if (!baseRects.length) return null;
+    const path = String(rubyNode.path ?? '');
     const rtRects = [];
     const rtcRects = [];
 
     function scanRubyChildren(node) {
       for (const child of node.children ?? []) {
         const tag = String(child.tag ?? '').toLowerCase();
-        if (tag === 'rt' && isFiniteRect(child.rect) && child.rect.width > 0) {
-          rtRects.push(child.rect);
-        } else if (tag === 'rtc' && isFiniteRect(child.rect) && child.rect.width > 0) {
-          rtcRects.push(child.rect);
-        }
+        if (tag === 'ruby') continue;
+        if (tag === 'rt' || tag === 'rtc') recordAnnotations(child, tag);
         scanRubyChildren(child);
       }
     }
-    scanRubyChildren(rubyNode);
 
-    if (baseRect) {
-      rubyBoxes.push({
-        path: String(rubyNode.path ?? ''),
-        baseRect,
-        rtRects,
-        rtcRects,
-      });
-
-      const baseLeft = baseRect.x;
-      const baseRight = baseRect.x + baseRect.width;
-      for (const [annTag, list] of [['rt', rtRects], ['rtc', rtcRects]]) {
-        for (const annRect of list) {
-          const annLeft = annRect.x;
-          const annRight = annRect.x + annRect.width;
-          if (annLeft < baseLeft - 0.5) {
-            const overhangPx = baseLeft - annLeft;
-            overhangSpans.push({
-              side: 'start',
-              rect: { x: annLeft, y: annRect.y, width: overhangPx, height: annRect.height },
-              overhangPx,
-              rubyRect: baseRect,
-              annotationRect: annRect,
-              annotationTag: annTag,
-            });
-          }
-          if (annRight > baseRight + 0.5) {
-            const overhangPx = annRight - baseRight;
-            overhangSpans.push({
-              side: 'end',
-              rect: { x: baseRight, y: annRect.y, width: overhangPx, height: annRect.height },
-              overhangPx,
-              rubyRect: baseRect,
-              annotationRect: annRect,
-              annotationTag: annTag,
-            });
-          }
+    /** @param {object} node @param {'rt'|'rtc'} annotationTag @returns {void} */
+    function recordAnnotations(node, annotationTag) {
+      const parts = inlineRects(node);
+      const output = annotationTag === 'rt' ? rtRects : rtcRects;
+      for (const [index, annotationRect] of parts.entries()) {
+        output.push(annotationRect);
+        const ordinal = parts.length === baseRects.length ? index : undefined;
+        const rubyRect = rubyFragment(baseRects, annotationRect, ordinal);
+        if (!rubyRect) continue;
+        const right = rubyRect.x + rubyRect.width;
+        const { x, y, width, height } = annotationRect;
+        for (const [side, edge, overhangPx] of [['start', x, rubyRect.x - x], ['end', right, x + width - right]]) {
+          if (overhangPx <= 0.5) continue;
+          overhangSpans.push({
+            side, rect: { x: edge, y, width: overhangPx, height },
+            overhangPx, rubyRect, annotationRect, annotationTag,
+          });
         }
       }
     }
+    scanRubyChildren(rubyNode);
+    rubyBoxes.push({ path, baseRect: rubyNode.rect, baseRects, rtRects, rtcRects });
+    return { path, baseRects };
   }
 
   function walk(node, containerPath, containerRect, inAnnotation, activeRuby) {
@@ -245,29 +617,35 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
     if (!nextInAnnotation && BLOCK_TAGS.has(tag) && rect && rect.width > 0) {
       activePath = path || tag;
       activeRect = rect;
+      if (Array.isArray(node.fragments) && node.fragments.length > 1) {
+        blockFragments.set(activePath, node.fragments);
+      }
       if (tag !== 'body' && tag !== 'html') {
         blockRects.push({ path: activePath, tag, rect });
       }
     }
 
     let nextRuby = activeRuby;
-    if (tag === 'ruby' && !inAnnotation) {
-      collectRubyDetails(node);
-      if (isFiniteRect(node.rect)) {
-        nextRuby = { path, rect: node.rect };
-      }
+    if (!unsupported && tag === 'ruby' && !inAnnotation) {
+      nextRuby = collectRubyDetails(node);
     }
 
-    if (!nextInAnnotation && Array.isArray(node.texts) && node.texts.length > 0 && activeRect) {
+    if (!unsupported && !nextInAnnotation && Array.isArray(node.texts) && node.texts.length > 0 && activeRect) {
       const bucket = ensureBucket(activePath, activeRect);
       for (const run of node.texts) {
         for (const cluster of run?.clusters ?? []) {
           const text = String(cluster?.text ?? '');
+          // 控制符可能带正宽矩形，也可能与空格共簇。仅在判断正文与空白时去掉它们。
+          const spacingText = text.replace(/[\u200b-\u200d\u2060\ufeff\p{Bidi_Control}]/gu, '');
+          if (text && !spacingText) continue;
           const rects = Array.isArray(cluster?.rects) ? cluster.rects : [];
           for (const r of rects) {
-            if (!isFiniteRect(r) || r.width <= 0 || r.height <= 0) continue;
-            const isSpace = text.trim().length === 0;
-            bucket.clusters.push({ text, rect: r, isSpace, tag, ruby: nextRuby });
+            if (!hasArea(r)) continue;
+            const isSpace = spacingText.trim().length === 0;
+            const ruby = nextRuby
+              ? { path: nextRuby.path, rect: rubyFragment(nextRuby.baseRects, r) ?? r }
+              : null;
+            bucket.clusters.push({ text, rect: r, isSpace, tag, ruby });
           }
         }
       }
@@ -280,131 +658,139 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
 
   walk(dump.root, 'root', rootRect, false, null);
 
+  if (unsupported) {
+    return {
+      meta, flowEvidence, blockRects, metrics: null,
+      lines: [], baselineYs: [], topYs: [], lineSteps: [], lineStepVariance: null, lineStepStdDev: null,
+      gridStepPairs: [], spacingGaps: [], spacingSampleCount: 0, rubyBoxes: [], overhangSpans: [], hangingBoxes: [],
+    };
+  }
+
+  const glyphRuns = extractGlyphBaselines(displayListOrFrame);
+  const estimated = new Set();
+  const matchedSteps = [];
   const lines = [];
+  const nonLastLines = [];
   const spacingGaps = [];
-  const rhythmSteps = [];
+  let hasColumns = false;
+  const gridStepPairs = [];
 
   for (const bucket of containerBuckets.values()) {
     if (!bucket.clusters.length) continue;
     const sorted = [...bucket.clusters].sort((a, b) => a.rect.y - b.rect.y || a.rect.x - b.rect.x);
 
-    // 按 y 坐标（容差 2px）将同一容器内字素簇聚类成视觉行。
-    const rawLines = [];
-    for (const item of sorted) {
-      const last = rawLines.at(-1);
-      if (last && Math.abs(item.rect.y - last.anchorY) <= 2.0) {
-        last.items.push(item);
-      } else {
-        rawLines.push({ anchorY: item.rect.y, items: [item] });
-      }
-    }
-
-    const containerLeft = bucket.rect.x;
-    const containerRight = bucket.rect.x + bucket.rect.width;
-    const containerLines = [];
-
+    const fragments = blockFragments.get(bucket.path);
+    const columns = fragments && groupLines(sorted, bucket.rect, fragments);
+    const rawLines = columns ?? groupLines(sorted, bucket.rect);
+    // 统计顺序按转储中的片段顺序，兼容从右向左分栏。
+    const linesByRect = new Map((columns ? fragments : [bucket.rect]).map(r => [r, []]));
     for (const raw of rawLines) {
+      const containerLeft = raw.rect.x;
+      const containerRight = raw.rect.x + raw.rect.width;
       raw.items.sort((a, b) => a.rect.x - b.rect.x);
-      const topY = Math.min(...raw.items.map((it) => it.rect.y));
-      const bottomY = Math.max(...raw.items.map((it) => it.rect.y + it.rect.height));
+      const bounds = measureLineBounds(raw.items);
+      // 空白行没有可计量的正文，不能给下一行留下“估计基线”的标记。
+      if (!bounds || bounds.firstIndex === -1) continue;
+      const { topY, bottomY, firstIndex, lastIndex, rightX } = bounds;
+      const first = raw.items[firstIndex];
+      const last = raw.items[lastIndex];
 
-      // 优先匹配显示列表 / Frame 中落在该行纵向区间内、字号最大的正文基线。
+      // 字形须与本行字素范围重合，避免相邻段落串用基线。缺少横坐标时沿用纵向匹配。
+      const leftX = first.rect.x;
       let baselineY = null;
       let bestFontSize = -1;
-      for (const run of glyphRuns) {
-        if (run.baselineY >= topY - 2.0 && run.baselineY <= bottomY + 2.0 && run.fontSize >= bestFontSize) {
-          bestFontSize = run.fontSize;
-          baselineY = run.baselineY;
-        }
+      let bestOrder = -1;
+      const firstCandidate = lowerBound(glyphRuns, 'baselineY', topY - 2.0);
+      for (let i = firstCandidate; i < glyphRuns.length; i++) {
+        const run = glyphRuns[i];
+        if (run.baselineY > bottomY + 2.0) break;
+        // 等字号仍取原绘制顺序中的最后一项，不能按排序后的 y 决定。
+        if (run.fontSize < bestFontSize || (run.fontSize === bestFontSize && run.order < bestOrder)) continue;
+        if (run.spans?.length && !run.spans.some(({ left, right }) =>
+          left === right ? left >= leftX && left < rightX : left < rightX && right > leftX)) continue;
+        bestOrder = run.order;
+        bestFontSize = run.fontSize;
+        baselineY = run.baselineY;
       }
       if (baselineY === null) {
+        estimated.add(lines.length);
         baselineY = topY + (bottomY - topY) * 0.8;
       }
 
       // 识别行首 / 行尾悬挂标点。
-      const nonSpaceItems = raw.items.filter((it) => !it.isSpace);
       const hangingSet = new Set();
-      if (nonSpaceItems.length > 0) {
-        const first = nonSpaceItems[0];
-        if (HANGING_OPEN_CHARS.has(first.text) && first.rect.x < containerLeft - 0.5) {
-          hangingSet.add(first);
-          hangingBoxes.push({
-            char: first.text,
-            side: 'start',
-            rect: first.rect,
-            containerRect: bucket.rect,
-            overhangPx: containerLeft - first.rect.x,
-            containerPath: bucket.path,
-          });
-        }
-        const last = nonSpaceItems.at(-1);
-        const lastRight = last.rect.x + last.rect.width;
-        if (
-          last !== first &&
-          HANGING_END_CHARS.has(last.text) &&
-          lastRight > containerRight + 0.5
-        ) {
-          hangingSet.add(last);
-          hangingBoxes.push({
-            char: last.text,
-            side: 'end',
-            rect: last.rect,
-            containerRect: bucket.rect,
-            overhangPx: lastRight - containerRight,
-            containerPath: bucket.path,
-          });
-        }
+      if (HANGING_OPEN_CHARS.has(first.text) && first.rect.x < containerLeft - 0.5) {
+        recordHangingCandidate(raw.items, first, hangingSet, hangingBoxes, {
+          char: first.text,
+          side: 'start',
+          rect: first.rect,
+          containerRect: raw.rect,
+          overhangPx: containerLeft - first.rect.x,
+          containerPath: bucket.path,
+        });
+      }
+      const lastRight = last.rect.x + last.rect.width;
+      if (!hangingSet.has(last) && HANGING_END_CHARS.has(last.text) && lastRight > containerRight + 0.5) {
+        recordHangingCandidate(raw.items, last, hangingSet, hangingBoxes, {
+          char: last.text,
+          side: 'end',
+          rect: last.rect,
+          containerRect: raw.rect,
+          overhangPx: lastRight - containerRight,
+          containerPath: bucket.path,
+        });
       }
 
-      // `<ruby>` 柱内的基文均分留白（`space-around` / `center`）按整柱外框计边，
-      // 既准确反映行内占用边缘，也不误判为字距拉伸。
-      const slotLeft = (it) => (it.ruby ? Math.min(it.rect.x, it.ruby.rect.x) : it.rect.x);
-      const slotRight = (it) => (it.ruby
-        ? Math.max(it.rect.x + it.rect.width, it.ruby.rect.x + it.ruby.rect.width)
-        : it.rect.x + it.rect.width);
-
-      const bodyItems = nonSpaceItems.filter((it) => !hangingSet.has(it));
-      const measureItems = bodyItems.length > 0 ? bodyItems : raw.items;
-      const startX = Math.min(...measureItems.map(slotLeft));
-      const endX = Math.max(...measureItems.map(slotRight));
-      const inkStartX = Math.min(...raw.items.map(slotLeft));
-      const inkEndX = Math.max(...raw.items.map(slotRight));
+      let startX = Infinity;
+      let endX = -Infinity;
+      const charSizes = [];
+      for (const it of raw.items) {
+        if (it.isSpace) continue;
+        charSizes.push(Math.max(it.rect.width, it.rect.height * 0.8));
+        if (hangingSet.has(it)) continue;
+        startX = Math.min(startX, slotLeft(it));
+        endX = Math.max(endX, slotRight(it));
+      }
+      // 全是悬挂标点时回退到标点自身，首尾空白仅计入整行物理范围。
+      if (startX === Infinity) {
+        startX = Math.min(slotLeft(first), slotLeft(last));
+        endX = Math.max(slotRight(first), slotRight(last));
+      }
       const contentWidth = Math.max(0, endX - startX);
-      const availableWidth = Math.max(0, bucket.rect.width);
+      const availableWidth = Math.max(0, raw.rect.width);
       const fillRatio = availableWidth > 0 ? Math.min(1, contentWidth / availableWidth) : 0;
 
       const lineIndex = lines.length;
       const lineObj = {
         index: lineIndex,
         containerPath: bucket.path,
+        ...(columns && { columnRect: raw.rect }),
         topY,
         bottomY,
         baselineY,
         startX,
         endX,
-        inkStartX,
-        inkEndX,
+        inkStartX: bounds.startX,
+        inkEndX: bounds.endX,
         contentWidth,
         availableWidth,
         fillRatio,
         clusterCount: raw.items.length,
       };
       lines.push(lineObj);
-      containerLines.push(lineObj);
+      linesByRect.get(raw.rect).push(lineObj);
 
       // 估算本行 1em 参考尺寸，用于字距拉伸热力分级。
-      const charSizes = nonSpaceItems.map((it) => Math.max(it.rect.width, it.rect.height * 0.8));
-      const emSize = charSizes.length > 0 ? median(charSizes) : 16;
+      const emSize = median(charSizes);
       const nominalSpace = Math.max(2, emSize * 0.3);
 
       // 1) 词间空格簇宽度（两端对齐拉伸空格或河流效应）。
-      for (let i = 0; i < raw.items.length; i++) {
+      // 仅检查首尾非空白簇之间的空格，排除连续缩进和尾随空格。
+      for (let i = firstIndex + 1; i < lastIndex; i++) {
         const cur = raw.items[i];
         if (!cur.isSpace) continue;
-        const hasLeft = i > 0;
-        const hasRight = i + 1 < raw.items.length;
-        if (!hasLeft || !hasRight) continue;
         const { level, stretchRatio } = classifyStretchLevel('space', cur.rect.width, emSize, nominalSpace);
+        spacingSampleCount++;
         spacingGaps.push({
           lineIndex,
           kind: 'space',
@@ -424,6 +810,8 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
         const right = raw.items[i + 1];
         if (left.isSpace || right.isSpace) continue;
         if (left.ruby && right.ruby && left.ruby.path === right.ruby.path) continue;
+        // 即使空隙低于热力标注阈值，也已有一项可用字距观测。
+        spacingSampleCount++;
         const leftEdge = slotRight(left);
         const rightEdge = slotLeft(right);
         const gap = rightEdge - leftEdge;
@@ -443,26 +831,45 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
       }
     }
 
-    if (containerLines.length >= 2) {
-      for (let i = 0; i + 1 < containerLines.length; i++) {
-        rhythmSteps.push(containerLines[i + 1].baselineY - containerLines[i].baselineY);
+    // 按转储里的片段顺序保留整段行序列，行距只统计片段内的相邻行。
+    let paragraphTail;
+    for (const [rect, group] of linesByRect) {
+      if (!group.length) continue;
+      if (paragraphTail) hasColumns = true;
+      for (const [i, line] of group.entries()) {
+        if (paragraphTail) nonLastLines.push(paragraphTail);
+        paragraphTail = line;
+        if (i === 0) continue;
+        const prev = group[i - 1];
+        const from = prev.baselineY;
+        const to = line.baselineY;
+        gridStepPairs.push({ from, to, rect });
+        if (!estimated.has(prev.index) && !estimated.has(line.index)) matchedSteps.push(to - from);
       }
     }
   }
 
   lines.sort((a, b) => a.baselineY - b.baselineY || a.startX - b.startX);
+  // 空隙记录的是遍历块容器时的行号，排序后同步映射到视觉行号。
+  const visualIndices = new Array(lines.length);
+  lines.forEach((line, index) => {
+    visualIndices[line.index] = index;
+    line.index = index;
+  });
+  for (const gap of spacingGaps) {
+    gap.lineIndex = visualIndices[gap.lineIndex];
+  }
   const baselineYs = lines.map((l) => l.baselineY);
   const topYs = lines.map((l) => l.topY);
 
-  // 若每个块容器仅含单行（例如逐行独立 `<p>`），退回全局基线序列计算相邻行步长。
-  let lineSteps = rhythmSteps;
-  if (lineSteps.length === 0) {
+  // 单行块退回全局基线序列。明确分栏时，跨栏高差不能当成行距。
+  if (!gridStepPairs.length && !hasColumns) {
     const uniqueBaselines = dedupSorted(baselineYs, 1e-3);
-    lineSteps = [];
     for (let i = 0; i + 1 < uniqueBaselines.length; i++) {
-      lineSteps.push(uniqueBaselines[i + 1] - uniqueBaselines[i]);
+      gridStepPairs.push({ from: uniqueBaselines[i], to: uniqueBaselines[i + 1] });
     }
   }
+  const lineSteps = gridStepPairs.map(({ from, to }) => to - from);
 
   const meanLineStep = lineSteps.length > 0
     ? lineSteps.reduce((acc, s) => acc + s, 0) / lineSteps.length
@@ -473,10 +880,10 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
   const lineStepVariance = cleanZero(rawVariance);
   const lineStepStdDev = cleanZero(Math.sqrt(lineStepVariance));
 
-  // 非末行平均行填充率（单行段落时退回全体行）。
-  const nonLastLines = lines.length > 1 ? lines.slice(0, -1) : lines;
-  const avgFillRatio = nonLastLines.length > 0
-    ? nonLastLines.reduce((acc, l) => acc + l.fillRatio, 0) / nonLastLines.length
+  // 逐个块容器排除末行，只有全页都没有非末行时才取全体行。
+  const fillLines = nonLastLines.length > 0 ? nonLastLines : lines;
+  const avgFillRatio = fillLines.length > 0
+    ? fillLines.reduce((acc, l) => acc + l.fillRatio, 0) / fillLines.length
     : 0;
 
   const spacingCounts = { normal: 0, loose: 0, overstretched: 0 };
@@ -488,16 +895,33 @@ export function analyzeLayoutDump(dump, displayListOrFrame = null) {
     if (gap.stretchRatio > maxStretchRatio) maxStretchRatio = gap.stretchRatio;
   }
 
+  // 全量步长始终包含估计行。只把同一块内两端都匹配到帧的相邻步长单列，不能跨过缺测行。
+  let baselineCoverage;
+  if (estimated.size && Array.isArray(displayListOrFrame?.commands)) {
+    const mean = matchedSteps.length ? matchedSteps.reduce((sum, v) => sum + v, 0) / matchedSteps.length : 0;
+    baselineCoverage = {
+      matchedLines: lines.length - estimated.size,
+      estimatedLines: estimated.size,
+      matchedSteps,
+      matchedStepStdDev: matchedSteps.length < 2 ? null
+        : cleanZero(Math.sqrt(matchedSteps.reduce((sum, v) => sum + (v - mean) ** 2, 0) / matchedSteps.length)),
+    };
+  }
+
   return {
     meta,
+    ...(baselineCoverage && { baselineCoverage }),
+    flowEvidence,
     blockRects,
     lines,
     baselineYs,
     topYs,
     lineSteps,
+    gridStepPairs,
     lineStepVariance,
     lineStepStdDev,
     spacingGaps,
+    spacingSampleCount,
     rubyBoxes,
     overhangSpans,
     hangingBoxes,
@@ -533,6 +957,42 @@ function resolveImageSrc(side) {
   return null;
 }
 
+/** 计算层为无样本保留数值回退。报告只在有观测依据时显示和比较这些值。
+ * @param {object} analysis @returns {object|null}
+ */
+function reportMetrics(analysis) {
+  if (analysis.metrics === null) return null;
+  const m = analysis.metrics ?? {};
+  const lineCount = analysis.lines?.length ?? m.lineCount;
+  const hasLines = Number.isSafeInteger(lineCount) && lineCount > 0;
+  // 至少两个行距才能比较均匀度。多个段落的总行数不一定能代表实际参与统计的间隔数。
+  const intervals = analysis.lineSteps?.length ?? (lineCount - 1);
+  const spacingSamples = analysis.spacingSampleCount;
+  // 旧预分析对象没有观测数，保留按行数判断的行为。
+  const hasSpacingSample = hasLines && (spacingSamples === undefined ||
+    (Number.isSafeInteger(spacingSamples) && spacingSamples > 0));
+  return {
+    ...m,
+    lineCount: fmtCount(lineCount),
+    lineStepStdDev: hasLines && intervals >= 2 ? m.lineStepStdDev : undefined,
+    avgFillRatio: hasLines && Number.isFinite(m.avgFillRatio) ? m.avgFillRatio : undefined,
+    maxStretchPx: hasSpacingSample ? m.maxStretchPx : undefined,
+  };
+}
+
+/** @param {number|undefined} value @returns {string} */
+function fmtCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? String(value) : '—';
+}
+
+/** @param {object} metrics @returns {string} */
+function stretchCell(metrics) {
+  if (!Number.isFinite(metrics.maxStretchPx)) return '—';
+  const counts = metrics.spacingCounts;
+  const ratio = Number.isFinite(metrics.maxStretchRatio) ? `${fmtNum(metrics.maxStretchRatio)}x` : '—';
+  return `${fmtNum(metrics.maxStretchPx)} px (${ratio} · 过松 ${fmtCount(counts?.overstretched)} / 偏松 ${fmtCount(counts?.loose)})`;
+}
+
 function fmtNum(n, digits = 2) {
   return Number.isFinite(n) ? n.toFixed(digits) : '—';
 }
@@ -542,6 +1002,9 @@ function fmtPct(ratio) {
 }
 
 function deltaBadge(baseVal, pubVal, lowerIsBetter) {
+  if (!Number.isFinite(baseVal) || !Number.isFinite(pubVal)) {
+    return '<span class="badge neutral">样本不足</span>';
+  }
   const diff = pubVal - baseVal;
   if (Math.abs(diff) < 1e-6) {
     return '<span class="badge neutral">持平</span>';
@@ -553,62 +1016,112 @@ function deltaBadge(baseVal, pubVal, lowerIsBetter) {
   return `<span class="badge ${cls}">${label} (${sign}${fmtNum(diff, 2)})</span>`;
 }
 
-function renderOverlaySvg(analysis, hasBackdropPng) {
-  const vw = Math.max(1, analysis.meta?.viewport?.width ?? 480);
-  const vh = Math.max(1, analysis.meta?.viewport?.height ?? 640);
+/**
+ * 尝试恢复未保存行距端点的旧分析。恢复结果须与原统计一致。
+ * @param {{lines?: {index: number, containerPath: string, topY: number, baselineY: number}[], lineSteps?: number[]}} analysis
+ * @returns {{from: number, to: number, path?: string}[]}
+ */
+function legacyGridStepPairs(analysis) {
+  const lines = [...(analysis.lines ?? [])].sort((a, b) => a.index - b.index);
+  const blocks = new Map();
+  for (const line of lines) {
+    if (!blocks.has(line.containerPath)) blocks.set(line.containerPath, []);
+    blocks.get(line.containerPath).push(line);
+  }
 
+  const pairs = [];
+  for (const [path, block] of blocks) {
+    block.sort((a, b) => a.topY - b.topY);
+    for (let i = 1; i < block.length; i++) {
+      pairs.push({ from: block[i - 1].baselineY, to: block[i].baselineY, path });
+    }
+  }
+
+  // 全部为单行块时退回全局基线，等高的行只取一次。
+  if (pairs.length === 0) {
+    const ys = dedupSorted(lines.map(l => l.baselineY));
+    for (let i = 1; i < ys.length; i++) {
+      pairs.push({ from: ys[i - 1], to: ys[i] });
+    }
+  }
+  const steps = analysis.lineSteps ?? [];
+  return pairs.length === steps.length && pairs.every(({ from, to }, i) => to - from === steps[i])
+    ? pairs
+    : [];
+}
+
+function renderOverlaySvg(analysis, hasBackdropPng, vw, vh) {
   // 无 PNG 截图时绘制轻量结构底图，保证纯 JSON 诊断模式也有直观画面。
   const backdropParts = [];
-  if (!hasBackdropPng) {
-    for (const blk of analysis.blockRects ?? []) {
-      const r = blk.rect;
-      backdropParts.push(
-        `<rect x="${fmtNum(r.x)}" y="${fmtNum(r.y)}" width="${fmtNum(r.width)}" height="${fmtNum(r.height)}" class="wire-block" />`,
-      );
-    }
-    for (const line of analysis.lines ?? []) {
-      backdropParts.push(
-        `<rect x="${fmtNum(line.startX)}" y="${fmtNum(line.topY)}" width="${fmtNum(line.contentWidth)}" height="${fmtNum(Math.max(1, line.bottomY - line.topY))}" class="wire-line" />`,
-      );
-    }
-  }
-
-  // 图层 1：行网格基线辅助线 + 相邻步长标注。
-  const gridParts = [];
-  for (let i = 0; i < (analysis.lines?.length ?? 0); i++) {
-    const line = analysis.lines[i];
-    const y = fmtNum(line.baselineY);
-    gridParts.push(
-      `<line x1="0" y1="${y}" x2="${fmtNum(vw)}" y2="${y}" class="grid-baseline" />`,
+  // 正常显示截图时隐藏线框，加载失败后恢复。
+  for (const blk of analysis.blockRects ?? []) {
+    const r = blk.rect;
+    backdropParts.push(
+      `<rect x="${fmtNum(r.x)}" y="${fmtNum(r.y)}" width="${fmtNum(r.width)}" height="${fmtNum(r.height)}" class="wire-block" />`,
     );
-    if (i > 0) {
-      const step = line.baselineY - analysis.lines[i - 1].baselineY;
-      const midY = fmtNum((line.baselineY + analysis.lines[i - 1].baselineY) * 0.5);
-      gridParts.push(
-        `<text x="${fmtNum(Math.max(4, vw - 58))}" y="${midY}" class="grid-step-label">Δ${fmtNum(step, 1)}px</text>`,
-      );
-    }
+  }
+  for (const line of analysis.lines ?? []) {
+    backdropParts.push(
+      `<rect x="${fmtNum(line.startX)}" y="${fmtNum(line.topY)}" width="${fmtNum(line.contentWidth)}" height="${fmtNum(Math.max(1, line.bottomY - line.topY))}" class="wire-line" />`,
+    );
   }
 
-  // 图层 2：字距拉伸热力色块（normal / loose / overstretched）。
+  // 图层 1：保留全页基线辅助线，步长只标在实际参与统计的行对之间。
+  const gridParts = [];
+  const lines = analysis.lines ?? [];
+  for (const line of lines) {
+    const y = fmtNum(line.baselineY);
+    const x1 = line.columnRect ? fmtNum(line.columnRect.x) : '0';
+    const x2 = line.columnRect ? fmtNum(line.columnRect.x + line.columnRect.width) : fmtNum(vw);
+    gridParts.push(
+      `<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" class="grid-baseline" />`,
+    );
+  }
+  const rects = new Map((analysis.blockRects ?? []).map(b => [b.path, b.rect]));
+  const pairs = analysis.gridStepPairs ?? legacyGridStepPairs(analysis);
+  // 窄版单栏的行间通常有注音，若页边留白够宽，把步长移到正文外；分栏仍留在本栏。
+  const useMargin = analysis.rubyBoxes?.length && lines.every(line =>
+    !line.columnRect && line.inkEndX <= vw - 62) &&
+    [...rects.values()].every(rect => rect.x + rect.width <= vw - 62);
+  for (const { from, to, rect: measuredRect, path } of pairs) {
+    const rect = measuredRect ?? rects.get(path);
+    const right = rect && !useMargin ? Math.min(vw, rect.x + rect.width) : vw;
+    const x = Math.max(4, rect?.x ?? 0, right - 58);
+    gridParts.push(
+      `<text x="${fmtNum(x)}" y="${fmtNum((from + to) * 0.5)}" class="grid-step-label">Δ${fmtNum(to - from, 1)}px</text>`,
+    );
+  }
+
+  // 截图失效后线框仍显示完整布局。只有存在实际裁剪时才保留两套色块。
   const heatParts = [];
   for (const gap of analysis.spacingGaps ?? []) {
-    const cls = `heat-${gap.level}`;
+    const clip = hasBackdropPng ? analysis.overlayClips?.get(gap) : null;
+    const cls = `heat-${escapeHtml(gap.level)}`;
     const title = escapeHtml(
       `行 ${gap.lineIndex + 1} · ${gap.kind === 'space' ? '词间空白' : '字间空隙'} ${fmtNum(gap.gapPx, 1)}px (${fmtNum(gap.stretchRatio, 2)}x, ${gap.level})`,
     );
+    const originalClass = clip ? ' heat-layout-fallback' : '';
     heatParts.push(
-      `<rect x="${fmtNum(gap.x)}" y="${fmtNum(gap.y)}" width="${fmtNum(Math.max(1, gap.width))}" height="${fmtNum(Math.max(2, gap.height))}" class="heat-cell ${cls}"><title>${title}</title></rect>`,
+      `<rect x="${fmtNum(gap.x)}" y="${fmtNum(gap.y)}" width="${fmtNum(Math.max(1, gap.width))}" height="${fmtNum(Math.max(2, gap.height))}" class="heat-cell ${cls}${originalClass}"><title>${title}</title></rect>`,
     );
+    if (clip) {
+      const cell = intersectRects(gap, clip);
+      if (cell.width > 0 && cell.height > 0) {
+        heatParts.push(
+          `<rect x="${cell.x}" y="${cell.y}" width="${cell.width}" height="${cell.height}" class="heat-cell ${cls} heat-screenshot-only"><title>${title}</title></rect>`,
+        );
+      }
+    }
   }
 
-  // 图层 3：Ruby 基文/注音盒、探出区间与悬挂标点边界框。
+  // 图层 3：Ruby 基文/注音盒、探出区间与悬挂候选框。
   const annParts = [];
   for (const ruby of analysis.rubyBoxes ?? []) {
-    const br = ruby.baseRect;
-    annParts.push(
-      `<rect x="${fmtNum(br.x)}" y="${fmtNum(br.y)}" width="${fmtNum(br.width)}" height="${fmtNum(br.height)}" class="ruby-base-box" />`,
-    );
+    for (const br of ruby.baseRects ?? [ruby.baseRect]) {
+      annParts.push(
+        `<rect x="${fmtNum(br.x)}" y="${fmtNum(br.y)}" width="${fmtNum(br.width)}" height="${fmtNum(br.height)}" class="ruby-base-box" />`,
+      );
+    }
     for (const rt of [...(ruby.rtRects ?? []), ...(ruby.rtcRects ?? [])]) {
       annParts.push(
         `<rect x="${fmtNum(rt.x)}" y="${fmtNum(rt.y)}" width="${fmtNum(rt.width)}" height="${fmtNum(rt.height)}" class="ruby-rt-box" />`,
@@ -624,14 +1137,14 @@ function renderOverlaySvg(analysis, hasBackdropPng) {
   }
   for (const hang of analysis.hangingBoxes ?? []) {
     const r = hang.rect;
-    const title = escapeHtml(`悬挂标点「${hang.char}」(${hang.side}) 探出 ${fmtNum(hang.overhangPx, 2)}px`);
+    const title = escapeHtml(`悬挂候选「${hang.char}」(${hang.side}) 探出 ${fmtNum(hang.overhangPx, 2)}px`);
     annParts.push(
       `<rect x="${fmtNum(r.x)}" y="${fmtNum(r.y)}" width="${fmtNum(r.width)}" height="${fmtNum(r.height)}" class="hanging-box"><title>${title}</title></rect>`,
     );
   }
 
-  return `<svg class="overlay-svg" viewBox="0 0 ${fmtNum(vw, 0)} ${fmtNum(vh, 0)}" preserveAspectRatio="xMinYMin meet" role="img" aria-label="排版诊断叠加层">
-    ${backdropParts.length ? `<g class="layer-backdrop">${backdropParts.join('')}</g>` : ''}
+  return `<svg class="overlay-svg" viewBox="0 0 ${vw} ${vh}" preserveAspectRatio="xMinYMin meet" role="img" aria-label="排版诊断叠加层">
+    ${backdropParts.length ? `<g class="layer-backdrop${hasBackdropPng ? ' image-fallback' : ''}">${backdropParts.join('')}</g>` : ''}
     <g class="layer-grid" data-layer="grid">${gridParts.join('')}</g>
     <g class="layer-heatmap" data-layer="heatmap">${heatParts.join('')}</g>
     <g class="layer-annotations" data-layer="annotations">${annParts.join('')}</g>
@@ -642,21 +1155,48 @@ function renderPanel(side, analysis, defaultLabel) {
   const label = escapeHtml(side.label ?? defaultLabel);
   const engine = escapeHtml(analysis.meta?.engine ?? 'unknown');
   const imgSrc = resolveImageSrc(side);
-  const vw = Math.max(1, analysis.meta?.viewport?.width ?? 480);
-  const vh = Math.max(1, analysis.meta?.viewport?.height ?? 640);
-  const imgHtml = imgSrc
+  const vw = Number.isFinite(side.pngViewport?.width) ? side.pngViewport.width : Math.max(1, analysis.meta?.viewport?.width ?? 480);
+  const vh = Number.isFinite(side.pngViewport?.height) ? side.pngViewport.height : Math.max(1, analysis.meta?.viewport?.height ?? 640);
+  const warning = side.pngWarning && imgSrc
+    ? `<details class="png-warning"><summary>${escapeHtml(side.pngWarning)} 已停用底图叠加，展开查看原图。</summary>
+         <img src="${escapeHtml(imgSrc)}" alt="${label}" /></details>`
+    : '';
+  const imgHtml = imgSrc && !warning
     ? `<img class="stage-img" src="${escapeHtml(imgSrc)}" width="${fmtNum(vw, 0)}" height="${fmtNum(vh, 0)}" alt="${label}" />`
+    : '';
+  if (side.frame && imgHtml) {
+    analysis = { ...analysis, overlayClips: wordGapClips(analysis.spacingGaps ?? [], side.frame) };
+  }
+  const coverage = analysis.baselineCoverage;
+  const coverageNote = coverage
+    ? `<p class="coverage-note">全量行距含估计 ${escapeHtml(coverage.estimatedLines)} 行，匹配帧基线 ${escapeHtml(coverage.matchedLines)} 行。`
+      + `段内实测步长 ${escapeHtml(coverage.matchedSteps.length)} 个，`
+      + (coverage.matchedStepStdDev === null ? '样本不足，未计算其标准差。' : `其标准差为 ${fmtNum(coverage.matchedStepStdDev, 3)} px。`)
+      + '</p>'
     : '';
   return `<div class="panel">
     <div class="panel-head">
       <strong>${label}</strong>
       <span class="meta-tag">${engine}</span>
     </div>
-    <div class="stage" style="aspect-ratio: ${fmtNum(vw, 0)} / ${fmtNum(vh, 0)};">
+    ${warning}
+    ${coverageNote}
+    <div class="stage" style="aspect-ratio: ${vw} / ${vh};">
       ${imgHtml}
-      ${renderOverlaySvg(analysis, Boolean(imgSrc))}
+      ${renderOverlaySvg(analysis, Boolean(imgHtml), vw, vh)}
     </div>
   </div>`;
+}
+
+/** @param {string|undefined} evidence @returns {string} */
+function flowNote(evidence) {
+  switch (evidence) {
+    case 'mixed-advances': return '发现横纵两轴的字形前进量，无法区分横竖混排与纵中横。';
+    case 'vertical-advances': return '发现纵向字形前进量，无法按横排分析。';
+    case 'nonhorizontal-glyph-axis': return '发现非横向的字形轴，无法按横排分析。';
+    case 'horizontal-advances': return '';
+    default: return '方向未核实，仅按横排估算。';
+  }
 }
 
 /**
@@ -675,14 +1215,19 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
       : '';
     const baseAnalysis = resolveSideAnalysis(item.baseline);
     const pubAnalysis = resolveSideAnalysis(item.publication);
-    const bm = baseAnalysis.metrics;
-    const pm = pubAnalysis.metrics;
+    const bm = reportMetrics(baseAnalysis);
+    const pm = reportMetrics(pubAnalysis);
 
-    return `<section class="case-card" data-case-index="${idx}">
-      <header class="case-header">
-        <h2>${caseName}</h2>
-        ${description}
-      </header>
+    const notes = [
+      ['归档基线', flowNote(baseAnalysis.flowEvidence)],
+      ['出版级', flowNote(pubAnalysis.flowEvidence)],
+    ].filter(([, note]) => note).map(([label, note]) => `<p class="case-desc">${label}：${note}</p>`);
+    const judge = (a, b, lowerIsBetter) => notes.length && Number.isFinite(a) && Number.isFinite(b)
+      ? '<span class="badge neutral">方向未核实</span>'
+      : deltaBadge(a, b, lowerIsBetter);
+    const table = !bm || !pm
+      ? '<p class="case-desc">暂停整页指标对比。请按正文方向拆分样本后分别核对。</p>'
+      : `<div class="metrics-scroll" role="region" aria-label="${caseName}的排版指标" tabindex="0">
       <table class="metrics-table" aria-label="V2 排版量化指标对比表">
         <thead>
           <tr>
@@ -695,32 +1240,42 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
         <tbody>
           <tr>
             <td>行距均匀度标准差（lineStepStdDev，越低越稳）</td>
-            <td>${fmtNum(bm.lineStepStdDev, 3)} px</td>
-            <td>${fmtNum(pm.lineStepStdDev, 3)} px</td>
-            <td>${deltaBadge(bm.lineStepStdDev, pm.lineStepStdDev, true)}</td>
+            <td>${Number.isFinite(bm.lineStepStdDev) ? fmtNum(bm.lineStepStdDev, 3) + ' px' : '—'}</td>
+            <td>${Number.isFinite(pm.lineStepStdDev) ? fmtNum(pm.lineStepStdDev, 3) + ' px' : '—'}</td>
+            <td>${baseAnalysis.baselineCoverage || pubAnalysis.baselineCoverage
+              ? '<span class="badge neutral">基线覆盖不完整</span>'
+              : judge(bm.lineStepStdDev, pm.lineStepStdDev, true)}</td>
           </tr>
           <tr>
             <td>非末行平均行填充率（avgFillRatio，越高越饱满）</td>
             <td>${fmtPct(bm.avgFillRatio)}</td>
             <td>${fmtPct(pm.avgFillRatio)}</td>
-            <td>${deltaBadge(bm.avgFillRatio * 100, pm.avgFillRatio * 100, false)}</td>
+            <td>${judge(bm.avgFillRatio * 100, pm.avgFillRatio * 100, false)}</td>
           </tr>
           <tr>
             <td>最大字距拉伸（maxStretchPx / 拉伸倍率）</td>
-            <td>${fmtNum(bm.maxStretchPx, 2)} px (${fmtNum(bm.maxStretchRatio, 2)}x · 过松 ${bm.spacingCounts.overstretched} / 偏松 ${bm.spacingCounts.loose})</td>
-            <td>${fmtNum(pm.maxStretchPx, 2)} px (${fmtNum(pm.maxStretchRatio, 2)}x · 过松 ${pm.spacingCounts.overstretched} / 偏松 ${pm.spacingCounts.loose})</td>
-            <td>${deltaBadge(bm.maxStretchPx, pm.maxStretchPx, true)}</td>
+            <td>${stretchCell(bm)}</td>
+            <td>${stretchCell(pm)}</td>
+            <td>${judge(bm.maxStretchPx, pm.maxStretchPx, true)}</td>
           </tr>
           <tr>
-            <td>Ruby 探出区间 / 悬挂标点（overhang / hanging）</td>
-            <td>${bm.overhangCount} 处探出 / ${bm.hangingCount} 处悬挂</td>
-            <td>${pm.overhangCount} 处探出 / ${pm.hangingCount} 处悬挂</td>
+            <td>Ruby 探出区间 / 悬挂候选（仅据几何判断）</td>
+            <td>${fmtCount(bm.overhangCount)} 处探出 / ${fmtCount(bm.hangingCount)} 处悬挂候选</td>
+            <td>${fmtCount(pm.overhangCount)} 处探出 / ${fmtCount(pm.hangingCount)} 处悬挂候选</td>
             <td><span class="badge neutral">行数 ${bm.lineCount} → ${pm.lineCount}</span></td>
           </tr>
         </tbody>
       </table>
+      </div>`;
+    return `<section class="case-card" data-case-index="${idx}">
+      <header class="case-header">
+        <h2>${caseName}</h2>
+        ${description}
+        ${notes.join('')}
+      </header>
+      ${table}
       <div class="compare-grid">
-        ${renderPanel(item.baseline, baseAnalysis, '归档 WebView / 贪心基线')}
+        ${renderPanel(item.baseline, baseAnalysis, '归档基线')}
         ${renderPanel(item.publication, pubAnalysis, 'fushi-layout 出版级模式')}
       </div>
     </section>`;
@@ -762,6 +1317,7 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
     border: 1px solid var(--border);
     border-radius: 10px;
   }
+  .topbar h1, .case-header, .panel-head { overflow-wrap: anywhere; }
   .topbar h1 { margin: 0; font-size: 20px; }
   .controls { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; font-size: 14px; }
   .controls label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
@@ -776,11 +1332,12 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
   }
   .case-header h2 { margin: 0 0 6px; font-size: 17px; }
   .case-desc { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+  .metrics-scroll { overflow-x: auto; margin-bottom: 16px; }
   .metrics-table {
     width: 100%;
+    min-width: 32rem;
     border-collapse: collapse;
     font-size: 13px;
-    margin-bottom: 16px;
   }
   .metrics-table th, .metrics-table td {
     text-align: left;
@@ -800,7 +1357,7 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
   .badge.neutral { background: #edf1f6; color: #465463; }
   .compare-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
     gap: 16px;
   }
   .panel {
@@ -811,6 +1368,8 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
   }
   .panel-head {
     display: flex;
+    flex-wrap: wrap;
+    column-gap: 8px;
     justify-content: space-between;
     align-items: center;
     padding: 8px 12px;
@@ -832,13 +1391,24 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
     display: block;
   }
   .stage-img { object-fit: contain; object-position: top left; }
+  .png-warning { padding: 10px 12px; color: #7b4100; background: #fff4dc; font-size: 13px; }
+  .png-warning summary { cursor: pointer; }
+  .png-warning img { display: block; max-width: 100%; margin-top: 8px; }
+  .coverage-note { margin: 0; padding: 8px 12px; color: #724315; background: #fff5dc; font-size: 13px; }
   .wire-block { fill: #f9fafb; stroke: #d6dde6; stroke-width: 1; }
   .wire-line { fill: rgba(29, 95, 208, 0.08); stroke: rgba(29, 95, 208, 0.25); stroke-width: 0.75; }
+  .stage-img + .overlay-svg .image-fallback { display: none; }
+  .image-warning { margin: 8px 12px; font-size: 13px; color: #9c221b; }
   .grid-baseline { stroke: rgba(29, 95, 208, 0.55); stroke-width: 1; stroke-dasharray: 4 3; }
   .grid-step-label { fill: #1d5fd0; font-size: 9px; font-family: ui-monospace, Consolas, monospace; }
   .heat-normal { fill: rgba(34, 165, 89, 0.24); }
   .heat-loose { fill: rgba(235, 152, 0, 0.42); }
   .heat-overstretched { fill: rgba(217, 45, 32, 0.52); }
+  .heat-screenshot-only { display: none; }
+  .stage-img + .overlay-svg .heat-screenshot-only { display: inline; }
+  .stage-img + .overlay-svg .heat-layout-fallback { display: none; }
+  .clip-note { display: none; margin: 0; color: #475569; font-size: 13px; }
+  body:not(.hide-heatmap):has(.stage-img + .overlay-svg .heat-layout-fallback) .clip-note { display: inline; }
   .ruby-base-box { fill: none; stroke: rgba(124, 58, 237, 0.75); stroke-width: 1; }
   .ruby-rt-box { fill: rgba(124, 58, 237, 0.14); stroke: rgba(124, 58, 237, 0.85); stroke-width: 0.8; }
   .overhang-box { fill: rgba(192, 38, 211, 0.35); stroke: #a21caf; stroke-width: 1.2; }
@@ -858,13 +1428,14 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
         <span><i class="swatch" style="background:#eb9800"></i>偏松字距 (loose)</span>
         <span><i class="swatch" style="background:#d92d20"></i>过松字距 (overstretched)</span>
         <span><i class="swatch" style="background:#a21caf"></i>Ruby 探出区间</span>
-        <span><i class="swatch" style="background:#0e7490"></i>悬挂标点框</span>
+        <span><i class="swatch" style="background:#0e7490"></i>悬挂候选框</span>
       </div>
     </div>
     <div class="controls" role="group" aria-label="可视化图层开关">
       <label><input type="checkbox" checked data-toggle="grid" /> 行网格基线辅助线</label>
       <label><input type="checkbox" checked data-toggle="heatmap" /> 字距拉伸热力图</label>
-      <label><input type="checkbox" checked data-toggle="annotations" /> Ruby 探出与悬挂标点边界框</label>
+      <label><input type="checkbox" checked data-toggle="annotations" /> Ruby 探出与悬挂候选框</label>
+      <span class="clip-note">已匹配的词间色块按帧内矩形裁剪，宽度提示和指标按完整排版计算。</span>
     </div>
   </div>
   <main>
@@ -872,6 +1443,23 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
   </main>
   <script>
     (function () {
+      for (const image of document.querySelectorAll('.stage-img')) {
+        const showWireframe = () => {
+          const stage = image.parentElement;
+          if (!stage) return;
+          const warning = document.createElement('p');
+          warning.className = 'image-warning';
+          warning.setAttribute('role', 'status');
+          warning.textContent = '截图加载失败，已切换为线框。';
+          image.remove();
+          stage.after(warning);
+        };
+        if (image.complete) {
+          if (!image.naturalWidth || !image.naturalHeight) showWireframe();
+        } else {
+          image.addEventListener('error', showWireframe, { once: true });
+        }
+      }
       const inputs = document.querySelectorAll('input[data-toggle]');
       for (const input of inputs) {
         input.addEventListener('change', () => {
@@ -887,11 +1475,15 @@ export function renderWorkbenchHtml({ title = 'fushi-layout 排版美学并排�
 }
 
 const USAGE = String.raw`用法：
+  两种模式的专用参数不能混用。--title、--case-name 和 --out 可用于任一模式。
+
+  横排指标使用绘制帧核对字形前进轴。发现纵向前进量或非横向的字形轴时，仅保留页面对照。
   模式 A（离线对比已导出的 fl-tree/2 JSON 与可选 PNG / Frame）：
     node tools/typography_workbench.mjs --baseline-json <a.json> --publication-json <b.json> \
       [--baseline-frame <a.frame.json>] [--publication-frame <b.frame.json>] \
       [--baseline-png <a.png>] [--publication-png <b.png>] \
       [--title <报告标题>] [--case-name <用例名>] --out <report.html>
+    PNG 应为同侧完整视口截图。尺寸不匹配或无法核对时，原图单独展示。
 
   模式 B（直接调用 fl-engine 双模式渲染并生成报告）：
     node tools/typography_workbench.mjs --run-fl-engine <fl-engine可执行文件> --case <用例.html> \
@@ -918,29 +1510,33 @@ export function parseCliArgs(argv) {
     lang: null,
   };
 
+  // 只记录实际解析到的选项名，避免把默认值或形似选项的标题计入模式判断。
+  const offline = new Set();
+  const runner = new Set();
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    const next = () => {
+    const next = (modeFlags) => {
+      modeFlags?.add(flag);
       if (i + 1 >= argv.length) throw new Error(`${flag} 缺少参数`);
       i += 1;
       return argv[i];
     };
     switch (flag) {
-      case '--baseline-json': opts.baselineJson = next(); break;
-      case '--publication-json': opts.publicationJson = next(); break;
-      case '--baseline-frame': opts.baselineFrame = next(); break;
-      case '--publication-frame': opts.publicationFrame = next(); break;
-      case '--baseline-png': opts.baselinePng = next(); break;
-      case '--publication-png': opts.publicationPng = next(); break;
-      case '--run-fl-engine': opts.runFlEngine = next(); break;
-      case '--case': opts.caseFile = next(); break;
+      case '--baseline-json': opts.baselineJson = next(offline); break;
+      case '--publication-json': opts.publicationJson = next(offline); break;
+      case '--baseline-frame': opts.baselineFrame = next(offline); break;
+      case '--publication-frame': opts.publicationFrame = next(offline); break;
+      case '--baseline-png': opts.baselinePng = next(offline); break;
+      case '--publication-png': opts.publicationPng = next(offline); break;
+      case '--run-fl-engine': opts.runFlEngine = next(runner); break;
+      case '--case': opts.caseFile = next(runner); break;
       case '--out': opts.out = next(); break;
       case '--title': opts.title = next(); break;
       case '--case-name': opts.caseName = next(); break;
-      case '--viewport': opts.viewport = next(); break;
-      case '--dpr': opts.dpr = next(); break;
-      case '--font-size': opts.fontSize = next(); break;
-      case '--lang': opts.lang = next(); break;
+      case '--viewport': opts.viewport = next(runner); break;
+      case '--dpr': opts.dpr = next(runner); break;
+      case '--font-size': opts.fontSize = next(runner); break;
+      case '--lang': opts.lang = next(runner); break;
       case '-h':
       case '--help':
         throw new Error(USAGE);
@@ -952,12 +1548,12 @@ export function parseCliArgs(argv) {
   if (!opts.out) {
     throw new Error(`缺少必需参数 --out\n${USAGE}`);
   }
-  const hasOffline = Boolean(opts.baselineJson || opts.publicationJson);
-  const hasRunner = Boolean(opts.runFlEngine || opts.caseFile);
-  if (hasOffline && hasRunner) {
-    throw new Error('不能同时混用 --baseline-json/--publication-json 与 --run-fl-engine/--case');
+  if (offline.size && runner.size) {
+    throw new Error(
+      `不能同时混用离线参数 ${[...offline].join('、')} 与渲染参数 ${[...runner].join('、')}`,
+    );
   }
-  if (hasRunner) {
+  if (runner.size) {
     if (!opts.runFlEngine || !opts.caseFile) {
       throw new Error('--run-fl-engine 与 --case 必须成对提供');
     }
@@ -971,13 +1567,109 @@ function readOptionalJson(filePath) {
   return filePath ? JSON.parse(readFileSync(filePath, 'utf8')) : null;
 }
 
-function readOptionalPngBase64(filePath) {
-  return filePath ? readFileSync(filePath).toString('base64') : null;
+/**
+ * 对照 pixel.rs 的 ensure_size_matches_meta，非整数物理尺寸允许向上或向下取整。
+ * @param {string | null} filePath
+ * @param {{viewport?: {width: number, height: number}, device_pixel_ratio?: number}} [meta]
+ * @returns {{pngBase64?: string, pngViewport?: {width: number, height: number}, pngWarning?: string}}
+ */
+function readOptionalPng(filePath, meta) {
+  if (!filePath) return {};
+  const bytes = readFileSync(filePath);
+  // 8 字节 PNG 签名，随后是长度为 13 的 IHDR 块（含 CRC 共需 33 字节）。
+  if (bytes.length < 33 || bytes.toString('hex', 0, 16) !== '89504e470d0a1a0a0000000d49484452') {
+    throw new Error('截图缺少有效的 PNG 签名或 IHDR 头');
+  }
+  const width = bytes.readUInt32BE(16);
+  const height = bytes.readUInt32BE(20);
+  if (!width || !height) throw new Error('PNG 截图尺寸不能为零');
+  const pngBase64 = bytes.toString('base64');
+  const viewport = meta?.viewport;
+  const dpr = meta?.device_pixel_ratio;
+  if (!viewport || typeof dpr !== 'number' ||
+      ![viewport.width, viewport.height, dpr].every(n => Number.isFinite(n) && n > 0)) {
+    return { pngBase64, pngWarning: '缺少有效视口或 DPR，无法核对 PNG 尺寸。' };
+  }
+  const fits = (/** @type {number} */ px, /** @type {number} */ css) =>
+    px === Math.floor(css * dpr) || px === Math.ceil(css * dpr);
+  if (!fits(width, viewport.width) || !fits(height, viewport.height)) {
+    const pngWarning = `PNG ${width}×${height} 与视口 ${viewport.width}×${viewport.height}（DPR ${dpr}）不符。`;
+    return { pngBase64, pngWarning };
+  }
+  // PNG 和 SVG 共享原点与缩放；取整改变画布边界，不应再次缩放字形坐标。
+  return { pngBase64, pngViewport: { width: width / dpr, height: height / dpr } };
+}
+
+/**
+ * @param {string} jsonPath
+ * @param {string | null} framePath
+ * @param {string | null} pngPath
+ */
+function readSideFiles(jsonPath, framePath, pngPath) {
+  const dump = readOptionalJson(jsonPath);
+  return { dump, frame: readOptionalJson(framePath), ...readOptionalPng(pngPath, dump?.meta) };
+}
+
+/**
+ * 两种模式均按同一侧核对。Frame 没有 case_id，两侧也可能刻意选用不同的视口。
+ * @param {string} flag
+ * @param {{dump: {meta?: {viewport?: {width: number, height: number}, device_pixel_ratio?: number}},
+ *   frame: {schema?: string, commands?: unknown[], items?: unknown[], viewport?: number[], dpr?: number} | null}} side
+ * @returns {void}
+ */
+function checkSideFrame(flag, { dump, frame }) {
+  // 旧版 DisplayList 无版本号，width、height 是整篇文档的尺寸。
+  if (Array.isArray(frame?.items) && frame.schema === undefined && frame.commands === undefined) return;
+  if (frame?.schema !== 'fl-display/1' && frame?.schema !== 'fl-display/2') {
+    throw new Error(`${flag} 的 schema 无效，需要 fl-display/1、fl-display/2 或旧版 DisplayList`);
+  }
+  if (!Array.isArray(frame.commands) || frame.items !== undefined) {
+    throw new Error(`${flag} 必须使用 commands 数组，不能混用 items`);
+  }
+  const { viewport, dpr } = frame;
+  const meta = dump?.meta;
+  if (!Array.isArray(viewport) || viewport.length !== 2 ||
+      !viewport.every(n => Number.isFinite(n) && n > 0) ||
+      (meta?.viewport !== undefined &&
+        (viewport[0] !== meta.viewport?.width || viewport[1] !== meta.viewport?.height))) {
+    throw new Error(`${flag} 的 viewport 无效或与同侧布局转储不一致`);
+  }
+  if (typeof dpr !== 'number' || !Number.isFinite(dpr) || dpr <= 0 ||
+      (meta?.device_pixel_ratio !== undefined && dpr !== meta.device_pixel_ratio)) {
+    throw new Error(`${flag} 的 dpr 无效或与同侧布局转储不一致`);
+  }
+}
+
+/**
+ * 写已有文件时会截断其内容。跟随符号链接，并用文件标识识别硬链接和路径别名。
+ * @param {string} output
+ * @param {ReturnType<typeof parseCliArgs>} opts
+ * @returns {void}
+ */
+function checkReportOutput(output, opts) {
+  const target = statSync(output, { bigint: true, throwIfNoEntry: false });
+  if (!target) return;
+  const inputs = opts.runFlEngine ? [resolve(opts.caseFile), opts.runFlEngine] : [
+    opts.baselineJson, opts.publicationJson, opts.baselineFrame, opts.publicationFrame,
+    opts.baselinePng, opts.publicationPng,
+  ];
+  for (const path of inputs) {
+    if (!path) continue;
+    // 引擎也可只给命令名，此时不把不存在的相对路径当作输入。
+    const source = statSync(path, { bigint: true, throwIfNoEntry: false });
+    if (!source) continue;
+    const same = source.ino && target.ino
+      ? source.dev === target.dev && source.ino === target.ino
+      : realpathSync.native(path) === realpathSync.native(output);
+    if (same) throw new Error(`--out 不能覆盖输入文件：${path}`);
+  }
 }
 
 /** 执行 CLI 工作流并写出单文件自包含 HTML 报告。 */
 export function runCli(argv) {
   const opts = parseCliArgs(argv);
+  const outPath = resolve(opts.out);
+  checkReportOutput(outPath, opts);
   let caseItem;
 
   if (opts.runFlEngine) {
@@ -1020,15 +1712,11 @@ export function runCli(argv) {
         name: opts.caseName ?? basename(opts.caseFile),
         baseline: {
           label: '归档基线（FreeType）',
-          dump: readOptionalJson(baseJson),
-          frame: readOptionalJson(baseFrame),
-          pngBase64: readOptionalPngBase64(basePng),
+          ...readSideFiles(baseJson, baseFrame, basePng),
         },
         publication: {
           label: 'fushi-layout 出版级（Exact）',
-          dump: readOptionalJson(pubJson),
-          frame: readOptionalJson(pubFrame),
-          pngBase64: readOptionalPngBase64(pubPng),
+          ...readSideFiles(pubJson, pubFrame, pubPng),
         },
       };
     } finally {
@@ -1039,27 +1727,24 @@ export function runCli(argv) {
       name: opts.caseName ?? basename(opts.publicationJson),
       baseline: {
         label: '归档基线',
-        dump: readOptionalJson(opts.baselineJson),
-        frame: readOptionalJson(opts.baselineFrame),
-        pngBase64: readOptionalPngBase64(opts.baselinePng),
+        ...readSideFiles(opts.baselineJson, opts.baselineFrame, opts.baselinePng),
       },
       publication: {
         label: 'fushi-layout 出版级',
-        dump: readOptionalJson(opts.publicationJson),
-        frame: readOptionalJson(opts.publicationFrame),
-        pngBase64: readOptionalPngBase64(opts.publicationPng),
+        ...readSideFiles(opts.publicationJson, opts.publicationFrame, opts.publicationPng),
       },
     };
   }
 
+  if (opts.runFlEngine || opts.baselineFrame) checkSideFrame('归档帧 --baseline-frame', caseItem.baseline);
+  if (opts.runFlEngine || opts.publicationFrame) checkSideFrame('出版帧 --publication-frame', caseItem.publication);
   const html = renderWorkbenchHtml({ title: opts.title, cases: [caseItem] });
-  const outPath = resolve(opts.out);
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, html, 'utf8');
   return outPath;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta.url)) {
   try {
     runCli(process.argv.slice(2));
   } catch (err) {
