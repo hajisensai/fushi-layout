@@ -185,6 +185,263 @@ fn jlreq_ruby_overhang_allows_kana_but_forbids_adjacent_han_and_respects_none() 
     );
 }
 
+/// CSS Text 4 §8.4.1：仅字符之间的非零行内盒边取消自动间距。
+#[test]
+fn autospace_respects_intervening_inline_edges() {
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    // 每组只切换自动间距，保留同一套作者盒边。间距大小由独立的默认排版测试约束。
+    let cases = [
+        ("", "雪A", 1.0),
+        ("", "雪<span style='padding-left:8px'>A</span>", 0.0),
+        ("", "<span style='margin-right:8px'>7</span>雪", 0.0),
+        (
+            "",
+            "雪<span style='border-left:2px solid'><span>A</span></span>",
+            0.0,
+        ),
+        ("", "雪<span style='padding-left:8px'>A</span>山", 1.0),
+        ("", "雪<span style='padding-right:8px'>A</span>山", 1.0),
+        (
+            "",
+            "雪<span style='margin-left:0;border:0;padding:0'>A</span>山",
+            2.0,
+        ),
+        ("", "<span style='padding-left:8px'>雪</span>A", 1.0),
+        ("", "雪<span style='margin-right:8px'>7</span>", 1.0),
+        (
+            "",
+            "<span style='padding:0 8px'>雪<span>A</span></span>",
+            1.0,
+        ),
+        ("", "雪<span style='padding-left:8px'></span>A", 0.0),
+        ("", "雪<wbr><span style='padding-left:8px'>A</span>", 0.0),
+        ("", "雪<span style='padding-right:8px'><wbr>A</span>", 1.0),
+        ("", "雪<span style='padding-right:8px'><wbr></span>A", 0.0),
+        (
+            "",
+            "雪<span style='padding-left:8px;margin-left:-8px'>A</span>",
+            0.0,
+        ),
+        (
+            "",
+            "<span style='padding-right:8px'>雪<wbr><span>A</span></span>",
+            1.0,
+        ),
+        ("", "雪<span style='padding-top:8px'>A</span>", 1.0),
+        (
+            "",
+            "山<span class='off'>abc</span>林<b style='padding-left:8px'>123</b>海",
+            1.0,
+        ),
+        (
+            "direction:rtl",
+            "雪<span style='padding-left:8px'>A山</span>",
+            1.0,
+        ),
+        (
+            "direction:rtl",
+            "雪<span style='padding-right:8px'>A山</span>",
+            2.0,
+        ),
+        (
+            "direction:rtl",
+            "雪<span style='direction:rtl;padding-right:8px'><wbr>A山</span>",
+            2.0,
+        ),
+        (
+            "writing-mode:vertical-rl",
+            "雪<span style='padding-top:8px'>A</span>",
+            0.0,
+        ),
+        (
+            "writing-mode:vertical-rl",
+            "雪<span style='padding-bottom:8px'>A</span>",
+            1.0,
+        ),
+        (
+            "writing-mode:vertical-lr",
+            "雪<wbr><span style='padding-top:8px'>A</span>",
+            0.0,
+        ),
+        (
+            "writing-mode:vertical-lr",
+            "雪<wbr><span style='padding-bottom:8px'>A</span>",
+            1.0,
+        ),
+    ];
+    let mut html = String::from(
+        r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>
+            body { margin:0; font-family:var(--fl-font-japanese); font-size:24px }
+            div { display:inline-block; text-autospace:normal }
+            .off { text-autospace:no-autospace }
+        </style><body>"#,
+    );
+    for (style, text, _) in cases {
+        html.push_str(&format!(
+            "<div style='{style}'>{text}</div><div class='off' style='{style}'>{text}</div>"
+        ));
+    }
+    let dump = render_html(
+        &html,
+        &fonts,
+        &base_options("spec/autospace-inline-edges.html"),
+    )
+    .unwrap()
+    .layout_dump;
+    let boxes = &dump.root.children[1].children;
+    assert_eq!(boxes.len(), cases.len() * 2);
+    let gap = boxes[0].rect.width - boxes[1].rect.width;
+    assert_eq!(gap, 6.0);
+    // 既看内在尺寸，也看实际字位：保留 24px 汉字和 8px 内边距，A 不再右移。
+    for b in &boxes[2..4] {
+        let first = b.children[0].texts[0].clusters[0].rects[0];
+        assert_eq!(first.x - b.rect.x, 32.0);
+    }
+    for ((style, text, count), pair) in cases.iter().zip(boxes.chunks_exact(2)) {
+        let extent = |b: &BoxNode| -> f64 {
+            if style.starts_with("writing-mode:vertical") {
+                b.rect.height
+            } else {
+                b.rect.width
+            }
+        };
+        assert_eq!(
+            extent(&pair[0]) - extent(&pair[1]),
+            count * gap,
+            "{style} {text}"
+        );
+    }
+}
+
+#[test]
+fn jlreq_ruby_overhang_uses_the_adjacent_grapheme_across_inline_elements() {
+    let fonts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    if !fonts_dir.join("files").exists() {
+        return;
+    }
+    // JLREQ §3.3.7：异体选择符不能让汉字变成可借位的邻字，组合浊点也不改变假名类别。
+    // 先测继承的 none，再在包裹 ruby 的行内元素上恢复 auto，后几行各只有一侧可借位。
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>
+            body { margin: 0; font: 20px/2 var(--fl-font-japanese); text-autospace: no-autospace; }
+            p { margin: 0; ruby-overhang: none; }
+            .on { ruby-overhang: auto; }
+            rt { font-size: 10px; }
+        </style><body>
+        <p><span>か&#x3099;</span><span><ruby>星<rt>ほしぞら</rt></ruby></span><span>い</span></p>
+        <p><span>葛</span><span class="on"><ruby>星<rt>ほしぞら</rt></ruby></span><span>い</span></p>
+        <p><span>葛&#xE0100;</span><span class="on"><ruby>星<rt>ほしぞら</rt></ruby></span><span>い</span></p>
+        <p><span>森&#x0301;</span><span class="on"><ruby>星<rt>ほしぞら</rt></ruby></span><span>い</span></p>
+        <p><span>か&#x3099;</span><span class="on"><ruby>星<rt>ほしぞら</rt></ruby></span><span>葛&#xE0100;</span></p>
+        </body></html>"#;
+    let opts = base_options("spec/jlreq-ruby-overhang-grapheme.html");
+    let dump = render_html(html, &fonts_dir, &opts).unwrap().layout_dump;
+    let rows = &dump.root.children[1].children;
+    let expected = [(0.0, 0.0), (0.0, 5.0), (0.0, 5.0), (0.0, 5.0), (5.0, 0.0)];
+    assert_eq!(rows.len(), expected.len());
+    for (i, (row, (start, end))) in rows.iter().zip(expected).enumerate() {
+        let line = i + 1;
+        let left = &row.children[0].rect;
+        let ruby = &row.children[1].children[0];
+        let rt = &ruby.children[0].rect;
+        let right = &row.children[2].rect;
+        assert_eq!(rt.width, 40.0);
+        assert_eq!(left.x + left.width - rt.x, start, "第 {line} 行首端探出");
+        assert_eq!(rt.x + rt.width - right.x, end, "第 {line} 行末端探出");
+        assert_eq!(ruby.rect.width, rt.width - start - end, "第 {line} 行柱宽");
+    }
+}
+
+#[test]
+fn jlreq_ruby_overhang_rejoins_marks_split_across_inline_nodes() {
+    let fonts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    if !fonts_dir.join("files").exists() {
+        return;
+    }
+    // 前邻字素的组合附标可能位于独立的行内元素中，附标本身没有可借用的前进宽度。
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+        <style>
+            body { margin: 0; font: 20px/2 var(--fl-font-japanese); text-autospace: no-autospace; }
+            p { margin: 0; }
+            rt { font-size: 10px; }
+        </style><body>
+        <p><span>か</span><span>&#x3099;</span><ruby>星<rt>ほしぞら</rt></ruby>山</p>
+        <p>カ<span>&#x3099;</span><span>&#xFE00;</span><ruby>星<rt>ほしぞら</rt></ruby>山</p>
+        <p><span>葛</span><span>&#xE0100;</span><ruby>星<rt>ほしぞら</rt></ruby>山</p>
+        <p style="ruby-overhang:none">か<span>&#x3099;</span><ruby>星<rt>ほしぞら</rt></ruby>山</p>
+        <p><span style="font-size:24px">か</span><span>&#x3099;</span><ruby>星<rt>ほしぞら</rt></ruby>山</p>
+        <p>か<span style="padding-left:2px">&#x3099;</span><ruby>星<rt>ほしぞら</rt></ruby>山</p>
+        <p>か&#x2060;<span>&#x3099;</span><ruby>星<rt>ほしぞら</rt></ruby>山</p>
+        <p>か<br><span>&#x3099;</span><ruby>星<rt>ほしぞら</rt></ruby>山</p>
+        </body></html>"#;
+    let opts = base_options("spec/jlreq-ruby-overhang-split.html");
+    let dump = render_html(html, &fonts_dir, &opts).unwrap().layout_dump;
+    let rows = &dump.root.children[1].children;
+    let expected = [5.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    assert_eq!(rows.len(), expected.len());
+    for (i, (row, start)) in rows.iter().zip(expected).enumerate() {
+        let ruby = row.children.last().unwrap();
+        let rt = &ruby.children[0].rect;
+        assert_eq!(ruby.rect.x - rt.x, start, "第 {} 行首端探出", i + 1);
+        assert_eq!(ruby.rect.width, 40.0 - start, "第 {} 行柱宽", i + 1);
+    }
+}
+
+#[test]
+fn ruby_overhang_checks_the_full_neighbor_on_both_sides_in_both_axes() {
+    let fonts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let base = "<ruby>星<rt>ほしぞら</rt></ruby>";
+    let cases = [
+        ("か<span>&#x3099;</span>", 5.),
+        (
+            "<span style='padding-inline-start:4px'>か<span>&#x3099;</span></span>",
+            5.,
+        ),
+        ("か<span style='font-size:24px'>&#x3099;</span>", 0.),
+        ("山<span>&#xE0100;</span>", 0.),
+        ("A<span>&#x0301;</span>", 0.),
+    ];
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        let mut html = format!(
+            r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css">
+            <style>
+                body {{ margin:0; font:20px/2 var(--fl-font-japanese); text-autospace:no-autospace;
+                       writing-mode:{mode}; }}
+                p {{ margin:0; }}
+                rt {{ font-size:10px }}
+            </style><body>"#
+        );
+        for (text, _) in cases {
+            html.push_str(&format!("<p>{text}{base}山</p><p>山{base}{text}</p>"));
+        }
+        let dump = render_html(
+            &html,
+            &fonts_dir,
+            &base_options("spec/ruby-marks-both-axes.html"),
+        )
+        .unwrap()
+        .layout_dump;
+        let rows = &dump.root.children[1].children;
+        assert_eq!(rows.len(), 2 * cases.len());
+        for ((text, expected), pair) in cases.iter().zip(rows.chunks_exact(2)) {
+            for (i, row) in pair.iter().enumerate() {
+                let ruby = if i == 0 {
+                    row.children.last().unwrap()
+                } else {
+                    &row.children[0]
+                };
+                let advance = if mode == "horizontal-tb" {
+                    ruby.rect.width
+                } else {
+                    ruby.rect.height
+                };
+                assert_eq!(advance, 40. - expected, "{mode} {text} side={i}");
+            }
+        }
+    }
+}
+
 #[test]
 fn default_typography_enables_cjk_autospace_and_text_spacing_none_opts_out() {
     let fonts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");

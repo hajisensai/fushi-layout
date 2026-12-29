@@ -16,8 +16,8 @@
 use super::query_cond::{function_parts, paren_inner, parse_tokens, Cond};
 use super::selector_match::selector_supported;
 use super::{
-    apply_declaration, is_supported_font_format, split_top_level_ws, strip_important,
-    ComputedStyle, LineHeight, INITIAL_FONT_SIZE_PX,
+    apply_declaration, font_tokens, split_top_level_ws, strip_important, ComputedStyle, LineHeight,
+    INITIAL_FONT_SIZE_PX,
 };
 use crate::css_math::LengthContext;
 
@@ -45,8 +45,8 @@ fn leaf(token: &str) -> Option<Option<bool>> {
     if let Some((name, arg)) = function_parts(token) {
         return Some(Some(match name.as_str() {
             "selector" => !arg.trim().is_empty() && selector_supported(arg.trim()),
-            "font-tech" => font_tech_supported(arg),
-            "font-format" => font_format_supported(arg),
+            "font-tech" => font_tokens::tech_supported(arg),
+            "font-format" => font_tokens::format_supported(arg, false),
             _ => false,
         }));
     }
@@ -60,25 +60,6 @@ fn leaf(token: &str) -> Option<Option<bool>> {
         return Some(None);
     }
     Some(Some(declaration_supported(name, value)))
-}
-
-/// `font-format(<ident>)`：与 `@font-face src` 的 `format()` 用同一张表。
-fn font_format_supported(arg: &str) -> bool {
-    let a = arg.trim();
-    // 只接受标识符（不接受字符串），与 Blink 一致。
-    !a.is_empty()
-        && !a.starts_with(['"', '\''])
-        && !a.contains("-variations")
-        && is_supported_font_format(a)
-}
-
-/// `font-tech(<ident>)`：rustybuzz 处理 OpenType / AAT 排版特性与可变字体；本引擎不渲染彩色字形表、
-/// 不支持 Graphite 与增量加载。
-fn font_tech_supported(arg: &str) -> bool {
-    matches!(
-        arg.trim().to_ascii_lowercase().as_str(),
-        "features-opentype" | "features-aat" | "variations"
-    )
 }
 
 /// 扰动基准：为本引擎已认领的属性给出偏离初始值的取值。只用来让「等于初始值的合法值」也能

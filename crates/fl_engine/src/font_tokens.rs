@@ -3,7 +3,7 @@
 
 use super::css_url::{leading_ident, leading_string, string};
 use super::sheet_items::{items, Item};
-use super::split_top_level;
+use super::{css_url, find_matching_paren, split_top_level};
 use std::collections::BTreeMap;
 
 fn ws(c: char) -> bool {
@@ -104,7 +104,8 @@ pub(crate) fn language(value: &str) -> Option<Option<String>> {
     Some(Some(tag.trim_end_matches(' ').to_owned()))
 }
 
-pub(crate) fn families(prelude: &str) -> Option<Vec<String>> {
+/// 字面、local() 与 @font-feature-values 使用同一份名称语法。保留原始大小写交给注册表。
+fn named_families(prelude: &str) -> Option<Vec<String>> {
     fl_script::shorthand::font_families(prelude)?
         .into_iter()
         .map(|(name, quoted)| {
@@ -123,9 +124,101 @@ pub(crate) fn families(prelude: &str) -> Option<Vec<String>> {
             {
                 return None;
             }
-            Some(key)
+            Some(name)
         })
         .collect()
+}
+
+pub(crate) fn families(prelude: &str) -> Option<Vec<String>> {
+    let mut names = named_families(prelude)?;
+    for name in &mut names {
+        name.make_ascii_lowercase();
+    }
+    Some(names)
+}
+
+/// CSS Fonts 4 §4.2、§4.3.3.1：描述符和本地来源只接受单个具体字族。
+pub(super) fn face_name(prelude: &str) -> Option<String> {
+    let mut names = named_families(prelude)?;
+    if names.len() == 1 {
+        names.pop()
+    } else {
+        None
+    }
+}
+
+/// CSS Fonts 4 §4.3.1。忽略单个无效或不支持的来源。没有任何有效来源时，整个
+/// 描述符无效。离线环境不会加载 local()，但有效的 local() 仍覆盖先前的 src。
+pub(super) fn src_urls(value: &str) -> Option<Vec<String>> {
+    let mut sources = split_top_level(value, b',')
+        .into_iter()
+        .filter_map(src_entry)
+        .peekable();
+    sources.peek()?;
+    Some(sources.filter(|url| !url.is_empty()).collect())
+}
+
+/// 先按记号分离函数，再对参数做 CSS 解码，避免误认字符串中嵌套的 url()。
+fn source_function<'a>(input: &'a str, expected: &str) -> Option<(&'a str, &'a str)> {
+    let (name, tail) = leading_ident(input)?;
+    if !name.eq_ignore_ascii_case(expected) {
+        return None;
+    }
+    let inner = tail.strip_prefix('(')?;
+    let end = find_matching_paren(inner)?;
+    Some((&inner[..end], inner[end + 1..].trim_start_matches(ws)))
+}
+
+fn src_entry(component: &str) -> Option<String> {
+    let item = component.trim_matches(ws);
+    if let Some((name, "")) = source_function(item, "local") {
+        face_name(name)?;
+        return Some(String::new());
+    }
+    let (arg, mut rest) = source_function(item, "url")?;
+    let url = css_url::argument(arg)?;
+    if let Some((format, tail)) = source_function(rest, "format") {
+        if !format_supported(format, true) {
+            return None;
+        }
+        rest = tail;
+    }
+    if let Some((tech, tail)) = source_function(rest, "tech") {
+        if !split_top_level(tech, b',').into_iter().all(tech_supported) {
+            return None;
+        }
+        rest = tail;
+    }
+    rest.is_empty().then_some(url)
+}
+
+/// format() 的旧式可变字体名只接受字符串。@supports font-format() 只接受标识符。
+pub(super) fn format_supported(value: &str, allow_string: bool) -> bool {
+    let raw = value.trim_matches(ws);
+    let quoted = raw.starts_with(['"', '\'']);
+    let format = if quoted {
+        let Some(label) = string(raw).filter(|_| allow_string) else {
+            return false;
+        };
+        label.to_ascii_lowercase()
+    } else {
+        keywords(raw)
+    };
+    match format.as_str() {
+        "truetype" | "opentype" | "woff" | "woff2" | "collection" => true,
+        "truetype-variations" | "opentype-variations" | "woff-variations" | "woff2-variations" => {
+            quoted
+        }
+        _ => false,
+    }
+}
+
+/// src 与 @supports 共用技术支持表。
+pub(super) fn tech_supported(value: &str) -> bool {
+    matches!(
+        keywords(value).as_str(),
+        "features-opentype" | "features-aat" | "variations"
+    )
 }
 
 /// 未知块按整体丢弃，不能把其中嵌套的名字泄漏到外层。
