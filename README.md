@@ -10,7 +10,7 @@ It takes controlled HTML and CSS (reader pages, dictionary entries, lyrics, SRS 
 
 **生产切换验收　0/6 类**　·　[2026-12-29 联测记录与剩余条件](docs/integration-acceptance.md)
 
-桌面端可以分别试用查词和 EPUB 阅读。新版宿主的嵌套高亮需要 [Fushi 客户端兼容改动](https://github.com/hajisensai/Fushi/pull/5986)。[Windows 独立阅读器](bindings/flutter/README.md)支持进程内绘制。30 组矩阵的 990 项自绘 WPT 已在 Windows 通过，五类公开应用模板和阅读器样书的实测范围见联测记录。
+桌面端可以分别试用查词和 EPUB 阅读。新版宿主的嵌套高亮需要 [Fushi 客户端兼容改动](https://github.com/hajisensai/Fushi/pull/5986)。[Windows 和 Android 独立试读](bindings/flutter/README.md)已有进程内绘制入口。30 组矩阵的 990 项自绘 WPT 已在 Windows 通过。联测记录列出五类公开应用模板、阅读器样书和[同机离屏复测方法](docs/windows-device.md)。
 
 按[治理规则](GOVERNANCE.md#切换门槛)逐类验收 V1–V4、真机画面、交互、无障碍和同设备性能。当前保留 WebView 默认路径。下表由 [`tools/scoreboard.mjs`](tools/scoreboard.mjs) 维护，保留 2026-12-15 的三份本机弹窗静态快照。破折号表示该批次缺少证据。公开原创样例另列，避免与真实词典混算。
 
@@ -108,9 +108,7 @@ It takes controlled HTML and CSS (reader pages, dictionary entries, lyrics, SRS 
 
 </details>
 
-**距离替换 WebView** · 查词弹窗 → 歌词 / Anki 模板 → 阅读器。各场景都要在全矩阵、全部 T0 格子上通过 [L1、L2、L3 三层验收](GOVERNANCE.md#切换门槛)。T0 的验收清单目前勾选 **0/46** 格。
-
-[开发分支 #85](https://github.com/hajisensai/fushi-layout/pull/85) 的 Windows Skia 对照记录为 L1 **3000/3000**、L2 **3000/3000**、原始 L3 **958/990**，还差 **32** 项。该分支的 L2 使用 CPU 绘制，Flutter 最终画面仍待验证。
+**历史验收清单**　旧 T0 清单曾按全矩阵 L1、L2、L3 同时通过计分，记录为 **0/46** 格。[开发分支 #85](https://github.com/hajisensai/fushi-layout/pull/85) 当时的 Windows Skia 对照为 L1 **3000/3000**、L2 **3000/3000**、原始 L3 **958/990**。这些数据保留用于追溯。当前按[治理规则中的六类切换条件](GOVERNANCE.md#切换门槛)判断产品进度。
 
 ## Why
 
