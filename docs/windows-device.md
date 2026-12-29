@@ -9,6 +9,7 @@
 ```powershell
 node conformance/fonts/fetch_fonts.mjs
 node --test conformance/hosts/device/windows/*.test.mjs
+dotnet run --project conformance/hosts/device/windows/webview2-exit-tests/ExitChecks.csproj -c Release
 ./conformance/hosts/device/windows/build.ps1 -Batch 01
 node conformance/hosts/device/windows/run.mjs run 01 4
 node conformance/hosts/device/windows/run.mjs report 01
@@ -32,6 +33,10 @@ node conformance/hosts/device/windows/run.mjs report 01
 每帧核对 880 × 1,240 的 RGBA 像素数、纸色与正文墨色面积。翻页、滚动及交互后必须出现变化，回到同状态的画面和跨轮重放必须逐字节稳定。两种排版器可以有不同断行和抗锯齿。
 
 每份原始记录都绑定启动进程和内容摘要。未完成、中断、串组、重复样本、字体或程序发生变化均阻断汇总。独立 `report` 只读记录和仓库固定计划，已有 `report.json` 须与复算结果一致。设备信息、进程记录、原始 JSONL 与浏览器目录只留在本机。
+
+最后一帧写完后仍要等宿主正常退出。中断时查看批次目录的 `failed.json`，其中记录已完成的进程数和失败文件。子进程异常退出时还会保留进程号、退出码、信号、启动或超时错误码以及标准错误的末尾 16 KiB。这些信息可能含本机路径，只用于本地排查。排除故障后另开新批次，不能拼接中断前的样本。
+
+WebView2 关闭时，采样阶段已取得句柄的浏览器进程必须以 0 退出，SDK 也必须报告同一进程正常退出。首个 10 秒内没有关停进展即告失败。仅当其中一项已确认正常，或末帧渲染器已正常退出时，才为剩余资源释放再等最多 10 秒。确认过程不计入帧耗时。[独立测试](../conformance/hosts/device/windows/webview2-exit-tests)使用真实 Windows 子进程和模拟通知核验这两个信号。正式采样使用系统 WebView2。
 
 ## 计时边界
 

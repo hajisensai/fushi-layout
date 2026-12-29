@@ -1,0 +1,5 @@
+<Project>
+  <PropertyGroup>
+    <ArtifactsPath>$(MSBuildThisFileDirectory)../../../../../target/win-check/webview2-exit-tests</ArtifactsPath>
+  </PropertyGroup>
+</Project>

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
 
@@ -7,7 +8,10 @@ internal sealed class Browser(Inputs input) : IAsyncDisposable
 {
     private const string Page = "https://fl-bench.invalid/index.html";
     private const string Font = "https://fl-bench.invalid/font.ttf";
-    private readonly TaskCompletionSource exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<BrowserExit> exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private Process? browser;
+    private Process? renderer;
+    private bool closing;
     private TaskCompletionSource? loading;
     private CoreWebView2Environment environment = null!;
     private CoreWebView2Controller? controller;
@@ -42,9 +46,10 @@ internal sealed class Browser(Inputs input) : IAsyncDisposable
             throw new InvalidOperationException("浏览器用户目录与本轮指定路径不符");
         environment.BrowserProcessExited += (_, e) =>
         {
-            if (e.BrowserProcessExitKind == CoreWebView2BrowserProcessExitKind.Failed)
-                Abort("浏览器进程异常退出");
-            exited.TrySetResult();
+            var notice = new BrowserExit(e.BrowserProcessId, e.BrowserProcessExitKind);
+            if (!closing || notice.Kind != CoreWebView2BrowserProcessExitKind.Normal || notice.Pid != browser?.Id)
+                Abort($"浏览器退出通知异常：PID={notice.Pid}，类型={notice.Kind}，正在关闭={closing}");
+            exited.TrySetResult(notice);
         };
 
         // HWND_MESSAGE 是 SDK 支持的不可见宿主。只让子控件绘制，不创建可见顶层窗口。
@@ -80,7 +85,7 @@ internal sealed class Browser(Inputs input) : IAsyncDisposable
         view.DownloadStarting += (_, e) => { e.Cancel = true; e.Handled = true; Abort("禁止下载"); };
         view.LaunchingExternalUriScheme += (_, e) => { e.Cancel = true; Abort("禁止外部协议"); };
         view.PermissionRequested += (_, e) => { e.State = CoreWebView2PermissionState.Deny; Abort("禁止权限申请"); };
-        view.ProcessFailed += (_, e) => Abort($"WebView2 进程失败：{e.ProcessFailedKind}");
+        view.ProcessFailed += (_, e) => Abort($"WebView2 进程失败：{e.ProcessFailedKind}，原因={e.Reason}，退出码={e.ExitCode}");
     }
 
     private void Abort(string reason)
@@ -169,17 +174,46 @@ internal sealed class Browser(Inputs input) : IAsyncDisposable
         var processes = await environment.GetProcessExtendedInfosAsync();
         if (failure != null) throw failure;
         if (frameId == 0 || view.FrameId != frameId) throw new InvalidOperationException("采样期间主文档已更换");
-        var renderer = processes.Single(p => p.ProcessInfo.Kind == CoreWebView2ProcessKind.Renderer &&
+        var owner = processes.Single(p => p.ProcessInfo.Kind == CoreWebView2ProcessKind.Renderer &&
             p.AssociatedFrameInfos.Any(f => f.FrameId == frameId && f.Source == Page &&
                 f.FrameKind == CoreWebView2FrameKind.MainFrame));
-        return checked((int)renderer.ProcessInfo.ProcessId);
+        // 只在读回后的进程采样阶段持有句柄，不把退出诊断计入首帧耗时。
+        browser ??= BrowserExit.Pin(BrowserPid);
+        if (browser.Id != BrowserPid || browser.HasExited)
+            throw new InvalidOperationException("采样期间浏览器进程已退出或更换");
+        int pid = checked((int)owner.ProcessInfo.ProcessId);
+        if (renderer?.Id != pid)
+        {
+            var current = BrowserExit.Pin(pid);
+            renderer?.Dispose();
+            renderer = current;
+        }
+        if (renderer.HasExited) throw new InvalidOperationException($"采样期间渲染进程 {pid} 已退出");
+        return pid;
     }
 
     public async ValueTask DisposeAsync()
     {
         if (controller == null) return;
-        controller.Close();
-        await exited.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        if (failure != null) throw failure;
+        try
+        {
+            try
+            {
+                // 首帧失败时也必须关闭控件并核实进程退出。
+                browser ??= BrowserExit.Pin(BrowserPid);
+            }
+            finally
+            {
+                closing = true;
+                controller.Close();
+            }
+            await BrowserExit.ConfirmAsync(browser, renderer, exited.Task, TimeSpan.FromSeconds(10));
+            if (failure != null) throw failure;
+        }
+        finally
+        {
+            renderer?.Dispose();
+            browser?.Dispose();
+        }
     }
 }

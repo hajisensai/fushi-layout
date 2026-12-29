@@ -51,6 +51,34 @@ function describe(build, rounds) {
   };
 }
 
+// 子进程可能已经写完最后一帧，但在释放原生会话或浏览器进程时失败。
+// 只在本地失败记录里保存有界的标准错误，避免把原始异常、路径或进程号发到控制台。
+class MeasurementExit extends Error {
+  /** @param {import('node:child_process').SpawnSyncReturns<Buffer>} run */
+  constructor(run) {
+    super('测量程序未正常退出');
+    const code = run.error && 'code' in run.error ? run.error.code : null;
+    this.details = {
+      pid:run.pid ?? null, status:run.status ?? null, signal:run.signal ?? null,
+      code:typeof code === 'string' ? code : null, stderr:run.stderr?.subarray(-16384).toString('utf8') ?? '',
+    };
+  }
+}
+
+/** @param {import('node:child_process').SpawnSyncReturns<Buffer>} run @returns {void} */
+export function assertCompleted(run) {
+  if (run.error || run.status !== 0 || run.signal || !positive(run.pid)) throw new MeasurementExit(run);
+}
+
+/** @param {unknown} error @param {number} completed @param {string|undefined} file @returns {object} */
+export function failureRecord(error, completed, file) {
+  return {
+    failed:true, completed, file:file ?? null,
+    message:error instanceof Error ? error.message.slice(0, 2048) : '未知采样错误',
+    ...(error instanceof MeasurementExit && { process:error.details }),
+  };
+}
+
 /**
  * @param {string} build @param {string} dir @param {ReturnType<typeof plan>[number]} job
  * @param {Record<string,string>} env @returns {{file:string,pid:number,sha256:string}}
@@ -68,7 +96,7 @@ function measure(build, dir, job, env) {
   const exe = join(build, ...images[backend]);
   const run = spawnSync(exe, argv, { cwd, env, shell:false, windowsHide:true, stdio:'pipe',
     timeout:210_000, maxBuffer:1024 * 1024 });
-  if (run.error || run.status !== 0 || run.signal || !positive(run.pid)) fail('测量程序未正常退出');
+  assertCompleted(run);
   const bytes = readFile(dir, file);
   checkWindowsRun(rowsFrom(bytes), config, backend);
   return { file, pid:run.pid, sha256:sha(bytes) };
@@ -86,8 +114,8 @@ function runBatch(name, rounds) {
   const dir = join(directory(base), name);
   mkdirSync(dir, { mode:0o700 });
   writeNew(dir, 'device.json', device);
+  const records = [];
   try {
-    const records = [];
     for (const job of jobs) {
       console.error('采样', records.length + 1, '/', jobs.length, job.file);
       records.push(measure(build, dir, job, env));
@@ -96,7 +124,8 @@ function runBatch(name, rounds) {
     writeNew(dir, 'completed.json', { device:sha(JSON.stringify(device)), jobs:records });
     verify(dir);
   } catch (error) {
-    writeNew(dir, 'failed.json', { failed:true });
+    writeNew(dir, 'failed.json', failureRecord(error, records.length, jobs[records.length]?.file));
+    console.error('中止批次的本地诊断已写入 failed.json，不生成有效报告。');
     throw error;
   }
 }

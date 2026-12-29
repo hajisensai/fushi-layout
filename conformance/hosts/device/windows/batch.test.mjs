@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { batchName, checkBuild, checkReceipt, fingerprint, plan, readFile, recompute, rowsFrom, samples, sha, writeNew } from './batch.mjs';
 import { makeManifest, verifyInputs } from './scenarios.mjs';
-import { main, runtimeEnvironment } from './run.mjs';
+import { assertCompleted, failureRecord, main, runtimeEnvironment } from './run.mjs';
 
 test('两端共用六类、三主题、两排向的固定内容，脚本只在交互项授权', () => {
   const manifest = makeManifest();
@@ -50,6 +50,32 @@ test('轮次按端点交替，每次启动只绑定一个新的记录文件', ()
   assert.throws(() => checkReceipt(receipt, jobs[0].file, Buffer.from('{}\n'), new Set()), /不匹配/);
   assert.throws(() => rowsFrom(Buffer.from('{}')), /末行/);
   assert.throws(() => rowsFrom(Buffer.from([255, 10])));
+});
+
+test('末帧后退出异常仍然终止批次，保存失败进程与有界的本地诊断', () => {
+  const done = { status:0, pid:3, signal:null, stderr:Buffer.alloc(0) };
+  assert.doesNotThrow(() => assertCompleted(done));
+  for (const invalid of [{ pid:0 }, { status:null }, { signal:'SIGTERM' }, { error:new Error('launch') }]) {
+    assert.throws(() => assertCompleted({ ...done, ...invalid }), /未正常退出/);
+  }
+  const stderr = Buffer.from('x'.repeat(32768) + '关闭期间未收到进程退出通知');
+  const file = plan(2)[90].file;
+  const timeout = Object.assign(new Error('timeout'), { code:'ETIMEDOUT' });
+  assert.throws(() => assertCompleted({ ...done, error:timeout, status:null, stderr:null }), error => {
+    const { process } = failureRecord(error, 90, file);
+    assert.deepEqual(process, { pid:3, status:null, signal:null, code:'ETIMEDOUT', stderr:'' });
+    return true;
+  });
+  assert.throws(() => assertCompleted({ ...done, status:2, stderr }), error => {
+    const record = failureRecord(error, 90, file);
+    assert.deepEqual([record.failed, record.completed, record.file], [true, 90, file]);
+    assert.deepEqual([record.process.pid, record.process.status], [3, 2]);
+    assert.equal(Buffer.byteLength(record.process.stderr), 16384);
+    assert.match(record.process.stderr, /关闭期间未收到进程退出通知$/);
+    assert.doesNotMatch(record.message, /进程退出通知/);
+    return true;
+  });
+  assert.equal(failureRecord(new Error('结果校验出错'), 144, undefined).file, null);
 });
 
 test('运行参数限制在预定目录，子进程不接收外部程序和用户目录覆盖', () => {

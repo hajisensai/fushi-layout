@@ -99,17 +99,28 @@ internal static class Program
         using var stream = new FileStream(input.Output, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
         using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
         var measurements = new Measurements(input, writer);
-        await using var browser = new Browser(input);
-        foreach (var step in input.Scene.Steps)
+        Exception? samplingFailure = null;
+        try
         {
-            try
+            await using var browser = new Browser(input);
+            foreach (var step in input.Scene.Steps)
             {
-                await measurements.SampleAsync(browser, step).WaitAsync(TimeSpan.FromSeconds(30));
-            }
-            catch (Exception error)
-            {
-                throw new InvalidOperationException($"{step.Stage}[{step.Index}] 目标值 {step.Value}", error);
+                try
+                {
+                    await measurements.SampleAsync(browser, step).WaitAsync(TimeSpan.FromSeconds(30));
+                }
+                catch (Exception error)
+                {
+                    // 先保留失败步骤，避免释放资源时抛出的第二个异常覆盖首因。
+                    samplingFailure = new InvalidOperationException($"{step.Stage}[{step.Index}] 目标值 {step.Value}", error);
+                    break;
+                }
             }
         }
+        catch (Exception shutdownFailure) when (samplingFailure != null)
+        {
+            throw new AggregateException("采样与浏览器关闭均失败", samplingFailure, shutdownFailure);
+        }
+        if (samplingFailure != null) throw samplingFailure;
     }
 }
