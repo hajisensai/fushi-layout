@@ -8,9 +8,11 @@ It takes controlled HTML and CSS (reader pages, dictionary entries, lyrics, SRS 
 
 **需求重定（2026-12-19）**：替换 WebView 的核心目标升级为**参照各语言 W3C 排版规范做出超越通用浏览器的显示效果**（详见[多语种排版规范设计](docs/typography-specs.md)、[路线图](docs/roadmap.md)与[治理规则](GOVERNANCE.md)）。文字排版与度量优先遵循语言规范（默认启用 `Exact` 双精度精确字形度量与规范排版增强，导入的 MDX 词典与 Anki 模板同样默认开启）；旧版为迁就 Blink `1/64 px` 对照而复刻的浏览器文字怪癖已归档。下方保留历史浏览器对照快照与语料诊断表备查。
 
-**总体交付进度　0/6 类内容通过切换验收**　·　2026-12-19 快照
+**生产切换验收　0/6 类**　·　[2026-12-29 联测记录与剩余条件](docs/integration-acceptance.md)
 
-2026-12-19 已批准[路线图](docs/roadmap.md)与[D1–D7 治理裁定](docs/roadmap-governance.md)，[切换门槛](GOVERNANCE.md#切换门槛)按六类内容分别以 **Q0 = 100%、Q1 ≥ 95%、Q2 保留逐格只升不降、Q3 真机 Flutter 最终帧无阻断缺陷** 及交互/无障碍/沙箱/同设备性能验收。下表由 [`tools/scoreboard.mjs`](tools/scoreboard.mjs) 维护（破折号表示未验证），另见[旧宿主测试记录](docs/host-inventory/baseline.md)、[Windows 核心矩阵对比](docs/roadmap-validation.md)和[性能与设备验收缺口](docs/performance.md)。
+桌面端可以分别试用查词和 EPUB 阅读。新版宿主的嵌套高亮需要 [Fushi 客户端兼容改动](https://github.com/hajisensai/Fushi/pull/5986)。[Windows 独立阅读器](bindings/flutter/README.md)支持进程内绘制。30 组矩阵的 990 项自绘 WPT 已在 Windows 通过，五类公开应用模板和阅读器样书的实测范围见联测记录。
+
+按[治理规则](GOVERNANCE.md#切换门槛)逐类验收 V1–V4、真机画面、交互、无障碍和同设备性能。当前保留 WebView 默认路径。下表由 [`tools/scoreboard.mjs`](tools/scoreboard.mjs) 维护，保留 2026-12-15 的三份本机弹窗静态快照。破折号表示该批次缺少证据。公开原创样例另列，避免与真实词典混算。
 
 <!-- fl-corpus:start -->
 | 内容 | 文档 | 可见文本一致 | Q1 几何候选 | Q1 含断点 | Q2 | 证据缺口 |
@@ -25,7 +27,7 @@ It takes controlled HTML and CSS (reader pages, dictionary entries, lyrics, SRS 
 
 ### 工程对照与历史矩阵快照
 
-**Q2（严格 L1 1/64 px）逐格基线已全部达标**：截至主线 [`b4cf7a7`](https://github.com/hajisensai/fushi-layout/tree/b4cf7a7dbca6cc71c6bc7c8756aef42729d2d705)（2026-12-17，PR #222/#223 合入后），[`conformance/ratchet.json`](conformance/ratchet.json) 全部 **170/170 格（1407/1407 项 L1 检查）** 已 100% 通过，Linux 核心矩阵四个 L1 跟踪工单已清零。
+**历史 Q2 基线**　2026-12-17 的主线 [`b4cf7a7`](https://github.com/hajisensai/fushi-layout/tree/b4cf7a7dbca6cc71c6bc7c8756aef42729d2d705) 在当时的 Linux 核心矩阵通过 [`ratchet.json`](conformance/ratchet.json) 全部 **170 格、1407 项 L1 检查**。切换到 Exact 排版后，当前浏览器严格对照结果单独报告。
 
 | 主线 L1（Q2）基线（`b4cf7a7`） | L1 全过格子 | 进度 | 距目标还差 |
 |---|---:|---|---|
