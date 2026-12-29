@@ -4,6 +4,8 @@ import { needsDeterminism } from './determinism_paths.mjs';
 
 test('引擎相关路径触发确定性矩阵', () => {
   for (const f of ['bindings/flutter/android_preview/abis.json', 'bindings/flutter/android_preview/verify.py',
+    ...['native_reader','prepare','preview_files','reader_flow'].map(name => 'bindings/flutter/android_preview/' + name + '.py'),
+    '.github/actions/desktop-determinism/action.yml',
     'bindings/flutter/android_preview/test_verify.py', 'bindings/flutter/android_preview/smoke.py', 'crates/fl_engine/src/lib.rs', 'crates/fl_engine/tests/corpus/a.html', 'crates/fl_engine/scripts/determinism_dump.mjs',
     'third_party/tiny-skia/src/lib.rs', 'Cargo.lock', 'Cargo.toml', 'clippy.toml', '.gitattributes', 'conformance/corpus/smoke/lao/basic.html',
     'conformance/fonts/fonts.json', 'conformance/matrix.toml', '.github/workflows/ci.yml']) {

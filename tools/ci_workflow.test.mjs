@@ -93,6 +93,33 @@ test('主仓库跨平台检查仅由同仓指定分支主动启用，四个作�
   }
 });
 
+test('WebKit 与 macOS 确定性共用一台 Mac，八平台的完整摘要和脚本检查都不可省略', () => {
+  const mac = job('webkit-host');
+  const desktop = job('determinism');
+  const compare = job('determinism-compare');
+  const action = readFileSync(resolve(REPO_ROOT, '.github/actions/desktop-determinism/action.yml'), 'utf8');
+  assert.match(mac, /runs-on: macos-latest/);
+  assert.match(mac, /needs\.changes\.outputs\.full == 'true'/);
+  assert.match(mac, /swiftc -O conformance\/reference\/wkwebview_host\.swift/);
+  const clock = mac.indexOf('node --test conformance/reference/script_clock.browser.test.mjs');
+  const condition = mac.indexOf("if: needs.changes.outputs.engine == 'true'");
+  const local = 'uses: ./.github/actions/desktop-determinism';
+  assert.ok(clock > 0 && clock < condition && condition < mac.indexOf(local));
+  assert.ok(mac.includes('platform: macos-arm64') && desktop.includes(local));
+  assert.doesNotMatch(desktop, /os: macos-/);
+  assert.match(compare, /needs: \[changes, determinism, determinism-android, webkit-host\]/);
+  assert.ok(compare.includes('MACOS: ${{ needs.webkit-host.result }}'));
+  assert.ok(compare.includes('[ "$MACOS" != success ]'));
+  const streams = ['linux-x86_64', 'linux-i686', 'linux-aarch64', 'windows-x86_64', 'windows-i686',
+    'windows-x86_64-skia', 'macos-arm64', 'android-x86_64'];
+  const hashes = [...compare.matchAll(/determinism-hash\/([a-z0-9_-]+)\.json/g)].map(m => m[1]);
+  assert.deepEqual(hashes, streams);
+  assert.deepEqual([...desktop.matchAll(/\{ name: ([a-z0-9_-]+), os:/g)].map(m => m[1]), streams.slice(0, 6));
+  for (const part of ['nan_payload_survives_float64array_roundtrip', 'math_functions_use_deterministic_libm',
+    'check_imports.mjs', 'determinism_dump.mjs dump', 'determinism_dump.mjs manifest',
+    'determinism-hash-${{ inputs.platform }}', 'if-no-files-found: error']) assert.ok(action.includes(part), part);
+});
+
 test('托管和本机门都运行语料、阅读器、字体覆盖和宿主测试，原生浏览器用例等待宿主构建', () => {
   const build = 'cargo build --locked --release -q -p fl_host --example fl_view_host';
   const probe = 'FL_POPUP_PROFILE=release FL_POPUP_REQUIRE_EVIDENCE=1 node conformance/hosts/corpus/popup_breaks.mjs';

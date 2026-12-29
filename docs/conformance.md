@@ -135,13 +135,15 @@ Chromium 核心与全量矩阵在导航前采集每个组合的指针和悬停�
 
 CI 实测（`.github/workflows/ci.yml`）：
 
-- 实际运行并参与逐字节比较的八路：linux-x86_64、linux-i686（`i686-unknown-linux-gnu`，gcc-multilib）、linux-aarch64（`ubuntu-24.04-arm`）、windows-x86_64、windows-i686（`i686-pc-windows-msvc`）、windows-x86_64-skia（`--features fl_engine/windows-skia` 构建）、macos-arm64（`determinism` job，各自构建 release 引擎），以及 x86_64 Android 14 模拟器（`determinism-android` job，NDK 交叉编译 `x86_64-linux-android`，经 adb 运行；`crates/fl_engine/scripts/android_determinism.sh`、`android_engine.mjs`；词典脚本只认编译期仓库根下的语料，引擎因此在主机上与设备镜像相同的绝对路径 `/data/local/tmp/fl` 下构建）。
+- Linux 与 Windows 各有三路。Linux 包括 x86_64、i686 和 aarch64。Windows 包括 x86_64、i686 及启用 windows-skia 特性的 x86_64。六路均在 `determinism` 矩阵内构建。
+- macOS ARM64 在 `webkit-host` 中先编译 WKWebView 宿主并实测虚拟时钟。需要引擎矩阵时，在同一台托管 Mac、同一次检出中继续运行 [桌面端共用的脚本、导入表和转储步骤](../.github/actions/desktop-determinism/action.yml)。结果仍是单独的 `macos-arm64.json`。只有七个桌面端和 Android 的摘要齐全且一致，比较工作才通过。任何一路未分配到机器都不能借用其他提交的结果。
+- Android 在 `determinism-android` 中通过 NDK 交叉编译 `x86_64-linux-android`，用 adb 在 x86_64 模拟器中运行。主机与设备镜像使用相同的绝对路径 `/data/local/tmp/fl`，保证词典脚本只访问编译期仓库根下的语料。见 `crates/fl_engine/scripts/android_determinism.sh`、`android_engine.mjs`。
 - 只交叉编译、不运行：`aarch64-linux-android`、`i686-linux-android`、`armv7-linux-androideabi`（`determinism-android` job 每次编译并链接引擎；GitHub 托管的 arm64 runner 不支持嵌套虚拟化。Linux 和 macOS 的 arm64 结果不能代替 Android 的 bionic 环境）。
 - 没有覆盖：macOS x86_64、Windows ARM64、iOS、32 位 ARM Linux、RISC-V 等，CI 不构建也不运行；其中 `riscv64-linux-android` 没有 QuickJS 预生成绑定。Android 和 iOS 的绑定见 [B1、B2](../third_party/rquickjs-sys/PATCHES.md)。[Flutter 移动端巡检](../bindings/flutter/native/README.md)可在本地验证会话、分页和脚本交互，不计入上述 CI 八路。
 
 **PR 的跨平台检查默认在维护者 fork 上跑**。Actions 的并发名额按仓库所有者计算，主仓库同时只能跑约 20 个 job（macOS 最多 5 个），所有 PR 都在那里排队。因此：
 
-- 主仓库的 `pull_request` 运行只跑 `rust`、`reference`、`windows-painter`；`determinism`（各路）、`determinism-android`、`webkit-host` 跳过，`determinism-compare` 以成功结束并注明原因（不会一直 pending）。主仓库 main 上的 push 始终跑全矩阵。
+- 主仓库普通 PR 默认执行七个工作单元，跨平台部分由维护者在 fork 运行。主仓库 main 的 push、同仓 `codex/full-ci-*` 的 PR 也会执行完整检查。未涉及引擎路径的 PR 在完整检查中仍需验证 WebKit，`determinism-compare` 会注明本次跳过引擎比较的原因。
 - 维护者在本机用 `node tools/ci_offload.mjs push <PR 号>` 把 PR 的 head 提交指向 fork（默认 `W1ght/fushi-layout`，可用 `FL_CI_FORK` 改）的 `pr-<PR 号>` 分支，fork 的 `ci.yml` 在 push 时跑全矩阵；`node tools/ci_offload.mjs status <PR 号>` 按 PR 当前 head SHA 找 fork 上的运行，给出 `determinism-compare` 与 `webkit-host` 的结论（退出码 0 通过、1 失败、3 未跑完）。脚本只调 GitHub REST API，令牌取自本机的 `GH_TOKEN`（如 `GH_TOKEN=$(gh auth token)`），主仓库的 CI 不持有 fork 的凭据。PR 有新提交时重新 `push`。
 - **合并条件**：主仓库的必需检查通过，且维护者 fork 或主仓库同仓 `codex/full-ci-*` PR 上**同一 SHA** 的 `determinism-compare` 与 `webkit-host` 通过（`status` 退出码 0）。
 - **CI 分流与本机门负载均衡（与 Fushi 同架构）**：
