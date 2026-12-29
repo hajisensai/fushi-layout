@@ -1,12 +1,14 @@
 # Flutter 宿主原型
 
-`FlView` 接收一张已解码的 CPU 位图、`fl-display/2` 元数据、可选高亮层和阅读节点。示例用 [fl_host](../../docs/host-api.md) 的真实静态会话生成元数据，并用同版本的 fl-engine 绘制原图。支持切换横竖排、平移和缩放、首句高亮开关、点按坐标、长按与语义操作。组件不执行网页脚本，不打开链接。符合平移条件的页面可以在滚动时只绘制新露出的区域。正式 FFI 和 Fushi 生产页面尚未接入。
+`FlView` 接收一张已解码的 CPU 位图、`fl-display/2` 元数据、可选高亮层和阅读节点。示例用 [fl_host](../../docs/host-api.md) 的真实静态会话生成元数据，并用同版本的 fl-engine 绘制原图。支持切换横竖排、平移和缩放、首句高亮开关、点按坐标、长按与语义操作。组件不执行网页脚本，不打开链接。符合平移条件的页面可以在滚动时只绘制新露出的区域。独立阅读器已通过 `dart:ffi` 调用原生会话，Fushi 生产页面仍须另行接入和验收。
 
 ## 进程内原生会话
 
 [原生接入](native/README.md)说明如何构建 Android、iOS 和桌面库。独立导入 [FlNativeTransport](lib/native_transport.dart)，即可用同一套 FlSession 控制原生会话。阅读器示例见 [native.dart](example/lib/native.dart)。
 
 ## Windows 实时示例
+
+要验证进程内的阅读器，在 x64 MSVC 开发人员 PowerShell 中从仓库根目录运行 `./bindings/flutter/build_windows.ps1 -NativeReader`。它将 [native.dart](example/lib/native.dart) 编译为 Windows 发布版，随附单个排版适配器 `fl_dart.dll`、原创章节、锁定简中字体和许可。打包前先核验 Flutter 资源，再用随包 DLL 运行原生分页、横竖排切换、拖选、跨章、书签和连续流组件测试。通过后输出 `fl-reader-native-windows-x64.zip`。目标电脑需要 x64 的 Visual C++ 运行库。解压整个目录后运行 `fl_view_example.exe`。这个入口不依赖预览子进程。构建原生库及真机验收范围见[原生接入](native/README.md)。
 
 从仓库根目录运行 `./bindings/flutter/build_windows.ps1`。需要 Windows x64、PowerShell 7、Node、Rust、Flutter 和 C++ 桌面工具链。可传 `-Flutter <flutter.bat 绝对路径>` 指定 SDK，`-Offline` 仅限制 pub 使用已有缓存。构建会核对锁定字体与对应许可的 SHA-256。首次从同一上游提交获取许可，后续从 conformance/fonts/files 复用已核验的副本。脚本生成独立桌面工程，验证实际随包进程，再输出压缩包路径和 SHA-256。解压整个目录后启动 `fl_view_example.exe`，不要单独复制 EXE。
 
@@ -32,7 +34,7 @@ final fonts = FlDeviceFont.fallback(catalog, selected: chosen, japaneseFirst: tr
 final transport = await PreviewTransport.start(read: readPackage, deviceFonts: fonts);
 ```
 
-其中 `chosen` 为宿主选中的字面，`readPackage` 为原有包资源回调。文件和索引不得取自内容输入。每个进程只在启动时接收一次字体字节，最多 12 项、单项 48 MiB、总计 96 MiB。对照与普通预览不启用该通道。Windows 实时排版和 Android 试读共用选字与回退规则。Android 只允许两个系统字体目录内的直接子文件。
+其中 `chosen` 为宿主选中的字面，`readPackage` 为原有包资源回调。文件和索引不得取自内容输入。每个进程只在启动时接收一次字体字节，最多 12 项、单项 48 MiB、总计 96 MiB。枚举得到的字体按整份文件长度计算，优先保留所选字面，遇到超出剩余额度的回退项就继续查找同语种的较小候选。读取时仍复核实际长度和总量。对照与普通预览不启用该通道。Windows 实时排版和 Android 试读共用选字与回退规则。Android 只允许两个系统字体目录内的直接子文件。
 
 在安装 Meiryo 的 Windows 上，构建 `fl_view_host` 的 release 示例后，进入 `bindings/flutter/example` 执行 `flutter test tool/device_fonts_test.dart`，验证字体选择、失败回退及恢复原始像素。自定义 `FL_TEST_EXE` 和 `FL_TEST_FONTS` 可改测打包后的宿主及其随包字体。
 

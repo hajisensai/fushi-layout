@@ -22,16 +22,22 @@ void main() {
         [299, 600, 1.5],
         [360, 640, 2]
       ];
+      final scenarios = [
+        for (final axis in axes) (axis, 'light'),
+        // 只切换宿主正文主题，确认无论横纵尺寸如何，系统媒体偏好都保持独立。
+        (axes.last, 'dark'),
+        (axes.last, 'sepia'),
+      ];
       final run = await Process.run('node', [
         '$root/crates/fl_host/tests/viewport.mjs',
-        jsonEncode(axes),
+        jsonEncode([for (final (axis, _) in scenarios) axis]),
         touch ? '--media-touch' : '--media',
         '--with-pointers'
       ]);
       expect(run.exitCode, 0, reason: run.stderr.toString());
       final snapshot = jsonDecode(run.stdout as String) as Map;
       final states = snapshot['states'] as List;
-      expect(states.length, axes.length);
+      expect(states.length, scenarios.length);
       final queries = [for (final item in states.first) item[0] as String];
       expect(queries.length, greaterThanOrEqualTo(57));
       final session = FlSession(await PreviewTransport.start(
@@ -65,11 +71,12 @@ void main() {
       final expected = List<int>.filled(queries.length, 0);
       final differences = <String>{};
       FlRaster? prior;
-      for (var i = 0; i < axes.length; i++) {
-        final axis = axes[i];
+      for (var i = 0; i < scenarios.length; i++) {
+        final (axis, theme) = scenarios[i];
         final view = FlSettings(
             size: ui.Size(axis[0].toDouble(), axis[1].toDouble()),
             dpr: axis[2].toDouble(),
+            theme: theme,
             pointers: pointers);
         final page = prior == null
             ? await session.loadInteractive(html, view)
@@ -83,13 +90,21 @@ void main() {
           expect(row[0], queries[j]);
           if (i > 0 && row[1] != states[i - 1][j][1]) expected[j]++;
           if (parts.first[j] != row[1].toString()) differences.add(queries[j]);
-          expect(counts[j], expected[j], reason: '$axis ${queries[j]}');
+          expect(counts[j], expected[j], reason: '$axis $theme ${queries[j]}');
         }
         prior = page;
       }
       print(
-          '查询 ${queries.length}，视图 ${axes.length}，变化 ${expected.reduce((a, b) => a + b)}，不同查询 $differences');
+          '查询 ${queries.length}，视图 ${scenarios.length}，变化 ${expected.reduce((a, b) => a + b)}，不同查询 $differences');
       expect(expected.reduce((a, b) => a + b), greaterThan(0));
+      for (final scheme in ['light', 'dark']) {
+        final query = queries.indexOf('(prefers-color-scheme: $scheme)');
+        expect(query, isNonNegative);
+        expect(expected[query], 0);
+        for (final row in states) {
+          expect(row[query][1], scheme == 'light' ? 1 : 0);
+        }
+      }
       expect(differences, isEmpty);
     },
         skip: Platform.environment['FL_CHROME'] == null

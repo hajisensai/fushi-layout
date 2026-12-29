@@ -1,22 +1,18 @@
-import 'dart:io';
 import 'dart:ui' show SemanticsAction;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi_layout/session.dart';
 import 'package:fushi_layout/spread.dart';
 import 'package:fl_view_example/page_demo.dart';
-import 'package:fl_view_example/preview_transport.dart';
+import 'reader_transport.dart';
+import 'tracked_transports.dart';
 
 void main() {
   testWidgets('原生对开缩放后点击、跨缝拖选、翻页和跨方向书签', (tester) async {
     await tester.binding.setSurfaceSize(const Size(940, 710));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    final root = Directory.current.parent.parent.parent.path;
-    Future<FlTransport> connect() => PreviewTransport.start(
-        executable: Platform.environment['FL_TEST_EXE'] ??
-            '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}',
-        resourceRoot:
-            Platform.environment['FL_TEST_FONTS'] ?? '$root/conformance/fonts');
+    final processes = TrackedTransports();
+    Future<FlTransport> connect() => processes.watch(connectReader());
     await tester.pumpWidget(MaterialApp(home: PageDemo(connect: connect)));
     final view = find.byType(FlSpreadView);
     FlSpreadView current() => tester.widget<FlSpreadView>(view);
@@ -127,17 +123,11 @@ void main() {
     expect(spread().first.first!.anchor.chapter, firstChapter);
     expect(spread().first.index, 0);
     await tester.pumpWidget(const SizedBox());
-    await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 100)));
-    await tester.pump();
+    await until(() => processes.done);
+    processes.verify();
   });
   testWidgets('奇数末页保留空白侧，空白和中缝不会命中文字', (tester) async {
-    final root = Directory.current.parent.parent.parent.path;
-    final transport = (await tester.runAsync(() => PreviewTransport.start(
-        executable: Platform.environment['FL_TEST_EXE'] ??
-            '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}',
-        resourceRoot: Platform.environment['FL_TEST_FONTS'] ??
-            '$root/conformance/fonts')))!;
+    final transport = (await tester.runAsync(connectReader))!;
     final session = FlSession(transport);
     addTearDown(session.close);
     final raster = (await tester.runAsync(() => session.loadChapter(

@@ -5,9 +5,12 @@ import 'package:unorm_dart/unorm_dart.dart' as unicode;
 
 /// 应用选中的本机字体。文件路径只留在宿主，不能来自 HTML、CSS 或脚本。
 final class FlDeviceFont {
-  const FlDeviceFont(this.file, {this.index = 0});
+  const FlDeviceFont(this.file, {this.index = 0}) : _catalogBytes = null;
+  const FlDeviceFont._scanned(this.file, this.index, this._catalogBytes);
   final File file;
   final int index;
+  // 扫描值只用于挑选候选。实际读取时仍须复核文件和剩余容量。
+  final int? _catalogBytes;
   String get name => file.uri.pathSegments.last;
   // APFS 可返回分解形式的浊音或重音。只规范化显示和检索键，不把它们用作路径。
   String get label => '${unicode.nfc(name)}  #$index';
@@ -90,10 +93,11 @@ final class FlDeviceFont {
           try {
             final file = await entry.open();
             try {
-              if (await file.length() > maxBytes) continue;
+              final bytes = await file.length();
+              if (bytes > maxBytes) continue;
               final count = _count(await file.read(12));
               for (var i = 0; i < count; i++) {
-                result.add(FlDeviceFont(entry, index: i));
+                result.add(FlDeviceFont._scanned(entry, i, bytes));
               }
             } finally {
               await file.close();
@@ -126,9 +130,16 @@ final class FlDeviceFont {
   }) {
     final result = <FlDeviceFont>[if (selected != null) selected];
     final byName = <String, FlDeviceFont>{};
+    int? selectedSize = selected?._catalogBytes;
     for (final face in catalog) {
       byName.putIfAbsent('${searchKey(face.name)}#${face.index}', () => face);
+      if (selected != null && face.file.path == selected.file.path) {
+        selectedSize ??= face._catalogBytes;
+      }
     }
+    // TTC 的一个字面也要传输整个文件。仅限制字面个数会让排在末尾的
+    // 大字体挤爆整条链，使用户明确选择的首选字体也无法打开。
+    int remaining = maxTotal - (selectedSize ?? 0);
     void choose(List<String> names) {
       if (result.length >= maxCount) return;
       for (final name in names) {
@@ -140,6 +151,9 @@ final class FlDeviceFont {
             return;
           continue;
         }
+        final size = candidate._catalogBytes ?? 0;
+        if (size > remaining) continue;
+        remaining -= size;
         result.add(candidate);
         return;
       }
