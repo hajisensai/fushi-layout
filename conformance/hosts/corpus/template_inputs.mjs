@@ -18,10 +18,11 @@ export const cases = [
   ['manga-touch-horizontal', ['朝の空', '船が来た'], []],
   ['manga-touch-vertical', ['朝の空', '船が来た'], []],
   ['srs-question', ['通う', '図書館'], ['srs-question.js', 'srs-lookup.js']],
-  ['srs-answer', ['通う', '図書館', 'かよう', '五段'], ['srs-answer.js', 'srs-lookup.js']],
+  ['srs-answer', ['通う', '図書館', 'かよう', '五段'], ['srs-answer.js', 'srs-lookup.js'],
+    { label:'All definitions', hidden:['五段'] }],
   ['tools', ['港', '船着き場', '灯台'], []],
-].map(([name, words, resources]) => ({
-  name, words, resources,
+].map(([name, words, resources, disclosure]) => ({
+  name, words, resources, disclosure,
   vertical: name.endsWith('-vertical'),
   orient: name.endsWith('-vertical') || name.endsWith('-horizontal'),
   scripts: name !== 'tools',
@@ -35,6 +36,17 @@ const types = {
 export const sha = data => createHash('sha256').update(data).digest('hex');
 export function check(ok, reason = '公开模板输入无效') {
   if (!ok) throw new Error(reason);
+}
+
+/** 闭合态先查可见部分，展开后仍须验证原清单里的全部词。 */
+export function foldedPage(page) {
+  if (!page.disclosure) return page;
+  const { label, hidden } = page.disclosure;
+  check(page.scripts && label?.trim() && hidden.length && new Set(hidden).size === hidden.length &&
+    hidden.every(word => word.trim() && page.words.includes(word)), '折叠步骤与正文清单不匹配');
+  const words = page.words.filter(word => !hidden.includes(word));
+  check(words.length > 0, '闭合态没有可验证的正文');
+  return { ...page, words };
 }
 
 function read(path, limit, digest) {

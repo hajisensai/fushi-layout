@@ -1,11 +1,9 @@
 // 隔离的本机 Chrome 运行同一份页面。保留页面自己的 CSS、脚本和字体链。
 // 此处只比较内容、方向、脚本和可操作性，不把系统回退字体下的像素计入规范基线。
-import { once } from 'node:events';
-import { rmSync } from 'node:fs';
 import {
-  Cdp, createPageTarget, evaluateString, launch, navigateAndWaitLoad, waitEmulatedMetrics,
+  Cdp, closeBrowser, createPageTarget, evaluateString, launch, navigateAndWaitLoad, waitEmulatedMetrics,
 } from '../../reference/extract.mjs';
-import { check, checkOrientation, checkProgression, checkResources, view } from './template_inputs.mjs';
+import { check, checkOrientation, checkProgression, checkResources, foldedPage, view } from './template_inputs.mjs';
 import { verifyPng } from './template_png.mjs';
 
 const policy = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; " +
@@ -32,20 +30,48 @@ export function response(page, base, request, type, loaded) {
 
 // 浏览器侧只返回布尔值、数量以及第一个样本的矩形。跨标签拆成多个字素的 OCR
 // 仍按实际文本节点创建 Range，不依赖内联标签数或应用私有选择器。
-async function inspect(words, select) {
+async function inspect(words, select, disclosure, action) {
+  if (disclosure) {
+    // 卡面会用 ::before 输出本地化标题，textContent 本身只有计数。
+    const hasLabel = summary => [summary, ...summary.querySelectorAll('*')].some(el => {
+      if (getComputedStyle(el).visibility !== 'visible' || !el.getClientRects().length) return false;
+      return el.textContent.includes(disclosure.label) || ['::before', '::after'].some(pseudo =>
+        getComputedStyle(el, pseudo).content === JSON.stringify(disclosure.label));
+    });
+    const labels = [...document.querySelectorAll('details > summary')].filter(hasLabel);
+    if (labels.length !== 1) throw Error('找不到唯一的可见折叠标题');
+    const summary = labels[0], owner = summary.parentElement;
+    if (owner.querySelector(':scope > summary') !== summary || owner.open !== (action === 'close')) {
+      throw Error('折叠标题的归属或初始状态错误');
+    }
+    if (action !== 'initial') summary.click();
+    if (owner.open !== (action === 'open')) throw Error('折叠状态未改变');
+  }
   await document.fonts.ready;
   await new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)));
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   const runs = [];
   const range = new Range();
   let text = '';
+  // 强制测量在部分浏览器里能取得折叠内容的矩形，仍须逐层检查所属槽位。
+  function collapsed(node) {
+    for (let el = node.parentElement; el; el = el.parentElement) {
+      if (el.localName === 'details' && !el.open &&
+          !el.querySelector(':scope > summary')?.contains(node)) return true;
+    }
+    return false;
+  }
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (node.parentElement.closest('style,script,noscript,template')) continue;
+    if (collapsed(node)) continue;
     if (getComputedStyle(node.parentElement).visibility !== 'visible') continue;
     range.selectNodeContents(node);
     if (![...range.getClientRects()].some(r => r.width > 0 && r.height > 0)) continue;
     runs.push({ node, start:text.length });
     text += node.data;
+  }
+  if (disclosure && action !== 'open' && disclosure.hidden.some(word => text.includes(word))) {
+    throw Error('折叠内容仍被读取');
   }
   function point(at) {
     const run = runs.findLast(item => item.start <= at);
@@ -150,11 +176,20 @@ async function pageResult(cdp, page) {
     await waitEmulatedMetrics(cdp, sid, { vw:view.width, vh:view.height, dpr:view.dpr });
     await navigateAndWaitLoad(cdp, sid, base + 'index.html');
     const select = page.name.startsWith('manga-');
-    const js = '(' + inspect.toString() + ')(' + JSON.stringify(page.words) + ',' + select + ')';
-    const result = JSON.parse(await evaluateString(cdp, sid, js, {awaitPromise:true}));
-    check(result.present && result.hit && result.nodes > 0, '浏览器缺少样本或命中目标');
-    check(result.fonts === 0, '浏览器字体异常');
-    check(page.touch ? result.coarse : result.fine, '浏览器未提供对应指针');
+    const inspectState = async (words, action) => {
+      const args = JSON.stringify([words, select, page.disclosure, action]);
+      const js = '(' + inspect.toString() + ')(...' + args + ')';
+      const result = JSON.parse(await evaluateString(cdp, sid, js, {awaitPromise:true}));
+      check(result.present && result.hit && result.nodes > 0, '浏览器缺少样本或命中目标');
+      check(result.fonts === 0, '浏览器字体异常');
+      check(page.touch ? result.coarse : result.fine, '浏览器未提供对应指针');
+      const png = await cdp.send('Page.captureScreenshot', { format:'png', fromSurface:true }, sid);
+      verifyPng(png.data, view);
+      return { result, png:png.data };
+    };
+    const closed = foldedPage(page);
+    const initial = await inspectState(closed.words, 'initial');
+    const { result, png } = page.disclosure ? await inspectState(page.words, 'open') : initial;
     if (select) check(result.selected === !page.touch, '浏览器拖选与翻页模式不符');
     if (select) {
       check(result.boxes.length === page.words.length);
@@ -162,11 +197,14 @@ async function pageResult(cdp, page) {
     } else {
       checkOrientation(page, result.rect);
     }
-    const png = await cdp.send('Page.captureScreenshot', { format:'png', fromSurface:true }, sid);
-    verifyPng(png.data, view);
+    if (page.disclosure) {
+      const folded = await inspectState(closed.words, 'close');
+      check(initial.png !== png && folded.png !== png, '展开与收起没有更新浏览器画面');
+    }
     await resources.verify();
     check(exceptions === 0 && logs === 0, '浏览器页面脚本或日志报错');
-    return { nodes:result.nodes, selected:result.selected, exceptions, logs };
+    return { nodes:result.nodes, selected:result.selected, exceptions, logs,
+      ...(page.disclosure && { toggles:2 }) };
   } finally {
     for (const off of stop) off();
     await cdp.send('Target.closeTarget', {targetId}).catch(() => {});
@@ -175,22 +213,14 @@ async function pageResult(cdp, page) {
 
 export async function withBrowser(chrome, visit) {
   const timeout = 30000;
-  const {proc, transport, profile} = await launch(chrome, timeout);
+  const launched = await launch(chrome, timeout);
+  let cdp;
   try {
-    const cdp = await Cdp.connect(transport, timeout);
-    try {
-      const { product } = await cdp.send('Browser.getVersion');
-      check(/^(Headless)?Chrome\/[0-9.]+$/.test(product));
-      return await visit(page => pageResult(cdp, page), product);
-    } finally {
-      cdp.ws.close();
-    }
+    cdp = await Cdp.connect(launched.transport, timeout);
+    const { product } = await cdp.send('Browser.getVersion');
+    check(/^(Headless)?Chrome\/[0-9.]+$/.test(product));
+    return await visit(page => pageResult(cdp, page), product);
   } finally {
-    if (proc.exitCode === null && proc.signalCode === null) {
-      const close = once(proc, 'exit');
-      proc.kill();
-      await close;
-    }
-    rmSync(profile, { recursive:true, force:true, maxRetries:3, retryDelay:100 });
+    await closeBrowser(cdp, launched);
   }
 }
