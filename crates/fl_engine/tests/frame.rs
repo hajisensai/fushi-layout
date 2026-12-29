@@ -26,6 +26,116 @@ fn options() -> RenderOptions {
 }
 
 #[test]
+fn opaque_css_boxes_do_not_leak_underpaint_at_fractional_dpr() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+
+    // 相同的可见色块分别由单层、两层完全重合的背景、以及带实心边框的背景产生。
+    // 上下左右四边都必须遮住底色，且不改变布局坐标。
+    for dpr in [1.25, 1.5, 1.75, 2.] {
+        let opts = RenderOptions {
+            viewport_width: 48.,
+            viewport_height: 48.,
+            device_pixel_ratio: dpr,
+            ..options()
+        };
+        let paint = |css: &str| {
+            let html = format!(
+                "<!doctype html><style>body{{margin:0}}div{{position:absolute;\
+                 top:15px;left:13px;width:16px;height:12px;background:#2468ac}}\
+                 {css}</style><div></div>"
+            );
+            with_backend(GlyphMetricsBackend::Exact, || {
+                let (output, fonts, frame) = render_frame(
+                    DomTree::parse(&html),
+                    Path::new("."),
+                    &opts,
+                    &Axes::default(),
+                )
+                .unwrap();
+                let rect = output.layout_dump.root.children[1].children[0].rect;
+                (rect, fl_engine::rasterize(&frame, &fonts).unwrap())
+            })
+        };
+        let (rect, plain) = paint("");
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (13., 15., 16., 12.)
+        );
+        for css in [
+            "div::after{content:'';position:absolute;inset:0;background:#2468ac}div{background:#f00}",
+            "div{top:3px;border-top:12px solid white}",
+            "div{left:1px;border-left:12px solid white}",
+        ] {
+            let (_, actual) = paint(css);
+            let differences = actual.pixels().iter().zip(plain.pixels()).filter(|(a,b)| a != b).count();
+            assert_eq!(differences, 0, "dpr={dpr} {css}");
+        }
+        let colored = plain
+            .pixels()
+            .iter()
+            .filter(|p| p.red() == 0x24 && p.green() == 0x68 && p.blue() == 0xac)
+            .count();
+        assert_eq!(colored, (16. * 12. * dpr * dpr) as usize);
+    }
+}
+
+#[test]
+fn shared_device_edges_match_one_solid_box_for_even_and_odd_lengths() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+
+    for dpr in [1.25, 1.5, 1.75, 2.25] {
+        let opts = RenderOptions {
+            viewport_width: 32.,
+            viewport_height: 32.,
+            device_pixel_ratio: dpr,
+            ..options()
+        };
+        let paint = |content: &str| {
+            let html = format!(
+                "<!doctype html><style>body{{margin:0}}div{{position:absolute;\
+                left:0;top:0;width:15px;height:15px;background:black}}</style>{content}"
+            );
+            with_backend(GlyphMetricsBackend::Exact, || {
+                let (_, fonts, frame) = render_frame(
+                    DomTree::parse(&html),
+                    Path::new("."),
+                    &opts,
+                    &Axes::default(),
+                )
+                .unwrap();
+                fl_engine::rasterize(&frame, &fonts).unwrap()
+            })
+        };
+        let expected = paint("<div></div>");
+        for first in [7, 8] {
+            let second = 15 - first;
+            for (start, size) in [("left", "width"), ("top", "height")] {
+                let actual = paint(&format!(
+                    "<div style='{size}:{first}px'></div><div style='{start}:{first}px;{size}:{second}px'></div>"
+                ));
+                let different = expected
+                    .pixels()
+                    .iter()
+                    .zip(actual.pixels())
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(different, 0, "dpr={dpr} {size}={first}+{second}");
+            }
+        }
+        // 外框落在整 CSS 像素，内沿却在分数设备像素。裁剪与内外边须取同一条线。
+        let simple = paint("<div style='width:16px;height:16px'></div>");
+        let nested = paint("<div style='width:14px;height:14px;border:1px solid black;overflow:hidden;background:red'><div style='width:14px;height:14px'></div></div>");
+        let different = simple
+            .pixels()
+            .iter()
+            .zip(nested.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(different, 0, "dpr={dpr} 边框和裁剪不同步");
+    }
+}
+
+#[test]
 fn axes_are_applied_before_author_css() {
     let axes = Axes {
         writing_mode: "vertical-rl",

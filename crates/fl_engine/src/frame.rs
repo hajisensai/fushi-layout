@@ -440,6 +440,76 @@ pub(crate) fn snapped(rect: Rect, scale: f64) -> Rect {
     }
 }
 
+/// 对齐的是共享边，而不是各盒的位移或尺寸。相邻两块即使宽度一奇一偶，
+/// 交界处也只会得到同一条设备格线。内外沿都从原坐标映射，避免二次取整。
+fn align_device_edges(rect: &mut Rect, widths: Option<&mut [f64; 4]>, dpr: f64) -> bool {
+    let edges = [rect.y, rect.x + rect.width, rect.y + rect.height, rect.x];
+    if edges.iter().any(|v| v.fract() != 0.)
+        || widths
+            .as_ref()
+            .is_some_and(|w| w.iter().any(|v| v.fract() != 0.))
+    {
+        return false;
+    }
+    let outer = snapped(*rect, dpr);
+    let mut changed = outer != *rect;
+    if let Some(widths) = widths {
+        let snap = |v: f64| (v * dpr + 0.5).floor();
+        for ((w, edge), direction) in widths.iter_mut().zip(edges).zip([1., -1., -1., 1.]) {
+            let width = (snap(edge + direction * *w) - snap(edge)) * direction / dpr;
+            changed |= width != *w;
+            *w = width;
+        }
+    }
+    *rect = outer;
+    changed
+}
+
+fn uses_device_grid(dpr: f64) -> bool {
+    dpr >= 1.
+        && dpr.fract() != 0.
+        && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+}
+
+/// 仅对引擎生成的直角盒和矩形裁剪使用设备网格。布局、字形和装饰线保留各自的精度。
+/// 已映射的几何不再按 CSS 像素取整。一般变换组仍处在局部坐标系内，整组跳过。
+fn align_publication_boxes(commands: &mut [Command], dpr: f64) -> Result<(), String> {
+    if !uses_device_grid(dpr) {
+        return Ok(());
+    }
+    let mut i = 0;
+    while i < commands.len() {
+        match &mut commands[i] {
+            Command::PushTransform { .. } => i = crate::transform_raster::group_end(commands, i)?,
+            Command::Box {
+                rect,
+                radii,
+                widths,
+                transformed,
+                bleed: None,
+                ..
+            } if !*transformed && *radii == [[0.; 2]; 4] => {
+                *transformed = align_device_edges(rect, widths.as_mut(), dpr);
+            }
+            Command::Push {
+                clip:
+                    Some(Clip {
+                        rect,
+                        radii,
+                        transform: None,
+                    }),
+                transformed,
+                ..
+            } if !*transformed && *radii == [[0.; 2]; 4] => {
+                *transformed = align_device_edges(rect, None, dpr);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 fn mix_border(a: [u8; 4], b: [u8; 4], coverage: f64) -> [u8; 4] {
     let alpha_a = f64::from(a[3]) * (1. - coverage);
     let alpha_b = f64::from(b[3]) * coverage;
@@ -621,6 +691,16 @@ impl Scene {
 
     pub fn background_item(&mut self, rect: Rect, radii: Radii, color: [u8; 4], transformed: bool) {
         self.background_item_source(rect, radii, color, None, transformed);
+    }
+
+    /// 网格线段已经按共同的中心线和交点分配了覆盖区。逐段再吸附两侧
+    /// 会改变线宽并把窄线移出所属网格。保留线段的原始覆盖率与交点归属。
+    pub(crate) fn grid_segment(&mut self, rect: Rect, color: [u8; 4]) {
+        let start = self.command_count();
+        self.box_item(snapped(rect, 1.), [[0.; 2]; 4], None, color);
+        if uses_device_grid(self.dpr) {
+            self.mark_transformed(start);
+        }
     }
 
     /// 给 `start` 之后录下、尚无源色的盒与描边补上光栅流水线源色：颜色等于表中某个量化色时
@@ -1287,6 +1367,7 @@ impl Scene {
             windows_marks::align(&mut self, registry)?;
         }
         self.materialize(dpr, viewport, mode)?;
+        align_publication_boxes(&mut self.commands, dpr)?;
         // 单独合成的滚动内容没有可靠的 RGB 底色。用现有透明组明确表达隔离，
         // 即使组的不透明度为 1，也不能在其内部预混 LCD 子像素颜色。
         #[cfg(all(windows, feature = "windows-skia"))]

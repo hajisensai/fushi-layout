@@ -233,6 +233,29 @@ fn device_geometry(
     transformed: bool,
 ) -> (f64, Transform, Bounds, Radii, Option<[f64; 4]>) {
     let (bounds, radii, widths) = paint_hints::snapped_geometry(bounds, radii, widths, transformed);
+    // 整设备像素的外框和边宽必须在转成 f32 前还原。先在 CSS 坐标里用 f32
+    // 算描边中线再缩放，可能使右下角只有 254/255 的覆盖率，透出被遮住的底色。
+    // 要求从设备坐标反算能精确回到输入，不能把变换产生的亚像素当作舍入误差。
+    if transformed && xf.is_identity() && radii == [[0.; 2]; 4] && dpr.fract() != 0. {
+        let on_grid = |v: &f64| (v * dpr).round() / dpr == *v;
+        let [x, y, w, h] = bounds;
+        if [x, y, x + w, y + h].iter().all(on_grid) && widths.iter().flatten().all(on_grid) {
+            let pixel = |v: f64| (v * dpr).round();
+            let device = [
+                pixel(x),
+                pixel(y),
+                pixel(x + w) - pixel(x),
+                pixel(y + h) - pixel(y),
+            ];
+            return (
+                1.,
+                Transform::identity(),
+                device,
+                radii,
+                widths.map(|ws| ws.map(pixel)),
+            );
+        }
+    }
     (1., ctm(dpr, xf), bounds, radii, widths)
 }
 
