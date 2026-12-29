@@ -1,4 +1,4 @@
-// 在 Fushi 工作区外运行，直接加载其数据库、阅读器逻辑和本仓库的 Flutter 宿主。
+// 用 Fushi 工作区的实际 Flutter 包、数据库与阅读器逻辑，连接本仓库编译出的宿主进程。
 // 只用自建临时库和 smoke.py 的第二本原创书，不接收用户数据库路径。
 import 'dart:convert';
 import 'dart:io';
@@ -14,10 +14,7 @@ import 'package:fushi_audio/fushi_audio.dart';
 import 'package:fushi_core/fushi_core.dart';
 import 'package:sqlite3/sqlite3.dart' as sqlite;
 
-import '../../../../bindings/flutter/lib/fushi_layout.dart';
-import '../../../../bindings/flutter/lib/preview_transport.dart';
-import '../../../../bindings/flutter/lib/session.dart';
-import '../../../../bindings/flutter/lib/reader.dart';
+import 'native_bookmark_replay.dart';
 
 Map<String, dynamic> readMap(String path) =>
     jsonDecode(File(path).readAsStringSync()) as Map<String, dynamic>;
@@ -52,6 +49,7 @@ void main() {
     final result = Platform.environment['FL_READER_RESULT']!;
     final manifest = readMap('$out/manifest.json');
     final batch = manifest['run'] as String;
+    final String? comparisonId = manifest['comparison']?['id'] as String?;
     expect(batch, matches(RegExp(r'^run-[a-zA-Z0-9]{6}$')));
     final dir = '$out/$batch';
     final book = (manifest['books'] as List).singleWhere(
@@ -67,6 +65,8 @@ void main() {
         '$root/conformance/fonts/files/$name',
       ).readAsBytes();
     }
+    final library = Platform.environment['FL_DART_LIBRARY'];
+    final native = library != null && library.isNotEmpty;
     final records = <Map<String, dynamic>>[];
     for (final section in [0, 1]) {
       final chapter = book['chapters'][section];
@@ -81,7 +81,7 @@ void main() {
       ]) {
         final path = '${temp.path}/$section-$origin.db';
         await seed(path, section);
-        late FlChapterPoint saved;
+        late BookmarkPoint saved;
         late int norm;
         for (final profile in [origin, target]) {
           final first = profile == origin;
@@ -92,23 +92,17 @@ void main() {
           final map = readMap('$dir/cases/$caseId/anchor-map.json');
           expect(map['caseId'], caseId);
           expect(map['pass'], true);
+          expect(map['comparisonId'], comparisonId);
           for (final stage in ['render', 'baseline']) {
-            expect(
-              map['version'],
-              readMap('$dir/cases/$caseId/$stage.json')['version'],
-            );
+            final savedStage = readMap('$dir/cases/$caseId/$stage.json');
+            expect(map['version'], savedStage['version']);
+            if (stage == 'baseline') {
+              expect(savedStage['comparison']?['id'], comparisonId);
+            }
           }
           final entry =
               'EPUB/${section == 0 ? "one" : "two"}.fl-$section-$profile.html';
           final html = await File('$dir/books/b02/$entry').readAsString();
-          final view = FlSettings(
-            size: ui.Size(
-              (config['width'] as num).toDouble(),
-              (config['height'] as num).toDouble(),
-            ),
-            dpr: (config['dpr'] as num).toDouble(),
-            mode: chapter['served'][profile]['writingMode'] as String,
-          );
           final db = FushiDatabase.atFile(path, isMainProcess: false);
           try {
             final store = ReaderProgressStore(db);
@@ -128,7 +122,7 @@ void main() {
               expect(opened!.bookUid, 'b02');
               expect(opened.sectionIndex, section);
               expect(opened.normCharOffset, norm);
-              expect(opened.charOffset, saved.anchor.unit);
+              expect(opened.charOffset, saved.unit);
               expect(jump.charOffset, opened.charOffset);
               final range = (
                 section: section,
@@ -139,180 +133,123 @@ void main() {
               expect(readerBookmarkOnPage([rows.last], range), isNull);
               expect(readerBookmarkOnPage(rows, range), same(rows.first));
             }
-            final session = FlSession(
-              await PreviewTransport.start(
-                executable:
-                    '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}',
-                read: (kind, key, limit) async {
-                  final bytes = fonts[key];
-                  return kind == 'font' &&
-                          bytes != null &&
-                          bytes.length <= limit
-                      ? bytes
-                      : null;
-                },
+            final session = await BookmarkSession.open(
+              root: root,
+              library: library,
+              fonts: fonts,
+              html: html,
+              entry: entry,
+              chapter: key,
+              units: total,
+              size: ui.Size(
+                (config['width'] as num).toDouble(),
+                (config['height'] as num).toDouble(),
               ),
+              dpr: (config['dpr'] as num).toDouble(),
+              mode: chapter['served'][profile]['writingMode'] as String,
             );
-            FlRaster? current;
             try {
-              final initial = await session.loadChapter(
-                html,
-                view,
-                chapter: key,
-                entry: entry,
-                units: total,
-              );
-              current = initial;
-              final next = await session.restoreBookmark(
-                initial,
-                chapter: key,
-                charOffset: first ? jump.charOffset : opened!.charOffset!,
-                normCharOffset: first
-                    ? (jump.progress * 10000).round()
-                    : opened!.normCharOffset,
-              );
-              initial.image.dispose();
-              current = next.page;
-              if (first) {
-                expect(next.landing, FlBookmarkLanding.approximate);
-                final ref = (map['bookmarks'] as List).singleWhere(
-                  (m) => m['norm'] == 5000,
+              if (!first) {
+                final exact = opened!.charOffset!;
+                final point = await session.restore(
+                  exact,
+                  opened.normCharOffset,
                 );
-                expect(next.point!.anchor.unit, ref['unit']);
-                // 只从参考端取滚动坐标。退出读数和精确位置必须由宿主自己给出。
-                final frame = map['windows'][sample];
-                final moved = await session.scrollTo(
-                  next.page.version,
-                  ui.Offset(
-                    (frame['x'] as num).toDouble(),
-                    (frame['y'] as num).toDouble(),
-                  ),
-                );
-                next.page.image.dispose();
-                current = moved;
-                expect(moved.offset, isNot(next.page.offset));
-                final progress = store.openSession(
-                  'b02',
-                  opened: opened,
-                  anchorOf: (p) => p.charOffset == null
-                      ? ReaderCharAnchor.unmeasured
-                      : ReaderCharAnchor.exact(p.charOffset!),
-                );
-                try {
-                  late FlReadingWindow window;
-                  final live = await flushWithBoundedProbe(
-                    probe: () async {
-                      window = await session.readingWindow(moved);
-                      saved = window.point!;
-                    },
-                    probeBudget: kReaderExitProbeBudget,
-                    onProbeFailure: (e, s) => fail('退出探针失败 $e'),
-                    persist: () async {
-                      final args = readerPositionSaveArgs(
-                        progress: window.progress!,
-                        charOffset: saved.anchor.unit,
-                      );
-                      norm = args.normCharOffset;
-                      final outcome = await progress.commit(
-                        sectionIndex: section,
-                        normCharOffset: norm,
-                        charAnchor: ReaderCharAnchor.exact(args.charOffset!),
-                      );
-                      expect(outcome.inPlace, true);
-                    },
-                  );
-                  expect(live, true);
-                  expect(
-                    [window.read, saved.anchor.unit, window.end],
-                    [frame['read'], frame['start'], frame['end']],
-                  );
-                  expect(
-                    norm,
-                    ((frame['read'] as int) / total * 10000).round(),
-                  );
-                  if (origin.startsWith('desktop')) {
-                    expect(window.read, isNot(saved.anchor.unit));
-                    expect(window.atEnd, origin == 'desktop-horizontal');
-                  }
-                  expect(
-                    saved.anchor.unit,
-                    greaterThan(next.point!.anchor.unit),
-                  );
-                  // 被首边裁掉的字形仍可能是精确锚。只点击用户还能看见的部分。
-                  final visible = saved.rect.intersect(
-                    ui.Offset.zero & moved.size,
-                  );
-                  expect(visible.isEmpty, isFalse);
-                  final hit = await session.hit(moved.version, visible.center);
-                  expect(hit.anchor?.toJson(), saved.anchor.toJson());
-                  await bookmarks.addBookmark(
-                    'b02',
-                    Bookmark(
-                      sectionIndex: section,
-                      normCharOffset: norm,
-                      label: 'exact',
-                      createdAt: DateTime.fromMillisecondsSinceEpoch(2000),
-                      charOffset: saved.anchor.unit,
-                    ),
-                  );
-                } finally {
-                  await progress.close();
-                }
-              } else {
-                expect(next.landing, FlBookmarkLanding.exact);
-                final point = next.point!;
-                expect(point.anchor.toJson(), saved.anchor.toJson());
+                expect(point.anchor, saved.anchor);
                 expect(
-                  [point.path, point.nodeIndex, point.offset],
-                  [saved.path, saved.nodeIndex, saved.offset],
+                  (point.path, point.nodeIndex, point.offset),
+                  (saved.path, saved.nodeIndex, saved.offset),
                 );
-                final hit = await session.hit(
-                  next.page.version,
-                  point.rect.center,
-                );
-                expect(hit.anchor?.toJson(), saved.anchor.toJson());
-                // 同一条持久化位置再由原生分页独立选页，不传旧版页号。
-                final source = await session.loadChapter(
-                  fushiNativePageDocument(html),
-                  view,
-                  chapter: key,
-                  entry: entry,
-                  units: total,
-                );
-                try {
-                  final native = await session.pageForBookmark(
-                    source.version,
-                    chapter: key,
-                    charOffset: opened!.charOffset!,
-                    normCharOffset: opened.normCharOffset,
-                  );
-                  try {
-                    expect(native.landing, FlBookmarkLanding.exact);
-                    expect(native.unplaced, 0);
-                    expect(native.ordered, true);
-                    final selected = native.selected!;
-                    expect(selected.anchor.toJson(), saved.anchor.toJson());
-                    expect(
-                      [selected.path, selected.nodeIndex, selected.offset],
-                      [saved.path, saved.nodeIndex, saved.offset],
-                    );
-                  } finally {
-                    native.image.dispose();
-                  }
-                } finally {
-                  source.image.dispose();
-                }
+                await session.checkHit(point.rect.center, saved);
+                await session.checkPage(exact, opened.normCharOffset, saved);
                 records.add({
                   'caseId': caseId,
                   'version': map['version'],
-                  'unit': opened!.charOffset,
+                  'unit': exact,
                   'path': point.path,
                   'node': point.nodeIndex,
                   'offset': point.offset,
+                  'native': native,
                 });
+                continue;
+              }
+              final next = await session.restore(
+                jump.charOffset,
+                (jump.progress * 10000).round(),
+              );
+              final ref = (map['bookmarks'] as List).singleWhere(
+                (m) => m['norm'] == 5000,
+              );
+              expect(next.unit, ref['unit']);
+              // 只从参考端取滚动坐标。退出读数和精确位置必须由宿主自己给出。
+              final frame = map['windows'][sample];
+              await session.move(
+                ui.Offset(
+                  (frame['x'] as num).toDouble(),
+                  (frame['y'] as num).toDouble(),
+                ),
+              );
+              final progress = store.openSession(
+                'b02',
+                opened: opened,
+                anchorOf: (p) => p.charOffset == null
+                    ? ReaderCharAnchor.unmeasured
+                    : ReaderCharAnchor.exact(p.charOffset!),
+              );
+              try {
+                late BookmarkWindow window;
+                final live = await flushWithBoundedProbe(
+                  probe: () async {
+                    window = await session.readingWindow();
+                    saved = window.point;
+                  },
+                  probeBudget: kReaderExitProbeBudget,
+                  onProbeFailure: (e, s) => fail('退出探针失败 $e'),
+                  persist: () async {
+                    final args = readerPositionSaveArgs(
+                      progress: window.progress,
+                      charOffset: saved.unit,
+                    );
+                    norm = args.normCharOffset;
+                    final outcome = await progress.commit(
+                      sectionIndex: section,
+                      normCharOffset: norm,
+                      charAnchor: ReaderCharAnchor.exact(args.charOffset!),
+                    );
+                    expect(outcome.inPlace, true);
+                  },
+                );
+                expect(live, true);
+                expect(
+                  [window.read, saved.unit, window.end],
+                  [frame['read'], frame['start'], frame['end']],
+                );
+                expect(norm, ((frame['read'] as int) / total * 10000).round());
+                if (origin.startsWith('desktop')) {
+                  expect(window.read, isNot(saved.unit));
+                  expect(window.atEnd, origin == 'desktop-horizontal');
+                }
+                expect(saved.unit, greaterThan(next.unit));
+                // 被首边裁掉的字形仍可能是精确锚。只点击用户还能看见的部分。
+                final visible = saved.rect.intersect(
+                  ui.Offset.zero & session.size,
+                );
+                expect(visible.isEmpty, isFalse);
+                await session.checkHit(visible.center, saved);
+                await bookmarks.addBookmark(
+                  'b02',
+                  Bookmark(
+                    sectionIndex: section,
+                    normCharOffset: norm,
+                    label: 'exact',
+                    createdAt: DateTime.fromMillisecondsSinceEpoch(2000),
+                    charOffset: saved.unit,
+                  ),
+                );
+              } finally {
+                await progress.close();
               }
             } finally {
-              current?.image.dispose();
               await session.close();
             }
           } finally {
@@ -322,7 +259,12 @@ void main() {
       }
     }
     expect(records, hasLength(8));
-    await File(result)
-        .writeAsString(jsonEncode({'run': batch, 'records': records}));
+    await File(result).writeAsString(
+      jsonEncode({
+        'run': batch,
+        'comparisonId': comparisonId,
+        'records': records,
+      }),
+    );
   }, timeout: const Timeout(Duration(minutes: 4)));
 }

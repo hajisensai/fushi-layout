@@ -1,12 +1,12 @@
 # EPUB 阅读器对照
 
-基于 [PR #47](https://github.com/hajisensai/fushi-layout/pull/47) 的 `12c4848`，适配 Fushi 的 `ReaderEngineBundle`、`ReaderViewMode`、原生净化接口和事件桥。Fushi 提供输入，验收顺序见 [GOVERNANCE](../../../GOVERNANCE.md)。
+从 [PR #47](https://github.com/hajisensai/fushi-layout/pull/47) 的导出器演进。当前需使用提供 `ReaderLayoutGeometry` 和 `ReaderChapterHead` 的 Fushi 检出。静态主对照与脚本启动配置共用几何参数，分页组沿用应用的遮罩和安装脚本。Fushi 提供输入，验收顺序见 [GOVERNANCE](../../../GOVERNANCE.md)。
 
 本机 Flutter 与 WKWebView 使用同一份原创注音章节。运行要求、设备与计时口径见[阅读器同机对照](../../../docs/reader-device.md)。该诊断独立于下方的 Fushi 接入测试，两者的结果不能相互替代。
 
 ## 运行
 
-依赖 Node 24、Python 3.10+、Chromium 和本仓库两支 release 程序。Fushi 检出应已按自身流程完成依赖、补丁、i18n 和原生库构建。用与该检出匹配的 Flutter 和 Dart SDK 运行。检测到 `fushi/tool/heavy.dart` 时通过它的 `--here` 模式执行定向 Flutter 测试。每次 prepare 使用独立批次号，防止命中另一批输入的测试缓存。较早的检出仍可直接执行 `flutter test --no-pub`。Flutter 可写自身编译缓存，无需把测试文件复制进 Fushi 仓库。
+依赖 Node 24、Python 3.10+、Chromium 和本仓库两支 release 程序。Fushi 检出应已按自身流程完成依赖、补丁、i18n 和原生库构建。用与该检出匹配的 Flutter 和 Dart SDK 运行。检测到 `fushi/tool/heavy.dart` 时由 Fushi 调度器执行定向 Flutter 测试。新版调度器已忽略旧版 `--here`，会识别本机批次命令的 `--dart-define`。每次 prepare 使用独立批次号，防止命中另一批输入的测试缓存。较早的检出仍可直接执行 `flutter test --no-pub`。Flutter 可写自身编译缓存，无需把测试文件复制进 Fushi 仓库。
 
 下例在本仓库根目录使用 PowerShell。环境变量 `FUSHI_REPO` 指向含 `fushi/` 的 Fushi 检出，默认由 Fushi 调度器检查和准备原生库，需要覆盖时才将 `FUSHI_COMPUTE_LIB` 指向已自行验证的同版动态库，`CHROME` 指向 Chrome for Testing 可执行文件。
 
@@ -28,7 +28,16 @@ node "$reader/host.mjs" verify --out $out
 * `--check-host` 独立解析 OPF，与本机 Fushi 导出的每一章比较顺序、线性标记和翻页方向元数据，按 `fl-epub-rs/1` 格式输出（见 [docs/pagination.md](../../../docs/pagination.md#对照方式)）。七组用例覆盖：默认排版、乱序清单、重复引用、非线性引用，以及缺省、从左到右、从右到左三种翻页方向。它只核对书脊元数据。实际翻页顺序与链接激活另跑下方的原生导航用例。
 * `prepare` 也接受本机受信任的 EPUB 路径或目录。每次生成独立的 `run-*`，不清空先前批次。尽量选择新输出目录。仅在自己的机器保留解包文件、日志、转储、差异和清单。只有 `summary.json` 是脱敏报告，分享前仍应复核。
 * `prepare --profiles desktop-horizontal,desktop-vertical` 可只跑部分组合。部分组合用 `summary` 看统计，不能通过 `verify`。单章排查可对 `render` 加 `--only b01/ch0000`；修改引擎后复用同一参考运行 `baseline` 即可。
+* `render` 或 `baseline` 中断时，本批次保留未完成标记，汇总和验收会拒绝混用新旧结果。请在同一批次重跑中断的命令。若用 `render --only` 分次恢复，需覆盖中断命令选中的全部用例，再执行 `baseline`。同一批次的写入命令按顺序执行，命令内部仍可并发渲染。
+* `baseline` 使用 `fl-conformance diff` 的默认数组输出。比对器应用容差后，无差异时应返回 0 和空数组，有差异时返回 1 和非空数组。两者不符时按工具错误处理。
+* 每次渲染按用途分别绑定活页、定格页、字体诊断页及特征文件。诊断副本的样式导入、字体和插图也按浏览器实际请求核对。`baseline` 先检查转储格式、浏览器版本、用例、组合、视口和 DPR，再要求引擎在本次调用中生成对应的新转储。原生结果和差异数组随对照轮次绑定，重新归类、汇总、锚点和书签复核均会检查，不能用同编号的旧文件覆盖。文件摘要只留在本机。
+* 历史批次缺少转储摘要时仍可诊断。重跑 `baseline` 会先核对旧文件身份，无法追溯同一版本下过去的内容替换。要取得完整的来源证据，请从 `render` 开始完整重录。
+* `baseline --glyph-metrics exact` 用引擎的出版排版度量，其余对照按所选后端处理，默认匹配本机的浏览器平台。每次完整对照生成独立编号。同一次渲染也不能混用不同对照轮次或度量后端的结果。重跑 `baseline` 后需要重新生成锚点，才能重放对应的书签。公开汇总只保留度量后端名称。
+* 修改差异归类规则后，可执行 `node "$reader/host.mjs" classify --out $out`。它核对本地差异与对照记录后更新机制归类，保留原来的通过状态、差异数量和种类。旧版没有摘要的记录仅在确认零差异时可重算。非空旧差异、缺失或错放的差异文件需重新执行 `baseline`，可复用当前有效的浏览器参考。
 * `verify` 和 `summary` 都写脱敏报告。只有六组连续模式全部得到可信参考、全部严格通过，`verify` 才返回 0。缺组合、未判定或引擎差异返回非零。用例必须对应同一批次和同一次渲染。脚本报错、未完成恢复、字体回退、字体加载失败、外网请求在参考端单独记为不可判定。诊断副本只用于归类。
+* `prepare` 先按清单逐个核验本批字体副本，再复制到每本书独立的 `__fl_fonts` 目录，重名时追加序号。诊断时从 Chromium 读取当前视口启用的样式表及 `@import`，按书内相对地址解析。同一资源在一页内只计一次，副本不覆盖原书或上次结果。导入最多展开 16 层、256 条。
+* 各阶段均按 `job.json` 核对书目、抽样数量、逐章下标和已选组合。标准组合的视口、DPR、书写方向及统计分组还要与 `profiles.mjs` 对应。重排章节、改抽样或改组合需重新 `prepare`。
+* `render.json` 在本机记录批次、章序、浏览器版本、当前组合、章节 HTML、启动配置、阅读器脚本、分页定格输入和浏览器实际请求的书内样式表（含嵌套 `@import`）、字体及插图的联合摘要。清单和摘要不进入脱敏汇总。旧版无完整来源的记录需从已有的 `prepare` 产物重跑 `render` 和 `baseline`。只改某例 HTML 时可用 `render --only` 更新受影响用例后重跑 `baseline`。共享资源改动须重录引用它的所有组合。更换 Chromium 版本须完整重录。
 * 桌面和手机为 Chromium 的两套模拟视口。连续模式按横排、竖排、跟随原书的深色分组，保留 Fushi 样式与净化，采用标准模式和锁定字体。分页参考组保留阅读器引擎与多栏布局，检查静态定格前后 L1 保真。它独立汇总，不参与主对照通过率。这些结果不含移动真机、L2、L3，也不足以批准 WebView 切换。
 
 ## 多语种插图书
@@ -55,6 +64,8 @@ python "$reader/smoke.py" --check-illustrated $out
 
 `prepare --study-samples N` 按每章原生学习单位数等距抽取至多 N 项（1–64，超过一项时包含首尾）。不指定时跳过这项导出。沿用 Fushi 的 chapterPlainText、chapterCharacterCount 和 studyCharClassOf。首码点可还原内容，含此信息的 manifest.json 和原始转储只留在本机。
 
+独立检查 Unicode 范围可运行 `node --test conformance/hosts/reader/anchors_unicode.test.mjs`。准备好锁定字体并设置 `CHROME` 后，再运行 `node --test conformance/hosts/reader/anchors_unicode.browser.test.mjs`。后者对原创章节指定学习单位起点，检查真实换行和 Range 边界，不替代下方的 Fushi 实测。
+
 在仓库根目录准备上述环境，运行两本原创书的定位回归。
 
 ```powershell
@@ -69,11 +80,24 @@ node "$reader/host.mjs" verify --out $out
 node "$reader/host.mjs" anchors --out $out --chrome $env:CHROME
 ```
 
-`anchors` 在单独页面中运行导出的真实 ReaderEngineBundle 和启动配置，不改变 render 的静态主对照。它检查当前批次、浏览器版本和用例标识。每个位置经阅读器 textNodeAtCharOffset、unitStartOffset 和节点基址核对，再按元素路径、文本节点序号、UTF-16 字素偏移与首码点在引擎转储中查找有面积的矩形。注音等非正文子树不能提供命中。每章依次恢复抽样首项、中项、末项和首项，等待两帧后检查定位结果仍在视口内。
+`anchors` 在单独页面中运行导出的真实 ReaderEngineBundle 和启动配置，不改变 render 的静态主对照。它检查当前批次、浏览器版本和用例标识。每个位置经阅读器 textNodeAtCharOffset、unitStartOffset 和节点基址核对，在原始文本节点内按扩展字素取完整 Range。偏移落在字素内部时拒绝命中。初始抽样按 DOM 逻辑顺序前进，RTL 文字也不按屏幕坐标排序。
+
+引擎转储须在相同元素路径、文本节点序号和 UTF-16 偏移处唯一命中同一完整字素，并有面积非零的矩形。附标、异体选择符和 ZWJ 序列也要一致。注音等非正文子树不能提供命中。每章依次恢复抽样首项、中项、末项和首项，等待两帧后检查定位结果仍在视口内。字素原文只在本次核对时读取，不写入锚点报告，也不改变学习单位计数或存档格式。
 
 只有八个组合完整、每章都有可测单位、每个抽样位置和四次跳转都成功且没有页面错误时，anchors 才返回 0。anchors.json 只记录批次与各组计数。该命令独立于 verify，不比较像素、翻页几何或原生宿主的持久化。分页参考组可能通过锚点核验而存在布局差异。真实文件的日志和原始数据不能提交。
 
 ### 扩展书的严格对照
+
+2026-12-29 在 Windows 上以 Fushi `8cb267190a38`、引擎 `c59982ef` 的 release 构建和 Chrome `159.0.8154.113` 复测。两本原创书各有两章，每章测八组。用独立输出目录分别运行 `baseline --glyph-metrics exact` 和 `baseline --glyph-metrics directwrite`，每轮均有 32 份可信参考。结果按单轮列出。
+
+| 验证项 | Exact | DirectWrite |
+|---|---:|---:|
+| 连续模式浏览器严格几何 | 12/24 | 12/24 |
+| 分页参考组浏览器严格几何 | 4/8 | 4/8 |
+| 采样位置按完整字素命中 | 1168/1168 | 1168/1168 |
+| 恢复目标仍在视口内 | 128/128 | 128/128 |
+
+两轮严格几何差异均来自扩展书，`verify` 按预期返回 1。以上是桌面浏览器和模拟手机视口下的排版与定位诊断，移动端最终帧和触控交互另行验收。
 
 原始两本书共 32 组。Fushi `cdde696a517` 下学习单位、位置回跳和旧书签可独立核验。扩展书的 16 个页面仍有严格文字差异，`verify` 应报告差异。仅在另存的诊断副本中对 `body` 设 `text-autospace:no-autospace`，可分离[混排自动空隙](../../../docs/typography-specs.md)与字形度量的影响。该样本中，除手机分页第一章外，残余字素坐标和尺寸差均不超过 1/32 CSS 像素。
 
@@ -92,21 +116,37 @@ flutter test --no-pub -r expanded tool/chapter_test.dart
 
 检查 render、baseline、anchor-map 的版本一致后，逐项比较原生首码点、Fushi 阅读器 DOM 坐标和 fl_host 返回的字素。首个视图保存的定位记录跨视图复用。每次恢复后再用字素中心点点击，确认仍映射到同一学习单位。另以 2500、5000、7500、9899 为归一化旧进度，在 Chrome 的同一阅读器会话中调用 findNodeAtProgress 和 restoreProgress。按顺序重放到 Flutter，比较目标节点的首个学习单位、路径和节点序号。Chrome 窗口滚动取整，连续阅读实测要求两端滚动向量差的长度不超过 0.5 CSS px。没有目标时两端都须保持原位。分页定格组不计入连续阅读。
 
+### 非正文子树回归
+
+章节索引排除 `data-fushi-chrome` 标记的元素及其子树。标记值即使是 `false` 也生效。页面探针须在原 DOM 上检查这个属性，绘制转储只含标签和几何。普通隐藏正文仍占学习单位序号。
+
+独立回归用原创章节在工具栏和正文重复同一字，核对原生点击、精确跳转和页面锚点。设置 `CHROME`、`FL_ENGINE` 和 `FL_VIEW_HOST` 分别指向无头 Chrome、fl-engine 和 fl_view_host 后，运行 `node --test conformance/hosts/reader/anchors_noncontent.browser.test.mjs`。测试用阅读器接口替身注入错误目标，真实阅读器的行为仍需上面的完整宿主实测确认。
+
 ### 旧书签与阅读位置往返
 
-从仓库根目录开始。先完成上面两本原创 EPUB 的 prepare、render、baseline 和 anchors。Fushi 检出须有可用的 Flutter 工作区和 heavy.dart 调度器，环境变量与 prepare 相同。
+从仓库根目录开始。先完成上面两本原创 EPUB 的 prepare、render、baseline 和 anchors。Fushi 检出须有可用的 Flutter 工作区、`package:fushi_layout` 和 heavy.dart 调度器，环境变量与 prepare 相同。
+
+默认命令使用 Fushi 当前应用包里的 `PreviewTransport`、`FlSession` 和高亮解码器，连接本仓库构建的 `fl_view_host`。要检查进程内绑定，再运行一次，指定本次构建的 `fl_dart` 绝对路径。两个入口各自完成整套存取和恢复，不混用对方的会话、绘制帧或前一次的数据库。
 
 ```powershell
 cargo build --locked --release -p fl_host --example fl_view_host
 node conformance/hosts/reader/host.mjs roundtrip --codehibiki $env:FUSHI_REPO --out conformance/out/reader-study --chrome $env:CHROME
+
+# 从 Windows x64 的 MSVC 开发人员终端构建。其他平台按原生绑定文档选择产物。
+node bindings/flutter/native/build.mjs
+node conformance/hosts/reader/host.mjs roundtrip --codehibiki $env:FUSHI_REPO --out conformance/out/reader-study --chrome $env:CHROME --native-library target/fl-dart/x86_64-pc-windows-msvc/fl_dart.dll
 ```
+
+`--native-library` 也可以用环境变量 `FL_DART_LIBRARY` 指定，命令行优先。测默认入口前须确认该环境变量未设置。进程内模式经本仓库 `FlNativeTransport`、`FlSession` 和 C ABI 直接加载锁定字体快照，无须启动宿主进程。库无法加载或任一阶段失败均终止，不能自动转到另一入口。构建与依赖见[原生绑定文档](../../../bindings/flutter/native/README.md)。
 
 1. 本机经 Fushi 的调度器运行 [Flutter 测试](dart/reader_roundtrip_test.dart)。每种组合建立独立临时 SQLite 库，按 Fushi 的 v127 迁移测试构造旧书签列和用户版本。只用第二本原创书的两个长章，不传入任何个人数据库。
 2. 用原应用的书签逻辑读出 50% 的旧进度，沿阅读方向继续滚动。手机尺寸横竖排前进 160 CSS px，桌面尺寸横排移到章末，桌面尺寸竖排前进 17 CSS px。在 Fushi 的 600 ms 预算内取宿主阅读区间，分别用已读数除以总数和精确学习单位序号作为分数和重开位置，交给原应用的保存参数函数和进度会话写入，同时新增一条精确书签，保留旧记录。
-3. 关闭进程和库。重新读取进度及两条书签，在另一种尺寸和相反书写方向下恢复，核对首码点、学习单位、DOM 坐标和点击。每次启动 Chrome 新页面时只替换原配置的 initialCharOffset，等待原阅读器恢复完成，在任何二次定位之前核对可见性和 DOM 坐标。
-4. 输出目录内的 `reopen-<批次号>.log`、`reopen-<批次号>.json` 和 `reopen-<批次号>-check.json` 仅供本地使用。最后一份必须是本次运行结果且 complete 为 true、passed 为 8。仅重放已成功的数据库阶段可给 anchors 加 `--reopen <批次号>`。渲染版本或原始导出批次不一致会拒绝重放。
+3. 关闭进程和库。重新读取进度及两条书签，在另一种尺寸和相反书写方向下恢复，核对首码点、学习单位、DOM 坐标和点击。每次启动 Chrome 新页面时只替换原配置的 initialCharOffset，等待原阅读器恢复完成，在任何二次定位之前核对可见性和 DOM 坐标。冷启动另取当前页面的 L1，与该用例同一批次的 `frozen.json` 核对原正文节点的路径、文本节点下标及原文。目标字素须在两端的相同 UTF-16 起点命中首码点并有面积。不会按标题或重复短语回退搜索。滚动和重排引起的矩形位置变化不影响判断，运行时附加的新节点不能替代原文。重开检查报告只写批次与计数，不附正文。
+4. 输出目录内的 `reopen-<批次号>.log`、`reopen-<批次号>.json` 和 `reopen-<批次号>-check.json` 仅供本地使用。最后一份必须是本次运行结果且 `complete` 为 true、`passed` 为 8。进程内模式还要求 `nativePassed` 为 8，默认的进程预览模式此项为 0。仅重放已成功的数据库阶段可给 anchors 加 `--reopen <批次号>`。渲染版本、原始导出批次或本轮对照编号不一致均会拒绝重放。
 
 该测试调用真实进度仓和阅读器脚本，使用独立 Flutter 测试进程与 Chrome。应用导航、系统 WebView、进程被强制终止、跨设备同步和原生分页还需单独验收。
+
+2026-12-29 在上述 Exact 批次中，进程内绑定完成 8/8 组旧书签迁移、保存、跨尺寸恢复与原生分页选页，Chrome 冷启动也命中 8/8。Fushi `8cb267190a38` 中的旧应用包在预览模式第一次点击时拒绝了嵌套的高亮裁剪命令。用 Ahem 16px 字号、24px 行高排版含 `overflow:hidden` 的三行正文，80 × 24 视口滚动 24px 后点击第二行即可复现。随后使用 [Fushi #5986](https://github.com/hajisensai/Fushi/pull/5986) 的应用包和新版宿主重跑默认路径，旧书签迁移、滚动后点词、退出保存、跨视口回读、分页和浏览器冷启动均通过 8/8。
 
 ### 连续视口采样
 

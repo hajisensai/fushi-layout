@@ -47,7 +47,7 @@ def check_centered_image(folder: Path, case: str) -> None:
 
 def check_illustrated_case(folder: Path, case: str, index: int, static: bool,
                            served: dict[str, Any], languages: list[tuple[str, str]],
-                           images: list[str]) -> None:
+                           images: list[str], comparison: dict[str, str]) -> None:
     tags = ChapterTags()
     tags.feed(Path(served["file"]).read_text(encoding="utf-8"))
     tags.close()
@@ -60,8 +60,11 @@ def check_illustrated_case(folder: Path, case: str, index: int, static: bool,
     anchors = json.loads((folder / check).read_bytes())
     require(all(x["caseId"] == case and x["version"] == info["version"]
                 for x in [info, result, anchors]), f"{case} 结果不属于同一批次")
-    require(info["ok"] and info["reference"] == "ok" and result["strict"]["pass"]
-            and anchors["pass"], f"{case} 严格几何或阅读器恢复有差异")
+    require(result["comparison"] == comparison and anchors["comparisonId"] == comparison["id"],
+            f"{case} 对照轮次不符")
+    require(info["ok"] is True and info["reference"] == "ok" and not info["referenceProblems"]
+            and result["strict"]["pass"] is True and result["strict"]["mismatches"] == 0
+            and anchors["pass"] is True, f"{case} 严格几何或阅读器恢复有差异")
     if not static:
         require(result["fidelityMismatches"] == 0, f"{case} 分页定格失真")
     if index == 0:
@@ -74,7 +77,9 @@ def check_illustrated(out: Path) -> None:
     """同时核对书籍解包、语言继承、插图跨目录合页、几何与旧阅读器的实际恢复。"""
     manifest = json.loads((out / "manifest.json").read_bytes())
     report = json.loads((out / "anchors.json").read_bytes())
-    require(report["run"] == manifest["run"] and report["complete"] and report["pass"], "定位批次无效")
+    comparison = manifest["comparison"]
+    require(report["run"] == manifest["run"] and report["comparisonId"] == comparison["id"]
+            and report["complete"] is True and report["pass"] is True, "定位批次无效")
     book, = manifest["books"]
     require(book["language"] == "ja" and book["id"] == "b01", "插图书语种或编号不符")
     profiles = manifest["profiles"]
@@ -90,7 +95,7 @@ def check_illustrated(out: Path) -> None:
             case = f"b01/ch{index:04}/{key}"
             folder = out / manifest["run"] / "cases" / case
             check_illustrated_case(folder, case, index, profile["staticPage"], served,
-                                   languages[index], images[index])
+                                   languages[index], images[index], comparison)
     print("插图书 3 章 × 8 组语言、目录、合页、双端尺寸、恢复与分页定格均通过")
 
 
