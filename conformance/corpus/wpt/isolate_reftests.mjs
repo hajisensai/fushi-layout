@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // 隔离诊断专用。使用全部原始组合，各自仅固定主题和行高。输出绝不写入官方对照或 ratchet。
+import { isEntryPoint } from '../../../tools/entry_point.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { orderedJobs, parseBatch } from '../../../crates/fl_engine/scripts/ordered_jobs.mjs';
 import { resolveGlyphMetrics } from '../../../crates/fl_engine/scripts/glyph_metrics.mjs';
 import { painterFeatures } from '../../../crates/fl_engine/scripts/painter.mjs';
@@ -259,7 +259,7 @@ async function main(argv) {
   return summary.scheduled.pass === summary.scheduled.total ? 0 : 1;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isEntryPoint(import.meta.url)) {
   main(process.argv.slice(2)).then(code => { process.exitCode = code; }).catch(e => {
     console.error(e instanceof Error ? e.message : String(e));
     process.exitCode = 2;

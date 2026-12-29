@@ -4,13 +4,13 @@
 //     [--font-delay-ms 250] [--case-root <目录>] [提取器的矩阵参数] [用例路径 ...]
 // 退出码：0 本轮一致，1 发现差异（保留每份原始输出），2 前置条件或提取出错。
 // 默认只重跑报告中的两份语料。每次都在 target 下建空目录，不覆盖或挑选参考答案。
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import {
   caseIdFor, collectCases, corpusRoot, isEntryPoint, matrixCliDefaults, matrixSetters,
   matrixVariant, outputBase, parseCli, validateMatrixCli,
 } from './common.mjs';
-import { Cdp, extractCase, launchReference } from './extract.mjs';
+import { Cdp, closeBrowser, extractCase, launchReference } from './extract.mjs';
 import { buildMatrixInjectScript } from './matrix_inject.mjs';
 
 /** @param {string[]} argv */
@@ -83,8 +83,8 @@ async function main(argv) {
   mkdirSync(opt.out, { recursive: true });
   const root = mkdtempSync(join(opt.out, 'extract-stress-'));
   console.log('原始输出目录', root);
-  const { proc, transport, profile } = await launchReference(opt.chrome, 30000);
-  const cdp = new StressCdp(transport, 30000);
+  const browser = await launchReference(opt.chrome, 30000);
+  const cdp = new StressCdp(browser.transport, 30000);
   try {
     const { product } = await cdp.send('Browser.getVersion');
     const ctx = {
@@ -125,21 +125,7 @@ async function main(argv) {
     if (opt.delay && !cdp.delayed) throw new Error('未观察到本地字体请求，不能验证延迟情形');
     return failures ? 1 : 0;
   } finally {
-    // 先请浏览器关闭渲染进程并释放用户目录，只有超时才终止主进程。
-    const forceExit = setTimeout(() => proc.kill(), 5000);
-    try {
-      await cdp.send('Browser.close', {}, undefined, 5000).catch(() => {});
-      cdp.ws.close();
-      if (proc.exitCode === null && proc.signalCode === null) await new Promise((ok) => proc.once('exit', ok));
-    } finally {
-      clearTimeout(forceExit);
-    }
-    try {
-      rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
-    } catch (error) {
-      // Windows 的 Chromium 子进程可能尚未释放文件锁，清理失败不能覆盖原始判定。
-      console.warn('临时浏览器配置未能清理', error instanceof Error ? error.message : String(error));
-    }
+    await closeBrowser(cdp, browser);
   }
 }
 

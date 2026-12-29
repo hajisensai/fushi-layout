@@ -28,7 +28,7 @@
 // 页面脚本跑在参考端虚拟时钟上（script_clock.mjs）：load 后与每个交互步骤后按引擎同一语义结算定时器，
 // 再把有限动画播完、等真实时间来源落定，取 Chromium 的静止状态；与真实时间无关，同一输入每次取样的状态相同。
 // 时区固定为 UTC（与引擎垫片一致：本地时间按 UTC 解释）。
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { POINTER_EXPRESSION } from './pointers.mjs';
 import { availableParallelism, tmpdir } from 'node:os';
@@ -39,7 +39,7 @@ import {
   ALLOWED_LOCAL_SCHEMES,
   EXTRACT_JS,
   FONT_ERRORS_JS,
-  PRIMARY_FONT_ERRORS_JS,
+  buildPrimaryFontErrorsJs,
   assertNoBlockedRequests,
   buildDump,
   caseIdFor,
@@ -184,17 +184,113 @@ export class PipeTransport extends EventTarget {
 
   /** @returns {void} */
   close() {
-    this.out.end();
+    if (!this.out.destroyed && !this.out.writableEnded) this.out.end();
   }
 }
 
 /**
- * 只在静态参考和复测中让图像解码器停在首帧。宿主交互和计时仍使用普通的 launch。
+ * 只允许回收本模块启动的进程、管道和临时配置。按进程对象记住同一次清理，
+ * 中断处理与正常 finally 并发时也不会重复关闭，更不会使用调用方传入的任意目录。
+ * @type {WeakMap<import('node:child_process').ChildProcess,
+ *   {transport: PipeTransport, profile: string, closing?: Promise<void>}>}
+ */
+const browsers = new WeakMap();
+
+/**
+ * 子进程因信号结束时 exitCode 仍是 null。先监听再发送命令，避免错过退出事件。
+ * @param {import('node:child_process').ChildProcess} proc
+ * @param {number} ms @returns {Promise<boolean>}
+ */
+function waitForExit(proc, ms) {
+  if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const done = (exited) => {
+      clearTimeout(timer);
+      proc.off('exit', onExit);
+      proc.off('error', onError);
+      resolve(exited);
+    };
+    const onExit = () => done(true);
+    const onError = () => done(false);
+    const timer = setTimeout(() => done(false), ms);
+    proc.once('exit', onExit);
+    proc.once('error', onError);
+  });
+}
+
+/**
+ * 仅用于本次 launch 创建、正常退出超时且尚未得到退出通知的进程。
+ * Windows 单独终止主进程会使渲染子进程成为孤儿，必须在主进程仍有句柄时终止该树。
+ * @param {import('node:child_process').ChildProcess} proc @returns {void}
+ */
+function terminateBrowser(proc) {
+  if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
+  if (process.platform === 'win32') {
+    const taskkill = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+    const result = spawnSync(taskkill, ['/PID', String(proc.pid), '/T', '/F'], {
+      stdio: 'ignore', windowsHide: true, timeout: 5000,
+    });
+    if (result.status === 0) return;
+  }
+  proc.kill('SIGKILL');
+}
+
+/**
+ * Windows 上直接终止主进程可能留下大量仍占用管道与配置文件的渲染进程。
+ * 先让浏览器自己回收子进程，失联时才终止；继承的管道也不能让 Node 无限等待。
+ * @param {Cdp | undefined | null} cdp @param {import('node:child_process').ChildProcess} proc
+ * @param {PipeTransport} transport @param {string} profile @returns {Promise<void>}
+ */
+async function stopBrowser(cdp, proc, transport, profile) {
+  if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
+    const connected = cdp && cdp.ws === transport;
+    // Windows 高负载时，Browser.close 已返回后文件锁仍可能持有数秒。
+    // 这只约束清理阶段，不改变导航、脚本、字体和截图的判断时限。
+    const grace = process.platform === 'win32' ? 12000 : 5000;
+    const exited = waitForExit(proc, connected ? grace : 500);
+    if (connected && !cdp.closed) {
+      // 关闭管道可能先于 Browser.close 的响应，最终以进程事件为准。
+      const release = () => transport.close();
+      cdp.send('Browser.close', {}, undefined, grace).then(release, release);
+    } else {
+      transport.close();
+    }
+    if (!await exited && proc.exitCode === null && proc.signalCode === null) {
+      terminateBrowser(proc);
+      if (!await waitForExit(proc, 5000)) {
+        proc.unref();
+        console.warn('临时 Chromium 未在限时内确认退出，已断开本次提取管道');
+      }
+    }
+  }
+  transport.close();
+  for (const stream of proc.stdio) stream?.destroy();
+  try {
+    rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  } catch (error) {
+    // 不覆盖原始的提取错误或对照结论。
+    console.warn('临时浏览器配置未能清理', error instanceof Error ? error.message : String(error));
+  }
+}
+
+/**
+ * @param {Cdp | undefined | null} cdp 连接失败时可以不传连接
+ * @param {{proc: import('node:child_process').ChildProcess}} browser launch 的返回值
+ * @returns {Promise<void>}
+ */
+export function closeBrowser(cdp, { proc }) {
+  const state = browsers.get(proc);
+  if (!state) throw new TypeError('closeBrowser 只接收本次 launch 启动的浏览器');
+  return state.closing ??= stopBrowser(cdp, proc, state.transport, state.profile);
+}
+
+/**
+ * 静态参考和复测固定浏览器控件语言、图像帧。宿主交互和计时仍使用普通的 launch。
  * @param {string} chrome
  * @param {number} timeoutMs
  */
 export function launchReference(chrome, timeoutMs) {
-  return launch(chrome, timeoutMs, { staticImages: true });
+  return launch(chrome, timeoutMs, { staticImages: true, uiLanguage: 'en-US' });
 }
 
 /**
@@ -202,10 +298,10 @@ export function launchReference(chrome, timeoutMs) {
  * 启动失败（spawn 出错、提前退出、超时）时杀掉子进程并删掉临时用户目录再抛错。
  * @param {string} chrome
  * @param {number} timeoutMs
- * @param {{staticImages?:boolean}} [options]
+ * @param {{staticImages?:boolean, uiLanguage?:string}} [options]
  * @returns {Promise<{ proc: import('node:child_process').ChildProcess, transport: PipeTransport, profile: string }>}
  */
-export async function launch(chrome, timeoutMs, { staticImages = false } = {}) {
+export async function launch(chrome, timeoutMs, { staticImages = false, uiLanguage } = {}) {
   const profile = mkdtempSync(join(tmpdir(), 'fl-chrome-'));
   const proc = spawn(
     chrome,
@@ -218,6 +314,9 @@ export async function launch(chrome, timeoutMs, { staticImages = false } = {}) {
       '--disable-extensions',
       '--disable-gpu',
       '--hide-scrollbars',
+      // 未指定标签的 summary、提交按钮和日期控件使用浏览器自己的本地化文案。
+      // 保持与英文参考环境一致，避免控件文字和字形回退随运行器的界面语言而变。
+      ...(uiLanguage ? ['--lang=' + uiLanguage] : []),
       // 与引擎的静态取样一致。Blink 的 ImageAnimationPolicy 第三项为 NoAnimation，
       // 按 WebP 等格式的首帧绘制。CSS、Web Animations 和脚本仍由各自的时钟结算。
       ...(staticImages ? ['--blink-settings=imageAnimationPolicy=2'] : []),
@@ -245,6 +344,7 @@ export async function launch(chrome, timeoutMs, { staticImages = false } = {}) {
   const toChrome = /** @type {import('node:stream').Writable} */ (proc.stdio[3]);
   const fromChrome = /** @type {import('node:stream').Readable} */ (proc.stdio[4]);
   const transport = new PipeTransport(toChrome, fromChrome);
+  browsers.set(proc, { transport, profile });
   try {
     await new Promise((ok, fail) => {
       const done = (/** @type {Error | null} */ err) => {
@@ -269,12 +369,7 @@ export async function launch(chrome, timeoutMs, { staticImages = false } = {}) {
       transport.send(JSON.stringify({ id: 0, method: 'Browser.getVersion' }));
     });
   } catch (e) {
-    proc.kill();
-    try {
-      rmSync(profile, { recursive: true, force: true });
-    } catch {
-      // Chromium 可能还没释放文件锁；临时目录留给系统清理。
-    }
+    await closeBrowser(undefined, { proc });
     throw e;
   }
   return { proc, transport, profile };
@@ -406,23 +501,33 @@ const FONT_CHECK_SKIP_TAGS = new Set(['head', 'script', 'style', 'title', 'templ
  * 任何节点的字体查询出错都直接抛出（判用例失败）：查不到不等于没用系统字体，宁可红。
  * @param {Pick<Cdp, 'send'>} cdp
  * @param {string} sid
+ * @param {Map<string, Array<[string, boolean]>>} [generated] 可选输出，供行盒主字体守卫复用查询结果
  * @returns {Promise<string[]>}
  */
-export async function unlockedFonts(cdp, sid) {
+export async function unlockedFonts(cdp, sid, generated) {
   const { root } = await cdp.send('DOM.getDocument', { depth: -1, pierce: true }, sid);
   /** @type {number[]} */
   const ids = [];
-  const visit = (n) => {
+  /** @type {Map<number, [string, string]>} */
+  const pseudos = new Map();
+  const visit = (n, path) => {
     const name = (n.localName ?? '').toLowerCase();
     if (FONT_CHECK_SKIP_TAGS.has(name)) return;
     if (n.nodeType === 1 && n.nodeId > 0) {
       ids.push(n.nodeId);
     }
-    for (const p of n.pseudoElements ?? []) visit(p);
-    for (const sr of n.shadowRoots ?? []) visit(sr);
-    for (const c of n.children ?? []) visit(c);
+    for (const p of n.pseudoElements ?? []) {
+      if (path != null && ['before', 'after', 'marker'].includes(p.pseudoType)) {
+        pseudos.set(p.nodeId, [path, '::' + p.pseudoType]);
+      }
+      visit(p, null);
+    }
+    // 与页面端 children 的下标一致，包含被跳过的元素，不计文字和注释。页面只能访问开放影子树。
+    for (const sr of n.shadowRoots ?? []) visit(sr, path != null && sr.shadowRootType === 'open' ? path + '/s' : null);
+    let i = 0;
+    for (const c of n.children ?? []) visit(c, path != null && c.nodeType === 1 ? path + '/' + i++ : null);
   };
-  visit(root);
+  visit(root, generated ? '' : null);
 
   const bad = new Set();
   const BATCH_SIZE = 64;
@@ -437,7 +542,14 @@ export async function unlockedFonts(cdp, sid) {
         }),
       ),
     );
-    for (const { fonts } of results) {
+    for (const [j, { fonts }] of results.entries()) {
+      const pseudo = pseudos.get(batch[j]);
+      if (generated && pseudo) {
+        const [path, name] = pseudo;
+        const list = generated.get(path) ?? [];
+        list.push([name, fonts.some((f) => f.glyphCount > 0)]);
+        generated.set(path, list);
+      }
       for (const f of fonts ?? []) {
         if (!f.isCustomFont && (f.glyphCount ?? 1) > 0) bad.add(f.familyName);
       }
@@ -473,6 +585,7 @@ export async function navigateAndWaitLoad(cdp, sid, url) {
  *   dpr: number,
  *   hostRowGroups?: string,
  *   recordPointers?: (devices: string) => void,
+ *   inspectSnapshot?: (sid: string, contextId: number) => Promise<void>,
  * }} ExtractContext
  */
 
@@ -490,8 +603,9 @@ async function assertLockedFonts(cdp, sid) {
   );
   if (fontState.exceptionDetails) throw new Error(`字体状态查询异常：${fontState.exceptionDetails.text}`);
   const fontErrors = fontState.result?.value ?? [];
-  const unlocked = await unlockedFonts(cdp, sid);
-  const primary = /** @type {string[]} */ (await evaluateOrThrow(cdp, sid, PRIMARY_FONT_ERRORS_JS, '检查行盒主字体'));
+  const generated = new Map();
+  const unlocked = await unlockedFonts(cdp, sid, generated);
+  const primary = /** @type {string[]} */ (await evaluateOrThrow(cdp, sid, buildPrimaryFontErrorsJs(generated), '检查行盒主字体'));
   if (fontErrors.length || unlocked.length || primary.length) {
     throw new Error(
       `字体不确定：加载失败 [${fontErrors.join(', ')}]；回退到系统字体 [${unlocked.join(', ')}]；行盒主字体不是锁定字体 [${primary.join(', ')}]。先跑 node conformance/fonts/fetch_fonts.mjs，并检查用例的 font-family。`,
@@ -647,6 +761,7 @@ async function snapshot(cdp, sid, caseId, variant, ctx) {
   const dump = buildDump({ ...ctx, caseId, variant }, JSON.parse(tree));
   await repaintWholeView(cdp, sid, contextId);
   const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sid);
+  await ctx.inspectSnapshot?.(sid, contextId);
   return { dump, png: Buffer.from(shot.data, 'base64') };
 }
 
@@ -692,6 +807,21 @@ export async function createPageTarget(cdp) {
 
 /** waitEmulatedMetrics 等待设备模拟送达渲染进程的上限（毫秒）；只限定等待，不放宽比较。 */
 const EMULATED_METRICS_WAIT_MS = 5000;
+
+/**
+ * 与 MediaEnv::reference 同一组偏好。Windows 的无头 Chrome 会继承系统深色模式。
+ * 只配置会影响媒体查询的用户偏好，矩阵主题通过 CSS 层叠控制，指针仍按实际设备采集。
+ * @param {Pick<Cdp, 'send'>} cdp @param {string} sid @returns {Promise<void>}
+ */
+export async function applyReferenceMedia(cdp, sid) {
+  await cdp.send('Emulation.setEmulatedMedia', { features: [
+    { name: 'prefers-color-scheme', value: 'light' },
+    { name: 'prefers-reduced-motion', value: 'no-preference' },
+    { name: 'prefers-reduced-transparency', value: 'no-preference' },
+    { name: 'prefers-contrast', value: 'no-preference' },
+    { name: 'forced-colors', value: 'none' },
+  ] }, sid);
+}
 
 /**
  * 设备模拟落地守卫（#41）：导航到用例之前，about:blank 上的设备像素比与视口必须已经等于矩阵取值。
@@ -757,6 +887,7 @@ export async function extractCase(cdp, file, caseId, ctx) {
       cdp.send('Runtime.enable', {}, sid),
       // 与引擎垫片一致：本地时间按 UTC 解释，结果与宿主机时区无关。
       cdp.send('Emulation.setTimezoneOverride', { timezoneId: 'UTC' }, sid),
+      applyReferenceMedia(cdp, sid),
       cdp.send('DOM.enable', {}, sid),
       cdp.send('CSS.enable', {}, sid),
       cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*://*' }] }, sid),
@@ -904,13 +1035,14 @@ async function main() {
   let pointers = '';
   if (pointerFlag >= 0) rmSync(pointerFile, { force: true });
   const injectScript = buildMatrixInjectScript(opt);
-  const { proc, transport, profile } = await launchReference(opt.chrome, opt.timeout);
+  const browser = await launchReference(opt.chrome, opt.timeout);
   /** @type {Array<{ ok: boolean, message: string }>} */
   const results = new Array(cases.length);
   let failures = 0;
 
+  let cdp;
   try {
-    const cdp = await Cdp.connect(transport, opt.timeout);
+    cdp = await Cdp.connect(browser.transport, opt.timeout);
     const { product } = await cdp.send('Browser.getVersion');
     const engine = `chromium/${product.split('/')[1] ?? product}`;
     /** @type {ExtractContext} */
@@ -942,15 +1074,8 @@ async function main() {
 
     const poolSize = Math.min(opt.concurrency, cases.length);
     await Promise.all(Array.from({ length: poolSize }, worker));
-    cdp.ws.close();
   } finally {
-    proc.kill();
-    await new Promise((ok) => (proc.exitCode !== null ? ok() : proc.once('exit', ok)));
-    try {
-      rmSync(profile, { recursive: true, force: true });
-    } catch {
-      // Windows 上 Chromium 子进程偶尔晚一点释放文件锁；临时目录留给系统清理，不影响结果。
-    }
+    await closeBrowser(cdp, browser);
   }
 
   if (pointerFlag >= 0 && failures === 0) {

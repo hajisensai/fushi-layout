@@ -9,8 +9,7 @@
 //    - 在找到之前先遇到非锁定族（通用族、系统字体名、用例自带 @font-face）→ 判失败；
 //    - 列表里没有任何锁定族覆盖 → 会落到系统回退 → 判失败；
 //    - 覆盖了首个字符却不覆盖簇内全部字符（组合附加符等）→ 浏览器可能整簇改用系统字体 → 判失败；
-// 4. 用到的锁定族必须在 document.fonts 里有 status === 'loaded' 的 FontFace（没链接 fonts.css 时
-//    同名族会被当成本地字体名去系统里找）。
+// 4. 用到的码位必须由 document.fonts 中已加载的对应分段覆盖，不能借用同族其它分段的加载状态。
 // 宁可红：模型拿不准的情况（未知的 list-style-type 等）一律判失败。不等价之处见 docs/conformance.md。
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -20,7 +19,8 @@ import { LAYER_ORDER_ATTR } from './matrix_inject.mjs';
 
 /** @typedef {{ family: string, file: string, ranges: Array<[number, number]> | null }} LockedFace */
 /** @typedef {{ families: string, text: string, where: string }} TextUsage */
-/** @typedef {{ usages: TextUsage[], faces: Array<{ family: string, status: string }>, unknown: string[] }} PageFontReport */
+/** @typedef {{ family: string, status: string, unicodeRange?: string }} PageFace */
+/** @typedef {{ usages: TextUsage[], faces: PageFace[], unknown: string[] }} PageFontReport */
 
 /**
  * format 14 的 U+FE0F（VS16）记录。单色 cmap 命中 U+2764 并不能保证「❤️」不回退。
@@ -170,8 +170,22 @@ export function parseLockedFaces(css, baseDir) {
 }
 
 /**
+ * 校验清单中的文件摘要，支持整文件读取与分块读取。
+ * @param {string} file
+ * @param {string} actual
+ * @param {string} expected
+ * @returns {void}
+ */
+export function assertLockedFontHash(file, actual, expected) {
+  if (actual !== expected) {
+    throw new Error(`锁定字体哈希不符：${file}（请重跑 node conformance/fonts/fetch_fonts.mjs）`);
+  }
+}
+
+/**
  * 锁定字体覆盖表：族名（小写）→ 若干 { cmap, ranges }。
- * @typedef {Map<string, Array<{ cmap: Set<number>, emojiVariants?: Set<number>, ranges: Array<[number, number]> | null }>>} Coverage
+ * @typedef {{ cmap: Set<number>, emojiVariants?: Set<number>, ranges: Array<[number, number]> | null }} FaceCoverage
+ * @typedef {Map<string, FaceCoverage[]>} Coverage
  */
 
 /**
@@ -206,9 +220,7 @@ export function loadLockedCoverage(fontsCssPath) {
       } catch {
         throw new Error(`锁定字体文件不存在：${f.file}（先跑 node conformance/fonts/fetch_fonts.mjs）`);
       }
-      if (createHash('sha256').update(buf).digest('hex') !== entry.sha256) {
-        throw new Error(`锁定字体哈希不符：${f.file}（请重跑 node conformance/fonts/fetch_fonts.mjs）`);
-      }
+      assertLockedFontHash(f.file, createHash('sha256').update(buf).digest('hex'), entry.sha256);
       const key = f.family.toLowerCase();
       const list = cov.get(key) ?? [];
       const emojiVariants = new Set();
@@ -251,12 +263,45 @@ function isIgnorable(cp) {
 }
 
 /**
- * @param {Array<{ cmap: Set<number>, emojiVariants?: Set<number>, ranges: Array<[number, number]> | null }>} faces
+ * @param {FaceCoverage[]} faces
  * @param {number} cp
  * @returns {boolean}
  */
 function familyCovers(faces, cp) {
   return faces.some((f) => (f.ranges === null || f.ranges.some(([a, b]) => cp >= a && cp <= b)) && f.cmap.has(cp));
+}
+
+/**
+ * CSSOM 可重排、合并相邻区间。按码位集合匹配分段，保留每段自己的 cmap 和变体表。
+ * @param {Array<[number, number]> | null} ranges
+ * @returns {string}
+ */
+function rangeKey(ranges) {
+  /** @type {Array<[number, number]>} */
+  const merged = [];
+  for (const [lo, hi] of [...(ranges ?? [[0, 0x10ffff]])].sort((a, b) => a[0] - b[0])) {
+    const last = merged.at(-1);
+    if (last && lo <= last[1] + 1) last[1] = Math.max(last[1], hi);
+    else merged.push([lo, hi]);
+  }
+  return JSON.stringify(merged);
+}
+
+/** @param {FaceCoverage[]} locked @param {PageFace[]} declared @returns {FaceCoverage[]} */
+function loadedSegments(locked, declared) {
+  // 兼容只有单个字体且未提供分段信息的旧报告。页面采集始终提供 unicodeRange。
+  if (locked.length === 1 && declared.length === 1 && declared[0].unicodeRange === undefined) return locked;
+  /** @type {Map<string, number>} */
+  const counts = new Map();
+  for (const face of declared) {
+    if (face.status !== 'loaded' || !face.unicodeRange) continue;
+    const key = rangeKey(parseUnicodeRange(face.unicodeRange));
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const keys = locked.map((face) => rangeKey(face.ranges));
+  // 同范围的多个字体无法靠描述符区分，只有全部加载才能使用它们的覆盖并集。
+  for (const key of keys) counts.set(key, (counts.get(key) ?? 0) - 1);
+  return locked.filter((_, i) => (counts.get(keys[i]) ?? -1) >= 0);
 }
 
 /**
@@ -269,8 +314,9 @@ export function findFontProblems(report, cov) {
   const seg = new Intl.Segmenter('und', { granularity: 'grapheme' });
   /** @type {Set<string>} */
   const problems = new Set(report.unknown.map((u) => `无法判定的生成内容：${u}`));
-  /** @type {Set<string>} */
-  const usedLocked = new Set();
+  // 各族用到的码位及其是否需要 VS16，重复出现只核对一次。
+  /** @type {Map<string, Map<number, boolean>>} */
+  const usedLocked = new Map();
   for (const u of report.usages) {
     const families = splitFontFamilies(u.families);
     for (const { segment } of seg.segment(u.text)) {
@@ -279,9 +325,10 @@ export function findFontProblems(report, cov) {
         .filter((cp) => !isIgnorable(cp));
       if (cps.length === 0) continue;
       // 默认文本呈现的符号后接 VS16 时，需要字体显式提供相应变体。原本以 emoji 呈现的字符不强制。
-      const variants = [...segment.matchAll(/(\p{Emoji})\uFE0F/gu)]
-        .filter((m) => !/\p{Emoji_Presentation}/u.test(m[1]))
-        .map((m) => m[1].codePointAt(0));
+      const taggedVariants = [...segment.matchAll(/(\p{Emoji})\uFE0F/gu)]
+        .filter((m) => !/\p{Emoji_Presentation}/u.test(m[1]));
+      const clusterVariants = taggedVariants.map((m) => m[1].codePointAt(0));
+      const firstVariant = taggedVariants[0]?.index === 0 ? clusterVariants[0] : undefined;
       const shown = JSON.stringify(segment);
       let resolved = false;
       for (const name of families) {
@@ -292,12 +339,22 @@ export function findFontProblems(report, cov) {
           break;
         }
         if (!familyCovers(faces, cps[0])) continue;
+        // 若首族缺少普通码位，只允许首字自身要求的变体改变落点。
+        const variants = clusterVariants.some((cp) => cp !== firstVariant) &&
+          !cps.every((cp) => familyCovers(faces, cp))
+          ? clusterVariants.filter((cp) => cp === firstVariant)
+          : clusterVariants;
         if (variants.some((cp) => !faces.some((f) => f.emojiVariants?.has(cp) && familyCovers([f], cp)))) continue;
-        usedLocked.add(name.toLowerCase());
+        const family = name.toLowerCase();
+        const used = usedLocked.get(family) ?? new Map();
+        usedLocked.set(family, used);
         const missing = cps.filter((cp) => !familyCovers(faces, cp));
         if (missing.length > 0) {
           const hex = missing.map((cp) => `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`).join(' ');
           problems.add(`${u.where}：${shown} 的 ${hex} 不在「${name}」里，整簇可能回退到系统字体`);
+        } else {
+          for (const cp of cps) if (!used.has(cp)) used.set(cp, false);
+          for (const cp of variants) used.set(cp, true);
         }
         resolved = true;
         break;
@@ -307,10 +364,19 @@ export function findFontProblems(report, cov) {
       }
     }
   }
-  for (const fam of usedLocked) {
+  for (const [fam, used] of usedLocked) {
     const faces = report.faces.filter((f) => f.family.replace(/^["']|["']$/g, '').toLowerCase() === fam);
     if (!faces.some((f) => f.status === 'loaded')) {
       problems.add(`锁定字体「${fam}」没有以 @font-face 加载（status: ${faces.map((f) => f.status).join('/') || '未声明'}），会被当作本地字体名查找`);
+      continue;
+    }
+    const locked = cov.get(fam) ?? [];
+    const available = loadedSegments(locked, faces);
+    if (available.length === locked.length) continue;
+    for (const [cp, needsVariant] of used) {
+      if (!available.some((f) => familyCovers([f], cp) && (!needsVariant || f.emojiVariants?.has(cp)))) {
+        problems.add(`锁定字体「${fam}」覆盖 U+${cp.toString(16).toUpperCase().padStart(4, '0')} 的分段未加载`);
+      }
     }
   }
   return [...problems].sort((a, b) => a.localeCompare(b, 'en'));
@@ -473,6 +539,6 @@ export const PAGE_FONT_REPORT_JS = String.raw`(() => {
     for (const child of el.children) visit(child);
   };
   visit(document.documentElement);
-  const faces = [...document.fonts].map((f) => ({ family: f.family, status: f.status }));
+  const faces = [...document.fonts].map((f) => ({ family: f.family, status: f.status, unicodeRange: f.unicodeRange ?? '' }));
   return { usages, faces, unknown };
 })()`;

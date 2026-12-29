@@ -1,9 +1,10 @@
 // X1 文档级 CSS 用量与 G3 诊断汇总。默认只读 FL_CORPUS_ROOT 下的 HTML。
+import { isEntryPoint } from './entry_point.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { documents } from './dom_usage.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
@@ -102,7 +103,7 @@ async function main(args) {
   });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta.url)) {
   try {
     const report = await main(process.argv.slice(2));
     console.log(JSON.stringify(report, null, 2));

@@ -17,6 +17,7 @@
 //
 // 比对范围与提取范围一致：给出的语料目录 / 文件（默认 corpus/smoke）以 `--scope` 传给 batch，
 // 只比对这些用例；指定 --actual 时它们必须位于 conformance/corpus/ 下（case_id 相对语料根计算）。
+import { isEntryPoint } from './common.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -255,18 +256,4 @@ function main() {
   process.exit(batchRes.status ?? 1);
 }
 
-/**
- * 本模块是否作为入口脚本运行（被测试 import 时不跑 main）。
- * @returns {boolean}
- */
-function isEntryPoint() {
-  if (!process.argv[1]) return false;
-  /** @param {string} p @returns {string} */
-  const norm = (p) => {
-    const real = realpathSync(p);
-    return process.platform === 'win32' ? real.toLowerCase() : real;
-  };
-  return norm(resolve(process.argv[1])) === norm(fileURLToPath(import.meta.url));
-}
-
-if (isEntryPoint()) main();
+if (isEntryPoint(import.meta.url)) main();

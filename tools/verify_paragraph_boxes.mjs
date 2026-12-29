@@ -1,8 +1,8 @@
 // 对主线和修订版的 Exact 转储检查断行引起的盒几何变化。只读，不更新基线。
+import { isEntryPoint } from './entry_point.mjs';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {pathToFileURL} from 'node:url';
 
 function flatten(root) {
   const nodes = new Map();
@@ -352,7 +352,7 @@ export function archiveRows(log) {
   return rows;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta.url)) {
   const [base, current, log] = process.argv.slice(2);
   const checks = dir => JSON.parse(readFileSync(join(dir, 'engine-checks.json'), 'utf8'));
   const measured = losses(checks(base), checks(current));

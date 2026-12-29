@@ -2,11 +2,11 @@
 // 需要无头 Chromium：CHROME=<可执行文件> node --test conformance/reference/extract.browser.test.mjs
 // 未设置 CHROME 时跳过（纯函数部分见 extract.test.mjs）。
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 
-import { Cdp, EXTRACT_JS, createPageTarget, evaluateString, launchReference, navigateAndWaitLoad } from './extract.mjs';
+import { Cdp, EXTRACT_JS, applyReferenceMedia, closeBrowser, createPageTarget, evaluateString, launchReference, navigateAndWaitLoad } from './extract.mjs';
 import { SETTLE_JS } from './steps.mjs';
 
 const chrome = process.env.CHROME ?? '';
@@ -30,15 +30,34 @@ before(async () => {
 });
 
 after(async () => {
-  cdp?.ws.close();
-  if (browser) {
-    browser.proc.kill();
-    await new Promise((ok) => (browser?.proc.exitCode !== null ? ok(undefined) : browser.proc.once('exit', ok)));
-    try {
-      rmSync(browser.profile, { recursive: true, force: true });
-    } catch {
-      // Windows 上 Chromium 子进程偶尔晚一点释放文件锁；临时目录留给系统清理，不影响结果。
-    }
+  if (!browser) return;
+  const closing = closeBrowser(cdp, browser);
+  assert.equal(closeBrowser(cdp, browser), closing, '并发回收必须复用同一个退出请求');
+  await closing;
+  assert.equal(browser.proc.exitCode, 0, '临时参考浏览器须正常退出');
+  assert.equal(existsSync(browser.profile), false, '临时用户目录已释放');
+});
+
+test('参考媒体偏好在首个脚本之前生效，页面自身的配色和语言仍由作者控制', { skip }, async () => {
+  const c = /** @type {Cdp} */ (cdp);
+  const targetId = await createPageTarget(c);
+  try {
+    const { sessionId: sid } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+    await c.send('Page.enable', {}, sid);
+    await c.send('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]}, sid);
+    assert.equal(await evaluateString(c, sid, 'String(matchMedia("(prefers-color-scheme: dark)").matches)'), 'true');
+    await applyReferenceMedia(c, sid);
+    const html = `<!doctype html><html lang="ja" style="color-scheme: dark"><script>
+      window.sample = [document.documentElement.lang, getComputedStyle(document.documentElement).colorScheme,
+        matchMedia('(prefers-color-scheme: light)').matches, matchMedia('(prefers-color-scheme: dark)').matches,
+        matchMedia('(prefers-reduced-motion: no-preference)').matches, matchMedia('(prefers-contrast: no-preference)').matches,
+        matchMedia('(prefers-reduced-transparency: no-preference)').matches, matchMedia('(forced-colors: none)').matches];
+    </script>`;
+    await navigateAndWaitLoad(c, sid, 'data:text/html;charset=utf-8,' + encodeURIComponent(html));
+    assert.deepEqual(JSON.parse(await evaluateString(c, sid, 'JSON.stringify(window.sample)')),
+      ['ja', 'dark', true, false, true, true, true, true]);
+  } finally {
+    await c.send('Target.closeTarget', { targetId }).catch(() => {});
   }
 });
 

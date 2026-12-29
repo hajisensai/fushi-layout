@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { Cdp, EXTRACT_JS, launch, navigateAndWaitLoad } from './extract.mjs';
+import { Cdp, EXTRACT_JS, closeBrowser, launch, navigateAndWaitLoad } from './extract.mjs';
 import { LAYER_ORDER_ATTR, MATRIX_DEFAULTS, buildMatrixInjectScript } from './matrix_inject.mjs';
 
 const chrome = process.env.CHROME ?? '';
@@ -33,16 +33,7 @@ before(async () => {
 });
 
 after(async () => {
-  cdp?.ws.close();
-  if (browser) {
-    browser.proc.kill();
-    await new Promise((ok) => (browser?.proc.exitCode !== null ? ok(undefined) : browser.proc.once('exit', ok)));
-    try {
-      rmSync(browser.profile, { recursive: true, force: true });
-    } catch {
-      // Windows 上 Chromium 子进程偶尔晚一点释放文件锁；临时目录留给系统清理，不影响结果。
-    }
-  }
+  if (browser) await closeBrowser(cdp, browser);
   if (dir) rmSync(dir, { recursive: true, force: true });
 });
 

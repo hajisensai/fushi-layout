@@ -1,16 +1,19 @@
 // 用同一页面在各次视口变更后的第二个动画帧读取日志，不借助真实时间延迟。
-import { Cdp, createPageTarget, launch, navigateAndWaitLoad } from '../../../conformance/reference/extract.mjs';
-import { rmSync } from 'node:fs';
+import {
+  Cdp, applyReferenceMedia, closeBrowser, createPageTarget, launch, navigateAndWaitLoad,
+} from '../../../conformance/reference/extract.mjs';
 import { POINTER_EXPRESSION } from '../../../conformance/reference/pointers.mjs';
 
-const { proc, transport, profile } = await launch(process.env.FL_CHROME, 30000);
+const browser = await launch(process.env.FL_CHROME, 30000);
+let cdp;
 try {
-  const cdp = await Cdp.connect(transport, 30000);
+  cdp = await Cdp.connect(browser.transport, 30000);
   const targetId = await createPageTarget(cdp);
   const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const send = (method, params = {}) => cdp.send(method, params, sid);
   await send('Page.enable');
   await send('Runtime.enable');
+  await applyReferenceMedia(cdp, sid);
   const log = [];
   const touch = process.argv[3] === '--media-touch';
   if (touch) await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
@@ -39,9 +42,6 @@ try {
     log.push(row.result.value);
   }
   process.stdout.write(JSON.stringify(pointers === undefined ? log : { pointers, states: log }));
-  cdp.ws.close();
 } finally {
-  proc.kill();
-  await new Promise(ok => proc.exitCode !== null ? ok() : proc.once('exit', ok));
-  try { rmSync(profile, { recursive: true, force: true }); } catch { /* Windows 可能暂时持有文件。 */ }
+  await closeBrowser(cdp, browser);
 }
