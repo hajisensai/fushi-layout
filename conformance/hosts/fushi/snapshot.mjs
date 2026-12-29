@@ -4,9 +4,10 @@
 //
 // - 元素一个不删（<script> 改成惰性的 type，内容清空；L1 不进 script），注释、文本节点原样保留，
 //   所以快照与原页面的 BoxNode.path / node_index 一一对应；
-// - <style> 用 CSSOM 当前规则重写（捕获 insertRule 之类的运行期修改），内联 style 属性随 DOM 带走；
+// - <style> 保留原文，规则变化时按 CSSOM 重写，另保存样式表的启用状态与媒体条件；
 // - 带脚本的 MDX 条目：沙箱 iframe 在页面里执行完后，经 CDP 进 iframe 定格其 DOM，写回 srcdoc，
 //   去掉 sandbox / csp 属性（脚本已惰性化，去掉它们只为让定格文档能引用锁定字体）；
+// - 画布位图不进快照。观察到成功取得绘图上下文或移交离屏时，保真检查保守排除该用例；
 // - CSP <meta> 的 http-equiv 改名失效（属性不进 L1）。
 //
 // 宿主替身（与 Fushi 的差别，均不改布局语义，见报告「宿主替身」一节）：
@@ -21,23 +22,27 @@
 // <work>/features/<host>/<case>.json（每个元素的机制特征，供失败归类与 Yomitan CSS 特性统计）。
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   Cdp,
+  closeBrowser,
   EXTRACT_JS,
   waitEmulatedMetrics,
+  repaintWholeView,
   createPageTarget,
   evaluateString,
   launch,
+  launchReference,
   navigateAndWaitLoad,
   resolveCaseId,
 } from '../../reference/extract.mjs';
 import { SCHEMA } from '../../reference/common.mjs';
-import { LAYER_ORDER_ATTR, MATRIX_DEFAULTS, buildMatrixInjectScript, formatVariantId } from '../../reference/matrix_inject.mjs';
+import { LAYER_ORDER_ATTR, MATRIX_DEFAULTS, buildMatrixCss, buildMatrixInjectScript, formatVariantId } from '../../reference/matrix_inject.mjs';
 import { OFFLINE_POLICY, isOfflineSnapshot } from './offline.mjs';
+import { completeSnapshots, digest, invalidate, snapshotInputs } from './snapshot-batch.mjs';
 export { isOfflineSnapshot };
 import { STANDARD_COUNTER_STYLES } from './classify.mjs';
 
@@ -88,6 +93,7 @@ export const HOST_LOCK_CSS = [
 const SHIM_JS = String.raw`
 window.__flHost = { rendered: 0, lastToken: null, errors: 0, assets: {}, media: {} };
 window.addEventListener('error', () => { window.__flHost.errors++; });
+window.addEventListener('unhandledrejection', () => { window.__flHost.errors++; });
 window.flutter_inappwebview = {
   callHandler(name, ...args) {
     const norm = (p) => String(p).trim().replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '');
@@ -100,8 +106,13 @@ window.flutter_inappwebview = {
         return Promise.resolve(window.__flHost.assets[a.dictionary + '\n' + norm(p)] ?? null);
       }
       case 'popupRendered':
+        if (args[1] !== window.__fushiRenderToken || window._renderInProgress) return Promise.resolve(null);
         window.__flHost.rendered++;
         window.__flHost.lastToken = args[1];
+        return Promise.resolve(null);
+      case 'reportJsError':
+        // 宿主可能捕获异常后只经桥上报。这里只记是否发生，不保留消息和堆栈。
+        window.__flHost.reportedError = true;
         return Promise.resolve(null);
       default: return Promise.resolve(null);
     }
@@ -149,8 +160,8 @@ const MEDIA_PATCH_JS = String.raw`
   const origTree = rewriteDictLinksInTree;
   window.rewriteDictLinksInTree = function (root, dict) { origTree(root, dict); fixLinks(root); };
   const origStr = rewriteDictLinks;
-  window.rewriteDictLinks = function (html, dict) {
-    return origStr(html, dict).replace(
+  window.rewriteDictLinks = function (html, dict, ...rest) {
+    return origStr(html, dict, ...rest).replace(
       /<link rel="stylesheet" href="dictmedia:\/\/([^?"]*)\?dictionary=([^"]*)">/g,
       (all, p, d) =>
         '<style data-fl-dictmedia="">' +
@@ -179,6 +190,7 @@ export function buildHostHtml(popupDir, offline = false) {
   const guard = offline ? '<meta data-fl-local-only http-equiv="Content-Security-Policy" content="' + policy + '">' : '';
   return (
     '<!DOCTYPE html><html data-theme="light" style="--background-color:#fdf8fd"><head>' + guard +
+    '<meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">' +
     FONT_HREFS.map((url) => `<link rel="stylesheet" href="${url}">`).join('') +
     `<style>${read('popup.css')}</style>` +
@@ -195,6 +207,10 @@ export function buildHostHtml(popupDir, offline = false) {
  * @returns {string}
  */
 export function buildInjectJs(p) {
+  // 不允许损坏的查词输入被替换为空页面后仍参与成功统计。
+  let entries;
+  try { entries = JSON.parse(p.popupJson); } catch { throw new Error('查词数据不是合法 JSON'); }
+  if (!Array.isArray(entries)) throw new Error('查词数据不是条目列表');
   // 主题：浅色、Material 3 Expressive（fushi-m3e）、app 内玻璃宿主（fushi-glass-host）；列数默认 3。
   const vars = {
     '--text-color': 'rgb(29, 27, 32)',
@@ -302,7 +318,7 @@ window.dictionaryStyles = ${JSON.stringify(p.styles)};
 window.globalDictCSS = "";
 window.customDictCSS = {};
 ${article}
-try { window.lookupEntries = JSON.parse(${JSON.stringify(p.popupJson)}); } catch (e) { window.lookupEntries = []; }
+window.lookupEntries = JSON.parse(${JSON.stringify(p.popupJson)});
 window.kanjiResults = ${JSON.stringify(p.kanjiResults)};
 window.lookupPending = false;
 window.lookupIdle = false;
@@ -311,6 +327,8 @@ window.__fushiResetPopupScroll?.();
 window.__fushiPendingScrollTop = 0;
 window.resetSentenceContextMirror?.();
 window.resetSelectedDictionaries?.();
+window.__flHost.rendered = 0;
+window.__flHost.lastToken = null;
 window.renderPopup();
 true;`;
 }
@@ -324,7 +342,8 @@ const WAIT_STABLE_JS = String.raw`(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   while (performance.now() - t0 < 20000) {
     await sleep(50);
-    if (window.__flHost.rendered === 0) continue;
+    // 同一个 token 可以在首条完成和尾批完成时各回报一次。
+    if (window.__flHost.rendered === 0 || window.__flHost.lastToken !== window.__fushiRenderToken || window._renderInProgress) continue;
     if (performance.now() - last < 400) continue;
     if (document.fonts.status !== 'loaded') continue;
     if ([...document.images].some((i) => !i.complete)) continue;
@@ -334,9 +353,31 @@ const WAIT_STABLE_JS = String.raw`(async () => {
   mo.disconnect();
   await document.fonts.ready;
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  return { rendered: window.__flHost.rendered, errors: window.__flHost.errors, timedOut: performance.now() - t0 >= 20000,
+  return { rendered: window.__flHost.rendered, errors: window.__flHost.errors, reportedError: !!window.__flHost.reportedError,
+    timedOut: performance.now() - t0 >= 20000 || !!window._renderInProgress || window.__flHost.lastToken !== window.__fushiRenderToken,
     adopted: document.adoptedStyleSheets.length };
 })()`;
+
+/**
+ * 与活页 L1 一起采样。静态 HTML 不携带滚动位置，只记录是否出现非零偏移。
+ * @returns {boolean}
+ */
+export function hasScrollOffset() {
+  // 表单里同名控件会遮蔽属性，既不能把它当偏移，也不能漏掉表单自身的滚动。
+  const nonzero = (/** @type {number} */ n) => Number.isFinite(n) && n !== 0;
+  if (nonzero(window.scrollX) || nonzero(window.scrollY)) return true;
+  const left = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollLeft').get;
+  const top = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop').get;
+  /** @param {Document | ShadowRoot} root @returns {boolean} */
+  function scrolled(root) {
+    for (const el of root.querySelectorAll('*')) {
+      if (nonzero(left.call(el)) || nonzero(top.call(el))) return true;
+      if (el.shadowRoot?.nodeType === Node.DOCUMENT_FRAGMENT_NODE && scrolled(el.shadowRoot)) return true;
+    }
+    return false;
+  }
+  return scrolled(document);
+}
 
 /**
  * 页面里执行的定格序列化器（主文档与 iframe 文档共用）。frames：data-fl-frame-idx → 已定格的 iframe 文档。
@@ -345,9 +386,10 @@ const WAIT_STABLE_JS = String.raw`(async () => {
  * @param {string[]} fontHrefs
  * @param {boolean} isFrame
  * @param {string} skipAttr 带这个属性的元素（矩阵层序标记）不写进快照
+ * @param {string} [matrixCss] 参考端重新注入的唯一构造样式表
  * @returns {string}
  */
-export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
+export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr, matrixCss) {
   // HTML 解析器遇到第二个 a 时会提前关闭前一个。只给主文档里动态嵌套的 HTML 锚点用占位标签。
   // 复用原宿主桥所在的 script 节点重建链接，不改变元素路径，不执行原页面的脚本或拼接词典内容。
   const nested = new Set(isFrame ? [] : [...document.querySelectorAll('a a')].filter((el) => el instanceof HTMLAnchorElement));
@@ -367,11 +409,26 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
   }
   const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr']);
   const RAW = new Set(['style', 'script', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext', 'noscript']);
-  const escText = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/ /g, '&nbsp;');
-  const escAttr = (s) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/ /g, '&nbsp;');
+  // HTML 在解析字符引用前就把 CR 和 CRLF 归一为 LF。先转义原有 &，再用字符引用保留 DOM 中的 CR。
+  const escCommon = (s) => s.replace(/&/g, '&amp;').replace(/\r/g, '&#13;').replace(/ /g, '&nbsp;');
+  const escText = (s) => escCommon(s).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const escAttr = (s) => escCommon(s).replace(/"/g, '&quot;');
   // <style> 一律保留原始文本（引擎要测的正是对原始 CSS 的解析容错）。只有页面脚本经 CSSOM
   // （insertRule / deleteRule）改过、原文本已经表达不了当前规则时，才退回 CSSOM 序列化并计数。
-  const stats = (window.__flFreezeStats = { cssom: 0, restoredAnchors: nested.size });
+  const adoptedChanged = () => {
+    const sheets = document.adoptedStyleSheets;
+    if (!matrixCss) return sheets.length > 0;
+    // 仅比较数量无法识别脚本替换、禁用或修改了矩阵样式的情况。
+    if (sheets.length !== 1 || sheets[0].disabled || sheets[0].media.mediaText) return true;
+    const expected = new CSSStyleSheet();
+    expected.replaceSync(matrixCss);
+    return expected.cssRules.length !== sheets[0].cssRules.length ||
+      [...expected.cssRules].some((rule, i) => rule.cssText !== sheets[0].cssRules[i].cssText);
+  };
+  const stats = (window.__flFreezeStats = {
+    cssom: 0, restoredAnchors: nested.size, formStateLost: false, editedInput: false,
+    frameStateLost: false, adoptedStyles: adoptedChanged(),
+  });
   const cssOf = (styleEl) => {
     const text = styleEl.textContent;
     const sheet = styleEl.sheet;
@@ -391,6 +448,55 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
     stats.cssom++;
     return [...sheet.cssRules].map((r) => r.cssText).join('\n');
   };
+  // 只编码选项的布尔状态。默认已能回放时保留原属性，尤其不能给隐式首选项添加 [selected]。
+  const selection = new Map();
+  const recordSelect = (select) => {
+    const options = [...select.options];
+    if (!select.multiple) {
+      const first = select.size <= 1 ? options.find((o) => !o.matches(':disabled')) : undefined;
+      if (select.selectedIndex < 0 && first) {
+        // 单行下拉框解析时会自动选中首个可用项，无脚本且不改节点结构无法表达清空。
+        stats.formStateLost = true;
+        return;
+      }
+      const initial = options.findLast((o) => o.defaultSelected) ?? first;
+      if (options[select.selectedIndex] === initial) return;
+    }
+    for (const option of options) {
+      if (option.selected !== option.defaultSelected) selection.set(option, option.selected);
+    }
+  };
+  const withFlag = (el, name, active) => active
+    ? attrs(el, NONE, [[name, '']])
+    : attrs(el, new Set([name]), []);
+  // 只比较当前值和浏览器用原有属性构造的初值。不能把实时输入写回属性，
+  // 也不能把 range、color 的隐式初值或无效数值的规范化误认成编辑。
+  const inputEdited = (el) => {
+    if (el.type === 'file') return el.files.length > 0;
+    if (['button', 'submit', 'reset', 'hidden', 'image'].includes(el.type)) return false;
+    if (el.validity.badInput) return true;
+    const initial = document.createElement('input');
+    // 最后设置 type，确保 range 在上下限和步长已齐备后才计算隐式中点。
+    for (const name of ['multiple', 'min', 'max', 'step', 'value', 'type']) {
+      if (el.hasAttribute(name)) initial.setAttribute(name, el.getAttribute(name));
+    }
+    return el.value !== initial.value;
+  };
+  const controlAttrs = (el) => {
+    // 另一个文档创建后再 adopt 的原生控件不满足本窗口的 instanceof。
+    if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml') return attrs(el, NONE, []);
+    if (el.localName === 'select') recordSelect(el);
+    if (selection.has(el)) return withFlag(el, 'selected', selection.get(el));
+    if (el.localName === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
+      // 当前 checked 已由浏览器按表单和单选组互斥处理。只取布尔状态，不读取输入值。
+      if (el.type === 'checkbox' && el.indeterminate) stats.formStateLost = true;
+      if (el.checked !== el.defaultChecked) return withFlag(el, 'checked', el.checked);
+    } else if (el.localName === 'input' && el.isConnected) {
+      stats.editedInput ||= inputEdited(el);
+    }
+    return attrs(el, NONE, []);
+  };
+
   const out = [];
   const attrs = (el, drop, extra) => {
     let s = '';
@@ -405,9 +511,23 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
     return s;
   };
   const NONE = new Set();
+  const styleAttrs = (el) => {
+    // 修改 sheet.disabled 或 sheet.media 不会同步到 <style> 属性，也不改变 cssRules。
+    // 无脚本回放用永不匹配的媒体条件表示禁用；仅序列化不同的条件，保留作者原有写法。
+    const sheet = el.sheet;
+    if (sheet) {
+      const media = sheet.disabled ? 'not all' : sheet.media.mediaText;
+      const original = el.getAttribute('media') ?? '';
+      if (media !== original && media !== new CSSStyleSheet({ media: original }).media.mediaText) {
+        return attrs(el, new Set(['media']), [['media', media]]);
+      }
+    }
+    return attrs(el, NONE, []);
+  };
+  const unusedFrames = new Set(Object.keys(frames));
   const walk = (node, inRaw) => {
     if (node.nodeType === Node.TEXT_NODE) {
-      out.push(inRaw ? node.data : escText(node.data));
+      if (node.data) out.push(inRaw ? node.data : escText(node.data));
       return;
     }
     if (node.nodeType === Node.COMMENT_NODE) {
@@ -425,6 +545,7 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
       return;
     }
     const lower = el.localName;
+    const startTagIndex = out.length;
     if (lower === 'script') {
       out.push(`<script${attrs(el, new Set(['type', 'src']), [['type', 'text/x-fl-frozen']])}></script>`);
       return;
@@ -441,27 +562,40 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
       return;
     }
     if (lower === 'style') {
-      out.push(`<style${attrs(el, NONE, [])}>${cssOf(el).replace(/<\/style/gi, '<\\/style')}</style>`);
+      out.push(`<style${styleAttrs(el)}>${cssOf(el).replace(/<\/style/gi, '<\\/style')}</style>`);
       return;
     }
     if (lower === 'iframe') {
       const idx = el.getAttribute('data-fl-frame-idx');
-      const frozen = idx !== null && frames[idx] !== undefined ? frames[idx] : null;
+      const frozen = idx !== null && Object.hasOwn(frames, idx) ? frames[idx] : null;
+      if (el.isConnected && (frozen === null || !unusedFrames.delete(idx))) stats.frameStateLost = true;
       const drop = new Set(['sandbox', 'csp', 'srcdoc', 'src']);
       const extra = frozen !== null ? [['srcdoc', frozen]] : [];
       out.push(`<iframe${attrs(el, drop, extra)}></iframe>`);
       return;
     }
-    out.push(`<${tag}${attrs(el, NONE, [])}>`);
+    out.push(`<${tag}${controlAttrs(el)}>`);
+    if (lower === 'textarea' && el.namespaceURI === 'http://www.w3.org/1999/xhtml') {
+      // 实时编辑值不写入快照，替换正文还会改变原宿主的 L1 文本节点。仅报告状态是否失真。
+      if (el.value !== el.defaultValue.replace(/\r\n?/g, '\n')) stats.formStateLost = true;
+    }
     if (lower === 'template') {
       for (const c of el.content.childNodes) walk(c, false);
     } else if (!VOID.has(lower)) {
       if (el.shadowRoot && el.shadowRoot.mode === 'open') {
+        stats.adoptedStyles ||= el.shadowRoot.adoptedStyleSheets.length > 0;
         out.push('<template shadowrootmode="open">');
         for (const c of el.shadowRoot.childNodes) walk(c, false);
         out.push('</template>');
       }
       for (const c of el.childNodes) walk(c, RAW.has(lower));
+    }
+    // 开始标签占一个输出片段。以实际输出为准，首个子节点可能被过滤。
+    // HTML 解析会吞掉这三种开始标签后的一个 LF。
+    const contentStart = startTagIndex + 1;
+    if ((lower === 'pre' || lower === 'listing' || lower === 'textarea') &&
+        el.namespaceURI === 'http://www.w3.org/1999/xhtml' && out[contentStart]?.startsWith('\n')) {
+      out[contentStart] = '\n' + out[contentStart];
     }
     // iframe 文档：在 head 末尾补锁定字体与宿主替身样式（快照里没有沙箱 CSP，可直接引用本机字体）。
     // 只写进序列化结果，不动活页面（改活页面会让沙箱里的高度回报再触发一轮重排）。
@@ -474,7 +608,29 @@ export function freezeDocument(frames, lockCss, fontHrefs, isFrame, skipAttr) {
   const root = document.documentElement;
   out.push('<!DOCTYPE html>');
   walk(root, false);
+  if (unusedFrames.size) stats.frameStateLost = true;
   return out.join('');
+}
+
+/**
+ * 只读检查活页与开放影子树中的运行期顶层状态。
+ * @returns {{modalDialog: boolean, openPopover: boolean}}
+ */
+export function readSnapshotTopLayer() {
+  const state = { modalDialog: false, openPopover: false };
+  /** @param {Document | ShadowRoot} root */
+  function visit(root) {
+    for (const el of root.querySelectorAll('*')) {
+      if (el.localName === 'dialog' && el.namespaceURI === 'http://www.w3.org/1999/xhtml' && el.matches(':modal')) {
+        state.modalDialog = true;
+      }
+      if (el.hasAttribute('popover') && el.matches(':popover-open')) state.openPopover = true;
+      if (el.shadowRoot?.nodeType === Node.DOCUMENT_FRAGMENT_NODE) visit(el.shadowRoot);
+      if (state.modalDialog && state.openPopover) return;
+    }
+  }
+  visit(document);
+  return state;
 }
 
 /**
@@ -664,12 +820,64 @@ function collectScCss(yomitanDicts, dictAnon, counterStyles) {
   return counts;
 }
 
+// 在页面脚本之前记录已取得上下文或已移交的画布。主动调用 getContext 会锁定绘图模式，
+// 因而只观察页面自身成功的调用。静态 HTML 不含位图，保守排除仍连接在文档中的这些画布。
+export function observeCanvas() {
+  const seen = new WeakSet();
+  /** @type {WeakRef<HTMLCanvasElement>[]} */
+  const refs = [];
+  const proto = HTMLCanvasElement.prototype;
+  for (const key of ['getContext', 'transferControlToOffscreen']) {
+    if (typeof proto[key] !== 'function') continue;
+    proto[key] = new Proxy(proto[key], {
+      apply(method, canvas, args) {
+        const result = Reflect.apply(method, canvas, args);
+        if (result && !seen.has(canvas)) {
+          seen.add(canvas);
+          refs.push(new WeakRef(canvas));
+        }
+        return result;
+      },
+    });
+  }
+  Object.defineProperty(window, '__flCanvasContextObserved', {
+    get: () => refs.some((ref) => ref.deref()?.isConnected),
+  });
+}
+
+/**
+ * iframe 快照在隔离世界生成，只有宿主脚本所在的默认世界能看到它自己的画布记录。
+ * @param {Cdp} cdp
+ * @param {string} sid
+ */
+export async function monitorCanvas(cdp, sid) {
+  /** @type {Map<string, number>} */
+  const contexts = new Map();
+  const stop = cdp.on('Runtime.executionContextCreated', sid, (/** @type {any} */ { context }) => {
+    if (context.auxData?.isDefault) contexts.set(context.auxData.frameId, context.id);
+  });
+  try {
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + observeCanvas.toString() + ')()' }, sid);
+  } catch (error) {
+    stop();
+    throw error;
+  }
+  const hasObservedContext = async (/** @type {string} */ frameId) => {
+    const contextId = contexts.get(frameId);
+    if (contextId === undefined) throw new Error('缺少画布所在的宿主执行环境');
+    const r = await cdp.send('Runtime.evaluate', { contextId, expression: 'window.__flCanvasContextObserved', returnByValue: true }, sid);
+    if (typeof r.result?.value !== 'boolean') throw new Error('未能取得宿主画布观察记录');
+    return r.result.value;
+  };
+  return { hasObservedContext, stop };
+}
+
 /**
  * 渲染一个 case × 宿主：原页面 L1、快照 HTML、特征。
  * @param {Cdp} cdp
  * @param {{ hostFile: string, hostKey: keyof typeof HOSTS, payload: any, styles: Record<string,string>,
  *   dictAnon: Record<string,string>, yomitanDicts: string[], outSnapshot: string, outLive: string, outFeatures: string,
- *   offline?: boolean, timeout: number }} job
+ *   offline?: boolean, pixelBrowser?: string, timeout: number }} job
  * @returns {Promise<{ ok: boolean, note?: string }>}
  */
 async function renderOne(cdp, job) {
@@ -677,8 +885,11 @@ async function renderOne(cdp, job) {
   const [vw, vh] = host.viewport.split('x').map(Number);
   const targetId = await createPageTarget(cdp);
   let offFetch = () => {};
+  let offCanvas = () => {};
   try {
     const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    const canvas = await monitorCanvas(cdp, sid);
+    offCanvas = canvas.stop;
     await Promise.all([
       cdp.send('Page.enable', {}, sid),
       cdp.send('DOM.enable', {}, sid),
@@ -727,8 +938,8 @@ async function renderOne(cdp, job) {
       article = { dictionary: dictNames[0], vertical: host.article.vertical };
     }
     const setData = `window.__flHost.media = ${JSON.stringify(p.media)}; window.__flHost.assets = ${JSON.stringify(p.assets)}; true;`;
-    const ev = async (/** @type {string} */ expression, awaitPromise = false) => {
-      const r = await cdp.send('Runtime.evaluate', { expression, awaitPromise, returnByValue: true }, sid, job.timeout);
+    const ev = async (/** @type {string} */ expression, awaitPromise = false, /** @type {number | undefined} */ contextId = undefined) => {
+      const r = await cdp.send('Runtime.evaluate', { expression, awaitPromise, returnByValue: true, contextId }, sid, job.timeout);
       if (r.exceptionDetails) throw new Error(`页面脚本异常：${r.exceptionDetails.exception?.description?.split('\n')[0] ?? r.exceptionDetails.text}`);
       return r.result?.value;
     };
@@ -742,35 +953,80 @@ async function renderOne(cdp, job) {
     // 合并相邻文本节点、删空文本节点：重新解析时本来就会合并，不改布局。
     await ev('document.documentElement.normalize(); true;');
 
-    // 沙箱 iframe：逐个进 frame 定格。
-    const frames = {};
+    // 从最内层 iframe 向外定格。表单、滚动、顶层和画布都可能仅存在于子文档里，
+    // 不能用父页的 L1 推断子页保真。画布另取默认世界里的调用记录。
     const { frameTree } = await cdp.send('Page.getFrameTree', {}, sid);
     let frameIdx = 0;
-    let cssomStyles = 0;
-    for (const child of frameTree.childFrames ?? []) {
-      const frameId = child.frame.id;
-      const owner = await cdp.send('DOM.getFrameOwner', { frameId }, sid).catch(() => null);
-      if (!owner) continue;
-      const { object } = await cdp.send('DOM.resolveNode', { backendNodeId: owner.backendNodeId }, sid);
-      const idx = String(frameIdx++);
-      await cdp.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(){ this.setAttribute('data-fl-frame-idx', ${JSON.stringify(idx)}); }` }, sid);
-      const world = await cdp.send('Page.createIsolatedWorld', { frameId, worldName: 'fl-freeze' }, sid);
-      frames[idx] = await evaluateString(
-        cdp,
-        sid,
-        `(${freezeDocument.toString()})({}, ${JSON.stringify(HOST_LOCK_CSS)}, ${JSON.stringify(FONT_HREFS)}, true, ${JSON.stringify(LAYER_ORDER_ATTR)})`,
-        { contextId: world.executionContextId },
-      );
-      const fs = await cdp.send('Runtime.evaluate', { expression: 'window.__flFreezeStats?.cssom ?? 0', returnByValue: true, contextId: world.executionContextId }, sid);
-      cssomStyles += Number(fs.result?.value ?? 0);
-    }
+    stable.cssomStyles = 0;
+    const observe = `({ ...(${readSnapshotTopLayer.toString()})(), scrolled: (${hasScrollOffset.toString()})() })`;
+    /** @param {string} frameId @param {Record<string, string>} frames @param {number} [contextId] */
+    const freezeFrame = async (frameId, frames, contextId) => {
+      const child = contextId !== undefined;
+      const css = child ? HOST_LOCK_CSS : '';
+      const fonts = child ? FONT_HREFS : [];
+      const { html, observed, stats } = await ev(`({
+        observed: ${observe},
+        html: (${freezeDocument.toString()})(${JSON.stringify(frames)}, ${JSON.stringify(css)}, ${JSON.stringify(fonts)}, ${child}, ${JSON.stringify(LAYER_ORDER_ATTR)}, ${JSON.stringify(buildMatrixCss(MATRIX))}),
+        stats: window.__flFreezeStats,
+      })`, false, contextId);
+      if (typeof html !== 'string' || !Number.isSafeInteger(stats?.cssom) || !Number.isSafeInteger(stats.restoredAnchors)) {
+        throw new Error('未能取得完整的快照记录');
+      }
+      stable.cssomStyles += stats.cssom;
+      if (!child) stable.restoredAnchors = stats.restoredAnchors;
+      const state = { ...observed, ...stats, canvasContextObserved: await canvas.hasObservedContext(frameId) };
+      for (const key of ['scrolled', 'modalDialog', 'openPopover', 'canvasContextObserved', 'formStateLost', 'editedInput', 'adoptedStyles', 'frameStateLost']) {
+        if (typeof state[key] !== 'boolean') throw new Error('快照缺少状态证据');
+        stable[key] = Boolean(stable[key] || state[key]);
+      }
+      return html;
+    };
+    /** @param {any} parent @returns {Promise<Record<string, string>>} */
+    const freezeChildren = async (parent) => {
+      /** @type {Record<string, string>} */
+      const frozen = {};
+      for (const child of parent.childFrames ?? []) {
+        const frameId = child.frame.id;
+        const owner = await cdp.send('DOM.getFrameOwner', { frameId }, sid);
+        const { object } = await cdp.send('DOM.resolveNode', { backendNodeId: owner.backendNodeId }, sid);
+        const idx = String(frameIdx++);
+        const marked = await cdp.send('Runtime.callFunctionOn', {
+          objectId: object.objectId,
+          functionDeclaration: `function(){ this.setAttribute('data-fl-frame-idx', ${JSON.stringify(idx)}); }`,
+        }, sid);
+        if (marked.exceptionDetails) throw new Error('无法标记快照中的子文档');
+        const children = await freezeChildren(child);
+        const world = await cdp.send('Page.createIsolatedWorld', { frameId, worldName: 'fl-freeze' }, sid);
+        frozen[idx] = await freezeFrame(frameId, children, world.executionContextId);
+      }
+      return frozen;
+    };
+    const frames = await freezeChildren(frameTree);
     await ev('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))', true);
 
     // 原页面 L1（与参考端同一个提取脚本），取在 Fushi 真实 DOM 上。
+    if (host.article) {
+      // 词典里只有横排正文时，宿主会主动退回横排。声明方向不能充当竖排已测的证据。
+      stable.articleWritingMode = await ev('getComputedStyle(document.getElementById("entries-container")).writingMode');
+    }
     const tree = await evaluateString(cdp, sid, EXTRACT_JS);
-    // 之后才做解析器等价化（补 <tbody>）。补出来的元素在 Fushi DOM 里没有对应，保真比对时从快照 L1 里
-    // 摘掉（子节点上提）再比；补完不在活页面上重新取几何（Blink 对动态插入的行组不重算折叠边框几何）。
-    const parserFixes = await ev(`(${parserNormalize.toString()})(${JSON.stringify(LAYER_ORDER_ATTR)}, ${Boolean(job.offline)})`);
+    // 必须在补行组前截图。只有显式请求像素检查才触发额外重绘与读回。
+    let livePng;
+    if (job.pixelBrowser) {
+      const world = await cdp.send('Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'fl-live-repaint' }, sid);
+      await repaintWholeView(cdp, sid, world.executionContextId);
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sid);
+      livePng = Buffer.from(shot.data, 'base64');
+    }
+    // 只有拿到原页面布局后才能补 <tbody>。移动表格中的控件可能重置滚动、退出模态，
+    // 因此在调整前再读一遍原状态，保真判定同时考虑这里和定格时的观察。
+    const { original, parserFixes } = await ev(`({
+      original: ${observe},
+      parserFixes: (${parserNormalize.toString()})(${JSON.stringify(LAYER_ORDER_ATTR)}, ${Boolean(job.offline)}),
+    })`);
+    stable.scrolled ||= original.scrolled;
+    stable.openPopover ||= original.openPopover;
+    stable.modalDialog ||= original.modalDialog;
     // 记录动态链接数量；恢复后仍需与未改写的原始 DOM 逐项核对。
     const nestedAnchors = await ev(`document.querySelectorAll('a a').length`);
     const features = JSON.parse(
@@ -779,9 +1035,7 @@ async function renderOne(cdp, job) {
     const scCss = await ev(
       `(${collectScCss.toString()})(${JSON.stringify(job.yomitanDicts)}, ${JSON.stringify(job.dictAnon)}, ${JSON.stringify([...STANDARD_COUNTER_STYLES])})`,
     );
-    const html = await evaluateString(cdp, sid, `(${freezeDocument.toString()})(${JSON.stringify(frames)}, '', [], false, ${JSON.stringify(LAYER_ORDER_ATTR)})`);
-    cssomStyles += Number(await ev('window.__flFreezeStats?.cssom ?? 0'));
-    const restoredAnchors = Number(await ev('window.__flFreezeStats.restoredAnchors'));
+    const html = await freezeFrame(frameTree.frame.id, frames);
     if (job.offline && !isOfflineSnapshot(html)) throw new Error('快照未满足离线限制，拒绝写出');
     mkdirSync(dirname(job.outSnapshot), { recursive: true });
     writeFileSync(job.outSnapshot, html);
@@ -793,10 +1047,16 @@ async function renderOne(cdp, job) {
     };
     mkdirSync(dirname(job.outLive), { recursive: true });
     writeFileSync(job.outLive, JSON.stringify(dump));
+    // 实时输入不能通过截图旁路落盘。未完整采到的子文档同样无法证明其控件状态。
+    if (livePng && !stable.editedInput && !stable.formStateLost && !stable.frameStateLost) {
+      writeFileSync(job.outLive.replace(/\.json$/, '.png'), livePng);
+      stable.liveImage = { sha256: digest(livePng), browser: job.pixelBrowser };
+    }
     mkdirSync(dirname(job.outFeatures), { recursive: true });
-    writeFileSync(job.outFeatures, JSON.stringify({ stable: { ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors, restoredAnchors, cssomStyles }, features, scCss }));
+    writeFileSync(job.outFeatures, JSON.stringify({ stable: { ...stable, offline: Boolean(job.offline), blocked, frames: frameIdx, parserFixes, nestedAnchors }, features, scCss }));
     return { ok: true };
   } finally {
+    offCanvas();
     offFetch();
     await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
   }
@@ -819,12 +1079,15 @@ export function loadJobs(opt) {
   }
   const yomitanDicts = meta.dictionaries.filter((d) => d.format === 'yomitan').map((d) => d.anon);
   // 老导出没有本轮清单；新导出不能混进之前抽样留下的条目。
-  const manifest = meta.caseIds ?? readdirSync(join(exportDir, 'cases'))
+  const manifest = meta.caseIds !== undefined ? meta.caseIds : readdirSync(join(exportDir, 'cases'))
     .filter((f) => f.endsWith('.json'))
     .map((f) => f.replace(/\.json$/, ''));
   if (!Array.isArray(manifest) || manifest.some((id) => typeof id !== 'string' || !/^(d\d+-e|q)\d+$/.test(id))) {
     throw new Error('非法词典抽样编号');
   }
+  const known = new Set(manifest);
+  if (known.size !== manifest.length || new Set(opt.only).size !== opt.only.length ||
+      opt.only.some((id) => !known.has(id))) throw new Error('抽样清单或 --only 含重复或未知编号');
   const cases = manifest
     .filter((id) => opt.only.length === 0 || opt.only.includes(id))
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -833,6 +1096,7 @@ export function loadJobs(opt) {
   for (const id of cases) {
     const dict = id.startsWith('q') ? null : id.split('-')[0];
     const format = dict ? formatOf[dict] : 'lookup';
+    if (dict && !['yomitan', 'mdx', 'html-other'].includes(format)) throw new Error('条目找不到对应词典或格式');
     jobs.push({ id, hostKey: 'popup', format });
     if (format === 'mdx') {
       jobs.push({ id, hostKey: 'article-h', format });
@@ -845,11 +1109,12 @@ export function loadJobs(opt) {
 
 /**
  * snapshot 步骤：全部 case × 宿主渲染定格。
- * @param {{ work: string, only: string[], chrome: string, offline?: boolean, fushiRepo: string, articleRepo: string, concurrency: number }} opt
+ * @param {{ work: string, only: string[], chrome: string, offline?: boolean, pixels?: boolean, fushiRepo: string, articleRepo: string, concurrency: number }} opt
  * @returns {Promise<number>} 失败的 case × 宿主数
  */
 export async function runSnapshots(opt) {
   if (!opt.chrome || !existsSync(opt.chrome)) throw new Error('snapshot 需要 --chrome（chrome-headless-shell）');
+  invalidate(opt.work, 'snapshot');
   const { jobs, dictAnon, yomitanDicts } = loadJobs(opt);
   const styles = JSON.parse(readFileSync(join(opt.work, 'export', 'styles.json'), 'utf8'));
   const hostDir = join(opt.work, 'host');
@@ -861,21 +1126,29 @@ export async function runSnapshots(opt) {
     if (!opt.articleRepo) throw new Error('MDX 翻阅样本需要 --article-repo');
     writeFileSync(articleHost, buildHostHtml(join(opt.articleRepo, 'fushi', 'assets', 'popup'), opt.offline));
   }
+  const inputs = snapshotInputs(opt.work, jobs);
   const timeout = 60000;
-  const { proc, transport, profile } = await launch(opt.chrome, timeout);
+  // 像素复核的两侧使用相同的浏览器控件语言与图片采样配置。
+  const browser = await (opt.pixels ? launchReference : launch)(opt.chrome, timeout);
+  /** @type {Cdp | undefined} */
+  let connection;
   let failures = 0;
   let done = 0;
   try {
-    const cdp = await Cdp.connect(transport, timeout);
+    const cdp = await Cdp.connect(browser.transport, timeout);
+    connection = cdp;
+    const pixelBrowser = opt.pixels ? (await cdp.send('Browser.getVersion')).product : undefined;
+    if (opt.pixels && !pixelBrowser) throw new Error('无法确定活页截图的浏览器版本');
     let next = 0;
     const worker = async () => {
       while (next < jobs.length) {
         const j = jobs[next++];
-        const payload = JSON.parse(readFileSync(join(opt.work, 'export', 'cases', `${j.id}.json`), 'utf8'));
         try {
+          const payload = JSON.parse(readFileSync(join(opt.work, 'export', 'cases', j.id + '.json'), 'utf8'));
           if (opt.offline) payload.assets = {};
           const r = await renderOne(cdp, {
             offline: opt.offline,
+            pixelBrowser,
             hostFile: j.hostKey === 'popup' ? popupHost : articleHost,
             hostKey: j.hostKey,
             payload,
@@ -890,23 +1163,19 @@ export async function runSnapshots(opt) {
           if (r.note) console.log(`[snapshot] ${j.hostKey}/${j.id}：${r.note}`);
         } catch (e) {
           failures++;
-          console.error(`[snapshot] ✗ ${j.hostKey}/${j.id}：${e instanceof Error ? e.message : String(e)}`);
+          // JSON 解析与页面异常可能包含原文，只打印匿名任务编号和固定错误种类。
+          console.error('[snapshot] ✗ ' + j.hostKey + '/' + j.id + (e instanceof SyntaxError ? ' 输入无效' : ' 定格失败'));
         }
         done++;
         if (done % 50 === 0) console.log(`[snapshot] ${done}/${jobs.length}`);
       }
     };
     await Promise.all(Array.from({ length: Math.min(opt.concurrency, jobs.length) }, worker));
-    cdp.ws.close();
   } finally {
-    proc.kill();
-    await new Promise((ok) => (proc.exitCode !== null ? ok(undefined) : proc.once('exit', ok)));
-    try {
-      rmSync(profile, { recursive: true, force: true });
-    } catch {
-      // Windows 上 Chromium 子进程偶尔晚一点释放文件锁；临时目录留给系统清理。
-    }
+    await closeBrowser(connection, browser);
   }
+  if (!failures && done === jobs.length) completeSnapshots(opt.work, jobs, inputs, Boolean(opt.offline));
+  else if (done !== jobs.length) throw new Error('快照任务未完整执行');
   console.log(`[snapshot] 完成 ${jobs.length - failures}/${jobs.length}`);
   return failures;
 }

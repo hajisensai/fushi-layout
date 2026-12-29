@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { ancestorsOf, attribute, contentDiff, contentRoots, findCause } from './classify.mjs';
-import { assertReferencesFound, hasNestedAnchorSplit, isRowGroupOnly, slimMismatch, unwrapPaths } from './engine.mjs';
+import { assertReferencesFound, hasNestedAnchorSplit, isRowGroupOnly, slimMismatch, snapshotFidelity, unwrapPaths } from './engine.mjs';
 import { safeToken, scCssToken, writeReport } from './report.mjs';
 import { trackedLocation } from './run.mjs';
 import { variantOf } from './snapshot.mjs';
@@ -192,6 +192,15 @@ test('scCssToken 白名单：丢弃 --* 自定义属性名与自定义计数样�
   assert.equal(scCssToken('pseudo::before'), 'pseudo::before');
   assert.equal(scCssToken('unknown:font-size'), null);
   assert.equal(scCssToken('display:词'), null);
+});
+
+test('控件状态失真不能被 L1 相同或仅行组偏差掩盖，旧快照仍按几何判定', () => {
+  assert.equal(snapshotFidelity(undefined, []), 'exact');
+  assert.equal(snapshotFidelity(undefined, [], true), 'mismatch');
+  const rows = [{ kind: 'box_rect', path: '1/0', reference: rect(0, 0, 20, 20), actual: rect(0, 0, 20, 20.5) }];
+  assert.equal(snapshotFidelity(rows, ['1/0']), 'table-rowgroup');
+  assert.equal(snapshotFidelity(rows, ['1/0'], true), 'mismatch');
+  assert.equal(snapshotFidelity(rows, [], false), 'mismatch');
 });
 
 test('isRowGroupOnly：只放过补 tbody 那层的边框级几何差', () => {

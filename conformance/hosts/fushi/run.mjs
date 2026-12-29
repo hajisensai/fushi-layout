@@ -24,7 +24,8 @@
 //   --seed <n>              抽样种子，默认 20261211
 //   --offline               仅执行受信宿主脚本，禁止词典脚本、联网和 iframe
 //   --painter <name>        tiny-skia（默认）或 windows-skia，同时启用 --pixels
-//   --pixels                engine / all 同时验证 CPU 绘制的 L2（只统计完全保真的页面）
+//   --pixels                snapshot / all 在本机保存活页截图，跳过编辑态与未还原的子文档。
+//                           engine / all 先核对同版 Chromium 活页、快照像素，再测保真页 CPU L2。
 //   --glyph-metrics <名>    directwrite / freetype；默认取 FL_GLYPH_METRICS，再按本机（参考端）平台推断
 //   --concurrency <n>       并发页数，默认 4
 //   --only <id,...>         只处理这些 case（调试用）
@@ -36,6 +37,7 @@
 // 引擎一律用本仓库的 crates/fl_engine（cargo build --release）。
 // 退出码：0 成功；1 有步骤失败（导出、快照、参考端或引擎出错，或找不到参考答案）；2 用法错误。
 
+import { isEntryPoint } from '../../../tools/entry_point.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -45,6 +47,7 @@ import { runEngine } from './engine.mjs';
 import { commandLine, resolveExecutable } from '../../reference/proc.mjs';
 import { writeReport } from './report.mjs';
 import { runSnapshots } from './snapshot.mjs';
+import { invalidate } from './snapshot-batch.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..', '..');
@@ -201,6 +204,7 @@ async function runExport(opt) {
   const dictionaries = await readDictionaryMetadata(database);
   const exportDir = join(opt.work, 'export');
   mkdirSync(exportDir, { recursive: true });
+  invalidate(opt.work, 'snapshot');
   const config = {
     lib: opt.lib,
     transformsDir: join(opt.fushiRepo, 'fushi', 'assets', 'transforms'),
@@ -225,6 +229,11 @@ async function runExport(opt) {
     console.error(`export.dart 失败（退出码 ${r.status}）`);
     process.exit(1);
   }
+  recordHostVersions(opt);
+}
+
+/** @param {{work: string, fushiRepo: string, articleRepo: string, lib?: string}} opt */
+export function recordHostVersions(opt) {
   const git = resolveExecutable('git');
   const head = (/** @type {string} */ dir) => {
     if (!dir) return '';
@@ -273,7 +282,7 @@ async function main() {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isEntryPoint(import.meta.url)) {
   await main();
 }
 
