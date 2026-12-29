@@ -15,6 +15,22 @@ int requests = 0;
 int backgroundBytes = 0;
 final content = ValueNotifier<Widget>(const SizedBox.expand());
 
+/// 独立离屏宿主只接管绘制、原生通道和采样输出。窗口宿主沿用原来的平台通道。
+abstract interface class OffscreenHost implements FlTransport {
+  RenderRepaintBoundary get boundary;
+  void prepare(FlSettings view);
+  void paint();
+  void accept(
+    String stage,
+    int index,
+    String operation,
+    int value,
+    Uint8List pixels,
+  );
+}
+
+OffscreenHost? offscreen;
+
 /// 会话仅加载内置的测试文档。原生工作线程只提供锁定字体。
 final class NativeSession implements FlTransport {
   NativeSession(this.ordinary);
@@ -57,50 +73,73 @@ final class NativeSession implements FlTransport {
     final pending = ordinary && request['op'] == 'preview_scroll'
         ? (Stopwatch()..start())
         : null;
-    final response = (await channel.invokeListMethod<Uint8List>(
-      'send',
-      Uint8List.fromList(utf8.encode(jsonEncode(message['request']))),
-    ))!;
-    final data =
-        jsonDecode(utf8.decode(response.first)) as Map<String, dynamic>;
-    data['protocol'] = 1;
-    if (response.last.isNotEmpty) data['png'] = response.last;
+    final host = offscreen;
+    final Map<String, dynamic> data;
+    final int bytes;
+    if (host == null) {
+      final response = (await channel.invokeListMethod<Uint8List>(
+        'send',
+        Uint8List.fromList(utf8.encode(jsonEncode(message['request']))),
+      ))!;
+      data = jsonDecode(utf8.decode(response.first)) as Map<String, dynamic>;
+      data['protocol'] = 1;
+      if (response.last.isNotEmpty) data['png'] = response.last;
+      bytes = response.last.length;
+    } else {
+      data = await host.send(message);
+      bytes = (data['png'] as Uint8List?)?.length ?? 0;
+    }
     if (foreground) {
       phases['transport'] = timer.elapsedMicroseconds;
-      phases['bytes'] = response.last.length;
+      phases['bytes'] = bytes;
       // 保留本轮的交付凭据。画面交回后，报告还会用实际像素追溯到送图的那一版。
       if (data['retain_view'] == true) {
         phases['viewDocument'] = data['document'] as int;
         phases['viewRevision'] = data['revision'] as int;
       }
       if (data.containsKey('reuse_view')) {
-        final held = message['request']['retained_views'] as Map<String, int>;
+        // 协商表还可包含布尔值 reading，仅对实际记录的版本号逐项核验整数类型。
+        final held = request['retained_views'] as Map<String, Object>;
+        if (held.containsKey('reading') && held['reading'] is! bool) {
+          throw const FormatException('朗读节点协商标记无效');
+        }
         phases['sourceView'] = data['reuse_view'] as int;
-        phases['offeredDocument'] = held['document']!;
-        phases['offeredLatest'] = held['latest']!;
+        phases['offeredDocument'] = held['document'] as int;
+        phases['offeredLatest'] = held['latest'] as int;
         if (held.containsKey('earlier')) {
-          phases['offeredEarlier'] = held['earlier']!;
+          phases['offeredEarlier'] = held['earlier'] as int;
         }
       }
     } else {
       _received(request, data);
       if (pending != null) previewUs += pending.elapsedMicroseconds;
-      backgroundBytes += response.last.length;
+      backgroundBytes += bytes;
     }
     return data;
   }
 
   @override
-  Future<void> close() => channel.invokeMethod<void>('close');
+  Future<void> close() =>
+      offscreen?.close() ?? channel.invokeMethod<void>('close');
 }
 
 Future<void> nextFrame() async {
+  final host = offscreen;
+  if (host != null) {
+    host.paint();
+    return;
+  }
   final binding = WidgetsBinding.instance;
   binding.scheduleFrame();
   await binding.endOfFrame;
 }
 
 Future<void> waitForView(FlSettings view) async {
+  final host = offscreen;
+  if (host != null) {
+    host.prepare(view);
+    return;
+  }
   for (int i = 0; i < 30; i++) {
     await nextFrame();
     final window = ui.PlatformDispatcher.instance.views.single;
@@ -177,8 +216,8 @@ abstract base class DeviceBenchmark {
     phases['decoded'] = timer.elapsedMicroseconds;
     await nextFrame();
     phases['paint'] = timer.elapsedMicroseconds;
-    final boundary =
-        root.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    final boundary = offscreen?.boundary ??
+        (root.currentContext!.findRenderObject()! as RenderRepaintBoundary);
     final image = await boundary.toImage(pixelRatio: view.dpr);
     phases['ready'] = timer.elapsedMicroseconds;
     try {
@@ -223,6 +262,11 @@ abstract base class DeviceBenchmark {
     if (!web && transport.ordinary) {
       phases['previewResponses'] = transport.completed;
       phases['previewTransportUs'] = transport.previewUs;
+    }
+    final host = offscreen;
+    if (host != null) {
+      host.accept(stage, index, operation, value, pixels);
+      return;
     }
     await channel.invokeMethod<void>('sample', {
       'stage': stage,
