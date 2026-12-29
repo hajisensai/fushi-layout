@@ -39,7 +39,7 @@ node crates/fl_engine/scripts/conformance.mjs --skip-extract --glyph-metrics fre
 node crates/fl_engine/scripts/conformance.mjs --skip-extract --glyph-metrics directwrite --reference conformance/out/ref-win --output-dir conformance/out/run-win --hyphen-data "$FL_HYPHEN_DATA"
 ```
 
-两轮用的是同一个引擎二进制，字形前进宽度的后端却随参考平台而变（Linux 参考是 FreeType，Windows 参考是 DirectWrite，见 `src/glyph_metrics.rs`）。引擎默认后端固定为 `freetype`，与编译平台无关，同一输入在任何平台的构建上排版相同。复用参考（`--skip-extract`）时脚本无从得知参考来自哪个平台，必须用 `--glyph-metrics` 指明，上例应分别加 `--glyph-metrics freetype` 与 `--glyph-metrics directwrite`；本轮自行提取参考时按本机平台推断（Windows 为 `directwrite`）。单次渲染给 `fl-engine` 传 `--glyph-metrics`，或设环境变量 `FL_GLYPH_METRICS`。选错后端时拉丁等非整数前进的字体会出现亚像素级的假差异。
+引擎默认使用跨平台的 `exact`。上述两条命令用于复查历史浏览器度量，分别显式选择 Linux 的 FreeType 和 Windows 的 DirectWrite。复用参考（`--skip-extract`）时须指定度量后端。对照工具在本轮自行提取浏览器参考且未指定后端时，按[参考平台](scripts/glyph_metrics.mjs)推断。规范排版复测用 `--glyph-metrics exact` 或环境变量 `FL_GLYPH_METRICS=exact`。
 
 每个目录各有 `engine/`、`engine-regression/`、`engine-results.json`、`engine-checks.json`、`engine-summary.md` 和 `engine-batch-report.json`。
 未指定 `--reference` 时也在该目录的 `reference/` 写入或读取参考。显式 `--results` 只覆盖格子结果路径。
@@ -86,6 +86,24 @@ cargo run --release -p fl_engine -- conformance/corpus/dict/mdx/jquery-entry.htm
 本地资源（子框架文档、`<link>` 样式表、`@import`、`@font-face` 字体）统一经 `src/local_resource.rs` 读取：规范化后必须位于资源根之下、是普通文件、不超过字节上限，UNC 与设备路径在访问文件系统之前就拒绝。库 API 的资源根是 `RenderOptions::resource_root`，缺省为顶层文档的基准目录（宿主按内容边界设置，例如 EPUB 书根）；命令行缺省取用例文件所在卷的根，可用 `--resource-root <目录>` 收紧。`@import` 环检测按规范路径（`a.css?1` 与 `a.css` 是同一文件），每个文档最多处理 256 条 `@import`，同一文件只读一次。
 
 默认关闭脚本。`--scripts` 用于仓库离线词典语料，外链脚本仅从锁定资源读取。`--step-count` 读取加载完成后的交互步数，`--step N` 执行前 N 步。宿主的音频和查词动作不在测试工具中触发。脚本运行时见 [fl_script](../fl_script/README.md)。
+
+### 字体族名的公共接口
+
+按 [CSS Fonts 4 §2.1.1](https://www.w3.org/TR/css-fonts-4/#family-name-syntax) 和 [§5.1](https://www.w3.org/TR/css-fonts-4/#localized-name-matching)，字体族语法只在 CSS 层解析一次。`FontRegistry::load_file`、`load_bytes`、`get`、`bind_family` 和字体回退栈统一接收已解析的字面名称。迁移时检查曾把 CSS 语法引号一并传给 Rust 的调用方。见 [#421](https://github.com/hajisensai/fushi-layout/issues/421) 与 [#428](https://github.com/hajisensai/fushi-layout/issues/428)。
+
+| CSS 声明中的族名 | Rust 字符串写法 | 匹配规则 |
+|---|---|---|
+| `Book` 或 `"Book"` | `"Book"` | 普通族名 |
+| `'"Book"'` | `"\"Book\""` | 双引号属于名称 |
+| `" Book "` | `" Book "` | 保留首尾空白 |
+| `"Café"` 与 `CAFÉ` | `"Café"`、`"CAFÉ"` | 同一族 |
+| `Straße` 与 `STRASSE` | `"Straße"`、`"STRASSE"` | 同一族 |
+
+具体族名采用 [Unicode 18.0 默认完整折叠](https://www.unicode.org/Public/18.0.0/ucd/CaseFolding.txt) 的 C、F 映射。匹配不受文档语言影响，不进行 Unicode 规范化。例如 `I` 与 `ı` 不同，预组的 `é` 与 `e` 加 U+0301 也不同。裸写的通用族关键字只按 ASCII 识别，`"serif"` 与 `ſerif` 可以指定同一个具体族，裸 `serif` 仍选择通用族。
+
+同族 `load_file` 成功后替换旧族，`load_bytes` 以及 CSS 分片声明继续追加。失败不改变原有匹配。请将返回的字体键原样传回同一注册表，勿拆分或持久化内部后缀。U+0000 保留给分片、实例、宿主回退与子文档键，公开登记入口拒绝含此码点的名称。
+
+本地保存官方原始 `CaseFolding.txt` 后，运行 `node tools/family_fold.mjs --check <文件路径>` 可核对输入摘要、Rust 与 JavaScript 生成表及每个 Unicode 标量的映射。浏览器注入函数另有独立测试。运行时无需联网。
 
 ### 兼容性
 

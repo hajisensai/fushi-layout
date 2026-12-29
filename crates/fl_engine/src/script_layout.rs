@@ -783,7 +783,7 @@ fn font_family(s: &ComputedStyle) -> String {
             } else if !generic && !keyword && ident {
                 f.clone()
             } else {
-                format!("\"{}\"", f.replace('\\', "\\\\").replace('"', "\\\""))
+                crate::style::quotes::css_string(f)
             }
         })
         .collect::<Vec<_>>()
@@ -1314,6 +1314,33 @@ fn resolved_style(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cssom_round_trips_literal_quotes_and_control_characters_in_family_names() {
+        let layout = EngineLayout::new(PathBuf::from("."), typography_options());
+        for name in [
+            "\"Book\"",
+            " Book ",
+            "A\\B",
+            "Line\nBreak",
+            "A\u{1}2",
+            "A\u{7f}F",
+            "serif",
+        ] {
+            let input = crate::style::quotes::css_string(name);
+            let snapshot = layout
+                .layout(&format!(
+                    "<!doctype html><style>p{{font-family:{input}}}</style><body><p>a</p>"
+                ))
+                .unwrap();
+            let css = &snapshot.elements["1/0"].style["font-family"];
+            assert!(!css.chars().any(char::is_control));
+            assert_eq!(
+                fl_script::shorthand::font_families(css),
+                Some(vec![(name.to_owned(), true)])
+            );
+        }
+    }
 
     #[test]
     fn quotes_resolve_for_scripts_and_feature_queries() {

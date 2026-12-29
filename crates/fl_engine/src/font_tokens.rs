@@ -130,11 +130,12 @@ fn named_families(prelude: &str) -> Option<Vec<String>> {
 }
 
 pub(crate) fn families(prelude: &str) -> Option<Vec<String>> {
-    let mut names = named_families(prelude)?;
-    for name in &mut names {
-        name.make_ascii_lowercase();
-    }
-    Some(names)
+    Some(
+        named_families(prelude)?
+            .iter()
+            .map(|name| crate::fonts::normalize_family(name))
+            .collect(),
+    )
 }
 
 /// CSS Fonts 4 §4.2、§4.3.3.1：描述符和本地来源只接受单个具体字族。

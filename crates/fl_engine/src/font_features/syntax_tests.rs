@@ -147,6 +147,36 @@ fn alias_names_are_case_sensitive_css_identifiers_across_blocks_and_shorthands()
 }
 
 #[test]
+fn family_keys_fold_after_parsing_but_feature_aliases_keep_their_case() {
+    let mut values = FeatureValuesMap::new();
+    for (family, number) in [
+        ("Straße", 1),
+        (r#"'\"Straße\"'"#, 2),
+        (r#"" Straße ""#, 3),
+        (r#""Stra\df e""#, 4),
+        (r#""Straße\1 1""#, 5),
+    ] {
+        parse_feature_values_rule(
+            family,
+            &format!("@styleset {{ Alt: {number}; alt: 7; }}"),
+            &mut values,
+        );
+    }
+    assert_eq!(values.len(), 4);
+    for (key, number) in [
+        ("STRASSE", 4),
+        ("\"STRASSE\"", 2),
+        (" STRASSE ", 3),
+        ("STRASSE\u{1}1", 5),
+    ] {
+        let instance = format!("{key}\0instance-3\u{0}1");
+        let v = &values[&crate::fonts::source_family_key(&instance)];
+        assert_eq!(v.styleset["Alt"], [number]);
+        assert_eq!(v.styleset["alt"], [7]);
+    }
+}
+
+#[test]
 fn feature_value_blocks_ignore_unknown_subtrees_and_reject_invalid_families() {
     let mut map = FeatureValuesMap::new();
     for family in [

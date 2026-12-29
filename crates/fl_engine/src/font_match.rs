@@ -987,7 +987,7 @@ pub(super) struct FontBindings {
     /// 命中时连分组与实例求值都省掉。
     by_query: std::collections::HashMap<(String, FontQueryKey), Option<String>>,
     /// 实例内容签名 → 实例族键：不同输入得到同样的实例时只登记一次。
-    by_instance: BTreeMap<String, String>,
+    by_instance: BTreeMap<(String, usize, String), String>,
 }
 
 impl FontBindings {
@@ -995,12 +995,8 @@ impl FontBindings {
     /// 保留已登记的实例族，先前生成的显示列表仍可按原键找到字体。
     pub(super) fn invalidate_family(&mut self, family: &str) {
         self.by_query.retain(|(name, _), _| name != family);
-        // 签名以规范化族名和 U+0001 开头，需完整匹配，不能误删同前缀的其他族。
-        self.by_instance.retain(|signature, _| {
-            signature
-                .split_once('\u{1}')
-                .is_none_or(|(name, _)| name != family)
-        });
+        // 族名中可能含有 CSS 转义得到的控制字符，不能按分隔符拆解签名。
+        self.by_instance.retain(|(name, _, _), _| name != family);
     }
 }
 
@@ -1022,7 +1018,7 @@ impl FontRegistry {
     /// 为一个族名求出匹配后的实例族键；实例与旧行为等价时返回 `None`（沿用原族名）。
     /// 结果缓存在注册表上（[`FontBindings`]），同样的输入与同样的实例都只求、只登记一次。
     pub fn bind_family(&mut self, family: &str, query: &FontQuery) -> Option<String> {
-        if family.contains('\u{1}') {
+        if family.contains(super::INSTANCE_MARKER) {
             return None;
         }
         self.lookup_faces(family)?;
@@ -1077,12 +1073,11 @@ impl FontRegistry {
         if trivial {
             return None;
         }
-        let signature = format!("{normalized}\u{1}{chosen}\u{1}{instances:?}");
+        let signature = (normalized.to_owned(), chosen, format!("{instances:?}"));
         if let Some(key) = self.bindings.by_instance.get(&signature) {
             return Some(key.clone());
         }
-        let base = super::unquote_family(family);
-        let key = format!("{base}\u{1}{}", self.faces.len());
+        let key = format!("{family}{}{}", super::INSTANCE_MARKER, self.faces.len());
         let several = instances.len() > 1;
         let registered: Vec<RegisteredFace> = instances
             .into_iter()
@@ -1114,6 +1109,47 @@ impl FontRegistry {
     }
 }
 
+impl FontRegistry {
+    /// 解析 ch / ex 等长度与最终绑定字形必须看见同一族栈。
+    /// 只有裸的 ASCII 通用族关键字受隔离，已带引号或非 ASCII 的具体族名仍参与匹配。
+    fn prepare_stack(&self, names: &mut Vec<String>, strings: &mut Option<std::sync::Arc<[bool]>>) {
+        if !self.named_generics.is_empty() {
+            let quotes = strings.take();
+            let mut quoted = quotes.iter().flat_map(|v| v.iter());
+            let mut retained = Vec::new();
+            names.retain(|name| {
+                let literal = quoted.next() == Some(&true);
+                if !literal && is_named_generic(self, name) {
+                    return false;
+                }
+                if quotes.is_some() {
+                    retained.push(literal);
+                }
+                true
+            });
+            *strings = quotes.map(|_| retained.into());
+        }
+        names.extend(self.fallback.iter().cloned());
+    }
+
+    pub(crate) fn families_for_metrics<'a>(
+        &self,
+        style: &'a crate::style::ComputedStyle,
+    ) -> std::borrow::Cow<'a, [String]> {
+        if style.font_match.bound || (self.named_generics.is_empty() && self.fallback.is_empty()) {
+            return std::borrow::Cow::Borrowed(&style.font_family);
+        }
+        let mut names = style.font_family.clone();
+        let mut strings = style.family_strings.clone();
+        self.prepare_stack(&mut names, &mut strings);
+        std::borrow::Cow::Owned(names)
+    }
+}
+
+fn is_named_generic(fonts: &FontRegistry, name: &str) -> bool {
+    super::is_generic_family(name) && fonts.named_generics.contains(&name.to_ascii_lowercase())
+}
+
 /// 样式计算完成后，把每个样式（含伪元素样式）的族栈换成匹配后的实例族。
 pub fn bind_styles(
     styles: &mut BTreeMap<crate::dom::NodeId, crate::style::ComputedStyle>,
@@ -1133,23 +1169,7 @@ fn bind_style(style: &mut crate::style::ComputedStyle, fonts: &mut FontRegistry)
     }
     let query = FontQuery::from_style(style);
     // CSS Fonts 4 §2.1.1。只对实际排版的族栈排除同名关键字，不改脚本读取的计算样式。
-    if !fonts.named_generics.is_empty() {
-        let quotes = style.family_strings.take();
-        let mut quoted = quotes.iter().flat_map(|v| v.iter());
-        let mut retained = Vec::new();
-        style.font_family.retain(|name| {
-            let literal = quoted.next() == Some(&true);
-            if !literal && fonts.named_generics.contains(&name.to_ascii_lowercase()) {
-                return false;
-            }
-            if quotes.is_some() {
-                retained.push(literal);
-            }
-            true
-        });
-        style.family_strings = quotes.map(|_| retained.into());
-    }
-    style.font_family.extend(fonts.fallback.iter().cloned());
+    fonts.prepare_stack(&mut style.font_family, &mut style.family_strings);
     let used = style
         .font_family
         .iter()
@@ -1204,7 +1224,7 @@ mod tests {
                 .unwrap();
             assert_eq!(fonts.bind_family("BOOK", &bold).as_ref(), Some(&old));
         }
-        fonts.adopt("\u{3}frame", &original);
+        fonts.adopt("\0frame", &original);
         fonts.add_fallback_fonts(&[original]);
         assert_eq!(fonts.bindings.by_query.len(), 1);
         assert_eq!(fonts.bindings.by_instance.len(), 1);
@@ -1222,6 +1242,60 @@ mod tests {
             .resolve_for_char(std::slice::from_ref(&current), 'A')
             .is_some());
         assert!(fonts.resolve_for_char(&[current], 'B').is_some());
+    }
+
+    #[test]
+    fn instance_cache_preserves_literals_and_invalidates_only_equivalent_names() {
+        let mut fonts = FontRegistry::new();
+        let bytes = include_bytes!("../tests/corpus/assets/ahem.woff");
+        let bold = FontQuery {
+            request: request(700., 100., 0.),
+            italic_keyword: false,
+            synthesize_weight: true,
+            synthesize_style: true,
+            optical_sizing: true,
+            font_size: 16.,
+            variations: Vec::new(),
+            legacy_weight: 700,
+        };
+        let names = ["Straße", "\"Straße\"", "Straße\u{1}1"];
+        let mut issued = Vec::new();
+        for name in names {
+            fonts
+                .load_bytes_with_ranges(name, bytes.to_vec(), &[(65, 65)])
+                .unwrap();
+            let key = fonts.bind_family(name, &bold).unwrap();
+            assert_eq!(
+                super::super::source_family_key(&key),
+                normalize_family(name)
+            );
+            assert!(fonts.get(&key).unwrap().instance.is_some());
+            assert!(fonts.bind_family(&key, &bold).is_none());
+            issued.push(key);
+        }
+        assert_eq!(fonts.bindings.by_instance.len(), names.len());
+        assert_eq!(
+            fonts.bind_family("STRASSE", &bold).as_ref(),
+            Some(&issued[0])
+        );
+        fonts
+            .load_bytes_with_ranges("STRASSE", bytes.to_vec(), &[(66, 66)])
+            .unwrap();
+        assert_eq!(fonts.bindings.by_instance.len(), 2);
+        assert_eq!(
+            fonts.bind_family("\"STRASSE\"", &bold).as_ref(),
+            Some(&issued[1])
+        );
+        assert_eq!(
+            fonts.bind_family("STRASSE\u{1}1", &bold).as_ref(),
+            Some(&issued[2])
+        );
+        let updated = fonts.bind_family("straße", &bold).unwrap();
+        assert_ne!(updated, issued[0]);
+        assert!(fonts.resolve_for_char(&issued[..1], 'B').is_none());
+        let face = fonts.resolve_for_char(&[updated], 'B').unwrap();
+        assert_eq!(super::super::source_family_key(&face.family), "strasse");
+        assert_eq!(fonts.get(&face.family).unwrap().family, face.family);
     }
 
     #[test]
