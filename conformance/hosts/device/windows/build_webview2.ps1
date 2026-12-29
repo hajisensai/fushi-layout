@@ -15,8 +15,8 @@ $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../../..'))
 $project = Join-Path $PSScriptRoot 'webview2/FlWebBench.csproj'
 $font = Join-Path $repo 'conformance/fonts/files/NotoSansJP.ttf'
 $packageRoot = $env:NUGET_PACKAGES
-if (!$packageRoot) { $packageRoot = Join-Path $HOME '.nuget/packages' }
-if (!(Test-Path -LiteralPath (Join-Path $packageRoot 'microsoft.web.webview2/1.0.2792.45'))) {
+if (-not $packageRoot) { $packageRoot = Join-Path $HOME '.nuget/packages' }
+if (-not (Test-Path -LiteralPath (Join-Path $packageRoot 'microsoft.web.webview2/1.0.2792.45'))) {
     throw '需要本地 NuGet 缓存 Microsoft.Web.WebView2 1.0.2792.45'
 }
 

@@ -5,7 +5,7 @@ import { cpus, release } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { execute, fail, lock } from '../harness.mjs';
+import { execute, fail, lock, positive } from '../harness.mjs';
 import { batchName, checkBuild, directory, fingerprint, images, plan, readFile, rowsFrom, samples, sha, verify, writeNew } from './batch.mjs';
 import { checkWindowsRun } from './report.mjs';
 
@@ -68,7 +68,7 @@ function measure(build, dir, job, env) {
   const exe = join(build, ...images[backend]);
   const run = spawnSync(exe, argv, { cwd, env, shell:false, windowsHide:true, stdio:'pipe',
     timeout:210_000, maxBuffer:1024 * 1024 });
-  if (run.error || run.status !== 0 || run.signal || !(run.pid > 0)) fail('测量程序未正常退出');
+  if (run.error || run.status !== 0 || run.signal || !positive(run.pid)) fail('测量程序未正常退出');
   const bytes = readFile(dir, file);
   checkWindowsRun(rowsFrom(bytes), config, backend);
   return { file, pid:run.pid, sha256:sha(bytes) };

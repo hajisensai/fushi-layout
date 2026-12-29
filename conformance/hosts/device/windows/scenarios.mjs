@@ -88,11 +88,13 @@ ${css}</style></head><body data-kind="${item}">${body}${code ? '<script>' + code
 function markBubble(vertical, value, words) {
   const x = vertical ? innerWidth - 20 - value * 152 : 22;
   const y = vertical ? 22 : 28 + value * 156;
-  const range = document.caretRangeFromPoint(x, y);
-  if (range?.startContainer.nodeType !== Node.TEXT_NODE || range.startContainer.data !== words[value]) {
+  const caret = document.caretPositionFromPoint(x, y);
+  if (caret?.offsetNode.nodeType !== Node.TEXT_NODE || caret.offsetNode.data !== words[value]) {
     throw new Error('未命中气泡正文');
   }
-  range.setEnd(range.startContainer, range.startOffset + 1);
+  const range = new Range();
+  range.setStart(caret.offsetNode, caret.offset);
+  range.setEnd(caret.offsetNode, caret.offset + 1);
   const selection = getSelection();
   selection.removeAllRanges();
   selection.addRange(range);
@@ -159,7 +161,8 @@ function scrollBlock(op, value, item, vertical) {
   if (item === 'lyrics') {
     for (const id of ['one', 'two']) document.getElementById(id).style.background = '';
   }
-  const step = op === 'scroll' ? 1 : (vertical ? innerWidth : innerHeight);
+  const extent = vertical ? innerWidth : innerHeight;
+  const step = op === 'scroll' ? 1 : extent;
   scrollTo(vertical ? -value * step : 0, vertical ? 0 : value * step);
   return (vertical ? -scrollX : scrollY) / step;
 }
