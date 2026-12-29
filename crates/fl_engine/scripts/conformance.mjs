@@ -35,7 +35,25 @@ function fail(msg) {
   throw new Error(msg);
 }
 
-export function parseArgs(argv) {
+/**
+ * @typedef {{
+ *   jobs: number, painter: string, chrome: string|null, extractor: string, reference: string|null,
+ *   outputDir: string|null, injection: string, hyphenData: string|null, concurrency: string,
+ *   skipExtract: boolean, extractOnly: boolean, shard: ReturnType<typeof parseShard>|null,
+ *   results: string|null, glyphMetrics: string|null, full?: boolean, wptOnly?: boolean, geometryOnly?: boolean
+ * }} RunOptions
+ */
+
+/** @param {string} value @returns {number} */
+function parseJobs(value) {
+  const jobs = Number(value);
+  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(jobs)) fail('--jobs 必须是正整数：' + value);
+  return jobs;
+}
+
+/** @param {string[]} argv @returns {RunOptions} */
+function readOptions(argv) {
+  /** @type {RunOptions} */
   const opt = {
     jobs: 1,
     painter: 'tiny-skia',
@@ -52,32 +70,49 @@ export function parseArgs(argv) {
     results: null,
     glyphMetrics: null,
   };
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    const next = () => argv[++i] ?? fail(`${a} 缺参数`);
-    if (a === '--chrome') opt.chrome = resolve(next());
-    else if (a === '--extractor') opt.extractor = resolve(next());
-    else if (a === '--reference') opt.reference = resolve(next());
-    else if (a === '--matrix-injection') opt.injection = next();
-    else if (a === '--hyphen-data') opt.hyphenData = resolve(next());
-    else if (a === '--concurrency') opt.concurrency = next();
-    else if (a === '--jobs') {
-      const value = next();
-      if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) fail('--jobs 必须是正整数：' + value);
-      opt.jobs = Number(value);
+  const args = argv.values();
+  for (const flag of args) {
+    const next = () => args.next().value ?? fail(`${flag} 缺参数`);
+    switch (flag) {
+      case '--chrome': opt.chrome = resolve(next()); break;
+      case '--extractor': opt.extractor = resolve(next()); break;
+      case '--reference': opt.reference = resolve(next()); break;
+      case '--matrix-injection': opt.injection = next(); break;
+      case '--hyphen-data': opt.hyphenData = resolve(next()); break;
+      case '--concurrency': opt.concurrency = next(); break;
+      case '--jobs': opt.jobs = parseJobs(next()); break;
+      case '--painter': opt.painter = next(); break;
+      case '--full': opt.full = true; break;
+      case '--wpt-only': opt.wptOnly = true; break;
+      case '--geometry-only': opt.geometryOnly = true; break;
+      case '--skip-extract': opt.skipExtract = true; break;
+      case '--extract-only': opt.extractOnly = true; break;
+      case '--shard': opt.shard = parseShard(next()); break;
+      case '--output-dir': opt.outputDir = resolve(next()); break;
+      case '--results': opt.results = resolve(next()); break;
+      case '--glyph-metrics': opt.glyphMetrics = next(); break;
+      default: fail(`未知参数 ${flag}`);
     }
-    else if (a === '--painter') opt.painter = next();
-    else if (a === '--full') opt.full = true;
-    else if (a === '--wpt-only') opt.wptOnly = true;
-    else if (a === '--geometry-only') opt.geometryOnly = true;
-    else if (a === '--skip-extract') opt.skipExtract = true;
-    else if (a === '--extract-only') opt.extractOnly = true;
-    else if (a === '--shard') opt.shard = parseShard(next());
-    else if (a === '--output-dir') opt.outputDir = resolve(next());
-    else if (a === '--results') opt.results = resolve(next());
-    else if (a === '--glyph-metrics') opt.glyphMetrics = next();
-    else fail(`未知参数 ${a}`);
   }
+  return opt;
+}
+
+/** @param {RunOptions} opt @returns {void} */
+function validateReferenceOptions(opt) {
+  if (opt.injection !== 'layer') fail('七维对照必须使用 layer，旧版注入只适用于单页重放');
+  if (!/^[1-9]\d*$/.test(opt.concurrency)) fail(`--concurrency 必须是正整数：${opt.concurrency}`);
+  if (!opt.skipExtract && !opt.chrome) fail('需要 --chrome（或 --skip-extract 复用已有参考答案）');
+  if (opt.extractOnly && opt.skipExtract) fail('--extract-only 与 --skip-extract 不能同时使用');
+  // 引擎比对、批量格子与只升不降守卫都要覆盖全部组合，分片只用于提取。
+  if (opt.shard && !opt.extractOnly) fail('--shard 只能与 --extract-only 一起使用');
+}
+
+/**
+ * @param {string[]} argv
+ * @returns {RunOptions & (ReturnType<typeof outputPaths> | {glyphMetrics: 'exact', pointers: Record<string, string>})}
+ */
+export function parseArgs(argv) {
+  const opt = readOptions(argv);
   if (opt.wptOnly) {
     const allowed = new Set(['--wpt-only', '--full', '--jobs', '--painter']);
     for (const flag of argv.filter(arg => arg.startsWith('--'))) {
@@ -85,12 +120,7 @@ export function parseArgs(argv) {
     }
     return { ...opt, glyphMetrics: 'exact', pointers: {} };
   }
-  if (opt.injection !== 'layer') fail('七维对照必须使用 layer，旧版注入只适用于单页重放');
-  if (!/^[1-9]\d*$/.test(opt.concurrency)) fail(`--concurrency 必须是正整数：${opt.concurrency}`);
-  if (!opt.skipExtract && !opt.chrome) fail('需要 --chrome（或 --skip-extract 复用已有参考答案）');
-  if (opt.extractOnly && opt.skipExtract) fail('--extract-only 与 --skip-extract 不能同时使用');
-  // 引擎比对、批量格子与只升不降守卫都要覆盖全部组合，分片只用于提取。
-  if (opt.shard && !opt.extractOnly) fail('--shard 只能与 --extract-only 一起使用');
+  validateReferenceOptions(opt);
   // 本轮提取的参考答案由本机 Chrome 生成，参考端平台即本机平台。
   opt.glyphMetrics = resolveGlyphMetrics({ explicit: opt.glyphMetrics, env: process.env.FL_GLYPH_METRICS,
     referencePlatform: opt.skipExtract ? null : process.platform });

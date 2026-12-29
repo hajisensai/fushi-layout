@@ -252,12 +252,12 @@ export const FONT_ERRORS_JS = `document.fonts.ready.then(() => [...document.font
  * @returns {string}
  */
 export function buildPrimaryFontErrorsJs(generated) {
-  return `(() => {
+  return String.raw`(() => {
   const generated = new Map(${JSON.stringify([...generated])});
   const locked = new Set([...document.fonts].filter((f) => f.status === 'loaded').map((f) => f.family.replace(/^["']|["']$/g, '')));
   const skip = new Set(['HEAD', 'SCRIPT', 'STYLE', 'TITLE', 'TEMPLATE', 'NOSCRIPT', 'META', 'LINK']);
   const firstFamily = (list) => {
-    const m = /^\\s*(?:"((?:[^"\\\\]|\\\\.)*)"|'((?:[^'\\\\]|\\\\.)*)'|([^,]+))/.exec(list);
+    const m = /^\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^,]+))/.exec(list);
     return m ? (m[1] ?? m[2] ?? m[3]).trim() : '';
   };
   const bad = new Set();
@@ -289,9 +289,9 @@ export function buildPrimaryFontErrorsJs(generated) {
     let i = 0;
     for (const n of el.childNodes) {
       // JS 的空白集合还包含 NBSP、全角空格等不可折叠字符。保留模式的空格与换行也能成行。
-      if (n.nodeType === 3 && n.data.length && (/[^ \\t\\n\\r]/.test(n.data) ||
+      if (n.nodeType === 3 && n.data.length && (/[^ \t\n\r]/.test(n.data) ||
           /^(pre|pre-wrap|break-spaces)$/.test(cs.whiteSpace) ||
-          (cs.whiteSpace === 'pre-line' && /[\\r\\n]/.test(n.data)))) line.present = true;
+          (cs.whiteSpace === 'pre-line' && /[\r\n]/.test(n.data)))) line.present = true;
       if (n.nodeType === 1) visit(n, path + '/' + i++, line);
     }
     if (line !== parent && line.present) {

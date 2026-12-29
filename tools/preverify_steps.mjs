@@ -21,6 +21,14 @@ export async function checkSyntax(files, width, run, isAborted) {
   let failed = 0;
   let first = '';
   let launchError = '';
+  /** @param {string} file @param {number} code @returns {void} */
+  function recordExit(file, code) {
+    if (code === 0) passed++;
+    else if (!isAborted()) {
+      if (!failed) first = file;
+      failed++;
+    }
+  }
   /** @returns {Promise<void>} */
   const worker = async () => {
     while (!isAborted() && !launchError && cursor < files.length) {
@@ -33,11 +41,7 @@ export async function checkSyntax(files, width, run, isAborted) {
         if (!isAborted()) launchError ||= `启动 ${file} 失败：${e instanceof Error ? e.message : String(e)}`;
         return;
       }
-      if (code === 0) passed++;
-      else if (!isAborted()) {
-        if (!failed) first = file;
-        failed++;
-      }
+      recordExit(file, code);
     }
   };
   await Promise.all(Array.from({ length: width }, worker));

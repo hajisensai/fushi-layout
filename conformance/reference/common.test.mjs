@@ -47,6 +47,28 @@ test('行盒主字体：多层无盒容器只遍历一次，文字和生成内�
   }
 });
 
+test('主字体脚本能识别带逗号的引号族名，并按空白模式区分制表符与换行', () => {
+  const text = { nodeType: 3, data: '字' };
+  const style = { display: 'block', fontFamily: '  "Locked, Regular", serif', whiteSpace: 'normal' };
+  const context = {
+    document: {
+      documentElement: { nodeType: 1, tagName: 'DIV', childNodes: [text] },
+      fonts: [{ family: 'Locked, Regular', status: 'loaded' }],
+    },
+    getComputedStyle: () => style,
+  };
+  const errors = () => [...runInNewContext(PRIMARY_FONT_ERRORS_JS, context)];
+  assert.deepEqual(errors(), []);
+  style.fontFamily = "'Missing, Regular', serif";
+  assert.deepEqual(errors(), ['div（Missing, Regular）']);
+  text.data = ' \t\r\n';
+  assert.deepEqual(errors(), []);
+  style.whiteSpace = 'pre-line';
+  assert.deepEqual(errors(), ['div（Missing, Regular）']);
+  text.data = '\t';
+  assert.deepEqual(errors(), []);
+});
+
 test('parseCli + validateMatrixCli：承接全部 7 个矩阵维度', () => {
   const opt = matrixCliDefaults('/tmp/out');
   parseCli(

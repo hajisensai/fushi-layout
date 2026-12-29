@@ -708,7 +708,8 @@ async function main() {
   const wslResult = settled[2].status === 'fulfilled' ? settled[2].value : undefined;
   if (!aborted && det.run && wslResult) await crossCompare(platform, wslResult);
   const failed = printSummary((Date.now() - started) / 1000);
-  process.exitCode = interrupted ? 130 : failed ? 1 : 0;
+  if (interrupted) process.exitCode = 130;
+  else process.exitCode = failed ? 1 : 0;
 }
 
 await main();

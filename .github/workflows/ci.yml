@@ -874,8 +874,10 @@ jobs:
           # 锁定字体、真浏览器和原生宿主的用例留给各自依赖就绪后的步骤。
           offline=()
           for f in conformance/reference/*.test.mjs conformance/hosts/reader/*.test.mjs; do
-            case "$f" in *.browser.test.mjs|*.locked.test.mjs|*/compare_refs.test.mjs) continue ;; esac
-            offline+=("$f")
+            case "$f" in
+              *.browser.test.mjs|*.locked.test.mjs|*/compare_refs.test.mjs) continue ;;
+              *) offline+=("$f") ;;
+            esac
           done
           node --test "${offline[@]}" conformance/fonts/*.test.mjs conformance/hosts/fushi/classify.test.mjs conformance/hosts/corpus/*.test.mjs conformance/hosts/srs/*.test.mjs bindings/flutter/native/*.test.mjs crates/fl_engine/scripts/*.test.mjs conformance/corpus/epub/*.test.mjs
       - uses: ./.github/actions/chrome-for-testing

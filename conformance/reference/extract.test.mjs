@@ -95,6 +95,25 @@ test('unlockedFonts：生成字形按元素路径归属宿主，跳过的元素�
   ]);
 });
 
+test('unlockedFonts：跨查询批次的伪元素同时检查系统字体和宿主行盒', async () => {
+  const dom = structuredClone(DOC);
+  const html = dom.root.children[0];
+  html.children = Array.from({ length: 63 }, (_, i) => ({ nodeType: 1, nodeId: 3 + i, localName: 'span' }));
+  // html 与 63 个元素占满第一批，最后一个元素的伪元素从下一批开始。
+  html.children.at(-1).pseudoElements = [{ nodeType: 1, nodeId: 66, pseudoType: 'before' }];
+  const cdp = {
+    send: async (method, params) => {
+      if (method === 'DOM.getDocument') return dom;
+      const glyphCount = params.nodeId === 66 ? 1 : 0;
+      return { fonts: [{ familyName: glyphCount ? 'System' : 'Unused', isCustomFont: false, glyphCount }] };
+    },
+  };
+  const generated = new Map();
+  assert.deepEqual(await unlockedFonts(cdp, 's', generated), ['System']);
+  assert.deepEqual([...generated], [['/0/62', [['::before', true]]]]);
+  assert.deepEqual(await unlockedFonts(cdp, 's'), ['System']);
+});
+
 test('assertNoBlockedRequests：有拦截记录即抛错并去重', () => {
   assert.doesNotThrow(() => assertNoBlockedRequests([], 'load 后'));
   assert.throws(

@@ -196,13 +196,18 @@ export class PipeTransport extends EventTarget {
  */
 const browsers = new WeakMap();
 
+/** @param {import('node:child_process').ChildProcess} proc @returns {boolean} */
+function browserRunning(proc) {
+  return Boolean(proc.pid) && proc.exitCode === null && proc.signalCode === null;
+}
+
 /**
  * 子进程因信号结束时 exitCode 仍是 null。先监听再发送命令，避免错过退出事件。
  * @param {import('node:child_process').ChildProcess} proc
  * @param {number} ms @returns {Promise<boolean>}
  */
 function waitForExit(proc, ms) {
-  if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve(true);
+  if (!browserRunning(proc)) return Promise.resolve(true);
   return new Promise((resolve) => {
     const done = (exited) => {
       clearTimeout(timer);
@@ -224,9 +229,9 @@ function waitForExit(proc, ms) {
  * @param {import('node:child_process').ChildProcess} proc @returns {void}
  */
 function terminateBrowser(proc) {
-  if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
+  if (!browserRunning(proc)) return;
   if (process.platform === 'win32') {
-    const taskkill = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+    const taskkill = join(process.env.SystemRoot ?? String.raw`C:\Windows`, 'System32', 'taskkill.exe');
     const result = spawnSync(taskkill, ['/PID', String(proc.pid), '/T', '/F'], {
       stdio: 'ignore', windowsHide: true, timeout: 5000,
     });
@@ -239,30 +244,36 @@ function terminateBrowser(proc) {
  * Windows 上直接终止主进程可能留下大量仍占用管道与配置文件的渲染进程。
  * 先让浏览器自己回收子进程，失联时才终止；继承的管道也不能让 Node 无限等待。
  * @param {Cdp | undefined | null} cdp @param {import('node:child_process').ChildProcess} proc
+ * @param {PipeTransport} transport @returns {Promise<void>}
+ */
+async function exitBrowser(cdp, proc, transport) {
+  if (!browserRunning(proc)) return;
+  const connected = cdp?.ws === transport;
+  // Windows 高负载时，Browser.close 已返回后文件锁仍可能持有数秒。
+  // 这只约束清理阶段，不改变导航、脚本、字体和截图的判断时限。
+  const grace = process.platform === 'win32' ? 12000 : 5000;
+  const exited = waitForExit(proc, connected ? grace : 500);
+  if (connected && !cdp.closed) {
+    // 关闭管道可能先于 Browser.close 的响应，最终以进程事件为准。
+    const release = () => transport.close();
+    cdp.send('Browser.close', {}, undefined, grace).then(release, release);
+  } else {
+    transport.close();
+  }
+  if (await exited || !browserRunning(proc)) return;
+  terminateBrowser(proc);
+  if (!await waitForExit(proc, 5000)) {
+    proc.unref();
+    console.warn('临时 Chromium 未在限时内确认退出，已断开本次提取管道');
+  }
+}
+
+/**
+ * @param {Cdp | undefined | null} cdp @param {import('node:child_process').ChildProcess} proc
  * @param {PipeTransport} transport @param {string} profile @returns {Promise<void>}
  */
 async function stopBrowser(cdp, proc, transport, profile) {
-  if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
-    const connected = cdp && cdp.ws === transport;
-    // Windows 高负载时，Browser.close 已返回后文件锁仍可能持有数秒。
-    // 这只约束清理阶段，不改变导航、脚本、字体和截图的判断时限。
-    const grace = process.platform === 'win32' ? 12000 : 5000;
-    const exited = waitForExit(proc, connected ? grace : 500);
-    if (connected && !cdp.closed) {
-      // 关闭管道可能先于 Browser.close 的响应，最终以进程事件为准。
-      const release = () => transport.close();
-      cdp.send('Browser.close', {}, undefined, grace).then(release, release);
-    } else {
-      transport.close();
-    }
-    if (!await exited && proc.exitCode === null && proc.signalCode === null) {
-      terminateBrowser(proc);
-      if (!await waitForExit(proc, 5000)) {
-        proc.unref();
-        console.warn('临时 Chromium 未在限时内确认退出，已断开本次提取管道');
-      }
-    }
-  }
+  await exitBrowser(cdp, proc, transport);
   transport.close();
   for (const stream of proc.stdio) stream?.destroy();
   try {
@@ -281,7 +292,8 @@ async function stopBrowser(cdp, proc, transport, profile) {
 export function closeBrowser(cdp, { proc }) {
   const state = browsers.get(proc);
   if (!state) throw new TypeError('closeBrowser 只接收本次 launch 启动的浏览器');
-  return state.closing ??= stopBrowser(cdp, proc, state.transport, state.profile);
+  state.closing ??= stopBrowser(cdp, proc, state.transport, state.profile);
+  return state.closing;
 }
 
 /**
@@ -497,6 +509,20 @@ export class Cdp {
 const FONT_CHECK_SKIP_TAGS = new Set(['head', 'script', 'style', 'title', 'template', 'noscript', 'meta', 'link']);
 
 /**
+ * 伪元素按宿主路径记录，即使没有字形也要保留它的行内盒。
+ * @param {Map<string, Array<[string, boolean]>> | undefined} generated
+ * @param {[string, string] | undefined} pseudo
+ * @param {{glyphCount: number}[]} fonts @returns {void}
+ */
+function recordPseudoGlyphs(generated, pseudo, fonts) {
+  if (!generated || !pseudo) return;
+  const [path, name] = pseudo;
+  const list = generated.get(path) ?? [];
+  list.push([name, fonts.some((f) => f.glyphCount > 0)]);
+  generated.set(path, list);
+}
+
+/**
  * 收集页面里每个可见元素及伪元素（::before / ::after / ::marker）实际用到的平台字体；返回不在锁定集里的。
  * 任何节点的字体查询出错都直接抛出（判用例失败）：查不到不等于没用系统字体，宁可红。
  * @param {Pick<Cdp, 'send'>} cdp
@@ -543,13 +569,7 @@ export async function unlockedFonts(cdp, sid, generated) {
       ),
     );
     for (const [j, { fonts }] of results.entries()) {
-      const pseudo = pseudos.get(batch[j]);
-      if (generated && pseudo) {
-        const [path, name] = pseudo;
-        const list = generated.get(path) ?? [];
-        list.push([name, fonts.some((f) => f.glyphCount > 0)]);
-        generated.set(path, list);
-      }
+      recordPseudoGlyphs(generated, pseudos.get(batch[j]), fonts);
       for (const f of fonts ?? []) {
         if (!f.isCustomFont && (f.glyphCount ?? 1) > 0) bad.add(f.familyName);
       }

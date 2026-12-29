@@ -10,6 +10,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { isEntryPoint } from '../../../conformance/reference/common.mjs';
+import { stepVariantId } from '../../../conformance/reference/steps.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 export const corpus = resolve(root, 'conformance/corpus');
@@ -34,6 +35,8 @@ export const kinds = new Map([
 /** @typedef {Record<string, number>} Counts */
 /** @typedef {{id: string, results: Counts[]}} Page */
 /** @typedef {{variants: string[], pages: Page[]}} Report */
+/** @typedef {{level: string, group: string, id: string, variant: string, pass: boolean}} Check */
+/** @typedef {{scope: {variants: string[], stepCounts: Record<string, Counts>}, results: Check[]}} Run */
 
 /** @param {string} dir @param {string} prefix @returns {string[]} */
 function htmlCases(dir, prefix) {
@@ -63,41 +66,59 @@ export function caseIds() {
   }).sort(byCodeUnit);
 }
 
+/** @param {string} level @param {string} group @param {string} id @param {string} variant @returns {string} */
+function checkKey(level, group, id, variant) {
+  return JSON.stringify([level, group, id, variant]);
+}
+
 /**
- * 从本次检出的语料和排版前读取的交互步数重建任务。即使整批末步、某组的全部像素记录
- * 都没有留下结果，也不能把剩下的连续编号当成完整执行。历史摘要不含执行计划，仍由 validate 核对。
- * @param {object} checks @param {string[]} expected @param {boolean} pixels @returns {void}
+ * 回归页在引擎报告中用相对路径。仅词典页在初始态之后追加交互步骤。
+ * @param {Set<string>} pending @param {string} path @param {string} base
+ * @param {Counts} counts @param {number} maxSteps @param {Set<string>} levels @returns {void}
  */
-export function verifyRunPlan(checks, expected, pixels) {
+function planPage(pending, path, base, counts, maxSteps, levels) {
+  const group = path.split('/')[0];
+  const id = group === 'regression' ? path.slice('regression/'.length) : path;
+  const count = group === 'dict' ? counts[id] : 0;
+  if (!Number.isSafeInteger(count) || count < 0 || count > maxSteps) {
+    throw new Error('交互计划的步数无效或超出结果范围：' + id);
+  }
+  for (let step = 0; step <= count; step++) {
+    const variant = stepVariantId(base, step);
+    const stepGroup = step ? 'interaction' : group;
+    for (const level of levels) pending.add(checkKey(level, stepGroup, id, variant));
+  }
+}
+
+/** @param {Run} checks @param {string[]} expected @param {Set<string>} levels @returns {Set<string>} */
+function plannedChecks(checks, expected, levels) {
   const { variants, stepCounts } = checks.scope;
   const dictionary = expected.filter((id) => id.startsWith('dict/'));
   if (!stepCounts || Array.isArray(stepCounts) || Object.keys(stepCounts).length !== variants.length) {
     throw new Error('交互计划缺少组合或含多余组合，请重新运行对照');
   }
-  const key = (level, group, id, variant) => JSON.stringify([level, group, id, variant]);
   const pending = new Set();
   for (const v of variants) {
     const counts = stepCounts[v];
     if (!counts || typeof counts !== 'object' || Array.isArray(counts) || Object.keys(counts).length !== dictionary.length) {
       throw new Error('交互计划与词典用例不符：' + v);
     }
-    for (const path of expected) {
-      const group = path.split('/')[0];
-      const id = group === 'regression' ? path.slice('regression/'.length) : path;
-      const count = group === 'dict' ? counts[id] : 0;
-      if (!Number.isSafeInteger(count) || count < 0 || count > checks.results.length) {
-        throw new Error('交互计划的步数无效或超出结果范围：' + id);
-      }
-      for (let step = 0; step <= count; step++) {
-        const variant = step ? v + '-step' + step : v;
-        pending.add(key('L1', step ? 'interaction' : group, id, variant));
-        if (pixels) pending.add(key('L2', step ? 'interaction' : group, id, variant));
-      }
-    }
+    for (const path of expected) planPage(pending, path, v, counts, checks.results.length, levels);
   }
+  return pending;
+}
+
+/**
+ * 从本次检出的语料和排版前读取的交互步数重建任务。即使整批末步、某组的全部像素记录
+ * 都没有留下结果，也不能把剩下的连续编号当成完整执行。历史摘要不含执行计划，仍由 validate 核对。
+ * @param {Run} checks @param {string[]} expected @param {boolean} pixels @returns {void}
+ */
+export function verifyRunPlan(checks, expected, pixels) {
+  const levels = new Set(pixels ? ['L1', 'L2'] : ['L1']);
+  const pending = plannedChecks(checks, expected, levels);
   for (const row of checks.results) {
-    if (row.level !== 'L1' && !(pixels && row.level === 'L2')) continue;
-    const k = key(row.level, row.group, row.id, row.variant);
+    if (!levels.has(row.level)) continue;
+    const k = checkKey(row.level, row.group, row.id, row.variant);
     if (typeof row.pass !== 'boolean' || !pending.delete(k)) throw new Error('意外、重复或无效的检查记录：' + k);
   }
   if (pending.size) throw new Error('对照漏跑计划内的检查：' + pending.values().next().value);
@@ -208,23 +229,33 @@ export function checkBatch(report, batch, firstByCounts) {
 }
 
 /**
- * 把一条 L1 记录计入对应页面的对应组合。
- * @param {Map<string, {id: string, results: (Counts|null)[]}>} pages @param {object} row @param {string[]} variants @param {string} dir
- * @param {Map<Counts, object>} firstByCounts @returns {void}
+ * 从 L1 记录还原摘要行列，先核对分组与路径，再允许按记录读取文件。
+ * @param {Check} row @param {string[]} variants
+ * @returns {{id: string, column: number, regression: boolean, interaction: boolean}}
  */
-function addRow(pages, row, variants, dir, firstByCounts) {
+function locateRow(row, variants) {
   if (typeof row.variant !== 'string') throw new Error('L1 组合编号无效');
   const [, base, step] = /^(.*?)(?:-step([1-9]\d*))?$/.exec(row.variant);
   const column = variants.indexOf(base);
   const regression = row.group === 'regression';
   const interaction = row.group === 'interaction';
-  const grouped = regression || (interaction ? String(row.id).startsWith('dict/')
-    : SUITES.includes(row.group) && String(row.id).startsWith(row.group + '/'));
+  const suite = interaction ? 'dict' : row.group;
+  const grouped = regression || (SUITES.includes(suite) && String(row.id).startsWith(suite + '/'));
   if (column < 0 || typeof row.id !== 'string' || !row.id.endsWith('.html') || interaction !== Boolean(step) || !grouped) {
     throw new Error('无法识别的 L1 记录：' + JSON.stringify(row));
   }
   const id = (regression ? 'regression/' : '') + row.id + (step ? '#step' + step : '');
   if (!PAGE.test(id) || !VARIANT.test(base)) throw new Error('L1 记录路径或组合无效：' + id);
+  return { id, column, regression, interaction };
+}
+
+/**
+ * 把一条 L1 记录计入对应页面的对应组合。
+ * @param {Map<string, {id: string, results: (Counts|null)[]}>} pages @param {Check} row @param {string[]} variants @param {string} dir
+ * @param {Map<Counts, object>} firstByCounts @returns {void}
+ */
+function addRow(pages, row, variants, dir, firstByCounts) {
+  const { id, column, regression, interaction } = locateRow(row, variants);
   const page = pages.get(id) ?? { id, results: variants.map(() => null) };
   pages.set(id, page);
   if (page.results[column]) throw new Error('重复的 L1 记录：' + id + ' ' + row.variant);

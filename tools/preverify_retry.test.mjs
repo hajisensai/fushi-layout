@@ -59,3 +59,20 @@ test('命令路径不构成网络故障，新的网关错误可以单独触发�
   appendFileSync(file, command + 'HTTP 404: Not Found\n');
   assert.equal(nextRetryOffset(file, Buffer.byteLength(text)), null);
 });
+
+test('连接与下载错误均可重试，网关状态码须完整且命令行不能触发重试', (t) => {
+  const file = logPath(t);
+  for (const message of [
+    'TLS', 'SSL', 'Handshake', 'timed out', 'timeout', 'connection reset', 'Connection refused',
+    'connection closed', 'could not resolve', 'network', 'ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN',
+    'failed to download', 'spurious', 'HTTP 502', 'http\t503', 'HTTP  504: gateway error',
+  ]) {
+    const line = '错误：' + message;
+    writeFileSync(file, line);
+    assert.equal(nextRetryOffset(file, 0), Buffer.byteLength(line), message);
+  }
+  for (const line of ['HTTP 500', 'HTTP 501', 'HTTP 5041', 'HTTP 502x', '$ echo HTTP 503', '$ echo failed to download']) {
+    writeFileSync(file, line);
+    assert.equal(nextRetryOffset(file, 0), null, line);
+  }
+});
