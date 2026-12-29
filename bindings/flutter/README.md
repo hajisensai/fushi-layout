@@ -55,13 +55,13 @@ node conformance/fonts/fetch_fonts.mjs
 
 APK 为 **release 模式、本轮独立调试签名**，只供本机试用。不同轮次的证书不同，请勿用它覆盖已安装的同包名应用。脚本不安装 APK，不使用产品签名。最低 API 24，支持 ARM64、ARMv7 和 x86_64。打包后同时检查证书、包名、原生符号、ELF 加载段、APK 内 16 KiB 对齐、字体和许可。验包与设备画面、交互和无障碍验收分别进行。
 
-可先运行 `python -B bindings/flutter/android_preview/test_verify.py`。在保留本轮 Rust 产物的条件下，可用 `python -B bindings/flutter/android_preview/native_reader.py verify <APK路径>` 重新核对二进制和资源。自定义缓存时在 `verify` 前加 `--target <缓存目录>`。
+可先运行 `python -B bindings/flutter/android_preview/test_verify.py`。在保留本轮 Rust 产物的条件下，可用 `python -B bindings/flutter/android_preview/native_reader.py verify <APK路径>` 重新核对二进制和资源。自定义缓存时保持构建时的 `CARGO_TARGET_DIR`，可在 `verify` 前加 `--target <缓存目录>` 校验该值。复核只读本次工程里的原始 APK。需要生成报告时，`--out` 只接受该工程内尚不存在的 `size-report.json`。
 
 ### 两种 Android 入口共用的模拟器复测
 
 两种入口都可以从标题栏切换明亮、深色、纸色。分页与连续阅读分别保留当前位置，屏幕密度变化后按原文锚点重排。选句和书签提示按系统字号预留固定行高。进入连续阅读时沿用当前纸色，返回后仍保留原来的分页设置。
 
-在空闲的专用模拟器上安装本轮 APK。指定已核对的模拟器序列号和本地文件，进程版把 `native` 换为 `process` 并选择对应 APK。测试将重启该试读应用。操作前关闭读屏手势接管，另行检查 TalkBack 焦点和朗读。
+在空闲的专用模拟器上安装本轮 APK。`$apk` 取当前仓库构建脚本末行输出的路径，进程版把 `native` 换为 `process` 并选择对应 APK。测试将核对指定模拟器里的 APK 并重启该试读应用。操作前关闭读屏手势接管，另行检查 TalkBack 焦点和朗读。
 
 ```powershell
 python -B bindings/flutter/android_preview/reader_flow.py --serial emulator-5554 --variant native --apk $apk

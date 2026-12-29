@@ -10,12 +10,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from preview_files import apk_for, project_for
 from verify import require
 
 PACKAGES = {
     "native": "dev.fushilayout.fl_native_reader",
     "process": "dev.fushilayout.fl_view_example",
 }
+STATION = "候车室的玻璃"
+TRACKS = "隔着两条铁轨"
+SPREAD = "1–2 /"
 
 
 @dataclass(frozen=True)
@@ -75,7 +79,8 @@ def parse_screen(xml: str, package: str) -> Screen:
 
 class Preview:
     def __init__(self, serial: str, variant: str):
-        require(re.fullmatch(r"emulator-[0-9]+", serial) is not None, "只接受显式指定的模拟器")
+        require(re.fullmatch(r"emulator-\d+", serial, re.ASCII) is not None, "只接受显式指定的模拟器")
+        self.variant = variant
         self.package = PACKAGES[variant]
         self.adb = ["adb", "-s", serial]
         self.steps: list[str] = []
@@ -130,43 +135,44 @@ class Preview:
         return self.step(menu, target, target, lambda s: not s.available(target) and ready(s))
 
     def paged(self) -> Screen:
-        page = self.wait("起始页", lambda s: s.page(1) and s.has("候车室的玻璃") and s.available("下一屏"))
+        page = self.wait("起始页", lambda s: s.page(1) and s.has(STATION) and s.available("下一屏"))
         note = self.step(page, "河岸小站", "注记", lambda s: s.has("旧线笔记") and s.available("返回原文"))
         page = self.step(note, "返回原文", "回原文", lambda s: s.page(1) and s.has("木门后"))
         initial = page.locate("木门后", body=True)
         self.tap(page, "木门后", body=True)
         picked = self.wait("选句", lambda s: sum("值班员捧着" in n.label for n in s.nodes) == 2)
         require(picked.locate("木门后", body=True).rect == initial.rect, "选句后正文位置改变")
-        page = self.step(picked, "下一屏", "第二页", lambda s: s.page(2) and s.has("隔着两条铁轨"))
+        page = self.step(picked, "下一屏", "第二页", lambda s: s.page(2) and s.has(TRACKS))
         page = self.step(page, "存书签", "分页书签", lambda s: s.has("已保存本次会话书签"))
         page = self.step(page, "下一屏", "第三页", lambda s: s.page(3))
-        page = self.step(page, "回书签", "分页恢复", lambda s: s.page(2) and s.has("隔着两条铁轨"))
-        page = self.theme(page, "深色", lambda s: s.page(2) and s.has("隔着两条铁轨"))
-        page = self.step(page, "切到竖排", "竖排", lambda s: s.available("切到横排") and s.has("隔着两条铁轨"))
-        page = self.step(page, "对开", "对开", lambda s: s.available("单页") and s.has("1–2 /"))
+        page = self.step(page, "回书签", "分页恢复", lambda s: s.page(2) and s.has(TRACKS))
+        page = self.theme(page, "深色", lambda s: s.page(2) and s.has(TRACKS))
+        page = self.step(page, "切到竖排", "竖排", lambda s: s.available("切到横排") and s.has(TRACKS))
+        page = self.step(page, "对开", "对开", lambda s: s.available("单页") and s.has(SPREAD))
         page = self.theme(page, "纸色", lambda s: s.available("单页") and s.available("切到横排"))
-        return self.step(page, "切到横排", "横排", lambda s: s.available("切到竖排") and s.has("1–2 /"))
+        return self.step(page, "切到横排", "横排", lambda s: s.available("切到竖排") and s.has(SPREAD))
 
     def continuous(self, page: Screen) -> Screen:
-        view = self.step(page, "连续阅读", "进入连续流", lambda s: not s.has("单页") and s.has("候车室的玻璃"))
+        view = self.step(page, "连续阅读", "进入连续流", lambda s: not s.has("单页") and s.has(STATION))
         view = self.step(view, "下一屏", "连续滚动", lambda s: s.available("上一屏") and s.has("小时候"))
         mark = view.locate("小时候", body=True)
         view = self.step(view, "存书签", "连续书签", lambda s: s.has("已保存本次会话书签"))
-        view = self.step(view, "上一屏", "返回开头", lambda s: s.has("候车室的玻璃") and not s.available("上一屏"))
+        view = self.step(view, "上一屏", "返回开头", lambda s: s.has(STATION) and not s.available("上一屏"))
         view = self.step(view, "回书签", "连续恢复", lambda s: s.available("上一屏") and s.has("小时候"))
         require(view.locate("小时候", body=True).rect == mark.rect, "连续流恢复位置不同")
         view = self.step(view, "切到竖排", "连续竖排", lambda s: s.available("切到横排") and s.has("小时候"))
         self.theme(view, "明亮", lambda s: s.available("切到横排") and s.has("小时候"))
         self.foreground()
         self.shell("input", "keyevent", "KEYCODE_BACK")
-        return self.wait("恢复分页", lambda s: s.available("单页") and s.has("1–2 /"))
+        return self.wait("恢复分页", lambda s: s.available("单页") and s.has(SPREAD))
 
     def exercise(self, apk: Path) -> dict:
-        digest = self.launch(apk)
+        project = project_for(apk, self.variant, apk=True)
+        digest = self.launch(apk_for(project, self.variant))
         page = self.continuous(self.paged())
         menu = self.step(page, "目录", "打开目录", lambda s: s.available("沿河的钟声"))
         page = self.step(menu, "沿河的钟声", "前往另一章", lambda s: s.has("太阳从河面升起来"))
-        self.step(page, "回书签", "跨章恢复", lambda s: s.has("1–2 /") and s.has("隔着两条铁轨"))
+        self.step(page, "回书签", "跨章恢复", lambda s: s.has(SPREAD) and s.has(TRACKS))
         return {"package": self.package, "apk": digest, "steps": self.steps, "emulator": True}
 
 

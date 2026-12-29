@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import struct
@@ -10,12 +11,13 @@ from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
 from prepare import replace
+from preview_files import ROOT, apk_for, project_for, report_for
 from verify import ABIS, elf, require
 
-ROOT = Path(__file__).resolve().parents[3]
 FLUTTER = ROOT / "bindings/flutter"
 TARGETS = [row for row in ABIS if row["flutter"]]
-LIBRARIES = ("libfl_dart.so", "libflutter.so", "libapp.so")
+ADAPTER = "libfl_dart.so"
+LIBRARIES = (ADAPTER, "libflutter.so", "libapp.so")
 ASSETS = "assets/flutter_assets/"
 FONT = "NotoSansSC.ttf"
 # 与 copy_preview_fonts.ps1 的简中字体对应，同一 google/fonts 提交的 OFL 原件。
@@ -45,7 +47,7 @@ def assets(repo: Path) -> dict[str, Path]:
 
 
 def native_library(target: Path, row: dict) -> Path:
-    return target / "fl-dart" / row["rust"] / "libfl_dart.so"
+    return target / "fl-dart" / row["rust"] / ADAPTER
 
 
 def prepare_sources(project: Path, ndk_version: str) -> None:
@@ -110,7 +112,7 @@ def prepare(project: Path, target: Path, ndk_version: str) -> None:
     for row in TARGETS:
         folder = project / "android/app/src/main/jniLibs" / row["abi"]
         folder.mkdir(parents=True)
-        shutil.copyfile(native_library(target, row), folder / "libfl_dart.so")
+        shutil.copyfile(native_library(target, row), folder / ADAPTER)
 
 
 def library_offset(apk: Path, info: ZipInfo) -> int:
@@ -132,11 +134,11 @@ def verify_library(archive: ZipFile, apk: Path, row: dict, name: str, target: Pa
     data = archive.read(path)
     details = elf(data, row)
     require(details["alignment"] >= 16384, f"ELF 加载段未按 16 KiB 对齐 {path}")
-    if name == "libfl_dart.so":
+    if name == ADAPTER:
         require(data == native_library(target, row).read_bytes(), f"随包适配器与本轮产物不同 {path}")
     if name == "libapp.so":
         # 防止只把适配器打进 JNI 目录，实际却编译了空白模板或进程版入口。
-        require(b"fl_dart_api_v1" in data and b"libfl_dart.so" in data, f"AOT 缺少原生通道入口 {path}")
+        require(b"fl_dart_api_v1" in data and ADAPTER.encode("ascii") in data, f"AOT 缺少原生通道入口 {path}")
     return {**details, "apk_offset": offset}
 
 
@@ -173,7 +175,7 @@ def write_report(destination: Path, text: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", type=Path, default=ROOT / "target")
+    parser.add_argument("--target", type=Path, help="核对当前 Cargo 构建缓存目录")
     commands = parser.add_subparsers(dest="command", required=True)
     setup = commands.add_parser("prepare")
     setup.add_argument("project", type=Path)
@@ -182,13 +184,18 @@ def main() -> None:
     check.add_argument("apk", type=Path)
     check.add_argument("--out", type=Path)
     args = parser.parse_args()
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
+    require(target.is_absolute() and (args.target is None or args.target.absolute() == target),
+            "缓存位置必须与 CARGO_TARGET_DIR 一致，未设置时使用仓库 target")
     if args.command == "prepare":
-        prepare(args.project, args.target, args.ndk_version)
+        prepare(project_for(args.project, "native", apk=False), target, args.ndk_version)
         return
-    result = report(args.target, args.apk, assets(ROOT))
+    project = project_for(args.apk, "native", apk=True)
+    output = report_for(project, args.out) if args.out else None
+    result = report(target, apk_for(project, "native"), assets(ROOT))
     text = json.dumps(result, indent=2, sort_keys=True)
-    if args.out:
-        write_report(args.out, text)
+    if output:
+        write_report(output, text)
     print(text)
 
 
