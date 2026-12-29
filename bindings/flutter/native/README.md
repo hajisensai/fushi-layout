@@ -52,6 +52,8 @@ flutter test tool/native_transport_test.dart tool/native_view_test.dart
 
 ### Android
 
+要在 Windows 上把三个架构的进程内会话直接打入试读 APK，参阅[Android 进程内阅读器预览](../README.md#android-进程内阅读器预览)。下列命令用于单独构建适配器。
+
 ```sh
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
 node bindings/flutter/native/build.mjs aarch64-linux-android
@@ -60,6 +62,8 @@ node bindings/flutter/native/build.mjs x86_64-linux-android
 ```
 
 映射沿用 [abis.json](../android_preview/abis.json)。每个目标的 `libfl_dart.so` 复制到 Flutter 工程的 `android/app/src/main/jniLibs/<abi>/`，只打包应用选择的架构。最低 API 24，链接时要求 16 KiB LOAD 段对齐。也可独立构建 `i686-linux-android`，该目标没有对应的 Flutter 运行时。只导出 `fl_dart_api_v1`。
+
+Windows 由构建工具直接调用 NDK 的 `clang.exe` 并传入 `--target=<三元组>24`。Rust 依赖使用目标专用的 `CC`、`AR`、`CFLAGS` 环境变量，ARMv7 的 Clang 前缀为 `armv7a-linux-androideabi`。工具链约定见 [NDK 跨平台构建说明](https://developer.android.com/ndk/guides/other_build_systems)。APK 内未压缩库的文件偏移与 ELF 加载段需分别核对，见 [Android 16 KiB 页大小指南](https://developer.android.com/guide/practices/page-sizes)。
 
 ### iOS
 
