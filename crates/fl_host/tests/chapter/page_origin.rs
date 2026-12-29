@@ -61,6 +61,55 @@ fn verify(first: &Reply, mut delta: Reply, full: &Reply) -> [usize; 4] {
 }
 
 #[test]
+fn fractional_reader_paper_survives_the_first_patch_turn_and_selection() {
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        // 保留滚动原点需要真实溢出。空块占据后续版面，不引入额外的文字和查词单位。
+        let mut request = chapter(
+            "<style>@page{margin:28px}html,body{background:#121212;color:#eaeaea}body{padding:8px;box-sizing:border-box}</style>
+             <p>one</p><p style='break-before:page'>two</p><div style='block-size:1000px'></div>",
+            2,
+        );
+        request["view"] = json!({"width":342,"height":476,"dpr":2.75,"font_size":18,"writing_mode":mode,"theme":"dark"});
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let first = call(&mut host, request).unwrap();
+        let held = retained(&first);
+        let delta = page(&mut host, &first, held.clone());
+        let full = page(&mut host, &first, held);
+        let [x, y, w, h] = verify(&first, delta, &full);
+        assert!(
+            w * h > 0 && x + w < 941 && y + h < 1309,
+            "{mode} 补片不得因纸色触及远端边界"
+        );
+        let next = super::native(&mut host, &first, by_page(1)).unwrap();
+        for reply in [&first, &full, &next] {
+            let image = Pixmap::decode_png(&reply.png).unwrap();
+            assert_eq!([image.width(), image.height()], [941, 1309]);
+            let edge = |x: u32, y: u32| {
+                let p = image.pixel(x, y).unwrap();
+                assert_eq!(
+                    [p.red(), p.green(), p.blue(), p.alpha()],
+                    [18, 18, 18, 255],
+                    "{mode} ({x},{y})"
+                );
+            };
+            for y in 0..1309 {
+                edge(0, y);
+                edge(940, y);
+            }
+            for x in 0..941 {
+                edge(x, 0);
+                edge(x, 1308);
+            }
+        }
+        let hit = super::pick(&mut host, &first, 1, &super::center(&next, "first"), None).unwrap();
+        assert_eq!(hit.metadata["selection"]["text"], "two");
+        assert_eq!(hit.metadata["anchor"]["unit"], 1);
+        assert!(hit.png.is_empty());
+        assert!(super::native(&mut host, &first, by_page(0)).unwrap().png == full.png);
+    }
+}
+
+#[test]
 fn first_page_after_scrolling_matches_full_frame_on_both_axes() {
     for (mode, x, y) in [
         ("horizontal-tb", 0, 64),
