@@ -492,6 +492,9 @@ impl<'a> LayoutContext<'a> {
         if let Some(visual) = &run.visual {
             self.record_caret_runs(items, &visual.order);
         }
+        for (i, group) in &run.ligatures {
+            self.record_ligature(items, &run.shaped[*i].0, group.clone());
+        }
         let mut fragments = run
             .visual
             .as_ref()

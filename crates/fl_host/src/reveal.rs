@@ -29,7 +29,7 @@ impl Snapshot {
         if self.scroll_context.elements.is_empty() {
             return true;
         }
-        span.rects.iter().any(|r| {
+        self.text.body.reading_rects(span).iter().any(|r| {
             r.width > 0.
                 && r.height > 0.
                 && self.scroll_context.reachable(

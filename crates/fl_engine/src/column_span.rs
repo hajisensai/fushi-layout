@@ -1,7 +1,10 @@
 //! CSS Multi-column Layout 1 §6。跨栏盒切断前后两条多栏行，直接以多栏容器为包含块。
 //! 在计算样式之后构造排版树，沿用分栏和分页的同一套测量与回溯，不修改源 DOM。
-use super::{column_layout::Flow, union_rect, LayoutContext, Rect};
+use super::{
+    column_layout::Flow, union_rect, BoxSizing, LayoutContext, LengthOrAuto, MaxSize, MinSize, Rect,
+};
 use crate::dom::{DomNode, DomTree, NodeId, NodeKind};
+use crate::scroll_context::ViewportBoxes;
 use crate::style::{
     BoxDecorationBreak, BreakBetween, ComputedStyle, Display, FloatSide, TableRole,
 };
@@ -20,7 +23,7 @@ fn in_flow(style: &ComputedStyle) -> bool {
     style.float == FloatSide::None && !style.position.out_of_flow()
 }
 
-fn may_split(dom: &DomTree, id: NodeId, style: &ComputedStyle) -> bool {
+fn may_split(dom: &DomTree, id: NodeId, style: &ComputedStyle, viewport: ViewportBoxes) -> bool {
     if style.display == Display::Contents {
         return true;
     }
@@ -31,15 +34,14 @@ fn may_split(dom: &DomTree, id: NodeId, style: &ComputedStyle) -> bool {
         && !style.grid.active
         && !style.column_span_all
         && !style.contains_fixed()
-        && !style.overflow_x.scrollable()
-        && !style.overflow_y.scrollable()
+        && !viewport.local_scroll(id, style)
         && style.control.is_none()
         && style.table.role == TableRole::Other
         && !matches!(tag, Some("fieldset" | "button"))
         && !crate::images::is_replaced(tag)
 }
 
-fn plans(dom: &DomTree, styles: &Styles) -> BTreeMap<NodeId, Plan> {
+fn plans(dom: &DomTree, styles: &Styles, viewport: ViewportBoxes) -> BTreeMap<NodeId, Plan> {
     let mut result = BTreeMap::<NodeId, Plan>::new();
     for (&id, style) in styles {
         if !style.span_context() {
@@ -62,7 +64,7 @@ fn plans(dom: &DomTree, styles: &Styles) -> BTreeMap<NodeId, Plan> {
                 }
                 break;
             }
-            if !may_split(dom, p, s) {
+            if !may_split(dom, p, s, viewport) {
                 break;
             }
             parent = dom.node(p).parent;
@@ -223,6 +225,25 @@ impl Builder<'_> {
             }
             first = false;
         }
+        if parent != self.root {
+            // 若末尾恰为跨栏盒，上面同样会补一个空末片。以实际生成的片段串联，
+            // 连续跨栏盒、嵌套祖先都不需要在布局时重新扫描兄弟。
+            let mut parts = out
+                .iter()
+                .copied()
+                .filter(|id| !self.plan.spans.contains(id));
+            if let Some(&last) = out.last() {
+                let mut previous = None;
+                for id in &mut parts {
+                    self.styles
+                        .get_mut(&id)
+                        .unwrap()
+                        .columns
+                        .set_part(parent, previous, last);
+                    previous = Some(id);
+                }
+            }
+        }
         out
     }
 
@@ -243,7 +264,6 @@ impl Builder<'_> {
             self.styles.insert(parent, style);
             parent
         } else {
-            style.columns.continuation = Some(parent);
             self.append("::column-part", style, lang)
         };
         self.attach(id, members.to_vec());
@@ -270,8 +290,12 @@ impl Builder<'_> {
     }
 }
 
-pub(super) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)> {
-    let plans = plans(dom, styles);
+pub(super) fn expand(
+    dom: &DomTree,
+    styles: &Styles,
+    viewport: ViewportBoxes,
+) -> Option<(DomTree, Styles)> {
+    let plans = plans(dom, styles, viewport);
     if plans.is_empty() {
         return None;
     }
@@ -290,7 +314,131 @@ pub(super) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
     Some((dom, styles))
 }
 
+/// CSS Fragmentation 3 §5.3：指定尺寸和上下限约束整个盒。各片共用同一内容区目标，
+/// 不把跨栏元素、重复边框和内边距计入已消耗的正文尺寸。
+#[derive(Clone, Copy)]
+pub(super) struct PartSize {
+    pub fixed: Option<f64>,
+    min: f64,
+    max: f64,
+    pub consumed: f64,
+    pub natural: f64,
+    pub measured: Option<f64>,
+}
+
+impl PartSize {
+    /// 自动前片只取实际所需。遇到完整的末片后才补齐最小值和指定值。
+    pub(super) fn content(self, prior: f64, extra: f64, last: bool) -> f64 {
+        let cap = (self.fixed.unwrap_or(self.max) - prior).max(0.);
+        let floor = if last {
+            (self.fixed.unwrap_or(self.min) - prior).max(0.)
+        } else {
+            0.
+        };
+        (self.natural + extra).clamp(floor, cap)
+    }
+}
+
 impl LayoutContext<'_> {
+    /// 只修改本轮流式排版的局部样式。重排同一片时从前一片的进度重算，不能重复累计占用。
+    pub(super) fn size_column_part(&mut self, id: NodeId, style: &mut ComputedStyle, inline: f64) {
+        let Some(&part) = style.columns.part.as_deref() else {
+            return;
+        };
+        let flow = Flow::of(style.writing_mode);
+        let (start, end) = (flow.start_side(), flow.end_side());
+        let vertical = flow != Flow::Down;
+        let (size, minimum, maximum) = if vertical {
+            (&mut style.width, &mut style.min_width, &mut style.max_width)
+        } else {
+            (
+                &mut style.height,
+                &mut style.min_height,
+                &mut style.max_height,
+            )
+        };
+        if (*size, *minimum, *maximum) == (LengthOrAuto::Auto, MinSize::Auto, MaxSize::None) {
+            return;
+        }
+
+        let budget = if let Some(previous) = part.previous {
+            let Some(mut prior) = self.tracks.part_sizes.get(&previous).copied() else {
+                return;
+            };
+            prior.consumed = prior.measured.take().unwrap_or_else(|| {
+                let edges = self.column_insets(previous);
+                let extent = flow.size(self.box_rects[&previous]);
+                prior.consumed + (extent - edges[start] - edges[end]).max(0.)
+            });
+            prior
+        } else {
+            let tail = self.style(part.last);
+            let edges = style.padding[start]
+                + style.border_width[start]
+                + tail.resolved_padding(end, inline)
+                + tail.border_width[end];
+            // 匿名栏组只划分排版空间。百分比的原始包含块仍是多栏容器。
+            let basis = self
+                .dom
+                .node(id)
+                .parent
+                .filter(|&p| self.style(p).columns.is_line())
+                .unwrap_or(id);
+            let base = if vertical {
+                self.containing_block_definite_width(basis)
+            } else {
+                self.containing_block_definite_height(basis)
+            };
+            let sizing = style.box_sizing;
+            let min = self
+                .resolve_min_size_content(*minimum, base, edges, sizing, None)
+                .unwrap_or(0.);
+            let max = self
+                .resolve_max_size_content(*maximum, base, edges, sizing, None)
+                .unwrap_or(f64::INFINITY)
+                .max(min);
+            let fixed = self
+                .resolve_length_raw(*size, base)
+                .map(|v| Self::to_content_size(v, edges, sizing).clamp(min, max));
+            PartSize {
+                fixed,
+                min,
+                max,
+                consumed: 0.,
+                natural: 0.,
+                measured: None,
+            }
+        };
+        self.tracks.part_sizes.insert(id, budget);
+        let own_edges = if style.box_sizing == BoxSizing::BorderBox {
+            style.padding[start]
+                + style.padding[end]
+                + style.border_width[start]
+                + style.border_width[end]
+        } else {
+            0.
+        };
+        let remaining = |v: f64| (v - budget.consumed).max(0.) + own_edges;
+        // 前片按实际内容占用，末片才补足指定尺寸和最小尺寸。每片都受剩余上限约束。
+        let last = id == part.last;
+        *size = if let Some(v) = budget.fixed.filter(|_| last) {
+            LengthOrAuto::Px(remaining(v))
+        } else {
+            LengthOrAuto::Auto
+        };
+        *minimum = if last && budget.min > budget.consumed {
+            MinSize::Px(remaining(budget.min))
+        } else {
+            MinSize::Auto
+        };
+        let cap = budget.fixed.unwrap_or(budget.max);
+        *maximum = if cap.is_finite() {
+            MaxSize::Px(remaining(cap))
+        } else {
+            MaxSize::None
+        };
+    }
+
     /// 末栏组本身没有指定尺寸，父容器在前一条多栏行和跨栏盒完成布局后
     /// 给它分配的剩余空间同样是确定尺寸。分页和连续排版必须按同一尺寸分栏。
     pub(super) fn sized_column_line(&self, id: NodeId) -> bool {
@@ -307,7 +455,12 @@ impl LayoutContext<'_> {
     pub(super) fn column_layout_rects(&mut self, source_len: usize) -> BTreeMap<NodeId, Rect> {
         let mut parts = BTreeMap::new();
         for (&id, s) in self.styles.range(source_len..) {
-            let source = s.columns.continuation;
+            let source = s
+                .columns
+                .part
+                .as_ref()
+                .map(|part| part.source)
+                .filter(|&owner| owner != id);
             if s.columns.is_line() || source.is_some() {
                 self.tracks.column_parts.push((id, source));
             }

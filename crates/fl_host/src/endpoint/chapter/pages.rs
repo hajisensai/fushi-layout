@@ -108,9 +108,27 @@ fn page_owner(pages: &[fl_engine::paged::Page], reverse: bool, rect: &Rect) -> O
     if rect.width <= 0. || rect.height <= 0. {
         return None;
     }
-    let n = page_at(pages, reverse, rect.x + rect.width / 2.);
+    // 只裁去页带外的部分。内部页缝仍按中心点确定唯一归属，避免分数外扩落到邻页。
+    let first = pages.first()?.page_box;
+    let last = pages.last()?.page_box;
+    let (left, right) = if reverse {
+        (last, first)
+    } else {
+        (first, last)
+    };
+    let x = rect.x.max(left.x);
+    let end = (rect.x + rect.width).min(right.x + right.width);
+    if end <= x {
+        return None;
+    }
+    let visible = Rect {
+        x,
+        width: end - x,
+        ..*rect
+    };
+    let n = page_at(pages, reverse, x + visible.width / 2.);
     let page = pages.get(n)?;
-    crate::text::page_owns(page.page_box.into(), rect).then_some(n)
+    crate::text::page_owns(page.page_box.into(), &visible).then_some(n)
 }
 
 impl Deck {
@@ -151,7 +169,7 @@ impl Deck {
         if pages.is_empty() {
             return Err(Error::InvalidRange);
         }
-        let model = Model::build(&doc.parsed.dom, &book.layout.layout_dump.root, &book.styles);
+        let model = Model::build(&doc.parsed.dom, &book.layout, &book.styles);
         let reverse = pages
             .get(1)
             .is_some_and(|p| p.page_box.x < pages[0].page_box.x);

@@ -93,6 +93,45 @@ impl<'p> Columns<'p> {
         at.applicable(self.kind, self.chain().is_some())
     }
 
+    /// CSS Fragmentation 3 §2.1。浮动内的强制分页不能截断主流页链或改写已占用的栏。
+    /// 以真实页侧寻找下一张正文页，再逐层映射回该页的第一栏。
+    pub(super) fn parallel_target(self, current: usize, at: BreakBetween, last: usize) -> usize {
+        if let Some(rows) = self.rows {
+            let outer = rows.position(current).outer;
+            let end = rows.position(last).outer;
+            let target = rows.parent.parallel_target(outer, at, end);
+            // 此次求解依赖外层已经选定的断点，不能仅按可用高度重放。
+            rows.observations.force(outer - rows.first.column);
+            if target > end {
+                // 末排以后的空栏不分配序号。即使 column-count 很大，也只为新排各留一栏。
+                let mut breaks = rows.breaks.borrow_mut();
+                for n in 1..=target - end {
+                    breaks.insert(last + n, end + n);
+                }
+                return last + (target - end);
+            }
+            let (mut lo, mut hi) = (current + 1, last);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if rows.position(mid).outer < target {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return lo;
+        }
+        let mut next = current + 1;
+        if let Some(chain) = self.pages {
+            if let Some(left) = at.required_left(chain.rtl) {
+                while super::is_left_page(chain.real(next), chain.first_left) != left {
+                    next += 1;
+                }
+            }
+        }
+        next
+    }
+
     /// 同一个栏目断点是否也是页尾。返回真实页号以便区分对页的两侧。
     pub(super) fn page_edge(self, index: usize) -> Option<usize> {
         if let Some(chain) = self.pages {
@@ -474,7 +513,7 @@ impl LayoutContext<'_> {
             && !s.grid.active
             && !self.is_float(id)
             && self.column_blocks(id).is_some()
-            && !(s.overflow_x.scrollable() || s.overflow_y.scrollable())
+            && !self.local_scroll_container(id, s)
     }
 
     /// 只有分页遍历可达的同轴多栏才延迟分栏。行内原子、滚动面及正交子树仍独立布局。
@@ -501,8 +540,13 @@ impl LayoutContext<'_> {
     }
 
     pub(super) fn needs_page_columns(&self, id: NodeId, cols: Columns<'_>) -> bool {
-        (cols.chain().is_some() || self.tracks.through.contains(&id))
-            && self.column_box(id, cols.wm)
+        if cols.chain().is_some() {
+            // 只有 fragment_columns 为分页保留的栏组才能交给外层页分片。
+            // 浮动等独立上下文内部的栏已单独排好，不能因检查内部强制断点而再次分栏。
+            self.page_column_path(id, cols.wm)
+        } else {
+            self.tracks.through.contains(&id) && self.column_box(id, cols.wm)
+        }
     }
 
     /// CSS Fragmentation 4 §3.1。沿 all 所在的流向上寻找同轴多栏。只让确有外层
@@ -549,7 +593,9 @@ impl LayoutContext<'_> {
         };
         let style = self.style(id);
         if (!style.columns.active() && self.is_monolithic(id, wm))
-            || !style.columns.active() && !flow.block_size_auto(style)
+            || !style.columns.active()
+                && !flow.block_size_auto(style)
+                && style.columns.part.is_none()
             || style.columns.inside.avoids(FragmentationKind::Column)
         {
             return flow.size(r);
@@ -681,7 +727,9 @@ impl LayoutContext<'_> {
                 rows.space(pos.column),
             )
         };
-        if pass.dry {
+        // 跨栏片的剩余尺寸还取决于前一栏组的实际断点，不能仅凭可用栏高重放。
+        let track_parts = style.columns.is_line() && !self.tracks.part_sizes.is_empty();
+        if pass.dry && !track_parts {
             if let Some((bands, shortage)) = rows.replay(&group) {
                 if let Some(s) = shortage {
                     pass.note_shortage(s);
@@ -713,7 +761,9 @@ impl LayoutContext<'_> {
             pass.note_shortage(s);
         }
         let bands = rows.placed(&done);
-        if pass.dry {
+        if track_parts {
+            self.accept_part_progress(&done);
+        } else if pass.dry {
             rows.remember(&group, &bands, shortage);
         }
         self.place_rows(&group, &rows, bands, pos, pass);
@@ -883,10 +933,15 @@ impl LayoutContext<'_> {
                     end
                 }
             };
-            *pos = Offset {
-                column: row.outer,
-                dy: end - flow.start(rect) - flow.size(rect),
-            };
+            // 只有最后一排确定整个多栏盒之后的源坐标变换。浮动在主流之后定位，
+            // 需要和普通兄弟使用完全相同的末页、块向偏移。
+            if i + 1 == bands.len() {
+                let next = Offset {
+                    column: row.outer,
+                    dy: end - flow.start(rect) - flow.size(rect),
+                };
+                pass.relocate(pos, flow.start(rect) + flow.size(rect), next);
+            }
             if i > 0 {
                 pass.mark_start(row.outer, row.at);
             }

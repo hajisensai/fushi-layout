@@ -32,21 +32,14 @@ pub(crate) struct Ports {
 impl Ports {
     pub(crate) fn viewport(
         &mut self,
-        dom: &DomTree,
-        root: NodeId,
+        viewport: super::ViewportBoxes,
         styles: &BTreeMap<NodeId, ComputedStyle>,
     ) {
-        let Some(style) = styles.get(&root) else {
+        let Some(style) = styles.get(&viewport.root) else {
             return;
         };
         // CSS Overflow 3 §3.3：只传播 overflow。body 上的 overscroll-behavior 不会传给视口。
-        let source = if super::propagates(style) {
-            super::body(dom, root)
-                .and_then(|b| styles.get(&b))
-                .unwrap_or(style)
-        } else {
-            style
-        };
+        let source = styles.get(&viewport.overflow).unwrap_or(style);
         self.root = Some(Policy::for_port(style, source));
     }
     pub(crate) fn add(&mut self, id: NodeId, style: &ComputedStyle) {

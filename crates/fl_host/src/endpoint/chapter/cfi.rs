@@ -78,14 +78,48 @@ struct State {
     hidden_contents: bool,
 }
 
+/// 强制布局能为折叠内容产生矩形，但这些矩形不能参与查找、朗读和书签。
+/// 索引只统计直接元素子节点，与 fl-tree 的路径编号一致。
+pub(crate) struct ChildSlots {
+    pub(crate) all: bool,
+    summary: Option<usize>,
+}
+
+impl ChildSlots {
+    pub(crate) fn includes(&self, index: usize) -> bool {
+        self.all || self.summary == Some(index)
+    }
+}
+
+impl State {
+    fn slots(self, dom: &DomTree, id: NodeId, node: &BoxNode) -> ChildSlots {
+        let closed = node.tag == "details"
+            && dom.attr(id, "open").is_none()
+            && self.kind != BoxKind::Contents;
+        let shown = self.kind != BoxKind::Suppressed && !self.hidden_contents;
+        ChildSlots {
+            all: shown && !closed,
+            summary: (shown && closed)
+                .then(|| node.children.iter().position(|n| n.tag == "summary"))
+                .flatten(),
+        }
+    }
+}
+
 /// display、visibility 与 content-visibility 独立作用。后代可覆盖继承的 visibility，
 /// 但不能越过祖先的 display:none 或跳过内容的包含盒。只记录非默认状态。
 #[derive(Debug, Default, Clone)]
 pub(crate) struct States(HashMap<NodeId, State>);
 
 impl States {
-    pub(crate) fn record(&mut self, id: NodeId, s: &ComputedStyle) {
-        let state = State {
+    pub(crate) fn record(
+        &mut self,
+        dom: &DomTree,
+        id: NodeId,
+        node: &BoxNode,
+        style: Option<&ComputedStyle>,
+    ) -> ChildSlots {
+        let state = style.map_or_else(State::default, |s| State {
             kind: match s.display {
                 Display::None => BoxKind::Suppressed,
                 Display::Contents => BoxKind::Contents,
@@ -93,10 +127,11 @@ impl States {
             },
             invisible: s.visibility != Visibility::Visible,
             hidden_contents: s.hides_contents(),
-        };
+        });
         if state != State::default() {
             self.0.insert(id, state);
         }
+        state.slots(dom, id, node)
     }
 }
 
@@ -187,22 +222,16 @@ impl<T: Copy> Fragments<T> {
                 .copied()
                 .unwrap_or_default();
             let shown = ancestor && state.kind != BoxKind::Suppressed;
-            let closed = node.tag == "details"
-                && dom.attr(id, "open").is_none()
-                && state.kind != BoxKind::Contents;
-            let hidden = state.hidden_contents;
-            if hidden || closed {
+            let slots = state.slots(dom, id, node);
+            if !slots.all {
                 result.hidden_contents.insert(id);
             }
-            let summary = closed
-                .then(|| node.children.iter().position(|n| n.tag == "summary"))
-                .flatten();
             stack.extend(
                 node.children
                     .iter()
                     .enumerate()
                     .rev()
-                    .map(|(i, child)| (child, shown && !hidden && (!closed || Some(i) == summary))),
+                    .map(|(i, child)| (child, shown && slots.includes(i))),
             );
             // visibility 与 display 不同，后代可以自行恢复 visible。
             if !shown || state.invisible {
@@ -216,6 +245,22 @@ impl<T: Copy> Fragments<T> {
                     project(Origin::Box(id), &[rect], &position)
                 })
             };
+            // 只有空锚点和无盒容器可以顺着正文找位置。实体盒完全在页带外或被变换
+            // 压平时，不能借用前后可见的字素伪造此目标的落点。
+            if mark.is_none()
+                && state.kind == BoxKind::Normal
+                && (node
+                    .fragment_rects()
+                    .iter()
+                    .any(|r| r.width > 0. && r.height > 0.)
+                    || layout
+                        .script_geometry
+                        .layout_rects
+                        .get(&id)
+                        .is_some_and(|r| r.width > 0. && r.height > 0.))
+            {
+                continue;
+            }
             result.elements.insert(id, mark);
         }
         for (name, id) in named {
@@ -312,14 +357,14 @@ impl<T: Copy> Fragments<T> {
             .spans
             .iter()
             .enumerate()
-            .map(|(i, s)| (Origin::Body(i), s));
+            .map(|(i, s)| (Origin::Body(i), s, &model.body));
         let ruby = model
             .ruby
             .spans
             .iter()
             .enumerate()
-            .map(|(i, s)| (Origin::Ruby(i), s));
-        for (origin, span) in body.chain(ruby) {
+            .map(|(i, s)| (Origin::Ruby(i), s, &model.ruby));
+        for (origin, span, track) in body.chain(ruby) {
             let Some(&id) = ids.get(span.source.path.as_str()) else {
                 continue;
             };
@@ -329,7 +374,7 @@ impl<T: Copy> Fragments<T> {
             if !self.elements.contains_key(&id) || self.hidden_contents.contains(&id) {
                 continue;
             }
-            if let Some(n) = project(origin, &span.rects, &position) {
+            if let Some(n) = project(origin, track.reading_rects(span), &position) {
                 let pos = source.key(text, span.source.offset as usize);
                 marks.add(pos, span.range.len(), n);
             }

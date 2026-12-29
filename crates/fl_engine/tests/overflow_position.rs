@@ -49,6 +49,69 @@ fn check(box_node: &BoxNode, [x, y, width, height]: [f64; 4]) {
     );
 }
 
+/// CSS Overflow 3 §3.3。滚动轴交给视口后，body 的使用值为 visible，
+/// 其余形成独立格式化上下文或隔断外边距的条件仍生效。
+fn viewport_case(extra: &str) -> BoxNode {
+    body(&format!(
+        "<main><div></div></main><style>body{{padding:0 10px 10px;overflow:auto}}\
+         main{{margin-top:12px;height:40px}}{extra}</style>"
+    ))
+}
+
+#[test]
+fn viewport_overflow_allows_body_to_collapse_with_its_children() {
+    for rule in [
+        "",
+        "body{overflow:hidden}",
+        "body{overflow:scroll}",
+        "body{overflow:clip}",
+        "body{overflow-x:hidden;overflow-y:visible}",
+    ] {
+        let b = viewport_case(rule);
+        check(&b, [0., 12., 400., 50.]);
+        check(&b.children[0], [10., 12., 380., 40.]);
+    }
+    check(
+        &viewport_case("body{min-height:80px}"),
+        [0., 12., 400., 90.],
+    );
+    check(
+        &viewport_case("body{padding:0}main{margin-bottom:9px}"),
+        [0., 12., 400., 40.],
+    );
+    for (mode, margin, x) in [("vertical-rl", "right", 348.), ("vertical-lr", "left", 12.)] {
+        let b = viewport_case(&format!(
+            "html{{writing-mode:{mode}}}body{{padding:0}}main{{margin:0;margin-{margin}:12px;width:40px}}"
+        ));
+        check(&b, [x, 0., 40., 300.]);
+        check(&b.children[0], [x, 0., 40., 40.]);
+    }
+}
+
+#[test]
+fn local_overflow_and_other_formatting_contexts_keep_the_margin_barrier() {
+    for rule in [
+        "html{overflow:hidden}",
+        "html{overflow:clip}",
+        "html{contain:style}",
+        "html{container-type:inline-size}",
+        "body{contain:style}",
+        "body{display:flow-root}",
+    ] {
+        let b = viewport_case(rule);
+        check(&b, [0., 0., 400., 62.]);
+        check(&b.children[0], [10., 12., 380., 40.]);
+    }
+    check(
+        &viewport_case("body{border-top:1px solid}"),
+        [0., 0., 400., 63.],
+    );
+    let b = viewport_case(
+        "body{overflow:visible}main{margin:0;overflow:auto;height:auto}div{height:40px;margin-top:12px}",
+    );
+    check(&b.children[0], [10., 0., 380., 52.]);
+}
+
 #[test]
 fn sticky_bottom_is_pushed_into_the_viewport() {
     let b = body("<div style='height:400px'></div><div style='position:sticky;bottom:10px;height:20px'></div>");

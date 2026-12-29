@@ -136,7 +136,7 @@ impl LayoutContext<'_> {
     pub(super) fn overflow_clip(&self, id: NodeId, scale: BoxScale) -> Option<Clip> {
         let style = self.style(id);
         // paint 包含两轴都裁剪（见 `overflow_layout::clip_axes`）。
-        let (cx, cy) = self.clip_axes(style);
+        let (cx, cy) = self.clip_axes(id, style);
         if !cx && !cy {
             return None;
         }
@@ -226,7 +226,7 @@ impl LayoutContext<'_> {
                     _ => true,
                 };
             if contains {
-                let (cx, cy) = self.clip_axes(s);
+                let (cx, cy) = self.clip_axes(ancestor, s);
                 if cx || cy {
                     clippers.push(ancestor);
                 }

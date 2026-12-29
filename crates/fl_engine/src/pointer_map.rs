@@ -118,8 +118,9 @@ impl Pointers {
         s: &ComputedStyle,
         transform: &Projective,
         [x_scale, y_scale]: [f64; 2],
+        local_scroll: bool,
     ) {
-        if s.overflow_x.scrollable() || s.overflow_y.scrollable() {
+        if local_scroll {
             scope.pan = None;
         }
         let action = s.input().touch;
@@ -159,6 +160,7 @@ impl Pointers {
         style: &ComputedStyle,
         plane: &Projective,
         scale: [f64; 2],
+        viewport: crate::scroll_context::ViewportBoxes,
     ) {
         let mut scope = dom
             .node(id)
@@ -168,7 +170,13 @@ impl Pointers {
             .unwrap_or_default();
         scope.enter(dom, id, style);
         if applies(style, dom.tag_name(id)) {
-            self.restrict(&mut scope, style, plane, scale);
+            self.restrict(
+                &mut scope,
+                style,
+                plane,
+                scale,
+                viewport.local_scroll(id, style),
+            );
         }
         if let Some(policy) = scope.policy(style) {
             self.by_node.insert(id, policy);

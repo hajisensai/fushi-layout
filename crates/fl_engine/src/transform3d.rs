@@ -480,6 +480,8 @@ pub struct HitMap {
     regions: Vec<HitRegion>,
     pub(crate) mirrors: std::collections::BTreeMap<crate::dom::NodeId, [bool; 2]>,
     pub(crate) directions: std::collections::BTreeMap<(crate::dom::NodeId, u32), bool>,
+    pub(crate) ligature_parts:
+        std::collections::BTreeMap<(crate::dom::NodeId, u32), (usize, usize)>,
     text_planes: std::collections::BTreeMap<crate::dom::NodeId, TextPlane>,
     masks: text_geometry::Masks,
 }
@@ -502,6 +504,12 @@ pub struct CaretFragment {
 }
 
 impl HitMap {
+    /// 横排跨节点合字在逻辑顺序中的分量序号和总数。使用源文本节点和 UTF-16
+    /// 字素起点查询，只供范围标注使用，不改变字形、转储矩形或实际点击归属。
+    pub fn ligature_part(&self, node: crate::dom::NodeId, offset: u32) -> Option<(usize, usize)> {
+        self.ligature_parts.get(&(node, offset)).copied()
+    }
+
     pub(crate) fn retain_plane(
         &mut self,
         node: crate::dom::NodeId,

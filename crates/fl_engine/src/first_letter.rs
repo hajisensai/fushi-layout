@@ -901,6 +901,28 @@ fn split_letter(
     })
 }
 
+/// 将两个片段的字节位置映射回原节点的 UTF-16 字素起点。
+fn restore_marks<T: Copy>(
+    source: &Source,
+    geometry: &TextNodeClusters,
+    first: &[(usize, T)],
+    tail: &[(usize, T)],
+) -> Vec<(u32, T)> {
+    first
+        .iter()
+        .filter_map(|&(at, mark)| Some((at.checked_sub(source.start)?, mark)))
+        .filter(|&(at, _)| at < source.len)
+        .chain(tail.iter().map(|&(at, mark)| (source.len + at, mark)))
+        .filter_map(|(at, mark)| {
+            let index = geometry.slices.partition_point(|s| s.byte_start <= at);
+            Some((
+                geometry.slices.get(index.checked_sub(1)?)?.utf16_offset,
+                mark,
+            ))
+        })
+        .collect()
+}
+
 /// 把首字母片段与各来源节点的剩余片段并回拆分前的文本节点。
 /// 生成文字的首字母参与朗读几何，源 DOM 导出仍只访问原有节点。
 /// 命中图在拆分后的节点上记录局部矩形和视觉方向，须与视口矩形一起换回原文偏移。
@@ -916,24 +938,12 @@ pub(crate) fn merge_clusters(
             let rest = clusters.remove(&source.id);
             let tail = hits.take_split(source.id, rest.as_ref());
             let geometry = split.restore_source(source, letter.as_ref(), rest);
-            let directions: Vec<_> = first
-                .directions
-                .iter()
-                .filter_map(|&(at, rtl)| Some((at.checked_sub(source.start)?, rtl)))
-                .filter(|&(at, _)| at < source.len)
-                .chain(
-                    tail.directions
-                        .iter()
-                        .map(|&(at, rtl)| (source.len + at, rtl)),
-                )
-                .filter_map(|(at, rtl)| {
-                    let index = geometry.slices.partition_point(|s| s.byte_start <= at);
-                    Some((
-                        geometry.slices.get(index.checked_sub(1)?)?.utf16_offset,
-                        rtl,
-                    ))
-                })
-                .collect();
+            let directions = restore_marks(source, &geometry, &first.directions, &tail.directions);
+            for (offset, part) in
+                restore_marks(source, &geometry, &first.ligatures, &tail.ligatures)
+            {
+                hits.ligature_parts.insert((source.id, offset), part);
+            }
             let plane = tail
                 .plane
                 .as_ref()

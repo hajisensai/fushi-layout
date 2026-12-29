@@ -1019,6 +1019,7 @@ fn layout_scene_pass<'a>(
         .document_element()
         .ok_or_else(|| "文档缺少 <html> 根元素".to_owned())?;
 
+    let viewport = crate::scroll_context::ViewportBoxes::new(source_dom, source_styles, root_id);
     // 生成内容使用独立的排版树；FragmentTree 继续引用未扩充的源 DOM。
     let generated =
         crate::style::generated::expand(source_dom, source_styles, cfg.device_pixel_ratio);
@@ -1028,14 +1029,14 @@ fn layout_scene_pass<'a>(
     // 匿名表格对象同样只进排版树（CSS 2.2 §17.2.1）。
     let anonymous = table_anon::expand(dom, styles);
     let (dom, styles) = anonymous.as_ref().map_or((dom, styles), |(d, s)| (d, s));
-    let spanning = column_span::expand(dom, styles);
+    let spanning = column_span::expand(dom, styles, viewport);
     let (dom, styles) = spanning.as_ref().map_or((dom, styles), |(d, s)| (d, s));
     let mixed = (page.is_some() || styles.values().any(|s| s.columns.active()))
         .then(|| page_anon::expand(dom, styles, page.is_some()))
         .flatten();
     let (dom, styles) = mixed.as_ref().map_or((dom, styles), |(d, s)| (d, s));
     let env = RunEnv {
-        boxes: &context::BoxRelations::new(dom, styles),
+        boxes: &context::BoxRelations::new(dom, styles, viewport),
         resources,
         containers,
         dom,
@@ -1211,6 +1212,8 @@ fn layout_run(
         ctx.attach_reflow(shared, window, root_id, root_wm);
     }
 
+    #[cfg(test)]
+    popup_probe::begin(env, ctx.tracks.enabled);
     // 滚动改变的是后续的平移和绘制相位。只取回分片前的连续流，
     // 在放置定位后代、视口裁切和文字基线吸附之前重新保存它。
     let restored = flow
@@ -1354,6 +1357,7 @@ fn layout_run(
         &mut hit_map,
         env.letter_splits,
     );
+    hit_map.ligature_parts.retain(|&(id, _), _| id < source_len);
     let cut = ctx.reflow.as_ref().is_some_and(|r| r.cut);
     Ok(Some(RunOutput {
         cut,
@@ -1388,6 +1392,8 @@ mod korean;
 mod optimal;
 mod orthogonal_flow;
 mod paint;
+#[cfg(test)]
+pub(crate) mod popup_probe;
 mod ruby_bidi;
 mod ruby_line;
 mod shaping;
@@ -1511,6 +1517,7 @@ struct LineVisualOrder {
 #[derive(Default, Clone)]
 struct CaretRuns {
     directions: BTreeMap<(NodeId, u32), bool>,
+    ligature_parts: BTreeMap<(NodeId, u32), (usize, usize)>,
     starts: BTreeSet<(NodeId, usize)>,
 }
 
@@ -1543,6 +1550,10 @@ impl LayoutContext<'_> {
                     record.starts.remove(&start);
                 }
                 let key = (text_node_id, slice.utf16_offset);
+                // 同一段可能因分栏或尺寸变化再次排布，不能沿用上次的合字。
+                if !record.ligature_parts.is_empty() {
+                    record.ligature_parts.remove(&key);
+                }
                 if run.rtl != (self.style(item.owner_elem).direction == Direction::Rtl) {
                     record.directions.insert(key, run.rtl);
                 } else if !record.directions.is_empty() {
@@ -1613,6 +1624,8 @@ struct RubyRun {
     advances: Vec<f64>,
     inset: f64,
     shaped: Vec<(StyledFontSubrun, crate::text::ShapedRun)>,
+    /// 测量结果仅随本次整形保存，等确认落在最终行时才登记到命中图。
+    ligatures: Vec<(usize, std::ops::Range<usize>)>,
 }
 
 impl RubyRun {
@@ -2052,6 +2065,17 @@ fn distribute_glyph_advances(
     rtl: bool,
     vertical: bool,
 ) -> Vec<f64> {
+    distribute_and_record_advances(owner, glyphs, ranges, rtl, vertical, |_| {})
+}
+
+fn distribute_and_record_advances(
+    owner: impl Fn(usize) -> NodeId,
+    glyphs: &[crate::text::ShapedGlyph],
+    ranges: &[(usize, usize)],
+    rtl: bool,
+    vertical: bool,
+    mut shared: impl FnMut(std::ops::Range<usize>),
+) -> Vec<f64> {
     let n = ranges.len();
     let mut advs = vec![0.0_f64; n];
     if n == 0 || glyphs.is_empty() {
@@ -2088,6 +2112,9 @@ fn distribute_glyph_advances(
         // 连字可以跨文本节点整形，但归第一个文本片段绘制。后续节点没有自己的
         // 字形，不应分走前进宽度。只在第一个节点内按非空字素分配插入位置。
         let first = owner(start_pos);
+        if total_adv > 0. && owner(end_pos - 1) != first {
+            shared(start_pos..end_pos);
+        }
         let spanned: Vec<usize> = (start_pos..end_pos.min(n))
             .filter(|&p| ranges[p].0 < ranges[p].1)
             .take_while(|&p| owner(p) == first)

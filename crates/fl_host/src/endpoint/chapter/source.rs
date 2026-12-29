@@ -1,7 +1,7 @@
 //! 正文与学习单位都按 DOM 文本节点、节点内 UTF-16 偏移排序。
 //! 一个节点只检索一次路径。首字与末字分别向前扫描，避免对每个字素重复散列和二分。
 use super::{Index, Unit};
-use crate::text::{Model, Span};
+use crate::text::{Model, Span, Text};
 use fl_tree::Rect;
 use std::{collections::HashMap, ops::Range};
 
@@ -29,9 +29,11 @@ fn runs(spans: &[Span]) -> HashMap<(&str, u32), Range<usize>> {
 /// 同一个簇可能容纳多个学习单位。末码点尚未走出当前簇时不能提前丢弃它。
 fn in_node<'a>(
     units: &'a [Unit],
-    spans: &'a [Span],
-    base: usize,
+    text: &'a Text,
+    range: Range<usize>,
 ) -> impl Iterator<Item = Placement<'a>> {
+    let base = range.start;
+    let spans = &text.spans[range];
     let mut first = 0;
     let mut last = 0;
     units.iter().map(move |unit| {
@@ -41,7 +43,11 @@ fn in_node<'a>(
         let head = spans
             .get(first)
             .filter(|s| s.source.offset == unit.start)
-            .and_then(|s| s.rects.iter().find(|r| r.width > 0. && r.height > 0.))
+            .and_then(|s| {
+                text.reading_rects(s)
+                    .iter()
+                    .find(|r| r.width > 0. && r.height > 0.)
+            })
             .map(|&r| (base + first, r));
         while last < spans.len() && spans[last].source.offset <= unit.tail {
             last += 1;
@@ -71,8 +77,7 @@ impl Index {
                     .and_then(|path| runs.get(&(path.as_str(), key.node)))
                     .cloned()
                     .unwrap_or_default();
-                let start = range.start;
-                in_node(units, &spans[range], start)
+                in_node(units, &model.body, range)
             })
     }
 }

@@ -336,19 +336,13 @@ impl LayoutContext<'_> {
         ) && !self.is_viewport_defining(id)
     }
 
-    /// Blink `Document::ViewportDefiningElement`：根元素；根为 visible 时其 body。
+    /// 视口的溢出来源不再建立本地滚动容器。
     pub(super) fn is_viewport_defining(&self, id: NodeId) -> bool {
-        let Some(root) = self.dom.document_element() else {
-            return false;
-        };
-        if id == root {
-            return true;
-        }
-        let root_style = self.style(root);
-        self.dom.tag_name(id) == Some("body")
-            && self.dom.node(id).parent == Some(root)
-            && !root_style.overflow_x.clips()
-            && !root_style.overflow_y.clips()
+        self.boxes.viewport.propagates(id, self.style(id))
+    }
+
+    pub(super) fn local_scroll_container(&self, id: NodeId, style: &ComputedStyle) -> bool {
+        self.boxes.viewport.local_scroll(id, style)
     }
 
     /// 块盒排版入口：在 [`Self::layout_block_box_flow`] 外处理 line-clamp 状态、
@@ -938,7 +932,10 @@ impl LayoutContext<'_> {
         } else {
             let effective_span = (line.edges.1 - line.edges.0 - line.hung_inline).max(0.0);
             let overflows = effective_span > line.line_width + ellipsis_eps();
-            if !overflows || !style.has_non_visible_overflow() {
+            if !overflows
+                || !style.has_non_visible_overflow()
+                || (self.is_viewport_defining(line.container_id) && !style.contains_paint())
+            {
                 return;
             }
             match &style.overflow_ext.text_overflow {
@@ -1436,11 +1433,15 @@ impl LayoutContext<'_> {
     }
 
     /// 绘制时的溢出裁剪轴：overflow 非 visible 的轴，paint 包含时两轴都裁剪。
-    pub(super) fn clip_axes(&self, style: &ComputedStyle) -> (bool, bool) {
+    pub(super) fn clip_axes(&self, id: NodeId, style: &ComputedStyle) -> (bool, bool) {
         if style.contains_paint() {
             return (true, true);
         }
-        (style.overflow_x.clips(), style.overflow_y.clips())
+        let axes = (style.overflow_x.clips(), style.overflow_y.clips());
+        if (axes.0 || axes.1) && self.is_viewport_defining(id) {
+            return (false, false);
+        }
+        axes
     }
 
     /// Blink `LayoutBox::OverflowClipRect` 中的 `overflow-clip-margin`：只在两轴均为

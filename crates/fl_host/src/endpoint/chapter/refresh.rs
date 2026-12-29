@@ -9,8 +9,10 @@ use serde_json::{json, Value};
 
 fn glyph<'a>(index: &Index, s: &'a Snapshot, unit: usize) -> Result<(&'a str, &'a Rect), Error> {
     let span = index.span(s, unit)?;
-    let rect = span
-        .rects
+    let rect = s
+        .text
+        .body
+        .reading_rects(span)
         .iter()
         .find(|r| r.width > 0. && r.height > 0.)
         .ok_or(Error::InvalidRange)?;

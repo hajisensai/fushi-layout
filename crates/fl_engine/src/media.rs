@@ -7,7 +7,7 @@
 //! - 长度里的 `em` / `rem` / `ex` / `ch` 按初始字号（16px）计算，与根元素字号无关；
 //!
 //! 环境取自 [`MediaEnv`]。对照时它必须与参考端（Linux x64 Chrome for Testing，`--headless=new`，
-//! 只用 `Emulation.setDeviceMetricsOverride` 设视口与 DPR，不调 `setEmulatedMedia`）一致，
+//! 通过 `Emulation.setDeviceMetricsOverride` 设视口与 DPR，`setEmulatedMedia` 固定用户偏好）一致，
 //! 见 [`MediaEnv::reference`]。
 
 #[path = "media_text.rs"]
@@ -159,7 +159,7 @@ impl MediaEnv {
     /// - 无头 Linux（Ozone headless）没有任何输入设备：`pointer` / `any-pointer` 为 `none`，
     ///   `hover` / `any-hover` 为 `none`（Windows 本机 Chrome 有鼠标，会是 `fine` / `hover`，
     ///   因此本地 Windows 参考与 CI 在这些特性上不一致，以 CI 为准）；
-    /// - 未调 `Emulation.setEmulatedMedia`：媒体类型 `screen`，各项用户偏好为默认值，
+    /// - 媒体类型 `screen`，`Emulation.setEmulatedMedia` 把各项用户偏好固定到参考环境的默认值，
     ///   `prefers-color-scheme` 为 `light`（与矩阵主题无关）；
     /// - 无头屏幕为 sRGB、8 位色深、非 HDR。
     pub fn reference(width: f64, height: f64, device_pixel_ratio: f64) -> Self {

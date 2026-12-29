@@ -122,8 +122,59 @@ pub(crate) fn body(dom: &DomTree, root: NodeId) -> Option<NodeId> {
         .find(|&id| dom.tag_name(id) == Some("body"))
 }
 
-pub(crate) fn propagates(s: &ComputedStyle) -> bool {
-    !s.overflow_x.clips() && !s.overflow_y.clips()
+/// CSS Overflow 3 §3.3。只有根的两轴均可见且两端都未建立包含时，
+/// 首个有显示的 body 才把 overflow 交给视口。保留 CSSOM 的计算值。
+pub(crate) fn viewport_body(
+    dom: &DomTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    root: NodeId,
+) -> Option<NodeId> {
+    let s = styles.get(&root)?;
+    if s.overflow_x.clips()
+        || s.overflow_y.clips()
+        || s.overflow_ext.effective_contain() != 0
+        || s.display == Display::None
+        || dom.tag_name(root) != Some("html")
+    {
+        return None;
+    }
+    let id = dom.node(root).children.iter().copied().find(|&id| {
+        dom.tag_name(id) == Some("body")
+            && styles.get(&id).is_some_and(|s| s.display != Display::None)
+    })?;
+    (styles.get(&id)?.overflow_ext.effective_contain() == 0).then_some(id)
+}
+
+/// 从源树确定根盒、正文和视口溢出来源。匿名栏组会重挂 body、拆出续片，
+/// 此后不能再根据排版树里 html 的直接子节点推断这些身份。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ViewportBoxes {
+    pub root: NodeId,
+    pub body: Option<NodeId>,
+    pub overflow: NodeId,
+}
+
+impl ViewportBoxes {
+    pub(crate) fn new(
+        dom: &DomTree,
+        styles: &BTreeMap<NodeId, ComputedStyle>,
+        root: NodeId,
+    ) -> Self {
+        Self {
+            root,
+            body: body(dom, root),
+            overflow: viewport_body(dom, styles, root).unwrap_or(root),
+        }
+    }
+
+    pub(crate) fn propagates(self, id: NodeId, style: &ComputedStyle) -> bool {
+        let owner = style.columns.part.as_ref().map_or(id, |part| part.source);
+        owner == self.root || owner == self.overflow
+    }
+
+    pub(crate) fn local_scroll(self, id: NodeId, style: &ComputedStyle) -> bool {
+        style.overflow_scroll_or_clip && !self.propagates(id, style)
+    }
 }
 
 /// 书签与脚本必须使用同一套书写方向和物理滚动原点。
@@ -167,17 +218,16 @@ pub fn collect(
     let Some(root) = dom.document_element() else {
         return Context::default();
     };
-    let Some(style) = styles.get(&root) else {
+    if !styles.contains_key(&root) {
         return Context::default();
-    };
-    let body = body(dom, root);
-    let propagate = propagates(style);
+    }
+    let source = viewport_body(dom, styles, root);
     let geo = &layout.script_geometry;
     let size = &layout.layout_dump.meta.viewport;
     let mut context = Context::default();
     let mut planes = Planes::default();
     for (&id, s) in styles {
-        let Some(rule) = Rule::new(s, id == root, Some(id) == body && propagate) else {
+        let Some(rule) = Rule::new(s, id == root, Some(id) == source) else {
             continue;
         };
         if id == root {

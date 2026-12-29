@@ -711,12 +711,17 @@ impl<'a> LayoutContext<'a> {
                 &mut shaped,
             );
             self.apply_text_autospace(&mut shaped, &sub, items, last_li + 1, shape_vert, shape_rtl);
-            let advs = distribute_glyph_advances(
+            let advs = distribute_and_record_advances(
                 |pos| items[sub.item_indices[pos]].paint_owner(),
                 &shaped.glyphs,
                 &sub.local_ranges,
                 shape_rtl,
                 shape_vert,
+                |group| {
+                    if !vertical && !shape_rtl {
+                        out.ligatures.push((out.shaped.len(), group));
+                    }
+                },
             );
             for (&li, adv) in sub.item_indices.iter().zip(advs) {
                 out.advances[li] = adv;

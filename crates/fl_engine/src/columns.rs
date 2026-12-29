@@ -6,14 +6,22 @@ use super::{
     eval_length_px, parse_length_percentage, split_top_level_ws, ComputedStyle, LengthContext,
     LengthPercentage,
 };
+use crate::dom::NodeId;
 use crate::text::floor_layout_unit;
+
+/// 跨栏盒把同一祖先分到不同的栏组。源盒和末片分别保留完整的块首、块尾装饰。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ColumnPart {
+    pub source: NodeId,
+    pub previous: Option<NodeId>,
+    pub last: NodeId,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Columns {
     /// 跨栏盒划出的匿名栏组。末组接收容器尚未消耗的确定块尺寸。
     line: Option<bool>,
-    /// 跨栏断开后续片段对应的源元素。
-    pub(crate) continuation: Option<crate::dom::NodeId>,
+    pub(crate) part: Option<Box<ColumnPart>>,
     pub(super) rule: Option<Box<super::column_rule::Rule>>,
     count: Option<u32>,
     fill: Fill,
@@ -269,6 +277,14 @@ impl Columns {
     pub(crate) fn take_lines(&mut self) {
         self.count = None;
         self.width = None;
+    }
+
+    pub(crate) fn set_part(&mut self, source: NodeId, previous: Option<NodeId>, last: NodeId) {
+        self.part = Some(Box::new(ColumnPart {
+            source,
+            previous,
+            last,
+        }));
     }
 
     pub(crate) fn is_line(&self) -> bool {

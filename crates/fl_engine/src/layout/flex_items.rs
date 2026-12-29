@@ -404,6 +404,12 @@ impl<'a> LayoutContext<'a> {
         if self.style(parent).grid.active && !self.is_out_of_flow(id) {
             return None;
         }
+        // 跨栏片段的剩余尺寸仅决定自身占位，百分比后代仍参照原盒的完整内容尺寸。
+        if let Some(size) = self.tracks.part_sizes.get(&parent) {
+            if !self.style(parent).writing_mode.is_vertical() {
+                return size.fixed;
+            }
+        }
         if let Some(&h) = self.height_override.get(&parent) {
             return Some(h);
         }
@@ -450,6 +456,11 @@ impl<'a> LayoutContext<'a> {
         }
         if let Some(&w) = self.grid_area_widths.get(&id) {
             return Some(w);
+        }
+        if let Some(size) = self.tracks.part_sizes.get(&parent) {
+            if self.style(parent).writing_mode.is_vertical() {
+                return size.fixed;
+            }
         }
         if let Some(&w) = self.width_override.get(&parent) {
             return Some(w);

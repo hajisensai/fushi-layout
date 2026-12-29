@@ -86,7 +86,7 @@ impl Geometry {
             };
             // 视口可以沿章节平移，祖先裁剪则随其容器一起移动。不能用滚动口外的
             // 隐藏文字抬高后续各段的末边，导致已读数与重开位置长期停在不可见段落。
-            let Some((r, leading)) = tail.rects.iter().find_map(|raw| {
+            let Some((r, leading)) = s.text.body.reading_rects(tail).iter().find_map(|raw| {
                 let r = s.content_part(&tail.source.path, raw)?;
                 Some((r, tail.half_leading(raw)))
             }) else {
@@ -296,7 +296,9 @@ impl Index {
         self.geometry(s).heads.iter().position(|head| {
             head.is_some_and(|i| {
                 let span = &s.text.body.spans[i];
-                span.rects
+                s.text
+                    .body
+                    .reading_rects(span)
                     .iter()
                     .find(|r| r.width > 0. && r.height > 0.)
                     .is_some_and(|r| {
@@ -318,8 +320,10 @@ impl Index {
 
     fn point(&self, s: &Snapshot, unit: usize) -> Result<Value, Error> {
         let span = self.span(s, unit)?;
-        let r = span
-            .rects
+        let r = s
+            .text
+            .body
+            .reading_rects(span)
             .iter()
             .find(|r| r.width > 0. && r.height > 0.)
             .ok_or(Error::InvalidRange)?;
@@ -500,7 +504,7 @@ impl Endpoint {
         let start = g.edges[pos..].iter().map(|&(i, _)| i).find(|&i| {
             let Some(head) = g.heads[i] else { return false };
             let span = &s.text.body.spans[head];
-            span.rects.iter().any(|raw| {
+            s.text.body.reading_rects(span).iter().any(|raw| {
                 let Some(r) = s.visible_part(&span.source.path, raw) else {
                     return false;
                 };
@@ -621,8 +625,10 @@ impl Endpoint {
         index.check(&a)?;
         let s = &doc.snapshot;
         let span = index.span(s, a.unit)?;
-        let r = span
-            .rects
+        let r = s
+            .text
+            .body
+            .reading_rects(span)
             .iter()
             .find(|r| r.width > 0. && r.height > 0.)
             .ok_or(Error::InvalidRange)?;
@@ -638,8 +644,10 @@ impl Endpoint {
         );
         self.session.reveal_with(version, movement, |next| {
             let span = index.span(next, a.unit)?;
-            if !span
-                .rects
+            if !next
+                .text
+                .body
+                .reading_rects(span)
                 .iter()
                 .any(|r| next.visible_part(&span.source.path, r).is_some())
             {
@@ -684,27 +692,29 @@ fn selection(
         }
         value.push_str(part);
         offsets.push([range.start, range.end]);
-        for span in &text.spans[lo..hi] {
-            for (i, r) in span.rects.iter().enumerate() {
-                if paged && !crate::text::page_owns(b, r) {
-                    continue;
+        for piece in text
+            .range_fragments(range.clone())
+            .ok_or(Error::InvalidRange)?
+        {
+            let r = piece.view;
+            if paged && !crate::text::page_owns(b, &r) {
+                continue;
+            }
+            let x = (r.x - b.x).max(0.);
+            let y = (r.y - b.y).max(0.);
+            let w = (r.x + r.width - b.x).min(b.width) - x;
+            let h = (r.y + r.height - b.y).min(b.height) - y;
+            if w > 0. && h > 0. {
+                if rects.len() >= 8192 {
+                    return Err(Error::Exhausted);
                 }
-                let x = (r.x - b.x).max(0.);
-                let y = (r.y - b.y).max(0.);
-                let w = (r.x + r.width - b.x).min(b.width) - x;
-                let h = (r.y + r.height - b.y).min(b.height) - y;
-                if w > 0. && h > 0. {
-                    if rects.len() >= 8192 {
-                        return Err(Error::Exhausted);
-                    }
-                    needs_overlay |= map.needs_text_groups(span.fragment(i).node);
-                    rects.push(fl_tree::Rect {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                    });
-                }
+                needs_overlay |= map.needs_text_groups(piece.source.node);
+                rects.push(fl_tree::Rect {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                });
             }
         }
     }

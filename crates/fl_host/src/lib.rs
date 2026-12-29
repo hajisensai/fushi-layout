@@ -401,7 +401,7 @@ fn render_retained(
         scroll_plan,
         text: text::Model::with_context(
             &parsed.dom,
-            &layout.layout_dump.root,
+            &layout,
             &styles,
             semantics::Context::for_frames(&layout.hit_map, &root.frame_access),
         ),
