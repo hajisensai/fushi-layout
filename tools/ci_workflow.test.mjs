@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ALLOWED_AUTHORS } from './gate_policy.mjs';
@@ -9,6 +11,12 @@ import { PR_UNITS, UNIT_SCHEME } from './unit_status.mjs';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CI_YML = readFileSync(resolve(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
 const CODEOWNERS = readFileSync(resolve(REPO_ROOT, '.github/CODEOWNERS'), 'utf8');
+const LOCAL_GATE = readFileSync(resolve(REPO_ROOT, 'tools/local_gate.mjs'), 'utf8');
+
+/** @param {string} name @returns {string} */
+function job(name) {
+  return CI_YML.split('\n  ' + name + ':')[1].split(/\n  [\w-]+:/)[0];
+}
 
 test('ci.yml 彻底不派发到 self-hosted runner', () => {
   const runsOnLines = CI_YML.split(/\r?\n/).filter((l) => /^\s+runs-on:/.test(l));
@@ -20,7 +28,8 @@ test('ci.yml 彻底不派发到 self-hosted runner', () => {
 });
 
 test('ci.yml 覆盖全部 7 个 PR_UNITS 且摘要方案版本与 unit_status.mjs 一致', () => {
-  assert.ok(CI_YML.includes(`${UNIT_SCHEME}\\n`), `ci.yml 缺少一致的摘要方案 ${UNIT_SCHEME}`);
+  const schemes = [...CI_YML.matchAll(/\.update\(`(fl-unit-v\d+)\\n/g)].map((match) => match[1]);
+  assert.deepEqual(schemes, [UNIT_SCHEME, UNIT_SCHEME, UNIT_SCHEME], '检查、登记、gate-status 的摘要方案须相同');
   for (const unit of PR_UNITS) {
     if (unit.startsWith('reference-extract/')) {
       const part = unit.slice('reference-extract/'.length);
@@ -80,9 +89,68 @@ test('主仓库跨平台检查仅由同仓指定分支主动启用，四个作�
   assert.match(CI_YML, /FULL_PR: .*github\.event_name == 'pull_request' && github\.event\.pull_request\.head\.repo\.full_name == github\.repository && startsWith\(github\.head_ref, 'codex\/full-ci-'\)/);
   assert.match(CI_YML, /if \[ "\$FULL_PR" = true \]; then\s+echo "full=true"/);
   for (const name of ['webkit-host', 'determinism', 'determinism-android', 'determinism-compare']) {
-    const job = CI_YML.split('\n  ' + name + ':')[1].split(/\n  [\w-]+:/)[0];
-    assert.match(job, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \|\| github\.sha \}\}/);
+    assert.match(job(name), /ref: \$\{\{ github\.event\.pull_request\.head\.sha \|\| github\.sha \}\}/);
   }
+});
+
+test('托管和本机门都运行语料、阅读器、字体覆盖和宿主测试，原生浏览器用例等待宿主构建', () => {
+  const build = 'cargo build --locked --release -q -p fl_host --example fl_view_host';
+  const probe = 'FL_POPUP_PROFILE=release FL_POPUP_REQUIRE_EVIDENCE=1 node conformance/hosts/corpus/popup_breaks.mjs';
+  assert.ok(job('engine-build').includes(build));
+  assert.match(job('reference'), /needs: \[.*engine-build/);
+  assert.match(job('rust'), /run: cargo test --locked\r?\n/);
+  assert.match(LOCAL_GATE, /sync_fonts\r?\ncargo test --locked\r?\n/);
+  assert.ok(job('windows-painter').includes('node --test bindings/flutter/native/toolchain.test.mjs'));
+  assert.ok(LOCAL_GATE.includes("['--test', 'bindings/flutter/native/toolchain.test.mjs']"));
+  for (const source of [CI_YML, LOCAL_GATE]) {
+    assert.ok(source.includes('for f in conformance/reference/*.test.mjs conformance/hosts/reader/*.test.mjs; do'));
+    assert.ok(source.includes('*.browser.test.mjs|*.locked.test.mjs|*/compare_refs.test.mjs) continue'));
+    const offline = source.split('\n').find((line) => line.includes('node --test') && line.includes('offline[@]'));
+    for (const dir of ['conformance/hosts/corpus', 'conformance/hosts/srs', 'bindings/flutter/native',
+      'conformance/fonts', 'crates/fl_engine/scripts', 'conformance/corpus/epub']) {
+      assert.ok(offline?.includes(dir + '/*.test.mjs'), '普通测试未覆盖 ' + dir);
+    }
+    assert.ok(source.includes('node tools/ci_browser_tests.mjs conformance/reference/*.locked.test.mjs'));
+  }
+  for (const source of [job('reference'), LOCAL_GATE.slice(LOCAL_GATE.indexOf("if (unit === 'reference')"))]) {
+    assert.ok(source.includes('node tools/ci_browser_tests.mjs tools/typography_workbench.test.mjs tools/verify_typography_run.test.mjs'));
+    const host = source.indexOf('FL_GLYPH_METRICS=exact FL_ENGINE="$release/fl-engine" FL_VIEW_HOST="$release/examples/fl_view_host"');
+    assert.ok(host > 0);
+    const browser = source.slice(host).split('\n')[1];
+    assert.ok(browser.includes('node tools/ci_browser_tests.mjs'));
+    for (const pattern of ['fushi/snapshot*.test.mjs', 'fushi/layout.browser.test.mjs', 'reader/*.browser.test.mjs']) {
+      assert.ok(browser.includes('conformance/hosts/' + pattern), '真浏览器测试未覆盖 ' + pattern);
+    }
+    assert.ok(source.indexOf(probe) > host);
+  }
+  assert.ok(LOCAL_GATE.indexOf(build) > 0 && LOCAL_GATE.indexOf(build) < LOCAL_GATE.indexOf(probe));
+});
+
+test('必跑浏览器用例有部分跳过、空文件或漏测时，其他文件全过也须失败', (t) => {
+  const root = mkdtempSync(resolve(tmpdir(), 'fl-ci-browser-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const ok = resolve(root, 'ok.test.mjs');
+  const sample = resolve(root, 'case.test.mjs');
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const runner = resolve(REPO_ROOT, 'tools/ci_browser_tests.mjs');
+  /** @param {string[]} files */
+  function check(files) {
+    const result = spawnSync(process.execPath, [runner, ...files], { encoding: 'utf8', env, windowsHide: true });
+    assert.ifError(result.error);
+    assert.equal(result.signal, null);
+    return result.status;
+  }
+  const pass = "import test from 'node:test';test('通过', () => {});";
+  writeFileSync(ok, pass);
+  writeFileSync(sample, pass);
+  assert.equal(check([ok, sample]), 0);
+  writeFileSync(sample, pass + "test('父用例', async t => { await t.test('子用例', { skip: true }, () => {}); });");
+  assert.equal(check([ok, sample]), 1);
+  writeFileSync(sample, '');
+  assert.equal(check([ok, sample]), 1);
+  assert.equal(check([ok, ok]), 1);
+  assert.equal(check([]), 1);
 });
 
 test('G7：CODEOWNERS 保护关键回归清单，ci.yml 接入清单校验与阻断守卫', () => {

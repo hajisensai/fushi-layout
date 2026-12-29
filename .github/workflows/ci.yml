@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  # 与 tools/unit_status.mjs 严格同公式（fl-unit-v1），仅在尚未包含 tools/unit_status.mjs 的旧 PR 分支上回退使用。
+  # 与 tools/unit_status.mjs 严格同公式（fl-unit-v2），仅在尚未包含 tools/unit_status.mjs 的旧 PR 分支上回退使用。
   FL_UNIT_CHECK_FALLBACK: |
     const { createHash } = require('node:crypto');
     const { appendFileSync } = require('node:fs');
@@ -19,7 +19,7 @@ env:
     const unit = process.env.UNIT, sha = process.env.HEAD_SHA, repo = process.env.GITHUB_REPOSITORY;
     const readOnly = process.env.READ_ONLY === '--read-only';
     const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
-    const digest = createHash('sha256').update(`fl-unit-v1\n${unit}\n${tree}\n`).digest('hex').slice(0, 16);
+    const digest = createHash('sha256').update(`fl-unit-v2\n${unit}\n${tree}\n`).digest('hex').slice(0, 16);
     (async () => {
       let run = true;
       if (!readOnly) {
@@ -41,7 +41,7 @@ env:
     const { execFileSync } = require('node:child_process');
     const unit = process.env.UNIT, sha = process.env.HEAD_SHA, repo = process.env.GITHUB_REPOSITORY, expected = process.env.DIGEST;
     const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
-    const actual = createHash('sha256').update(`fl-unit-v1\n${unit}\n${tree}\n`).digest('hex').slice(0, 16);
+    const actual = createHash('sha256').update(`fl-unit-v2\n${unit}\n${tree}\n`).digest('hex').slice(0, 16);
     if (actual !== expected) throw new Error(`digest 漂移：期望 ${expected}，实际 ${actual}`);
     (async () => {
       const payload = { state: 'success', context: `fl-unit/${unit}`, description: `hosted: ${unit} green digest=${actual}`, target_url: process.env.RUN_URL };
@@ -151,6 +151,10 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.unit.outputs.run == 'true'
+        with:
+          node-version: 24
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.unit.outputs.run == 'true'
       - if: steps.unit.outputs.run == 'true'
@@ -181,7 +185,9 @@ jobs:
           node tools/third_party_notices.mjs --check
       - name: CI 与本机门工具单测
         if: steps.unit.outputs.run == 'true'
-        run: node --test tools/*.test.mjs
+        run: |
+          for f in tools/*.mjs; do node --check "$f"; done
+          node --test tools/*.test.mjs
       # fl_engine 的 cargo 级回归（如 cascade-important 的 Ahem 断言）读锁定字体，字体文件不入库。
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.unit.outputs.run == 'true'
@@ -193,7 +199,7 @@ jobs:
         timeout-minutes: 10
       # 含语言覆盖与登记源一致性守卫（repository_registry_is_complete）
       - if: steps.unit.outputs.run == 'true'
-        run: cargo test
+        run: cargo test --locked
       - name: 覆盖守卫 CLI 自检
         if: steps.unit.outputs.run == 'true'
         run: cargo run -q -p fl_conformance -- coverage conformance
@@ -315,6 +321,9 @@ jobs:
       - name: Windows 原生绘制端 clippy
         if: steps.unit.outputs.run == 'true'
         run: cargo clippy --locked --all-targets --features fl_engine/windows-skia -- -D warnings
+      - name: Windows 宿主工具链路径
+        if: steps.unit.outputs.run == 'true'
+        run: node --test bindings/flutter/native/toolchain.test.mjs
       - name: Windows 原生绘制与字体轴测试
         if: steps.unit.outputs.run == 'true'
         run: |
@@ -857,36 +866,29 @@ jobs:
           node --check conformance/reference/extract_webkit.mjs
           node --check conformance/reference/compare_refs.mjs
           node --check conformance/reference/font_coverage.mjs
-          node --test conformance/reference/font_coverage.test.mjs conformance/reference/compare_refs.test.mjs
+          node --test conformance/reference/compare_refs.test.mjs
       - name: JS 工具语法检查与单测
         if: steps.unit.outputs.run == 'true'
         run: |
-          node --check conformance/fonts/fetch_fonts.mjs
-          node --check conformance/reference/extract.mjs
-          node --check conformance/reference/matrix_inject.mjs
-          node --check conformance/reference/common.mjs
-          node --check conformance/reference/steps.mjs
-          node --check conformance/reference/proc.mjs
-          node --check conformance/reference/script_clock.mjs
-          node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs conformance/reference/proc.test.mjs conformance/reference/script_clock.test.mjs
-          node --test conformance/reference/batch.test.mjs conformance/fonts/fetch_fonts.test.mjs
-          for f in conformance/hosts/fushi/*.mjs; do node --check "$f"; done
-          node --test conformance/hosts/fushi/classify.test.mjs
-          for f in conformance/hosts/reader/*.mjs crates/fl_engine/scripts/*.mjs; do node --check "$f"; done
-          node --test conformance/hosts/reader/*.test.mjs crates/fl_engine/scripts/*.test.mjs conformance/reference/extract.stress.test.mjs
-          node --check conformance/corpus/epub/fetch_epub_tests.mjs
-          node --test conformance/corpus/epub/fetch_epub_tests.test.mjs
+          for f in conformance/reference/*.mjs conformance/fonts/*.mjs conformance/hosts/{fushi,reader,corpus,srs}/*.mjs bindings/flutter/native/*.mjs crates/fl_engine/scripts/*.mjs conformance/corpus/epub/*.mjs; do node --check "$f"; done
+          # 锁定字体、真浏览器和原生宿主的用例留给各自依赖就绪后的步骤。
+          offline=()
+          for f in conformance/reference/*.test.mjs conformance/hosts/reader/*.test.mjs; do
+            case "$f" in *.browser.test.mjs|*.locked.test.mjs|*/compare_refs.test.mjs) continue ;; esac
+            offline+=("$f")
+          done
+          node --test "${offline[@]}" conformance/fonts/*.test.mjs conformance/hosts/fushi/classify.test.mjs conformance/hosts/corpus/*.test.mjs conformance/hosts/srs/*.test.mjs bindings/flutter/native/*.test.mjs crates/fl_engine/scripts/*.test.mjs conformance/corpus/epub/*.test.mjs
       - uses: ./.github/actions/chrome-for-testing
         if: steps.unit.outputs.run == 'true'
       - name: 矩阵注入真浏览器测试（层叠优先级、fl-tree 路径）
         if: steps.unit.outputs.run == 'true'
-        run: node --test conformance/reference/matrix_inject.browser.test.mjs
+        run: node tools/ci_browser_tests.mjs conformance/reference/matrix_inject.browser.test.mjs
       - name: 交互步骤真浏览器测试（逐步输出、原生 toggle、类型校验）
         if: steps.unit.outputs.run == 'true'
-        run: node --test conformance/reference/steps.browser.test.mjs
+        run: node tools/ci_browser_tests.mjs conformance/reference/steps.browser.test.mjs
       - name: 提取器并发页面真浏览器测试（每个页面可见、能出帧）
         if: steps.unit.outputs.run == 'true'
-        run: node --test conformance/reference/extract.browser.test.mjs
+        run: node tools/ci_browser_tests.mjs conformance/reference/extract.browser.test.mjs
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.unit.outputs.run == 'true'
         with:
@@ -897,7 +899,7 @@ jobs:
         timeout-minutes: 10
       - name: 字体覆盖与宿主快照测试
         if: steps.unit.outputs.run == 'true'
-        run: node --test conformance/reference/font_coverage.locked.test.mjs conformance/hosts/fushi/fonts.test.mjs
+        run: node tools/ci_browser_tests.mjs conformance/reference/*.locked.test.mjs conformance/hosts/fushi/fonts.test.mjs
       # 用到词典语料（锁定字体），放在取字体之后。
       - name: 参考端虚拟时钟真浏览器测试（确定性、动画静止状态、子框架共用时钟、脚本链上限、外网与导航守卫）
         if: steps.unit.outputs.run == 'true'
@@ -1151,6 +1153,7 @@ jobs:
         if: steps.unit.outputs.run == 'true'
         run: |
           cargo build --locked --release -q -p fl_engine -p fl_conformance
+          cargo build --locked --release -q -p fl_host --example fl_view_host
           cargo test --release --locked -p fl_engine --no-run
       # tar 保留构建时的时间戳，reference 里 cargo 据此判为最新、不再编译。
       - name: 打包 release 构建产物
@@ -1297,10 +1300,13 @@ jobs:
           cat conformance/out/engine-summary.md >> "$GITHUB_STEP_SUMMARY"
           # V1/V2 与容器回归使用生产 Exact。浏览器文字差异归档，漏跑及工具错误阻断。
           cargo test --locked --release -p fl_engine --test typography_specs --test typography_v2_benchmark --test grid --test tables --test flex_baselines --test style_cascade_metrics
-          node --test tools/typography_workbench.test.mjs tools/verify_typography_run.test.mjs
-          FL_BROWSER_DIAGNOSTIC=1 FL_GLYPH_METRICS=exact FL_ENGINE="${CARGO_TARGET_DIR:-$PWD/target}/release/fl-engine" node --test conformance/hosts/fushi/snapshot.test.mjs conformance/hosts/fushi/layout.browser.test.mjs
+          node tools/ci_browser_tests.mjs tools/typography_workbench.test.mjs tools/verify_typography_run.test.mjs
+          release="${CARGO_TARGET_DIR:-$PWD/target}/release"
+          FL_BROWSER_DIAGNOSTIC=1 FL_GLYPH_METRICS=exact FL_ENGINE="$release/fl-engine" FL_VIEW_HOST="$release/examples/fl_view_host" \
+            node tools/ci_browser_tests.mjs conformance/hosts/fushi/snapshot*.test.mjs conformance/hosts/fushi/layout.browser.test.mjs conformance/hosts/reader/*.browser.test.mjs
           FL_BROWSER_DIAGNOSTIC=1 FL_GLYPH_METRICS=exact FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \
             cargo test --release --locked -p fl_engine -- --ignored --show-output
+          FL_POPUP_PROFILE=release FL_POPUP_REQUIRE_EVIDENCE=1 node conformance/hosts/corpus/popup_breaks.mjs
           "${CARGO_TARGET_DIR:-target}/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json || { status=$?; [ "$status" -eq 1 ] || exit "$status"; echo "归档 L1 差异见报告"; }
       - name: V3 自绘回归与完整性守卫（G7，Chrome L2 单列）
         if: steps.unit.outputs.run == 'true'
@@ -1450,7 +1456,7 @@ jobs:
               }
               const missing = [];
               for (const unit of units) {
-                const want = createHash("sha256").update(`fl-unit-v1\n${unit}\n${treeSha}\n`).digest("hex").slice(0, 16);
+                const want = createHash("sha256").update(`fl-unit-v2\n${unit}\n${treeSha}\n`).digest("hex").slice(0, 16);
                 const hit = statuses.find(
                   (s) => s.context === `fl-unit/${unit}` && s.state === "success" && /(?:^|\s)digest=([0-9a-f]{16})(?=\s|$)/.exec(s.description || "")?.[1] === want,
                 );

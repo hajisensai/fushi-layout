@@ -23,17 +23,22 @@
 // 确定性转储（crates/fl_engine/scripts/determinism_dump.mjs）：auto 模式下只在相对 --base（默认 origin/main）
 // 的改动触及 crates/、third_party/、Cargo.*、conformance/{corpus,fonts,matrix.toml} 时运行。转储后与 main 最新一次
 // CI 上传的同平台摘要（artifact determinism-hash-<平台>，经 gh 下载）比较：差异只是提示「本改动改变了哪些输出」，
-// 加 --strict-baseline 才判红；与 WSL 的跨平台比对始终判红。
+// 加 --strict-baseline 才将差异判红。摘要比对工具出错或与 WSL 的跨平台比对不一致时始终判红。
 //
 // 外部命令一律经 conformance/reference/proc.mjs 的 resolveExecutable 解析成绝对路径再启动，不交给 spawn 按 PATH 查找。
 //
 // 退出码：0 全部通过，1 有步骤失败，2 参数或环境错误。各步日志在 target/preverify/logs/。
 import { spawn, spawnSync } from 'node:child_process';
-import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { dirname, isAbsolute, join, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveExecutable } from '../conformance/reference/proc.mjs';
+import { compareBaseline, crossPlatformResult } from './preverify_baseline.mjs';
+import { forwardToLog, pipeResult, withStepLog } from './preverify_log.mjs';
+import { nodeWorktreeFiles } from './preverify_node_files.mjs';
+import { nextRetryOffset } from './preverify_retry.mjs';
+import { checkSyntax, stepResult } from './preverify_steps.mjs';
 
 const isWin = process.platform === 'win32';
 /** 去掉 Windows verbatim 前缀，避免 cargo 把 `\\?\` 路径烤进 CARGO_MANIFEST_DIR。 @param {string} p @returns {string} */
@@ -43,7 +48,6 @@ const outRoot = join(repo, 'target', 'preverify');
 const logDir = join(outRoot, 'logs');
 const dumpScript = join(repo, 'crates/fl_engine/scripts/determinism_dump.mjs');
 const ENGINE_PATHS = /^(crates\/|third_party\/|Cargo\.(toml|lock)$|conformance\/(corpus\/|fonts\/|matrix\.toml$))/;
-const NETWORK_ERROR = /(tls|ssl|handshake|timed? ?out|connection (reset|refused|closed)|could not resolve|network|ECONNRESET|ETIMEDOUT|EAI_AGAIN|failed to download|spurious)/i;
 const MODES = new Set(['auto', 'always', 'never']);
 
 /**
@@ -52,7 +56,8 @@ const MODES = new Set(['auto', 'always', 'never']);
  * @typedef {{ name: string, lane: string, result: 'ok'|'FAIL'|'skip'|'aborted', seconds: number, note?: string }} StepRecord
  * @typedef {(cmd: string, args: string[], o?: { cwd?: string, env?: NodeJS.ProcessEnv }) => Promise<number>} Runner
  * @typedef {{ log: import('node:fs').WriteStream, logFile: string, run: Runner }} StepContext
- * @typedef {number | { code: number, note?: string }} StepResult
+ * @typedef {import('./preverify_steps.mjs').StepOutcome} StepOutcome
+ * @typedef {number | StepOutcome} StepResult
  * @typedef {{ promise: Promise<void>, settle: (ok: boolean) => void }} Gate
  */
 
@@ -88,6 +93,8 @@ const VALUE_FLAGS = {
 };
 /** 开关参数。 @type {Record<string, (opt: Options) => void>} */
 const SWITCH_FLAGS = {
+  '-h': () => usageError(''),
+  '--help': () => usageError(''),
   '--strict-baseline': (opt) => { opt.strictBaseline = true; },
   '--pixel': (opt) => { opt.pixel = true; },
 };
@@ -99,10 +106,13 @@ function parseArgs(argv) {
     pixel: false, chrome: process.env.CHROME || null, reference: null, jobs: availableParallelism() };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '-h' || a === '--help') usageError('');
-    if (SWITCH_FLAGS[a]) SWITCH_FLAGS[a](opt);
-    else if (VALUE_FLAGS[a]) VALUE_FLAGS[a](opt, argv[++i] ?? usageError(`${a} 缺参数`));
-    else usageError(`未知参数 ${a}`);
+    if (Object.hasOwn(SWITCH_FLAGS, a)) SWITCH_FLAGS[a](opt);
+    else if (Object.hasOwn(VALUE_FLAGS, a)) {
+      const value = argv[++i];
+      // 只拦已登记的选项，路径和发行版名本身也可能以连字符开头。
+      if (!value || Object.hasOwn(SWITCH_FLAGS, value) || Object.hasOwn(VALUE_FLAGS, value)) usageError(`${a} 缺参数`);
+      VALUE_FLAGS[a](opt, value);
+    } else usageError(`未知参数 ${a}`);
   }
   if (!MODES.has(opt.determinism) || !MODES.has(opt.wsl)) usageError('--determinism / --wsl 只能是 auto|always|never');
   if (!Number.isSafeInteger(opt.jobs) || opt.jobs < 1) usageError('--jobs 必须是正整数');
@@ -126,6 +136,7 @@ const running = new Set();
 /** @type {string[]} */
 const notes = [];
 let aborted = false;
+let interrupted = false;
 let stepSeq = 0;
 
 class StepFailed extends Error {}
@@ -157,9 +168,12 @@ function gate(name) {
 function abortAll() {
   aborted = true;
   for (const child of running) {
-    if (child.pid === undefined) continue;
-    if (isWin) spawnSync(bin('taskkill'), ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-    else child.kill('SIGTERM');
+    if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) continue;
+    if (isWin) {
+      const result = spawnSync(bin('taskkill'), ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      if (result.status === 0) continue;
+    }
+    child.kill('SIGTERM');
   }
 }
 
@@ -168,26 +182,43 @@ const slug = (s) => s.replace(/[^\w.-]+/g, '_').slice(0, 60);
 
 /**
  * 跟踪一个子进程到结束，stderr（及可选的 stdout）写进日志；返回退出码。
- * @param {import('node:child_process').ChildProcess} p @param {import('node:fs').WriteStream} log @param {boolean} stdoutToLog
+ * @param {import('node:child_process').ChildProcess} p @param {import('node:stream').Writable} log @param {boolean} stdoutToLog
  * @returns {Promise<number>}
  */
-function track(p, log, stdoutToLog) {
-  return new Promise((ok) => {
-    running.add(p);
-    p.stderr?.pipe(log, { end: false });
-    if (stdoutToLog) p.stdout?.pipe(log, { end: false });
-    p.on('error', (e) => log.write(`启动失败：${e.message}\n`));
-    p.on('close', (code) => { running.delete(p); ok(code ?? 1); });
+async function track(p, log, stdoutToLog) {
+  running.add(p);
+  let failed = false;
+  /** @param {string} message @returns {void} */
+  const fail = (message) => {
+    failed = true;
+    if (!log.destroyed && !log.writableEnded) log.write(`${message}\n`);
+  };
+  /** @type {Promise<number>} */
+  const closed = new Promise((ok) => {
+    p.on('error', (e) => fail(`子进程失败：${e.message}`));
+    p.once('close', (code, signal) => {
+      running.delete(p);
+      if (signal) fail(`子进程收到信号：${signal}`);
+      ok(code ?? 2);
+    });
   });
+  const [code] = await Promise.all([
+    closed,
+    forwardToLog(p.stderr, log).catch((e) => fail(`读取 stderr 失败：${e.message}`)),
+    forwardToLog(stdoutToLog ? p.stdout : null, log).catch((e) => fail(`读取 stdout 失败：${e.message}`)),
+  ]);
+  // 异常退出和读流失败都属于工具错误，不能与指定的对照差异退出码 1 混用。
+  return failed ? 2 : code;
 }
 
 /**
  * 启动一个子进程，输出写进日志文件；返回退出码。
  * @param {string} cmd @param {string[]} args
- * @param {{ cwd?: string, env?: NodeJS.ProcessEnv, log: import('node:fs').WriteStream }} o
+ * @param {{ cwd?: string, env?: NodeJS.ProcessEnv, log: import('node:stream').Writable }} o
  * @returns {Promise<number>}
  */
 function exec(cmd, args, o) {
+  if (aborted || o.log.destroyed || o.log.writableEnded) return Promise.resolve(2);
   const exe = bin(cmd);
   o.log.write(`$ ${exe} ${args.join(' ')}\n`);
   return track(spawn(exe, args, { cwd: o.cwd ?? repo, env: o.env ?? process.env, windowsHide: true }), o.log, true);
@@ -203,8 +234,7 @@ function pipeInto(log, [c1, a1], [c2, a2]) {
   log.write(`$ ${e1} ${a1.join(' ')} | ${e2} ${a2.join(' ')}\n`);
   const p1 = spawn(e1, a1, { cwd: repo, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   const p2 = spawn(e2, a2, { cwd: repo, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-  p1.stdout.pipe(/** @type {import('node:stream').Writable} */ (p2.stdin));
-  return Promise.all([track(p1, log, false), track(p2, log, true)]).then(([a, b]) => a || b);
+  return pipeResult(p1.stdout, p2.stdin, track(p1, log, false), track(p2, log, true), log);
 }
 
 /** 终端显示宽度：CJK 与全角字符占两列。 @param {string} s @returns {number} */
@@ -218,39 +248,48 @@ function tail(file, n) {
 /**
  * 跑一次步骤主体，返回退出码与备注；主体抛错按失败处理。
  * @param {(ctx: StepContext) => Promise<StepResult>} body @param {string} logFile @param {boolean} append
- * @returns {Promise<{ code: number, note?: string }>}
+ * @returns {Promise<StepOutcome>}
  */
 async function attempt(body, logFile, append) {
-  const log = createWriteStream(logFile, { flags: append ? 'a' : 'w' });
-  /** @type {{ code: number, note?: string }} */
+  /** @type {StepOutcome | undefined} */
   let result;
   try {
-    const r = await body({ log, logFile, run: (cmd, args, ro = {}) => exec(cmd, args, { ...ro, log }) });
-    result = typeof r === 'number' ? { code: r } : r;
+    return await withStepLog(logFile, append, async (log, output) => {
+      if (aborted) return { code: 1 };
+      try {
+        const r = await body({ log, logFile, run: (cmd, args, ro = {}) => exec(cmd, args, { ...ro, log: output }) });
+        result = typeof r === 'number' ? { code: r } : r;
+      } catch (e) {
+        log.write(`\n${e instanceof Error ? e.stack : String(e)}\n`);
+        result = { code: 2, note: e instanceof Error ? e.message : String(e) };
+      }
+      // 日志收尾期间另一道可能先中止，已返回的非零结果不能被改记为中止。
+      if (result.code !== 0 && !aborted) result.failedBeforeAbort = true;
+      return result;
+    });
   } catch (e) {
-    log.write(`\n${e instanceof Error ? e.stack : String(e)}\n`);
-    result = { code: 1 };
+    // 日志本身不完整，不能据其内容决定重试，也不能覆盖已经确认的首个错误。
+    const reason = `日志写入失败：${e instanceof Error ? e.message : String(e)}`;
+    return { code: 2, retryable: false, failedBeforeAbort: result?.failedBeforeAbort || !aborted,
+      note: result?.code && result.note ? `${result.note}，${reason}` : reason };
   }
-  await new Promise((r) => log.end(r));
-  return result;
 }
 
 /**
  * 按重试次数反复执行；只有日志里像网络抖动（TLS、超时、下载失败）的失败才重试。
  * @param {string} lane @param {string} name @param {(ctx: StepContext) => Promise<StepResult>} body @param {string} logFile @param {number} retries
- * @returns {Promise<{ code: number, note?: string }>}
+ * @returns {Promise<StepOutcome>}
  */
 async function attemptWithRetries(lane, name, body, logFile, retries) {
-  // 重试必须等上一次结束、看过它的日志才决定，天然串行，所以写成递归而不是并行：
-  // 第 n 次失败且像网络抖动、还有重试次数时才进行第 n + 1 次。
-  /** @param {number} n 已重试次数 @param {boolean} append @returns {Promise<{ code: number, note?: string }>} */
-  const run = async (n, append) => {
-    const result = await attempt(body, logFile, append);
-    if (result.code === 0 || aborted || n >= retries || !NETWORK_ERROR.test(tail(logFile, 80))) return result;
+  let start = 0;
+  for (let n = 0; ; n++) {
+    const result = await attempt(body, logFile, n > 0);
+    if (result.code === 0 || result.retryable === false || aborted || n >= retries) return result;
+    const next = nextRetryOffset(logFile, start);
+    if (next === null) return result;
+    start = next;
     console.log(`[${lane}] ↻ ${name}：疑似网络抖动，第 ${n + 1} 次重试`);
-    return run(n + 1, true);
-  };
-  return run(0, false);
+  }
 }
 
 /**
@@ -263,7 +302,7 @@ function conclude(rec, logFile) {
   if (rec.result === 'aborted') throw new StepFailed(name);
   if (rec.result === 'FAIL') {
     console.log(`[${lane}] ✗ ${name}（${seconds.toFixed(1)} s，日志 ${logFile}）\n----- 日志末尾 -----\n${tail(logFile, 60)}\n--------------------`);
-    abortAll();
+    if (!aborted) abortAll();
     throw new StepFailed(name);
   }
   console.log(`[${lane}] ✓ ${name}（${seconds.toFixed(1)} s）${note ? ' — ' + note : ''}`);
@@ -280,12 +319,9 @@ async function step(lane, name, body, o = {}) {
   const logFile = join(logDir, `${String(++stepSeq).padStart(2, '0')}-${slug(name)}.log`);
   const started = Date.now();
   console.log(`[${lane}] ▶ ${name}`);
-  const { code, note } = await attemptWithRetries(lane, name, body, logFile, o.retries ?? 0);
+  const outcome = await attemptWithRetries(lane, name, body, logFile, o.retries ?? 0);
   const seconds = (Date.now() - started) / 1000;
-  /** @type {StepRecord['result']} */
-  let result = 'ok';
-  if (code !== 0) result = aborted ? 'aborted' : 'FAIL';
-  return conclude({ name, lane, result, seconds, note }, logFile);
+  return conclude({ name, lane, result: stepResult(outcome, aborted), seconds, note: outcome.note }, logFile);
 }
 
 /** @param {string} lane @param {string} name @param {string} why @returns {void} */
@@ -364,15 +400,23 @@ function betterBaseline(a, b, mergeBase) {
 function findBaseline(name, mergeBase, log) {
   /** @type {Candidate | null} */
   let best = null;
+  const failed = [];
   for (const r of baselineRepos()) {
     const q = spawnSync(bin('gh'), ['api', `repos/${r}/actions/artifacts?name=${name}&per_page=50`], { cwd: repo, encoding: 'utf8' });
-    if (q.status !== 0) { log.write(`${r}: ${q.error?.message ?? q.stderr}\n`); continue; }
-    const artifacts = (JSON.parse(q.stdout).artifacts ?? []).filter((/** @type {any} */ a) => !a.expired && a.workflow_run?.head_branch === 'main');
+    if (q.status !== 0) {
+      failed.push(r);
+      log.write(`${r}: ${q.error?.message ?? q.stderr}\n`);
+      continue;
+    }
+    const list = JSON.parse(q.stdout).artifacts;
+    if (!Array.isArray(list)) throw new Error(`查询 ${r} 的 main 基线时缺少产物清单`);
+    const artifacts = list.filter((a) => !a.expired && a.workflow_run?.head_branch === 'main');
     for (const a of artifacts) {
       const c = { repo: r, runId: a.workflow_run.id, sha: a.workflow_run.head_sha, created: a.created_at };
       if (betterBaseline(c, best, mergeBase)) best = c;
     }
   }
+  if (!best && failed.length) throw new Error(`查询 main 基线失败（${failed.join(', ')}）`);
   return best;
 }
 
@@ -387,9 +431,12 @@ async function fetchBaseline(platform, run, log, mergeBase) {
   if (!best) return null;
   const dir = join(outRoot, 'baseline', platform);
   rmSync(dir, { recursive: true, force: true });
-  if (await run('gh', ['run', 'download', String(best.runId), '-R', best.repo, '-n', name, '-D', dir]) !== 0) return null;
+  if (await run('gh', ['run', 'download', String(best.runId), '-R', best.repo, '-n', name, '-D', dir]) !== 0) {
+    throw new Error(`下载 main 基线失败（${best.repo}，${name}）`);
+  }
   const file = join(dir, `${platform}.json`);
-  return existsSync(file) ? { file, repo: best.repo, sha: best.sha } : null;
+  if (!existsSync(file)) throw new Error(`main 基线缺少 ${platform}.json`);
+  return { file, repo: best.repo, sha: best.sha };
 }
 
 /**
@@ -398,20 +445,20 @@ async function fetchBaseline(platform, run, log, mergeBase) {
  */
 async function compareWithBaseline(opt, platform, { run, log }) {
   const gh = spawnSync(bin('gh'), ['auth', 'status'], { encoding: 'utf8' });
+  if (gh.error) throw gh.error;
+  if (gh.signal) throw new Error(`查询 gh 登录状态时收到信号 ${gh.signal}`);
   if (gh.status !== 0) return { code: 0, note: '未登录 gh，跳过基线比对' };
   const mergeBase = mergeBaseOf(opt.base);
   const base = await fetchBaseline(platform, run, log, mergeBase);
   if (!base) return { code: 0, note: `没找到 main 上的 determinism-hash-${platform} 产物（仓库：${baselineRepos().join(', ')}）` };
   const differing = join(outRoot, 'baseline', `${platform}.differing.txt`);
-  const code = await run(process.execPath, [dumpScript, 'compare-manifests', base.file, join(outRoot, 'determinism', `${platform}.json`)],
-    { env: { ...cleanEnv(), FL_DIFFERING: differing } });
   const drift = mergeBase && mergeBase !== base.sha ? `（你的分叉点是 ${mergeBase.slice(0, 8)}，差异可能来自 main 的后续提交）` : '';
   const where = `${base.repo}@${base.sha.slice(0, 8)}${drift}`;
-  if (code === 0) return { code: 0, note: `与 ${where} 逐文件一致` };
-  const msg = `与 ${where} 有输出不同（清单 ${differing}）`;
-  if (opt.strictBaseline) return { code: 1, note: msg };
-  notes.push(`确定性：本改动改变了引擎输出——${msg}。若是有意为之可以忽略；--strict-baseline 会把它判红。`);
-  return { code: 0, note: '有差异（提示，见汇总）' };
+  const compared = await compareBaseline(() => run(process.execPath,
+    [dumpScript, 'compare-manifests', base.file, join(outRoot, 'determinism', `${platform}.json`)],
+    { env: { ...cleanEnv(), FL_DIFFERING: differing } }), opt.strictBaseline, where, differing, notes);
+  // 只有查询和下载使用网络。文件名中出现 network 等单词不应触发重跑。
+  return { ...compared, retryable: false };
 }
 
 /**
@@ -492,24 +539,6 @@ async function cargoLane(opt, det, fontsReady, debugDone) {
   if (opt.pixel) await pixelSteps(opt, fontsReady);
 }
 
-/**
- * 以有限并发对每个文件跑 node --check，返回失败个数。
- * @param {string[]} files @param {number} width @param {Runner} run @returns {Promise<number>}
- */
-async function checkSyntax(files, width, run) {
-  const queue = [...files];
-  let failed = 0;
-  /** @returns {Promise<void>} */
-  const worker = async () => {
-    const f = queue.shift();
-    if (f === undefined || aborted) return;
-    if (await run(process.execPath, ['--check', f])) failed++;
-    return worker();
-  };
-  await Promise.all(Array.from({ length: width }, worker));
-  return failed;
-}
-
 /** @param {Options} opt @param {Gate} fonts @param {Promise<void>} debugDone */
 async function nodeLane(opt, fonts, debugDone) {
   const L = 'node';
@@ -523,10 +552,15 @@ async function nodeLane(opt, fonts, debugDone) {
     run(process.execPath, [join(repo, 'third_party/check_vendor.mjs')]), { retries: 2 });
   await step(L, '第三方许可声明（third_party_notices --check）', ({ run }) =>
     run(process.execPath, [join(repo, 'tools/third_party_notices.mjs'), '--check']));
-  const mjs = gitList(['ls-files', '*.mjs']);
-  await step(L, `.mjs 语法检查（${mjs.length} 个）`, async ({ run }) => ((await checkSyntax(mjs, Math.min(8, opt.jobs), run)) ? 1 : 0));
-  // 真浏览器测试（*.browser.test.mjs）需要锁定版本的 Chrome / WebKit 宿主，留给 CI 的 reference / webkit-host job。
-  const tests = gitList(['ls-files', '*.test.mjs']).filter((f) => !f.endsWith('.browser.test.mjs'));
+  /** @type {string[]} */
+  let mjs = [];
+  /** @type {string[]} */
+  let tests = [];
+  await step(L, '收集工作区 Node 脚本与测试清单', async () => {
+    ({ mjs, tests } = nodeWorktreeFiles(gitList, (f) => lstatSync(join(repo, f), { throwIfNoEntry: false })?.isFile() ?? false));
+    return 0;
+  });
+  await step(L, `.mjs 语法检查（${mjs.length} 个）`, ({ run }) => checkSyntax(mjs, Math.min(8, opt.jobs), run, () => aborted));
   // 有的单测会自己 cargo build 出 debug 版 fl-conformance（compare_refs）；与 cargo 道的 debug 测试共用 target 时，
   // Windows 上正在运行的 exe 无法被覆盖。等 cargo 道的 debug 阶段结束再跑。
   await debugDone;
@@ -600,17 +634,18 @@ async function wslLane(opt, det, distro, fontsReady) {
 
 // ---------------------------------------------------------------- 主流程
 
-/** @param {string | null} distro @returns {string} */
-function wslLabel(distro) {
+/** @param {string | null} distro @param {Options['wsl']} mode @returns {string} */
+function wslLabel(distro, mode) {
+  if (mode === 'never') return '按 --wsl never 跳过';
   if (distro) return `使用 ${distro}`;
   return isWin ? '未检测到可用发行版，跳过' : '非 Windows，跳过';
 }
 
-/** @param {string} platform @param {{ run: boolean, why: string }} det @param {string | null} distro @returns {void} */
-function printHeader(platform, det, distro) {
+/** @param {string} platform @param {{ run: boolean, why: string }} det @param {string | null} distro @param {Options['wsl']} mode @returns {void} */
+function printHeader(platform, det, distro, mode) {
   console.log(`preverify：${repo}（${platform}）`);
   console.log(`  确定性转储：${det.run ? '运行' : '跳过'}（${det.why}）`);
-  console.log(`  WSL：${wslLabel(distro)}`);
+  console.log(`  WSL：${wslLabel(distro, mode)}`);
   console.log(`  日志：${logDir}\n`);
 }
 
@@ -619,11 +654,14 @@ function printHeader(platform, det, distro) {
  * @param {string} platform @param {{ manifest: string, fullDir: string }} wsl @returns {Promise<void>}
  */
 async function crossCompare(platform, wsl) {
-  await step('compare', `跨平台逐字节比对（${platform} vs linux-x86_64）`, async ({ run }) => {
-    const code = await run(process.execPath, [dumpScript, 'compare-manifests', join(outRoot, 'determinism', `${platform}.json`), wsl.manifest]);
-    if (code !== 0) await run(process.execPath, [dumpScript, 'compare', join(outRoot, 'determinism', platform), wsl.fullDir]);
-    return code;
-  }).catch(() => {});
+  const dir = join(outRoot, 'determinism');
+  const differing = join(dir, `${platform}-linux-x86_64.differing.txt`);
+  await step('compare', `跨平台逐字节比对（${platform} vs linux-x86_64）`, ({ run }) => crossPlatformResult(
+    () => run(process.execPath, [dumpScript, 'compare-manifests', join(dir, `${platform}.json`), wsl.manifest],
+      { env: { ...cleanEnv(), FL_DIFFERING: differing } }),
+    () => run(process.execPath, [dumpScript, 'compare', join(dir, platform), wsl.fullDir]),
+    'linux-x86_64', differing,
+  )).catch((e) => { if (!(e instanceof StepFailed)) throw e; });
 }
 
 /** @param {number} total 秒 @returns {boolean} 是否失败 */
@@ -652,8 +690,12 @@ async function main() {
   const det = engineChanged(opt);
   const distro = pickWslDistro(opt);
   if (opt.wsl === 'always' && !distro) usageError('--wsl always：没有找到装了 cargo 与 node 的 WSL 发行版');
-  printHeader(platform, det, distro);
-  for (const sig of /** @type {const} */ (['SIGINT', 'SIGTERM'])) process.on(sig, () => { abortAll(); process.exit(130); });
+  printHeader(platform, det, distro, opt.wsl);
+  // 首次中断仍等子进程与日志收尾，完整打印汇总。
+  for (const sig of /** @type {const} */ (['SIGINT', 'SIGTERM'])) process.once(sig, () => {
+    interrupted = true;
+    abortAll();
+  });
 
   const fonts = gate('fonts');
   const debugDone = gate('cargo debug');
@@ -665,7 +707,8 @@ async function main() {
 
   const wslResult = settled[2].status === 'fulfilled' ? settled[2].value : undefined;
   if (!aborted && det.run && wslResult) await crossCompare(platform, wslResult);
-  process.exitCode = printSummary((Date.now() - started) / 1000) ? 1 : 0;
+  const failed = printSummary((Date.now() - started) / 1000);
+  process.exitCode = interrupted ? 130 : failed ? 1 : 0;
 }
 
 await main();

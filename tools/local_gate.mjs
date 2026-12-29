@@ -24,6 +24,7 @@
 //   0 全部通过   1 有项失败   64 参数错误   70 环境/工作区准备失败
 //   74 本地全绿但状态回读不一致   75 同提交已有另一实例在跑   77 作者未获许可
 
+import { isEntryPoint } from './entry_point.mjs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createWriteStream, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -504,9 +505,10 @@ node --test third_party/check_vendor.test.mjs
 node third_party/check_vendor.mjs
 node --test tools/spdx.test.mjs
 node tools/third_party_notices.mjs --check
+for f in tools/*.mjs; do node --check "$f"; done
 ${hasUnitTests ? 'node --test tools/*.test.mjs' : 'node --test tools/ci_offload.test.mjs'}
 sync_fonts
-cargo test
+cargo test --locked
 cargo run -q -p fl_conformance -- coverage conformance
 cargo run -q -p fl_conformance -- ratchet check conformance/ratchet.json conformance/ratchet.json
 cargo run -q -p fl_conformance -- critical validate conformance/critical_regressions.toml --conformance conformance --repo .
@@ -530,28 +532,20 @@ check_reference_host
 node --check conformance/reference/extract_webkit.mjs
 node --check conformance/reference/compare_refs.mjs
 node --check conformance/reference/font_coverage.mjs
-node --test conformance/reference/font_coverage.test.mjs conformance/reference/compare_refs.test.mjs
-node --check conformance/fonts/fetch_fonts.mjs
-node --check conformance/reference/extract.mjs
-node --check conformance/reference/matrix_inject.mjs
-node --check conformance/reference/common.mjs
-node --check conformance/reference/steps.mjs
-node --check conformance/reference/proc.mjs
-node --check conformance/reference/script_clock.mjs
-node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs conformance/reference/proc.test.mjs conformance/reference/script_clock.test.mjs
-node --test conformance/reference/batch.test.mjs conformance/fonts/fetch_fonts.test.mjs
-for f in conformance/hosts/fushi/*.mjs; do node --check "$f"; done
-node --test conformance/hosts/fushi/classify.test.mjs
-for f in conformance/hosts/reader/*.mjs crates/fl_engine/scripts/*.mjs; do node --check "$f"; done
-node --test conformance/hosts/reader/*.test.mjs crates/fl_engine/scripts/*.test.mjs conformance/reference/extract.stress.test.mjs
-node --check conformance/corpus/epub/fetch_epub_tests.mjs
-node --test conformance/corpus/epub/fetch_epub_tests.test.mjs
+node --test conformance/reference/compare_refs.test.mjs
+for f in conformance/reference/*.mjs conformance/fonts/*.mjs conformance/hosts/{fushi,reader,corpus,srs}/*.mjs bindings/flutter/native/*.mjs crates/fl_engine/scripts/*.mjs conformance/corpus/epub/*.mjs; do node --check "$f"; done
+offline=()
+for f in conformance/reference/*.test.mjs conformance/hosts/reader/*.test.mjs; do
+  case "$f" in *.browser.test.mjs|*.locked.test.mjs|*/compare_refs.test.mjs) continue ;; esac
+  offline+=("$f")
+done
+node --test "\${offline[@]}" conformance/fonts/*.test.mjs conformance/hosts/fushi/classify.test.mjs conformance/hosts/corpus/*.test.mjs conformance/hosts/srs/*.test.mjs bindings/flutter/native/*.test.mjs crates/fl_engine/scripts/*.test.mjs conformance/corpus/epub/*.test.mjs
 setup_chrome
-node --test conformance/reference/matrix_inject.browser.test.mjs
-node --test conformance/reference/steps.browser.test.mjs
-node --test conformance/reference/extract.browser.test.mjs
+node tools/ci_browser_tests.mjs conformance/reference/matrix_inject.browser.test.mjs
+node tools/ci_browser_tests.mjs conformance/reference/steps.browser.test.mjs
+node tools/ci_browser_tests.mjs conformance/reference/extract.browser.test.mjs
 sync_fonts
-node --test conformance/reference/font_coverage.locked.test.mjs conformance/hosts/fushi/fonts.test.mjs
+node tools/ci_browser_tests.mjs conformance/reference/*.locked.test.mjs conformance/hosts/fushi/fonts.test.mjs
 node --test conformance/reference/script_clock.browser.test.mjs
 node conformance/reference/extract.stress.mjs --chrome "$CHROME" --rounds 8 --concurrency 4 \\
   --writing-mode vertical-rl --theme dark \\
@@ -598,6 +592,7 @@ check_reference_host
 setup_chrome
 sync_fonts
 cargo build --locked --release -q -p fl_engine -p fl_conformance
+cargo build --locked --release -q -p fl_host --example fl_view_host
 cargo test --release --locked -p fl_engine --no-run
 # Math.tanh 与参考机器 glibc 逐位哨兵
 gcc -O2 -fno-builtin -Wall -Wextra -Werror -o "$RUNNER_TEMP/tanh_ref" crates/fl_script/tests/tanh_glibc/tanh_ref.c -lm
@@ -617,10 +612,13 @@ case "$status" in
 esac
 # V1/V2 与容器回归使用生产 Exact。浏览器文字差异归档，漏跑及工具错误阻断。
 cargo test --locked --release -p fl_engine --test typography_specs --test typography_v2_benchmark --test grid --test tables --test flex_baselines --test style_cascade_metrics
-node --test tools/typography_workbench.test.mjs tools/verify_typography_run.test.mjs
-FL_BROWSER_DIAGNOSTIC=1 FL_GLYPH_METRICS=exact FL_ENGINE="$CARGO_TARGET_DIR/release/fl-engine" node --test conformance/hosts/fushi/snapshot.test.mjs conformance/hosts/fushi/layout.browser.test.mjs
+node tools/ci_browser_tests.mjs tools/typography_workbench.test.mjs tools/verify_typography_run.test.mjs
+release="$CARGO_TARGET_DIR/release"
+FL_BROWSER_DIAGNOSTIC=1 FL_GLYPH_METRICS=exact FL_ENGINE="$release/fl-engine" FL_VIEW_HOST="$release/examples/fl_view_host" \\
+  node tools/ci_browser_tests.mjs conformance/hosts/fushi/snapshot*.test.mjs conformance/hosts/fushi/layout.browser.test.mjs conformance/hosts/reader/*.browser.test.mjs
 FL_BROWSER_DIAGNOSTIC=1 FL_GLYPH_METRICS=exact FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \\
   cargo test --release --locked -p fl_engine -- --ignored --show-output
+FL_POPUP_PROFILE=release FL_POPUP_REQUIRE_EVIDENCE=1 node conformance/hosts/corpus/popup_breaks.mjs
 "$CARGO_TARGET_DIR/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json || { status=$?; [ "$status" -eq 1 ] || exit "$status"; echo "归档 L1 差异见报告"; }
 crit_status=0
 "$CARGO_TARGET_DIR/release/fl-conformance" critical check conformance/critical_regressions.toml conformance/out/engine-checks.json \\
@@ -733,6 +731,9 @@ async function runWindowsPainterUnit({ winWorktree, stateDir, jobs, logFile }) {
     ['clippy', '--locked', '--all-targets', '--features', 'fl_engine/windows-skia', '--', '-D', 'warnings'],
     { cwd: winWorktree, env, logFile },
   );
+  if (code !== 0) return code;
+
+  code = await runLogged(node, ['--test', 'bindings/flutter/native/toolchain.test.mjs'], { cwd: winWorktree, env, logFile });
   if (code !== 0) return code;
 
   code = await runLogged(node, ['conformance/fonts/fetch_fonts.mjs'], { cwd: winWorktree, env, logFile });
@@ -1096,7 +1097,7 @@ async function main() {
   }
 }
 
-if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
+if (isEntryPoint(import.meta.url)) {
   main().then(
     (code) => process.exit(code),
     (e) => {
