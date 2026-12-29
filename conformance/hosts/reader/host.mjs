@@ -407,30 +407,7 @@ function exportBooks(o, profiles, files, out, fontsDir) {
   const staticIds = new Set(profiles.filter((p) => p.staticPage).map((p) => p.id));
   for (const book of manifest.books) {
     const extractDir = bookDirectory(out, basename(runRoot), book.id);
-    const stack = completeLockStack(book.language);
-    const cssFiles = listFiles(extractDir, /\.css$/i);
-    const servedFiles = book.chapters.flatMap((c) => Object.values(c.served).map((s) => s.file));
-    // 字体锁定：书样式表就地改写；每份 served 章节改写 <style> / style 属性并追加锁定 @font-face。
-    const embedded = collectEmbedded(cssFiles, servedFiles);
-    lockCssFiles(cssFiles, stack, embedded);
-    const facesFor = prepareLockedFontFaces(fontsDir, extractDir);
-    for (const c of book.chapters) {
-      const chapterStack = completeLockStack(c.rootLang ?? book.language);
-      const overrides = languageRules(c.contentLangs);
-      for (const [pid, sv] of Object.entries(c.served)) {
-        const faces = facesFor(dirname(sv.file));
-        let html = lockHtml(readFileSync(sv.file, 'utf8'), embedded, chapterStack, faces + '\n' + overrides);
-        // 原始文档模式（Fushi 以 text/html 下发时 WebView 实际进入的模式），各组合同一份源，记一次即可。
-        c.sourceMode ??= htmlDocumentMode(html);
-        if (staticIds.has(pid)) {
-          // 主对照静态页只统一为标准模式；大图 `block-img` 属于运行时 DOM 改写，不进主对照。
-          html = toStandardsMode(html);
-        }
-        writeFileSync(sv.file, html);
-      }
-    }
-    book.embeddedFontFamilies = embedded.size;
-    book.lockStack = stack;
+    lockBookFonts(book, extractDir, fontsDir, staticIds);
   }
   manifest.codehibiki = { commit, dirty: dirty.length > 0 };
   manifest.samples = o.samples;
@@ -442,6 +419,38 @@ function exportBooks(o, profiles, files, out, fontsDir) {
   console.log(
     `✓ ${manifest.books.length} 本书、${nChapters} 个章节 × ${profiles.length} 个组合（codehibiki ${commit.slice(0, 11)}${dirty ? '，工作区有改动' : ''}）`,
   );
+}
+
+/**
+ * 先收集全书的内嵌字体，再就地锁定样式表和各组合的章节页。
+ * @param {{ language?: string | null, chapters: Array<{ rootLang?: string | null, contentLangs: string[],
+ *   served: Record<string, { file: string }>, sourceMode?: string }>,
+ *   embeddedFontFamilies?: number, lockStack?: string[] }} book
+ * @param {string} extractDir @param {string} fontsDir @param {Set<string>} staticIds
+ * @returns {void}
+ */
+function lockBookFonts(book, extractDir, fontsDir, staticIds) {
+  const stack = completeLockStack(book.language);
+  const cssFiles = listFiles(extractDir, /\.css$/i);
+  const servedFiles = book.chapters.flatMap((c) => Object.values(c.served).map((s) => s.file));
+  const embedded = collectEmbedded(cssFiles, servedFiles);
+  lockCssFiles(cssFiles, stack, embedded);
+  const facesFor = prepareLockedFontFaces(fontsDir, extractDir);
+  for (const c of book.chapters) {
+    const chapterStack = completeLockStack(c.rootLang ?? book.language);
+    const overrides = languageRules(c.contentLangs);
+    for (const [pid, sv] of Object.entries(c.served)) {
+      const faces = facesFor(dirname(sv.file));
+      let html = lockHtml(readFileSync(sv.file, 'utf8'), embedded, chapterStack, faces + '\n' + overrides);
+      // 原始文档模式（Fushi 以 text/html 下发时 WebView 实际进入的模式），各组合同一份源，记一次即可。
+      c.sourceMode ??= htmlDocumentMode(html);
+      // 主对照静态页只统一为标准模式，大图 `block-img` 属于运行时 DOM 改写，不进主对照。
+      if (staticIds.has(pid)) html = toStandardsMode(html);
+      writeFileSync(sv.file, html);
+    }
+  }
+  book.embeddedFontFamilies = embedded.size;
+  book.lockStack = stack;
 }
 
 // ───────────────────────────── render ─────────────────────────────
@@ -564,6 +573,42 @@ export function referenceProblems(s) {
 }
 
 /**
+ * 与 webview.part.dart 的 onLoadStop 一样，一次注入引擎源码和 boot，等阅读器报告恢复完成。
+ * @param {any} cdp @param {string} sid @param {{ engine: string, boot: string }} inject
+ * @param {number} timeout @returns {Promise<boolean>}
+ */
+async function injectReader(cdp, sid, inject, timeout) {
+  const src = `${readFileSync(inject.engine, 'utf8')}\n${inject.boot}`;
+  const r = await cdp.send('Runtime.evaluate', { expression: src, returnByValue: true }, sid);
+  if (r.exceptionDetails) throw new Error(`引擎注入异常：${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
+  const waited = await cdp.send(
+    'Runtime.evaluate',
+    {
+      expression: `new Promise((ok) => { const t0 = Date.now(); const tick = () => {
+        if (window.__flCalls.includes('onRestoreComplete')) ok(true);
+        else if (Date.now() - t0 > ${Math.max(2000, timeout - 5000)}) ok(false);
+        else setTimeout(tick, 50); }; tick(); })`,
+      awaitPromise: true,
+      returnByValue: true,
+    },
+    sid,
+    timeout,
+  );
+  return waited.result?.value === true;
+}
+
+/** @param {any} cdp @param {string} sid @returns {Promise<number>} */
+async function decodedImageCount(cdp, sid) {
+  const imgs = await cdp.send('Runtime.evaluate', {
+    expression: `[...document.images].every(i => i.complete && i.naturalWidth > 0 && i.naturalHeight > 0 &&
+      i.getBoundingClientRect().width > 0 && i.getBoundingClientRect().height > 0) ? document.images.length : 0`,
+    returnByValue: true,
+  }, sid);
+  if (imgs.exceptionDetails) throw new Error('无法确认章节图片解码状态');
+  return imgs.result?.value ?? 0;
+}
+
+/**
  * 打开一个页面并完成一次渲染；返回 L1 根节点与附加信息。
  * @param {any} cdp
  * @param {{ url: string, profile: import('./profiles.mjs').Profile, inject: { engine: string, boot: string } | null, timeout: number, freeze: boolean, features: boolean, inspectImports?: boolean, imageOnly?: boolean, offsets?: number[], initialOnly?: boolean, source?: ReturnType<ReturnType<typeof chapterSources>['start']> }} job
@@ -616,27 +661,7 @@ async function renderPage(cdp, job) {
       cdp.send('Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' }, sid).catch(() => {});
     });
     await navigateAndWaitLoad(cdp, sid, job.url);
-    let restored = false;
-    if (job.inject) {
-      // 与 webview.part.dart onLoadStop 相同：引擎源码 + boot 一次 evaluateJavascript。
-      const src = `${readFileSync(job.inject.engine, 'utf8')}\n${job.inject.boot}`;
-      const r = await cdp.send('Runtime.evaluate', { expression: src, returnByValue: true }, sid);
-      if (r.exceptionDetails) throw new Error(`引擎注入异常：${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
-      const waited = await cdp.send(
-        'Runtime.evaluate',
-        {
-          expression: `new Promise((ok) => { const t0 = Date.now(); const tick = () => {
-            if (window.__flCalls.includes('onRestoreComplete')) ok(true);
-            else if (Date.now() - t0 > ${Math.max(2000, job.timeout - 5000)}) ok(false);
-            else setTimeout(tick, 50); }; tick(); })`,
-          awaitPromise: true,
-          returnByValue: true,
-        },
-        sid,
-        job.timeout,
-      );
-      restored = waited.result?.value === true;
-    }
+    const restored = job.inject ? await injectReader(cdp, sid, job.inject, job.timeout) : false;
     // 字体与图片加载完、再过两帧，布局才稳定。
     const settled = await cdp.send(
       'Runtime.evaluate',
@@ -652,16 +677,7 @@ async function renderPage(cdp, job) {
     const fontErrors = await cdp.send('Runtime.evaluate', { expression: FONT_ERRORS_JS, awaitPromise: true, returnByValue: true }, sid);
     if (fontErrors.exceptionDetails || !Array.isArray(fontErrors.result?.value)) throw new Error('无法确认字体状态');
     const unlocked = await unlockedFonts(cdp, sid);
-    let decoded = 0;
-    if (job.imageOnly) {
-      const imgs = await cdp.send('Runtime.evaluate', {
-        expression: `[...document.images].every(i => i.complete && i.naturalWidth > 0 && i.naturalHeight > 0 &&
-          i.getBoundingClientRect().width > 0 && i.getBoundingClientRect().height > 0) ? document.images.length : 0`,
-        returnByValue: true,
-      }, sid);
-      if (imgs.exceptionDetails) throw new Error('无法确认章节图片解码状态');
-      decoded = imgs.result?.value ?? 0;
-    }
+    const decoded = job.imageOnly ? await decodedImageCount(cdp, sid) : 0;
     let study;
     if (job.offsets) {
       const reply = await cdp.send('Runtime.evaluate', {
@@ -714,12 +730,16 @@ function writeDump(path, engine, caseId, p, root) {
  * 无需改动时返回 null。
  * @param {string} pageFile
  * @param {string} tag 组合 id
- * @param {string} [bookRoot]
- * @param {Map<string, Set<string>>} [activeImports] 当前视口启用的书内样式导入关系
+ * @param {{ bookRoot?: string, activeImports?: Map<string, Set<string>> } | string} [options]
+ * 书籍根目录默认取章节所在目录，可只指定当前视口启用的样式导入关系。兼容旧调用的目录字符串。
+ * @param {Map<string, Set<string>>} [legacyImports] 旧调用的第四参数
  * @returns {{ file: string, problems: Record<string, number> } | null}
  */
-export function buildDiag(pageFile, tag, bookRoot = dirname(pageFile), activeImports) {
+export function buildDiag(pageFile, tag, options, legacyImports) {
   if (!/^[a-z0-9-]+$/i.test(tag)) throw new Error('诊断组合名非法');
+  const { bookRoot = dirname(pageFile), activeImports } = typeof options === 'string' || options === undefined
+    ? { bookRoot: options, activeImports: legacyImports }
+    : options;
   const result = diagnoseStyles(readFileSync(pageFile, 'utf8'), pageFile, bookRoot, tag, activeImports, writeAtomic);
   if (!result) return null;
   const file = unusedCopyPath(pageFile.replace(/(\.frozen)?\.html$/i, '') + '.diag.html');
@@ -850,7 +870,10 @@ async function render(argv) {
             if (p.staticPage && ref.compatMode !== 'CSS1Compat') problems.push('non-standard-mode');
             if (live && !live.restored) problems.push('restore-incomplete');
             if (live?.errors.length || ref.errors.length) problems.push('page-error');
-            const diag = buildDiag(pageFile, j.profile, bookDirectory(out, manifest.run, j.book), ref.activeImports);
+            const diag = buildDiag(pageFile, j.profile, {
+              bookRoot: bookDirectory(out, manifest.run, j.book),
+              activeImports: ref.activeImports,
+            });
             if (diag) {
               const diagSource = sources.start(j.book, diag.file);
               const d = await renderPage(cdp, {
@@ -996,6 +1019,24 @@ function countKinds(mism) {
 }
 
 /**
+ * 收集有差异的元素的所有祖先。meta 表示渲染环境不同，没有元素路径。
+ * @param {{ kind: string, path?: string }[]} mism @returns {Set<string>}
+ */
+function mismatchAncestors(mism) {
+  const containers = new Set();
+  for (const m of mism) {
+    if (m.kind === 'meta') continue;
+    let p = m.path;
+    while (p) {
+      p = p.slice(0, Math.max(0, p.lastIndexOf('/')));
+      if (containers.has(p)) break;
+      containers.add(p);
+    }
+  }
+  return containers;
+}
+
+/**
  * 按机制归类一份 diff。
  * 「源头」取文档顺序上第一个不一致的叶子：祖先盒的尺寸 / 位置差异多半是后代差异的后果，
  * 所以先排除「自己有不一致的后代」的元素，再取文档顺序最靠前者；它的机制作为主因。
@@ -1016,17 +1057,7 @@ export function classifyDiff(mism, features, refRoot) {
     for (const c of n.children ?? []) walk(c);
   };
   walk(refRoot);
-  // meta 是两端渲染环境不同，没有元素路径，不参与叶子与主因判定。
-  const containers = new Set();
-  for (const m of mism) {
-    if (m.kind === 'meta') continue;
-    let p = m.path;
-    while (p) {
-      p = p.slice(0, Math.max(0, p.lastIndexOf('/')));
-      if (containers.has(p)) break;
-      containers.add(p);
-    }
-  }
+  const containers = mismatchAncestors(mism);
   const mech = new Set();
   let firstOrder = Infinity;
   /** @type {string[]} */
@@ -1153,6 +1184,17 @@ function engineVsReference(tools, p, c) {
     readJson(join(c.dir, `${c.featuresName}.json`)), readJson(join(c.dir, `${c.refName}.json`)).root);
 }
 
+/**
+ * 写入基线和复核落盘结果时采用同一跳过判据。
+ * @param {{ ok: boolean, reference?: string }} info
+ * @returns {'render-failed' | 'reference-undetermined' | undefined}
+ */
+function baselineSkipReason(info) {
+  if (!info.ok) return 'render-failed';
+  if (info.reference !== 'ok') return 'reference-undetermined';
+  return undefined;
+}
+
 /** @param {string[]} argv @returns {void} */
 function baseline(argv) {
   const o = {
@@ -1209,9 +1251,9 @@ function baseline(argv) {
         writeJson(join(dir, 'baseline.json'), { caseId: info.caseId });
         /** @type {Record<string, unknown>} */
         const res = { caseId: info.caseId, version: info.version, comparison };
-        if (!info.ok) res.skipped = 'render-failed';
-        else if (info.reference !== 'ok') res.skipped = 'reference-undetermined';
-        if (res.skipped) {
+        const skipped = baselineSkipReason(info);
+        if (skipped) {
+          res.skipped = skipped;
           writeJson(join(dir, 'baseline.json'), res);
           continue;
         }
@@ -1368,7 +1410,7 @@ function assertReaderPair(info, base, caseId, manifest, dir, pid) {
     throw new Error('渲染或对照结果与当前用例不符，请重新执行 render 和 baseline');
   }
   assertReaderVerdict(info, base.strict);
-  const skipped = !info.ok ? 'render-failed' : info.reference !== 'ok' ? 'reference-undetermined' : undefined;
+  const skipped = baselineSkipReason(info);
   if (base.skipped !== skipped || (!skipped && !base.strict)) {
     throw new Error('严格比对结果缺失或与跳过状态矛盾，请重新执行 baseline');
   }

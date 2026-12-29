@@ -75,6 +75,45 @@ test('汇总和验收校验落盘成功判定，保留有效的简化旧记录',
   }
 });
 
+test('基线和汇总区分渲染失败与参考不可判定，混用跳过原因时拒绝验收', t => {
+  const out = mkdtempSync(join(tmpdir(), 'fl-reader-skip-'));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const run = 'run-skip01';
+  const { profiles, source } = readerTestBatch(out, run);
+  const cases = join(out, run, 'cases', 'b01', 'ch0000');
+  const failed = profiles[0].id;
+  for (const { id } of profiles) {
+    const dir = join(cases, id);
+    mkdirSync(dir, { recursive: true });
+    writeBatchJson(join(dir, 'render.json'), {
+      caseId: 'b01/ch0000/' + id, version: 'v1', ...source(id), ok: id !== failed,
+      reference: 'undetermined', referenceProblems: ['unlocked-font'],
+    });
+  }
+  /** @param {number} status @param {string} command @param {string[]} args @returns {string} */
+  function check(status, command, ...args) {
+    const result = spawnSync(process.execPath, [join(import.meta.dirname, 'host.mjs'), command, '--out', out, ...args],
+      { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, status, result.stderr);
+    return result.stderr;
+  }
+  check(0, 'baseline', '--engine', 'unused', '--differ', 'unused', '--glyph-metrics', 'exact');
+  check(0, 'summary');
+  check(1, 'verify');
+  const { byProfile } = JSON.parse(readFileSync(join(out, 'summary.json'), 'utf8'));
+  for (const { id } of profiles) {
+    const base = JSON.parse(readFileSync(join(cases, id, 'baseline.json'), 'utf8'));
+    assert.equal(base.skipped, id === failed ? 'render-failed' : 'reference-undetermined');
+    assert.equal(base.strict, undefined);
+    assert.equal(byProfile[id].referenceUndetermined, id === failed ? 0 : 1);
+    assert.equal(byProfile[id].strictPass, 0);
+  }
+  const file = join(cases, failed, 'baseline.json');
+  writeBatchJson(file, { ...JSON.parse(readFileSync(file, 'utf8')), skipped: 'reference-undetermined' });
+  assert.match(check(2, 'verify'), /跳过状态矛盾/);
+});
+
 test('重新归类先验证整批，后续用例不一致时不改前面已验过的记录', t => {
   const out = mkdtempSync(join(tmpdir(), 'fl-reader-reclassify-'));
   t.after(() => rmSync(out, { recursive: true, force: true }));

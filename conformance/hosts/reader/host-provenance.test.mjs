@@ -232,6 +232,31 @@ test('只校验本书实际请求的本地样式表，拒绝依赖缺失、改�
   assert.throws(check, /书内样式表/);
 });
 
+test('章节依赖按原始 URL 码元序去重，并发请求次序不改变摘要', (t) => {
+  const out = mkdtempSync(join(tmpdir(), 'fl-reader-order-'));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const manifest = { run: 'run-order', profiles: expandProfiles([]), books: [{ id: 'b01', chapters: [{ index: 0 }] }] };
+  const root = join(out, manifest.run, 'books', 'b01');
+  mkdirSync(root, { recursive: true });
+  const file = join(root, 'page.html');
+  writeFileSync(file, '<p>正文</p>');
+  const urls = ['%E4%B9%A6', '10', '2', 'Z', 'a'].map(q => pathToFileURL(file).href + '?' + q);
+  const forward = chapterSources(manifest, out).start('b01', file);
+  const reverse = chapterSources(manifest, out).start('b01', file);
+  for (const url of urls) {
+    forward.addStyle(url);
+    forward.addResource(url);
+  }
+  for (const url of [...urls, urls[2]].reverse()) {
+    reverse.addStyle(url);
+    reverse.addResource(url);
+  }
+  const result = reverse.finish('desktop-horizontal');
+  assert.deepEqual(result.stylesheets, urls);
+  assert.deepEqual(result.resources, urls);
+  assert.deepEqual(result, forward.finish('desktop-horizontal'));
+});
+
 test('书内字体、插图、宿主脚本与启动配置逐一绑定，局部重录不得更换浏览器', (t) => {
   const out = mkdtempSync(join(tmpdir(), 'fl-reader-assets-'));
   t.after(() => rmSync(out, { recursive: true, force: true }));

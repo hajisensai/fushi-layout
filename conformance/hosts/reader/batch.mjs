@@ -265,6 +265,15 @@ export function writeBatchJson(file, value) {
 }
 
 /**
+ * 依赖 URL 参与章节摘要，须保持原有 UTF-16 码元序，不能随系统语言或自然数排序变化。
+ * @param {string} a @param {string} b @returns {number}
+ */
+function compareUrls(a, b) {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+/**
  * 同一 caseId 和成对的版本号也可能来自另一批书。抽样顺序决定报告中的匿名章号，
  * 先计算整批有序目录的摘要，再逐例绑定实际送入阅读器的 HTML（分页组用定格前的页面）。
  * 通过既有的 Fetch 拦截记录浏览器请求的本地样式表（含嵌套导入）、字体与插图。共享资源每次命令只读一次。
@@ -363,9 +372,9 @@ export function chapterSources(manifest, out) {
     /** @param {string} pid @returns {{ chapterSource: string, stylesheets: string[], resources: string[] }} */
     function finish(pid) {
       if (!geometry.has(pid) || (entry && entry.id !== pid)) throw new Error('清单缺少渲染组合或文件错置，请重新执行 prepare');
-      // 请求的实际到达顺序受并发影响，写入前按 UTF-16 码元统一排序。
-      const stylesheets = [...styles.keys()].sort();
-      const resources = [...assets.keys()].sort();
+      // 请求的实际到达顺序受并发影响，写入前统一排序。
+      const stylesheets = [...styles.keys()].sort(compareUrls);
+      const resources = [...assets.keys()].sort(compareUrls);
       let frozen;
       if (entry && !manifest.profiles.find(p => p.id === pid).staticPage) {
         try {

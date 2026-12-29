@@ -136,7 +136,53 @@ export function prepareLockedFontFaces(fontsDir, extractDir) {
 }
 
 /**
- * 只在字符串、转义和注释之外按逗号切分 font-family 列表。
+ * 从当前记号起跳过整段注释、转义或字符串。字符串内转义的引号不结束字符串。
+ * @param {string} css @param {number} start @param {string} kind @returns {number}
+ */
+function cssTokenEnd(css, start, kind) {
+  if (kind === '/*') {
+    const end = css.indexOf('*/', start + 2);
+    return end < 0 ? css.length : end + 2;
+  }
+  if (kind === '\\') return Math.min(start + 2, css.length);
+  let i = start + 1;
+  if (kind !== '"' && kind !== "'") return i;
+  while (i < css.length) {
+    const ch = css[i++];
+    if (ch === kind || ch === '\n' || ch === '\r' || ch === '\f') break;
+    if (ch === '\\' && i < css.length) i += css.startsWith('\r\n', i) ? 2 : 1;
+  }
+  return i;
+}
+
+/**
+ * 只返回最外层的逗号、注释、转义、字符串和函数参数区间。括号用深度计数，
+ * 不递归处理嵌套函数，也不让长字符串或多兆字节 data URL 消耗调用栈。
+ * @param {string} css @returns {Generator<{kind:string,start:number,end:number}>}
+ */
+function* cssParts(css) {
+  const symbols = /\/\*|["'\\(),]/g;
+  let depth = 0;
+  let args = 0;
+  let m;
+  while ((m = symbols.exec(css))) {
+    const kind = m[0];
+    symbols.lastIndex = cssTokenEnd(css, m.index, kind);
+    if (kind === '(') {
+      if (!depth) args = symbols.lastIndex;
+      depth++;
+    } else if (kind === ')' && depth) {
+      depth--;
+      if (!depth) yield { kind: '(', start: args, end: m.index };
+    } else if (!depth && kind !== ')') {
+      yield { kind, start: m.index, end: symbols.lastIndex };
+    }
+  }
+  if (depth) yield { kind: '(', start: args, end: css.length };
+}
+
+/**
+ * 只在最外层按逗号切分 font-family 列表，注释作为词间空白。
  * @param {string} list
  * @returns {string[]}
  */
@@ -144,32 +190,20 @@ function splitFamilies(list) {
   /** @type {string[]} */
   const out = [];
   let cur = '';
-  /** @type {string | null} */
-  let quote = null;
-  for (let i = 0; i < list.length; i++) {
-    const ch = list[i];
-    if (ch === '\\' && i + 1 < list.length) {
-      // 转义的引号不会结束字符串，转义的逗号也不是回退分隔符。
-      cur += ch + list[++i];
-    } else if (quote) {
-      cur += ch;
-      if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-      cur += ch;
-    } else if (list.startsWith('/*', i)) {
-      const end = list.indexOf('*/', i + 2);
-      if (end < 0) break;
-      cur += ' ';
-      i = end + 1;
-    } else if (ch === ',') {
+  let last = 0;
+  for (const { kind, start, end } of cssParts(list)) {
+    if (kind !== ',' && kind !== '/*') continue;
+    cur += list.slice(last, start);
+    if (kind === ',') {
       out.push(cur.trim());
       cur = '';
     } else {
-      cur += ch;
+      cur += ' ';
     }
+    last = end;
   }
-  if (cur.trim()) out.push(cur.trim());
+  const tail = (cur + list.slice(last)).trim();
+  if (tail) out.push(tail);
   return out;
 }
 
@@ -180,12 +214,12 @@ function splitFamilies(list) {
  * @returns {string}
  */
 export function decodeCssText(text, foldSpaces = false) {
-  return text.replace(/\\(?:([\da-f]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\s\S]))|[ \t\r\n\f]+/giu, (part, hex, escaped) => {
+  return text.replace(/\\(?:([\da-f]{1,6})(?:\r\n|[ \t\r\n\f])?|\r\n|.)|[ \t\r\n\f]+/gisu, (part, hex) => {
     if (hex) {
-      const cp = parseInt(hex, 16);
+      const cp = Number.parseInt(hex, 16);
       return cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? '\ufffd' : String.fromCodePoint(cp);
     }
-    if (escaped) return /^[\r\n\f]/.test(escaped) ? '' : escaped;
+    if (part.startsWith('\\')) return /[\r\n\f]/.test(part[1]) ? '' : part.slice(1);
     return foldSpaces ? ' ' : part;
   });
 }
@@ -196,42 +230,14 @@ export function decodeCssText(text, foldSpaces = false) {
  * @returns {string}
  */
 export function maskCssValues(css) {
-  let depth = 0;
-  let args = 0;
   let last = 0;
   let out = '';
-  /** @param {number} start @param {number} end @param {string} fill @returns {void} */
-  function mask(start, end, fill) {
+  for (const { kind, start, end } of cssParts(css)) {
+    if (kind === ',') continue;
+    const fill = kind === '/*' ? ' ' : '_';
     out += css.slice(last, start) + fill.repeat(end - start);
     last = end;
   }
-  // 不用嵌套重复正则解析长字符串，避免内嵌字体的多兆字节 data URL 耗尽调用栈。
-  for (let i = 0; i < css.length;) {
-    const start = i;
-    const ch = css[i++];
-    if (ch === '(') {
-      if (depth === 0) args = i;
-      depth++;
-    } else if (ch === ')' && depth) {
-      depth--;
-      if (!depth) mask(args, start, '_');
-    } else if (ch === '/' && css[i] === '*') {
-      const end = css.indexOf('*/', i + 1);
-      i = end === -1 ? css.length : end + 2;
-      if (!depth) mask(start, i, ' ');
-    } else if (ch === '\\') {
-      if (i < css.length) i++;
-      if (!depth) mask(start, i, '_');
-    } else if (ch === '"' || ch === "'") {
-      while (i < css.length) {
-        const c = css[i++];
-        if (c === ch || c === '\n' || c === '\r' || c === '\f') break;
-        if (c === '\\' && i < css.length) i += css.startsWith('\r\n', i) ? 2 : 1;
-      }
-      if (!depth) mask(start, i, '_');
-    }
-  }
-  if (depth) mask(args, css.length, '_');
   return out + css.slice(last);
 }
 
@@ -243,8 +249,27 @@ function unquote(f) {
 }
 
 /**
+ * 只有独立的 url() 候选才读路径。仅有 local() 的声明清空前一个 src 的 URL，
+ * 完全没有候选的无效声明则忽略。
+ * @param {string} value @param {string} masked
+ * @returns {string[] | null}
+ */
+function sourceUrls(value, masked) {
+  /** @type {string[] | null} */
+  let urls = null;
+  for (const src of masked.matchAll(/(?:^|,)\s*(url|local)\(([^)]*)\)/gi)) {
+    urls ??= [];
+    if (src[1].toLowerCase() !== 'url') continue;
+    const end = src.index + src[0].length - 1;
+    const raw = value.slice(end - src[2].length, end).trim();
+    const href = /^["']/.test(raw) ? unquote(raw) : decodeCssText(raw);
+    if (href) urls.push(href);
+  }
+  return urls;
+}
+
+/**
  * 解析 @font-face 的族名和 src 时，使用同一套声明边界。
- * 只有 src 中独立的 url() 候选才读路径，不能把 local() 内的字面量或注释当作文件。
  * @param {string} block
  * @returns {{family:string, urls:string[]}}
  */
@@ -259,17 +284,8 @@ function fontDescriptors(block) {
     if (m[1].toLowerCase() === 'font-family') {
       const names = splitFamilies(value);
       if (names.length === 1) family = unquote(names[0]);
-      continue;
-    }
-    const sources = [...m[2].matchAll(/(?:^|,)\s*(url|local)\(([^)]*)\)/gi)];
-    if (!sources.length) continue;
-    urls = [];
-    for (const src of sources) {
-      if (src[1].toLowerCase() !== 'url') continue;
-      const end = src.index + src[0].length - 1;
-      const raw = value.slice(end - src[2].length, end).trim();
-      const href = /^["']/.test(raw) ? unquote(raw) : decodeCssText(raw);
-      if (href) urls.push(href);
+    } else {
+      urls = sourceUrls(value, m[2]) ?? urls;
     }
   }
   return { family, urls };
@@ -326,8 +342,26 @@ export function lockCss(css, embedded, stack, quote = '"') {
 }
 
 /**
- * 在已屏蔽注释、引号和函数参数的 font 简写中，定位字号和可选行高之后的族名。
  * 正数若不带单位表示字重，只有零可以作无单位字号。斜体角度也不是字号。
+ * @param {string} token
+ * @returns {'prefix' | 'function' | 'size' | 'other'}
+ */
+function fontTokenKind(token) {
+  if (/^(?:calc|min|max|clamp|var)\(/i.test(token)) return 'function';
+  if (/^(?:normal|italic|oblique|small-caps|bold(?:er)?|lighter)$/i.test(token)) return 'prefix';
+  if (/^(?:(?:ultra|extra|semi)-)?(?:condensed|expanded)$/i.test(token)) return 'prefix';
+  if (/^[+-]?[\d.]+(?:deg|grad|rad|turn)$/i.test(token)) return 'prefix';
+  const number = /^([+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?)([a-z]+|%)?$/i.exec(token);
+  if (number) {
+    const amount = Number(number[1]);
+    if (!number[2] && amount > 0) return 'prefix';
+    return amount >= 0 ? 'size' : 'other';
+  }
+  return /^(?:x{1,2}-small|small|medium|(?:x{1,3}-)?large|smaller|larger|math)$/i.test(token) ? 'size' : 'other';
+}
+
+/**
+ * 在已屏蔽注释、引号和函数参数的 font 简写中，定位字号和可选行高之后的族名。
  * @param {string} value
  * @returns {number}
  */
@@ -335,25 +369,12 @@ function shorthandFamilyStart(value) {
   const tokens = [...value.matchAll(/[^\s/]+|\//g)];
   let size = -1;
   for (const [i, m] of tokens.entries()) {
-    const token = m[0];
-    if (token === '/') break;
-    if (/^(?:calc|min|max|clamp|var)\(/i.test(token)) {
-      // 函数也可能提供字重。若后面还有明确字号，优先采用后者。
-      size = i;
-      continue;
-    }
-    if (/^(?:normal|italic|oblique|small-caps|bold(?:er)?|lighter)$/i.test(token)) continue;
-    if (/^(?:(?:ultra|extra|semi)-)?(?:condensed|expanded)$/i.test(token)) continue;
-    if (/^[+-]?[\d.]+(?:deg|grad|rad|turn)$/i.test(token)) continue;
-    const number = /^([+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?)([a-z]+|%)?$/i.exec(token);
-    if (number) {
-      const amount = Number(number[1]);
-      if (!number[2] && amount > 0) continue;
-      if (amount >= 0) size = i;
-    } else if (/^(?:x{1,2}-small|small|medium|(?:x{1,3}-)?large|smaller|larger|math)$/i.test(token)) {
-      size = i;
-    }
-    break;
+    const kind = fontTokenKind(m[0]);
+    if (kind === 'prefix') continue;
+    if (kind === 'other') break;
+    // 函数也可能提供字重。若后面还有明确字号，优先采用后者。
+    size = i;
+    if (kind === 'size') break;
   }
   if (size < 0) return -1;
   const family = size + (tokens[size + 1]?.[0] === '/' ? 3 : 1);

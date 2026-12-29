@@ -7,6 +7,7 @@ import { test } from 'node:test';
 
 import {
   completeLockStack,
+  decodeCssText,
   embeddedFamilies,
   languageRules,
   stageReaderFonts,
@@ -15,6 +16,7 @@ import {
   prepareLockedFontFaces,
   supplementalFamilies,
   lockStack,
+  maskCssValues,
   stripEngineUnloadableFontFaces,
 } from './fontlock.mjs';
 
@@ -309,4 +311,38 @@ test('多兆字节的带引号 data 字体不会耗尽调用栈或破坏后续�
   assert.deepEqual([...embeddedFamilies(data)], ['wide']);
   const tail = lockCss(data + 'p{font:600 15px Wide, serif}', new Set(['wide']), ['Locked']).slice(data.length);
   assert.equal(tail, 'p{font:600 15px Wide, "Locked"}');
+});
+
+test('CSS 转义按码点解码，十六进制后的空白、转义换行和字面空格各自处理', () => {
+  assert.equal(decodeCssText('A\\00002c\r\n B\\\r\nC\\\nD\\\fE\\𠀀'), 'A, BCDE𠀀');
+  assert.equal(decodeCssText('A\\20   B\t \n C', true), 'A  B C');
+  assert.equal(decodeCssText('\\0 \\D800 \\110000 '), '\ufffd\ufffd\ufffd');
+});
+
+test('嵌套函数与转义标点不影响等长屏蔽，未闭合参数一直屏蔽到末尾', () => {
+  const value = 'fn('.repeat(32768) + '")};",/* ) */\\),𠀀' + ')'.repeat(32768);
+  const before = 'p{--a:';
+  const after = ';font-family:Book,serif}';
+  const css = before + value + after;
+  assert.equal(maskCssValues(css), before + 'fn(' + '_'.repeat(value.length - 4) + ')' + after);
+  assert.equal(lockCss(css, new Set(['book']), ['Locked']), before + value + ';font-family:Book, "Locked"}');
+  const open = 'fn(\\);font-family:Platform;/* ) */"("';
+  assert.equal(maskCssValues(open), 'fn(' + '_'.repeat(open.length - 3));
+});
+
+test('真实嵌套规则保留最后有效的 src，无候选与只有 local() 的声明分开处理', (t) => {
+  const book = mkdtempSync(join(tmpdir(), 'fl-reader-nested-face-'));
+  t.after(() => rmSync(book, { recursive: true, force: true }));
+  const local = '@font-face{font-family:Local;src:url(missing.ttf);src:local("url(fake.ttf)")}';
+  const absent = '@font-face{font-family:Absent;src:url(missing.ttf);src:bad("url(fake.ttf)")}';
+  const face = '@font-face{font-family:Book;src:url(missing.ttf);src:url(data:font/woff2;base64,AA==)}';
+  const prefix = '@media screen{@supports (display:grid){@layer fonts{';
+  const tail = 'p{font:var(--weight) clamp(1em, calc(4vw + 1px), 2em)/1.5 Book, serif}}}}';
+  const css = prefix + local + absent + face + tail;
+  const embedded = embeddedFamilies(css);
+  assert.deepEqual([...embedded], ['absent', 'book']);
+  assert.equal(lockCss(css, embedded, ['Locked']), css.replace('Book, serif', 'Book, "Locked"'));
+  assert.deepEqual(stripEngineUnloadableFontFaces(css, book), {
+    css: prefix + local + face + tail, problems: { missing: 1 },
+  });
 });

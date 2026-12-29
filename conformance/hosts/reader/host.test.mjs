@@ -217,6 +217,11 @@ test('buildDiag：书内样式表按链接 URL 解码一次，副本保持导入
   assert.equal(readFileSync(join(styles, copy), 'utf8'), css);
   assert.equal(readFileSync(join(literal, copy), 'utf8'), 'p{color:red}');
   assert.equal(readFileSync(join(styles, 'face.css'), 'utf8'), css + bad);
+  const activeImports = new Map([[join(styles, 'face.css'), new Set()]]);
+  assert.equal(buildDiag(page, 'phone-horizontal', { activeImports }), null);
+  const selected = buildDiag(page, 'phone-horizontal', { bookRoot: book, activeImports });
+  assert.deepEqual(selected?.problems, { missing: 1 });
+  assert.equal(existsSync(join(literal, 'face.fl-diag.phone-horizontal.css')), false);
 });
 
 test('buildDiag：带编码的越界、不可解码和远程样式表不写副本', (t) => {
@@ -616,6 +621,10 @@ test('buildDiag：嵌套导入按所在目录查字体，循环和重复边不�
   const phone = new Map([[root, new Set([middle])], [middle, new Set([root])]]);
   const desktop = new Map([[root, new Set([middle])], [middle, new Set([root, leaf])]]);
   assert.equal(buildDiag(page, 'phone-horizontal', book, phone), null);
+  assert.equal(buildDiag(page, 'phone-horizontal', undefined, phone), null);
+  assert.equal(buildDiag(page, 'phone-horizontal', { activeImports: phone }), null);
+  const active = buildDiag(page, 'desktop-vertical', { activeImports: desktop });
+  assert.deepEqual(active?.problems, { missing: 1 });
   const d = buildDiag(page, 'desktop-horizontal', book, desktop);
   assert.ok(d);
   assert.deepEqual(d.problems, { missing: 1 });

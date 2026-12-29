@@ -4,7 +4,7 @@ import { dirname, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { decodeAttribute, decodeCssText, isBookFile, maskCssValues, stripEngineUnloadableFontFaces } from './fontlock.mjs';
 
-export const ACTIVE_IMPORTS_JS = String.raw`(() => {
+export const ACTIVE_IMPORTS_JS = `(() => {
   const visited = new Set();
   const edges = new Map();
   const inline = new Map(Array.from(document.querySelectorAll('style'), (node, i) => [node, 'inline:' + i]));
@@ -74,32 +74,62 @@ export function parseActiveImports(json) {
   return imports;
 }
 
+/** @typedef {{start:number,end:number,href:string,key:string}} Ref */
+/** @typedef {{source:string,text:string,depth:number,refs:Ref[],parents:Set<string>,copy?:string}} Sheet */
+/** @typedef {Map<string, Set<string>> | undefined} ActiveImports */
+
 /**
- * 抽取样式表开头的 @import。注释、引号及函数内部的分隔符不参与切分。
+ * 查询和片段不参与文件查找，原文留在替换区间外。分隔符本身也可能用 CSS 转义书写。
+ * @param {string} href @returns {string}
+ */
+function cssUrlPath(href) {
+  for (const m of href.matchAll(/[?#]|\\(?:[\da-f]{1,6}|.)/gisu)) {
+    const ch = decodeCssText(m[0]);
+    if (ch === '?' || ch === '#') return href.slice(0, m.index);
+  }
+  return href;
+}
+
+/**
+ * 只替换 URL 的路径，保留 url()、引号、空白及后续条件。
+ * @param {string} raw @param {number} offset
+ * @returns {{start:number,end:number,href:string} | null}
+ */
+function importHref(raw, offset) {
+  const func = /^url\(/i.test(raw);
+  const body = func ? raw.slice(4, -1).trim() : raw;
+  const quoted = body.startsWith('"') || body.startsWith("'");
+  if (!quoted && !func) return null;
+  const value = quoted ? body.slice(1, -1) : body;
+  if (!value) return null;
+  const href = cssUrlPath(value);
+  const start = offset + raw.indexOf(body, func ? 4 : 0) + (quoted ? 1 : 0);
+  return { start, end: start + href.length, href: decodeCssText(href) };
+}
+
+/**
+ * 先找顶层分号，再拆导入地址和条件。缺少分号时不在空白或长字符串的每个位置重试。
+ * 注释、引号及函数内部的分隔符已等长屏蔽。遇到块规则即结束导入区。
  * @param {string} css
  * @returns {Generator<{start:number,end:number,href:string,conditional:boolean}>}
  */
 function* imports(css) {
   const masked = maskCssValues(css);
-  const skip = /(?:\s+|@(?:charset|layer)\s+[^{};]*;)/iy;
-  const rule = /@import\s*(url\([^)]*\)|_+)([^;{}]*);/iy;
-  let pos = 0;
-  while (pos < masked.length) {
-    skip.lastIndex = rule.lastIndex = pos;
-    if (skip.test(masked)) { pos = skip.lastIndex; continue; }
-    const m = rule.exec(masked);
-    if (!m) break;
-    pos = rule.lastIndex;
-    const func = m[1].includes('(');
-    const offset = pos - m[2].length - m[1].length - 1;
-    const raw = css.slice(offset, offset + m[1].length);
-    const body = func ? raw.slice(4, -1).trim() : raw;
-    const quote = body[0] === '"' || body[0] === "'";
-    if (!quote && !func) continue;
-    const href = quote ? body.slice(1, -1) : body;
-    if (!href) continue;
-    const start = offset + raw.indexOf(body, func ? 4 : 0) + (quote ? 1 : 0);
-    yield { start, end: start + href.length, href: decodeCssText(href), conditional: !!m[2].trim() };
+  const header = /\s*(@(?:charset|layer)(?=\s)|@import)\s*/iy;
+  const boundary = /[;{}]/g;
+  const address = /url\([^)]*\)|_+/iy;
+  let rule;
+  while ((rule = header.exec(masked))) {
+    const offset = header.lastIndex;
+    boundary.lastIndex = offset;
+    const end = boundary.exec(masked);
+    if (end?.[0] !== ';') return;
+    header.lastIndex = boundary.lastIndex;
+    if (rule[1].toLowerCase() !== '@import') continue;
+    address.lastIndex = offset;
+    if (!address.test(masked)) return;
+    const ref = importHref(css.slice(offset, address.lastIndex), offset);
+    if (ref) yield { ...ref, conditional: !!masked.slice(address.lastIndex, end.index).trim() };
   }
 }
 
@@ -126,7 +156,8 @@ function localSheet(href, source, bookRoot) {
 function copiedHref(source, copy, href) {
   const path = relative(dirname(source), copy).split(sep).map(encodeURIComponent).join('/')
     .replaceAll("'", '%27').replaceAll('(', '%28').replaceAll(')', '%29');
-  return path + (href.match(/[?#].*$/s)?.[0] ?? '');
+  const suffix = href.search(/[?#]/);
+  return suffix < 0 ? path : path + href.slice(suffix);
 }
 
 /**
@@ -134,7 +165,7 @@ function copiedHref(source, copy, href) {
  * @param {string} preferred @param {Set<string>} [reserved] @returns {string}
  */
 export function unusedCopyPath(preferred, reserved = new Set()) {
-  const extension = preferred.match(/\.(?:css|html)$/i)?.[0] ?? '';
+  const extension = /\.(?:css|html)$/i.exec(preferred)?.[0] ?? '';
   const base = preferred.slice(0, preferred.length - extension.length);
   for (let n = 0; ; n++) {
     const candidate = n ? base + '-' + n + extension : preferred;
@@ -145,27 +176,90 @@ export function unusedCopyPath(preferred, reserved = new Set()) {
 }
 
 /**
+ * @param {string} link @param {number} index @param {string} page @param {string} bookRoot
+ * @returns {Ref | null}
+ */
+function linkEntry(link, index, page, bookRoot) {
+  if (!/\srel\s*=\s*["']?stylesheet\b/i.test(link)) return null;
+  const h = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(link);
+  if (!h) return null;
+  const raw = h[1] ?? h[2] ?? h[3];
+  const href = raw.trim();
+  const key = localSheet(decodeAttribute(href), page, bookRoot);
+  if (!key) return null;
+  const end = index + h.index + h[0].length - (h[3] === undefined ? 1 : 0);
+  return { start: end - raw.length, end, href, key };
+}
+
+/**
+ * style 与 link 分别按文档顺序编号，与浏览器采集的启用状态对应。
+ * @param {string} html @param {string} page @param {string} bookRoot @param {ActiveImports} active
+ * @returns {Generator<Ref & {inline?:string}>}
+ */
+function* styleEntries(html, page, bookRoot, active) {
+  let styleIndex = 0;
+  let linkIndex = 0;
+  const tags = /<!--[\s\S]*?-->|(<style\b[^>]*>)([\s\S]*?)<\/style\s*>|<link\b[^>]*>/gi;
+  for (const m of html.matchAll(tags)) {
+    if (m[0].startsWith('<!--')) continue;
+    if (m[1]) {
+      const key = 'inline:' + styleIndex++;
+      if (active && !active.has(key)) continue;
+      const start = m.index + m[1].length;
+      yield { start, end: start + m[2].length, key, href: '', inline: m[2] };
+      continue;
+    }
+    const linkKey = 'disabled-link:' + linkIndex++;
+    if (active?.has(linkKey)) continue;
+    const entry = linkEntry(m[0], m.index, page, bookRoot);
+    if (entry && (!active || active.has(entry.key))) yield entry;
+  }
+}
+
+/**
+ * @param {string} key @param {Sheet} sheet @param {string} bookRoot @param {ActiveImports} active
+ * @returns {Generator<Ref>}
+ */
+function* activeRefs(key, sheet, bookRoot, active) {
+  for (const { href, start, end, conditional } of imports(sheet.text)) {
+    if (!active && conditional) continue;
+    const target = localSheet(href, sheet.source, bookRoot);
+    if (!target || (active && !active.get(key)?.has(target))) continue;
+    yield { start, end, href, key: target };
+  }
+}
+
+/**
+ * 向上标记受影响的入口。先分配全部副本路径，环上的引用才能互相改写。
+ * @param {Map<string,Sheet>} graph @param {Set<string>} dirty @param {string} tag
+ * @returns {void}
+ */
+function planCopies(graph, dirty, tag) {
+  const reserved = new Set();
+  for (const key of dirty) {
+    const sheet = graph.get(key);
+    for (const parent of sheet.parents) dirty.add(parent);
+    if (!key.startsWith('inline:')) sheet.copy = unusedCopyPath(key.replace(/\.css$/i, '.fl-diag.' + tag + '.css'), reserved);
+  }
+}
+
+/**
  * 整页入口共用导入图。广度优先保证同一个文件总是按最浅深度处理。
  * 只有实际删了字体声明的文件及其祖先需要副本，环和多入口共享一份诊断结果。
  * @param {string} html
  * @param {string} page
  * @param {string} bookRoot
  * @param {string} tag
- * @param {Map<string, Set<string>> | undefined} active
+ * @param {ActiveImports} active
  * @param {(file:string,text:string)=>void} write
  * @returns {{html:string, problems:Record<string,number>} | null}
  */
 export function diagnoseStyles(html, page, bookRoot, tag, active, write) {
-  /** @typedef {{start:number,end:number,href:string,key:string}} Ref */
-  /** @typedef {{source:string,text:string,depth:number,refs:Ref[],parents:Set<string>,copy?:string}} Sheet */
   /** @type {Map<string,Sheet>} */
   const graph = new Map();
-  /** @type {Ref[]} */
-  const entries = [];
   /** @type {Record<string,number>} */
   const problems = {};
   const dirty = new Set();
-  const reserved = new Set();
   /** @param {string} key @param {number} depth @param {string} [inline] @returns {void} */
   function add(key, depth, inline) {
     if (graph.has(key)) return;
@@ -177,53 +271,21 @@ export function diagnoseStyles(html, page, bookRoot, tag, active, write) {
     graph.set(key, { source, text: result.css, depth, refs: [], parents: new Set() });
   }
 
-  let styleIndex = 0;
-  let linkIndex = 0;
-  const tags = /<!--[\s\S]*?-->|(<style\b[^>]*>)([\s\S]*?)<\/style\s*>|<link\b[^>]*>/gi;
-  for (const m of html.matchAll(tags)) {
-    if (m[1]) {
-      const key = 'inline:' + styleIndex++;
-      if (active && !active.has(key)) continue;
-      const start = m.index + m[1].length;
-      entries.push({ start, end: start + m[2].length, key, href: '' });
-      add(key, 0, m[2]);
-      continue;
-    }
-    const link = m[0];
-    if (link.startsWith('<!--')) continue;
-    const linkKey = 'disabled-link:' + linkIndex++;
-    if (active?.has(linkKey) || !/\srel\s*=\s*["']?stylesheet\b/i.test(link)) continue;
-    const h = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(link);
-    if (!h) continue;
-    const raw = h[1] ?? h[2] ?? h[3];
-    const href = raw.trim();
-    const key = localSheet(decodeAttribute(href), page, bookRoot);
-    if (!key || (active && !active.has(key))) continue;
-    const end = m.index + h.index + h[0].length - (h[3] === undefined ? 1 : 0);
-    entries.push({ start: end - raw.length, end, href, key });
-    add(key, 0);
-  }
-
+  const entries = [...styleEntries(html, page, bookRoot, active)];
+  for (const entry of entries) add(entry.key, 0, entry.inline);
   // Map 顺序包含遍历期间新增的子表。上限处仍核对本表，但不再展开下一层。
   let budget = 256;
   for (const [key, sheet] of graph) {
     if (sheet.depth >= 16 || budget <= 0) continue;
-    for (const { href, start, end, conditional } of imports(sheet.text)) {
-      if (!active && conditional) continue;
-      const target = localSheet(href, sheet.source, bookRoot);
-      if (!target || (active && !active.get(key)?.has(target))) continue;
-      add(target, sheet.depth + 1);
-      sheet.refs.push({ start, end, href, key: target });
-      graph.get(target).parents.add(key);
+    for (const ref of activeRefs(key, sheet, bookRoot, active)) {
+      add(ref.key, sheet.depth + 1);
+      sheet.refs.push(ref);
+      graph.get(ref.key).parents.add(key);
       if (--budget === 0) break;
     }
   }
   if (!dirty.size) return null;
-  for (const key of dirty) {
-    const sheet = graph.get(key);
-    for (const parent of sheet.parents) dirty.add(parent);
-    if (!key.startsWith('inline:')) sheet.copy = unusedCopyPath(key.replace(/\.css$/i, '.fl-diag.' + tag + '.css'), reserved);
-  }
+  planCopies(graph, dirty, tag);
 
   /** @param {string} text @param {string} source @param {Ref[]} refs @returns {string} */
   function rewrite(text, source, refs) {
