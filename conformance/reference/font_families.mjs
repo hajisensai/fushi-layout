@@ -99,11 +99,23 @@ const generics = new Set([
 ]);
 const wideKeywords = new Set(['inherit', 'initial', 'unset', 'revert', 'revert-layer']);
 
+/** @param {string} css @returns {boolean} */
+function quotedToken(css) {
+  return css.length >= 2 && (css.startsWith('"') || css.startsWith("'")) &&
+    css.at(-1) === css[0] && cssTokenEnd(css, 0, css[0]) === css.length;
+}
+
+/** 保留引号内和转义后的空格，去掉 url() 参数外的 CSS 空白。@param {string} raw @returns {string} */
+export function urlText(raw) {
+  const css = trimCssEnd(raw.replace(/^[ \t\r\n\f]+/, ''));
+  if (!css.startsWith('"') && !css.startsWith("'")) return decodeCssText(css);
+  return quotedToken(css) ? decodeCssText(css.slice(1, -1)) : '';
+}
+
 /** @param {string} raw @returns {Family} */
 function familyToken(raw) {
   const css = trimCssEnd(raw.replace(/^[ \t\r\n\f]+/, ''));
-  const quoted = css.length >= 2 && (css[0] === '"' || css[0] === "'") &&
-    css.at(-1) === css[0] && cssTokenEnd(css, 0, css[0]) === css.length;
+  const quoted = quotedToken(css);
   const name = quoted ? decodeCssText(css.slice(1, -1)) : decodeCssText(css, true);
   const keyword = !quoted && /^[A-Za-z-]+$/.test(name) ? name.toLowerCase() : '';
   const generic = generics.has(keyword) || /^generic\(/i.test(css);
@@ -152,6 +164,7 @@ export const FAMILY_SYNTAX_JS = `(() => {
   ${cssParts}
   ${decodeCssText}
   ${trimCssEnd}
+  ${quotedToken}
   ${familyToken}
   ${familyTokens}
   ${serializedFaceName}

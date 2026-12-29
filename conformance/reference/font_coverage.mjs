@@ -16,7 +16,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 
 import { LAYER_ORDER_ATTR } from './matrix_inject.mjs';
-import { familyTokens, maskCssValues, serializedFaceName } from './font_families.mjs';
+import { familyTokens, maskCssValues, serializedFaceName, urlText } from './font_families.mjs';
 import { foldFamily } from './family_fold.mjs';
 
 /** @typedef {{ family: string, file: string, ranges: Array<[number, number]> | null }} LockedFace */
@@ -161,10 +161,14 @@ export function parseLockedFaces(css, baseDir) {
   const masked = maskCssValues(css);
   /** @type {LockedFace[]} */
   const faces = [];
-  for (const m of masked.matchAll(/@font-face\s*\{([^{}]*)\}/g)) {
-    const block = m[1];
-    const start = m.index + m[0].length - block.length - 1;
-    const body = css.slice(start, start + block.length);
+  for (const m of masked.matchAll(/@font-face[ \t\r\n\f]*\{/gi)) {
+    const start = m.index + m[0].length;
+    const blockEnd = masked.indexOf('}', start);
+    if (blockEnd < 0 || masked.slice(start, blockEnd).includes('{')) {
+      throw new Error('fonts.css 的 @font-face 缺少有效的结束边界');
+    }
+    const block = masked.slice(start, blockEnd);
+    const body = css.slice(start, blockEnd);
     /** @param {RegExp} pattern @returns {string} */
     const value = pattern => {
       const field = pattern.exec(block);
@@ -174,7 +178,9 @@ export function parseLockedFaces(css, baseDir) {
     };
     const [name, extra] = familyTokens(value(/(?:^|;)\s*font-family\s*:\s*([^;]+)/));
     const src = value(/(?:^|;)\s*src\s*:\s*([^;]+)/);
-    const url = /^url\(\s*(["']?)(.*?)\1\s*\)/.exec(src)?.[2];
+    // 按等长遮罩定位右括号。引号和转义中的括号属于路径，不能在长空白上反复回溯。
+    const end = maskCssValues(src).indexOf(')', 4);
+    const url = /^url\(/i.test(src) && end >= 4 ? urlText(src.slice(4, end)) : '';
     const range = /(?:^|;)\s*unicode-range\s*:\s*([^;]+)/.exec(block)?.[1];
     if (extra || !name.quoted || !name.name || !url) {
       throw new Error(`fonts.css 的 @font-face 缺少 font-family 或 src：${body.trim()}`);

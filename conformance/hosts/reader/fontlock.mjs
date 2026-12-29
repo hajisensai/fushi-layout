@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, copyFileSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { assertLockedFontHash, parseLockedFaces } from '../../reference/font_coverage.mjs';
-import { decodeCssText, familyTokens, maskCssValues, trimCssEnd } from '../../reference/font_families.mjs';
+import { familyTokens, maskCssValues, trimCssEnd, urlText } from '../../reference/font_families.mjs';
 import { foldFamily } from '../../reference/family_fold.mjs';
 
 export { decodeCssText, maskCssValues } from '../../reference/font_families.mjs';
@@ -139,12 +139,6 @@ export function prepareLockedFontFaces(fontsDir, extractDir) {
   });
 }
 
-/** @param {string} raw @returns {string} */
-function urlText(raw) {
-  const quoted = raw.length >= 2 && (raw[0] === '"' || raw[0] === "'") && raw.at(-1) === raw[0];
-  return decodeCssText(quoted ? raw.slice(1, -1) : raw);
-}
-
 /**
  * 只有独立的 url() 候选才读路径。仅有 local() 的声明清空前一个 src 的 URL，
  * 完全没有候选的无效声明则忽略。
@@ -158,7 +152,7 @@ function sourceUrls(value, masked) {
     urls ??= [];
     if (src[1].toLowerCase() !== 'url') continue;
     const end = src.index + src[0].length - 1;
-    const raw = value.slice(end - src[2].length, end).trim();
+    const raw = value.slice(end - src[2].length, end);
     const href = urlText(raw);
     if (href) urls.push(href);
   }

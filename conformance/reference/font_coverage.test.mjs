@@ -74,6 +74,15 @@ test('parseCmap：format 4 与 format 12，映射到 glyph 0 的不算覆盖', (
   assert.deepEqual([...f12].sort((a, b) => a - b), [0x4e00, 0x4e01, 0x4e02]);
 });
 
+test('锁定字体 URL 按语法处理嵌套标点与转义，拒绝空值或截断的长参数', () => {
+  const face = src => parseLockedFaces('@font-face{font-family:"Demo";src:' + src + '}', tmpdir());
+  assert.equal(face('URL( "files/a)b.ttf" ) format("truetype")')[0].file, join(tmpdir(), 'files/a)b.ttf'));
+  assert.equal(face(String.raw`url(files/a\29 b.ttf)`)[0].file, join(tmpdir(), 'files/a)b.ttf'));
+  const padding = ' '.repeat(100_000);
+  assert.throws(() => face('url(' + padding + ')'), /缺少/);
+  assert.throws(() => face('url(' + padding + 'files/a.ttf'), /缺少/);
+});
+
 test('parseUnicodeRange / parseLockedFaces / splitFontFamilies', () => {
   assert.deepEqual(parseUnicodeRange('U+0000-00FF, U+4??, u+20AC'), [
     [0, 0xff],

@@ -80,7 +80,7 @@ function hex(cp) {
 function renderRow({ first, last, step, target }) {
   const value = target.length === 1
     ? 'Range(' + hex(first) + ', ' + hex(target[0]) + ', ' + step + ')'
-    : 'Text("' + target.map(cp => '\\u{' + cp.toString(16) + '}').join('') + '")';
+    : 'Text("' + target.map(cp => String.raw`\u{${cp.toString(16)}}`).join('') + '")';
   return '    (' + hex(last) + ', ' + value + '),';
 }
 
