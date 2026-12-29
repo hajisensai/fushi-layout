@@ -424,6 +424,10 @@ test('词间裁剪仅匹配唯一的字形前进区间，歧义、非矩形与�
     return [...html.matchAll(/class="heat-cell([^"]*)"/g)].filter((match) => !match[1].includes('heat-layout-fallback')).length;
   };
   assert.equal(count([push, run, pop]), 0);
+  const square = { ...clip, radii: [[0, 0], [0, 0], [0, 0], [0, 0]] };
+  assert.equal(count([{ op: 'push', clip: square }, run, pop]), 0);
+  assert.equal(count([push, run, pop, pop]), 2);
+  assert.equal(count([push, run, pop, { op: 'push_effect' }, run, pop]), 2);
   assert.equal(count([push, { op: 'push', clip: null }, run, pop, pop]), 0);
   assert.equal(count([push, { ...run, linear: [0, 1, -1, 0] }, pop]), 2);
   assert.equal(count([push, { ...run, linear: [1, 0, 0.25, 1] }, pop]), 2);
@@ -1298,6 +1302,22 @@ test('各片段均只有一行时，不把跨栏高差当行距', () => {
   assert.deepEqual(a.lineSteps, []);
 });
 
+test('中间空白栏不截断段落，前栏的末行计入填充率，窄缝也计为字距观测', () => {
+  const rect = { x: 0, y: 0, width: 340, height: 100 };
+  const fragments = [240, 120, 0].map(x => ({ ...rect, x, width: 100 }));
+  const clusters = [
+    makeCluster(0, '甲', 240, 0, 40), makeCluster(1, '乙', 280.25, 0, 39.75),
+    makeCluster(2, ' ', 120, 36, 20), makeCluster(3, '丙', 0, 70, 20),
+  ];
+  const root = { tag: 'p', rect, fragments, texts: [{ clusters }] };
+  const analysis = analyzeLayoutDump({ root });
+  assert.deepEqual(analysis.lines.map(l => l.contentWidth), [80, 20]);
+  assert.equal(analysis.metrics.avgFillRatio, 0.8);
+  assert.deepEqual(analysis.lineSteps, []);
+  assert.equal(analysis.spacingSampleCount, 1);
+  assert.deepEqual(analysis.spacingGaps, []);
+});
+
 test('相接的栏没有栏沟，跨栏字素交错时仍各自按 2px 容差聚行', () => {
   const rect = { x: 0, y: 0, width: 120, height: 24 };
   const fragments = [0, 60].map(x => ({ ...rect, x, width: 60 }));
@@ -1507,6 +1527,31 @@ test('分组内的局部前进量不证明书写方向，直接侧转的字形�
   assert.ok(uncertain.includes('方向未核实'));
   assert.doesNotMatch(uncertain, /优于基线|持平|需关注/);
   assert.equal(analyze({ ...run, linear: undefined }).flowEvidence, 'unverified');
+});
+
+test('描边字形可核对方向但不提供正文基线，缺测时逐项保留判定依据', () => {
+  const rect = { x: 0, y: 0, width: 80, height: 90 };
+  const clusters = [0, 30, 60].map((y, i) => makeCluster(i, '文', 0, y, 20));
+  const dump = { root: { tag: 'p', rect, texts: [{ clusters }] } };
+  const stroke = { op: 'glyph_stroke', linear: [1, 0, 0, 1],
+    glyphs: [{ x: 0, y: 12, x_advance: 20, y_advance: 0 }] };
+  const frame = { schema: 'fl-display/2', commands: [stroke] };
+  const analysis = analyzeLayoutDump(dump, frame);
+  assert.equal(analysis.flowEvidence, 'horizontal-advances');
+  assert.deepEqual(analysis.baselineYs, [16, 46, 76]);
+  assert.deepEqual(analysis.baselineCoverage, {
+    matchedLines: 0, estimatedLines: 3, matchedSteps: [], matchedStepStdDev: null,
+  });
+  const unbalanced = analyzeLayoutDump(dump, { ...frame, commands: [stroke, { op: 'pop' }] });
+  assert.equal(unbalanced.flowEvidence, 'unverified');
+  const html = renderWorkbenchHtml({ cases: [{ baseline: { analysis }, publication: { analysis: unbalanced } }] });
+  const table = html.match(/<tbody>([\s\S]*?)<\/tbody>/)[1];
+  assert.deepEqual([...table.matchAll(/<span class="badge neutral">([^<]+)<\/span>/g)].map(m => m[1]),
+    ['基线覆盖不完整', '方向未核实', '样本不足', '行数 3 → 3']);
+  assert.match(html, /段内实测步长 0 个，样本不足，未计算其标准差。/);
+  const sideways = analyzeLayoutDump(dump, { ...frame, commands: [{ ...stroke, linear: [0, 1, -1, 0] }] });
+  assert.equal(sideways.flowEvidence, 'nonhorizontal-glyph-axis');
+  assert.equal(sideways.metrics, null);
 });
 
 test('不从矩阵标签及零前进量猜测方向，旧列表的纵向前进量仍能阻止误判', () => {
