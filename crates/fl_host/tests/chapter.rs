@@ -2211,3 +2211,67 @@ fn cfi_offsets_use_xml_utf16_and_grapheme_coverage_without_rounding() {
         );
     }
 }
+
+/// Ahem 每字 16px。盒的行首在 -40px、长 30px，第 5 个字符起于 -40+5*16=40px，溢出到页内。
+/// 其余正文都在第 1 页，落在第 0 页只能依据目标自身的字素。
+#[test]
+fn cfi_text_overflowing_an_offpage_box_lands_on_its_own_visible_glyphs() {
+    for (mode, inside, outside) in [
+        (
+            "horizontal-tb",
+            "left:-40px;top:60px;width:30px",
+            "left:-400px;top:60px;width:30px",
+        ),
+        (
+            "vertical-rl",
+            "top:-40px;left:100px;height:30px",
+            "top:-400px;left:100px;height:30px",
+        ),
+    ] {
+        let open = |place: &str| {
+            let mut host = Endpoint::package(Arc::new(Pack));
+            let mut req = chapter(
+                &format!(
+                    "<div style='position:absolute;white-space:nowrap;{place}' id='box'>abcdefgh</div>\
+                     <div style='position:absolute;white-space:nowrap;{place}'><b id='in'>abcdefgh</b></div>\
+                     <p style='break-before:page'>tail</p>"
+                ),
+                3,
+            );
+            req["view"] = settings(mode, 16);
+            let page = call(&mut host, req).unwrap();
+            (host, page)
+        };
+        let (mut host, page) = open(inside);
+        for fragment in [
+            "epubcfi(/4/2/1:5)",
+            "epubcfi(/4/2/1:8)",
+            "epubcfi(/4/2/1:0)",
+            "epubcfi(/4/4/2/1:5)",
+        ] {
+            let hit = cfi_fragment(&mut host, &page, fragment)
+                .unwrap_or_else(|e| panic!("{fragment} {mode} {e:?}"));
+            assert_eq!(hit.metadata["page"], 0, "{fragment} {mode}");
+        }
+        // 元素本身没有落点，不能借用自己或他人的文字。
+        for fragment in ["box", "epubcfi(/4/2)", "epubcfi(/4/2/0)", "epubcfi(/4/4)"] {
+            assert!(
+                matches!(
+                    cfi_fragment(&mut host, &page, fragment),
+                    Err(Error::InvalidRange)
+                ),
+                "{fragment} {mode}"
+            );
+        }
+        let (mut host, page) = open(outside);
+        for fragment in ["box", "in", "epubcfi(/4/2/1:5)", "epubcfi(/4/4/2/1:5)"] {
+            assert!(
+                matches!(
+                    cfi_fragment(&mut host, &page, fragment),
+                    Err(Error::InvalidRange)
+                ),
+                "{fragment} {mode}"
+            );
+        }
+    }
+}

@@ -125,6 +125,19 @@ impl ScriptDom {
         self.template_contents.get(&id).copied()
     }
 
+    /// 节点所在的树是否没有浏览上下文：模板内容，或 DOMParser / createHTMLDocument 建出的文档。
+    pub(crate) fn in_inert_tree(&self, id: NodeId) -> bool {
+        let mut root = id;
+        while let Some(parent) = self.nodes.get(root).and_then(|n| n.parent) {
+            root = parent;
+        }
+        match self.nodes.get(root).map(|n| &n.kind) {
+            Some(NodeKind::Document) => root != self.document,
+            Some(NodeKind::DocumentFragment) => self.template_contents.values().any(|&c| c == root),
+            _ => false,
+        }
+    }
+
     /// 序列化时用来代替子节点的节点：模板元素序列化它的模板内容（HTML 片段序列化算法），
     /// 其余节点就是自身。模板还没有内容片段时返回 `None`（序列化为空）。
     pub(crate) fn serialization_children_of(&self, id: NodeId) -> Option<&[NodeId]> {

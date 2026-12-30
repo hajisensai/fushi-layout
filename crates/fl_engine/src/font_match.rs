@@ -1100,6 +1100,7 @@ impl FontRegistry {
                     },
                     ranges: source.ranges.clone(),
                     caps: source.caps,
+                    author: source.author,
                 }
             })
             .collect();
@@ -1112,15 +1113,19 @@ impl FontRegistry {
 impl FontRegistry {
     /// 解析 ch / ex 等长度与最终绑定字形必须看见同一族栈。
     /// 只有裸的 ASCII 通用族关键字受隔离，已带引号或非 ASCII 的具体族名仍参与匹配。
+    /// 受隔离的关键字跳过作者声明的字面，改用宿主为该通用族登记的字面。
     fn prepare_stack(&self, names: &mut Vec<String>, strings: &mut Option<std::sync::Arc<[bool]>>) {
         if !self.named_generics.is_empty() {
             let quotes = strings.take();
             let mut quoted = quotes.iter().flat_map(|v| v.iter());
             let mut retained = Vec::new();
-            names.retain(|name| {
+            names.retain_mut(|name| {
                 let literal = quoted.next() == Some(&true);
-                if !literal && is_named_generic(self, name) {
-                    return false;
+                if !literal {
+                    let Some(used) = self.generic_keyword_family(name) else {
+                        return false;
+                    };
+                    *name = used;
                 }
                 if quotes.is_some() {
                     retained.push(literal);
@@ -1144,10 +1149,6 @@ impl FontRegistry {
         self.prepare_stack(&mut names, &mut strings);
         std::borrow::Cow::Owned(names)
     }
-}
-
-fn is_named_generic(fonts: &FontRegistry, name: &str) -> bool {
-    super::is_generic_family(name) && fonts.named_generics.contains(&name.to_ascii_lowercase())
 }
 
 /// 样式计算完成后，把每个样式（含伪元素样式）的族栈换成匹配后的实例族。

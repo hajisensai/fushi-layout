@@ -557,6 +557,8 @@ struct RegisteredFace {
     ranges: Vec<(u32, u32)>,
     /// `@font-face` 的 font-weight / font-stretch / font-style 描述符范围。
     caps: FontCapabilities,
+    /// 由作者的 `@font-face` 声明。无引号的通用族关键字不匹配这类字面。
+    author: bool,
 }
 
 impl RegisteredFace {
@@ -674,13 +676,56 @@ impl FontRegistry {
         }
     }
 
-    /// 只记录实际加载成功的作者声明，宿主直接登记的同名字体仍按原键使用。
+    /// 只记录实际加载成功的作者声明，把刚追加的字面标为作者来源。
+    /// 宿主为同名通用族登记的字面仍供裸关键字使用。
     pub(crate) fn record_css_family(&mut self, family: &str) {
         // 具体族 ſerif 会折叠到 serif。裸 serif 仍是 ASCII 关键字，不能因此选中该字体。
         let key = normalize_family(family);
         if is_generic_family(&key) {
+            if let Some(face) = self.faces.get_mut(&key).and_then(|faces| faces.last_mut()) {
+                face.author = true;
+            }
+            self.isolate_generic(&key);
             self.named_generics.insert(key);
         }
+    }
+
+    /// 作者占用了通用族的名称后，把宿主登记的字面另存一份内部族，作为裸关键字的匹配对象。
+    /// 带引号的名称仍按原族匹配全部字面。字体数据和派生缓存与原字面共享。
+    fn isolate_generic(&mut self, key: &str) {
+        let alias = generic_alias(key);
+        let mut host: Vec<_> = self
+            .faces
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter(|face| !face.author)
+            .cloned()
+            .collect();
+        let several = host.len() > 1;
+        for (i, face) in host.iter_mut().enumerate() {
+            face.font.family = if several {
+                format!("{alias}\0{i}")
+            } else {
+                alias.clone()
+            };
+        }
+        self.bindings.invalidate_family(&alias);
+        if host.is_empty() {
+            self.faces.remove(&alias);
+        } else {
+            self.faces.insert(alias, host);
+        }
+    }
+
+    /// 裸通用关键字实际使用的族名。作者没有声明同名字族时就是关键字自身，
+    /// 有同名声明而宿主未登记时没有可用的字族。
+    fn generic_keyword_family(&self, name: &str) -> Option<String> {
+        let key = name.to_ascii_lowercase();
+        if !is_generic_family(name) || !self.named_generics.contains(&key) {
+            return Some(name.to_owned());
+        }
+        Some(generic_alias(&key)).filter(|alias| self.faces.contains_key(alias))
     }
 
     /// 登记宿主回退字体或子文档帧中的独立字面。内部键以 NUL 开头，
@@ -694,6 +739,7 @@ impl FontRegistry {
             ranges: Vec::new(),
             // 子文档的字体已带匹配实例，本文档不再按描述符分组。
             caps: FontCapabilities::default(),
+            author: false,
         });
     }
 
@@ -771,7 +817,12 @@ impl FontRegistry {
     /// 从原始字节注册一个 @font-face 字体（供本地文件与 data: URL 共用）。
     pub fn load_bytes(&mut self, family: &str, bytes: Vec<u8>) -> Result<(), String> {
         check_family_name(family)?;
-        self.load_bytes_with_ranges(family, bytes, &[])
+        self.load_bytes_with_ranges(family, bytes, &[])?;
+        let key = normalize_family(family);
+        if self.named_generics.contains(&key) {
+            self.isolate_generic(&key);
+        }
+        Ok(())
     }
 
     pub(crate) fn load_bytes_with_ranges(
@@ -839,6 +890,7 @@ impl FontRegistry {
             },
             ranges: ranges.to_vec(),
             caps,
+            author: false,
         });
     }
 
@@ -1730,6 +1782,11 @@ fn shard_key(family: &str) -> Option<(&str, usize)> {
 }
 
 const INSTANCE_MARKER: &str = "\0instance-";
+
+/// 宿主为通用族登记的字面在作者声明同名字族后的内部族名，见 [`FontRegistry::isolate_generic`]。
+fn generic_alias(key: &str) -> String {
+    format!("\0generic-{key}")
+}
 
 /// CSS 通用字族按关键字比较。带引号的同名具体字族由调用方区分。
 pub(crate) fn is_generic_family(family: &str) -> bool {

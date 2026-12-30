@@ -490,3 +490,79 @@ mod matching {
         assert!(!font.synthetic_bold() && !font.synthetic_italic());
     }
 }
+
+/// CSS Fonts 4 §2.1：空字符串是有效的 `<family-name>`，赢得层叠后匹配不到字体。
+#[test]
+fn an_empty_family_name_overrides_lower_priority_and_inherited_families() {
+    use fl_engine::fonts::font_match::bind_styles;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/assets");
+    for (rule, size) in [
+        (r#"font-family:"""#, 16.),
+        (r#"font-family:"", ''"#, 16.),
+        (r#"font:20px """#, 20.),
+    ] {
+        for lower in ["p{font-family:A}", "p{font-family:monospace}", ""] {
+            let dom = DomTree::parse(&format!(
+                r#"<style>@font-face{{font-family:A;src:url(ahem.woff)}}
+                @font-face{{font-family:B;src:url(ahem.woff2)}}
+                body{{font-family:B}} {lower} #x{{{rule}}}</style><p id=x>A</p>"#
+            ));
+            let mut fonts = FontRegistry::new();
+            let engine = load_document_styles(&dom, &root, None, &mut fonts).unwrap();
+            let mut styles = engine.compute_tree_with_viewport(&dom, 420., 420.);
+            bind_styles(&mut styles, &mut fonts);
+            let (_, style) = styles
+                .iter()
+                .find(|(id, _)| dom.attr(**id, "id") == Some("x"))
+                .unwrap();
+            assert!(style.font_family.is_empty(), "{lower} {rule}");
+            // 被覆盖的 monospace 也不能留下 13px 的默认字号。
+            assert_eq!(style.font_size, size, "{lower} {rule}");
+            assert!(fonts.resolve_for_char(&style.font_family, 'A').is_none());
+        }
+    }
+}
+
+/// CSS Fonts 4 §2.1.1：裸关键字不匹配作者的同名字族，但宿主为通用族登记的字体仍然有效。
+#[test]
+fn host_generic_fonts_survive_an_author_face_with_the_same_name() {
+    use fl_engine::fonts::font_match::bind_styles;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/assets");
+    let host = root.join("ahem.woff");
+    let dom = DomTree::parse(
+        r#"<style>@font-face{font-family:"serif";src:url(emoji-variants.woff)}
+        #generic{font-family:SERIF} #named{font-family:"serif"}</style>
+        <p id=generic>A</p><p id=named>B</p>"#,
+    );
+    for late in [false, true] {
+        let mut fonts = FontRegistry::new();
+        if !late {
+            fonts.load_file("serif", &host).unwrap();
+        }
+        let engine = load_document_styles(&dom, &root, None, &mut fonts).unwrap();
+        if late {
+            // 追加登记不替换作者的字面，先后次序不影响裸关键字的结果。
+            fonts
+                .load_bytes("serif", std::fs::read(&host).unwrap())
+                .unwrap();
+        }
+        let mut styles = engine.compute_tree_with_viewport(&dom, 420., 420.);
+        bind_styles(&mut styles, &mut fonts);
+        let mut reference = FontRegistry::new();
+        reference.load_file("host", &host).unwrap();
+        let expected = &reference.get("host").unwrap().data;
+        let uses_host = |id: &str| {
+            let (_, style) = styles
+                .iter()
+                .find(|(node, _)| dom.attr(**node, "id") == Some(id))
+                .unwrap();
+            let stack = &style.font_family;
+            let space = fonts.primary_font(stack).unwrap();
+            assert!(std::ptr::eq(space, fonts.get(&space.family).unwrap()));
+            fonts.resolve_for_char(stack, 'A').unwrap().data == *expected
+        };
+        assert!(uses_host("generic"), "{late}");
+        // 带引号的名称同时匹配两种来源，两个字体都有 A，后登记的优先。
+        assert_eq!(uses_host("named"), late);
+    }
+}

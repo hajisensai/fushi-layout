@@ -152,10 +152,28 @@ pub(super) fn anchor_box(layout: &LayoutOutput, id: NodeId, node: &BoxNode) -> O
     (r.width > 0. && r.height > 0.).then_some(r)
 }
 
+/// 可达元素自身的落点。不可达的元素（未建盒、不可见或位于隐藏内容中）不登记。
+#[derive(Clone, Copy)]
+enum Landing<T> {
+    At(Mark<T>),
+    /// 空锚点或 display:contents，没有自己的盒，可以顺着正文找位置。
+    Empty,
+    /// 实体盒完全在页带外或被变换压平。元素本身没有落点，溢出到页内的自身文字仍可定位。
+    Outside,
+}
+
+impl<T: Copy> Landing<T> {
+    fn mark(self) -> Option<Mark<T>> {
+        match self {
+            Self::At(mark) => Some(mark),
+            Self::Empty | Self::Outside => None,
+        }
+    }
+}
+
 pub(super) struct Fragments<T> {
     names: HashMap<String, NodeId>,
-    // 元素不在表中表示不可达。None 表示空锚点或 display:contents。
-    elements: HashMap<NodeId, Option<Mark<T>>>,
+    elements: HashMap<NodeId, Landing<T>>,
     hidden_contents: std::collections::HashSet<NodeId>,
     frames: HashMap<NodeId, fl_engine::transform3d::HitRegion>,
 }
@@ -247,21 +265,24 @@ impl<T: Copy> Fragments<T> {
             };
             // 只有空锚点和无盒容器可以顺着正文找位置。实体盒完全在页带外或被变换
             // 压平时，不能借用前后可见的字素伪造此目标的落点。
-            if mark.is_none()
-                && state.kind == BoxKind::Normal
-                && (node
-                    .fragment_rects()
-                    .iter()
-                    .any(|r| r.width > 0. && r.height > 0.)
-                    || layout
-                        .script_geometry
-                        .layout_rects
-                        .get(&id)
-                        .is_some_and(|r| r.width > 0. && r.height > 0.))
-            {
-                continue;
-            }
-            result.elements.insert(id, mark);
+            let solid = || {
+                state.kind == BoxKind::Normal
+                    && (node
+                        .fragment_rects()
+                        .iter()
+                        .any(|r| r.width > 0. && r.height > 0.)
+                        || layout
+                            .script_geometry
+                            .layout_rects
+                            .get(&id)
+                            .is_some_and(|r| r.width > 0. && r.height > 0.))
+            };
+            let landing = match mark {
+                Some(mark) => Landing::At(mark),
+                None if solid() => Landing::Outside,
+                None => Landing::Empty,
+            };
+            result.elements.insert(id, landing);
         }
         for (name, id) in named {
             result.names.entry(name.to_owned()).or_insert(id);
@@ -279,8 +300,8 @@ impl<T: Copy> Fragments<T> {
         // 普通带面积的片段无需建立文字索引。
         let id = self.names.get(fragment).copied();
         if let Some(key) = id {
-            if let Some(page) = self.elements.get(&key).ok_or(INVALID)? {
-                return Ok(Hit::plain(*page));
+            if let Some(page) = self.elements.get(&key).ok_or(INVALID)?.mark() {
+                return Ok(Hit::plain(page));
             }
         } else if !fragment.starts_with("epubcfi(") {
             return Err(INVALID);
@@ -314,7 +335,8 @@ impl<T: Copy> Fragments<T> {
         point: Point,
         position: impl Fn(&Rect) -> Option<T>,
     ) -> Result<Hit<T>, Error> {
-        let direct = self.elements.get(&point.owner).ok_or(INVALID)?;
+        let landing = *self.elements.get(&point.owner).ok_or(INVALID)?;
+        let direct = landing.mark();
         if let Destination::Media { seconds, percent } = point.dest {
             let mark = direct.ok_or(INVALID)?;
             return Ok(Hit {
@@ -327,26 +349,34 @@ impl<T: Copy> Fragments<T> {
         }
         if point.dest == Destination::Element && point.bias != Bias::Before {
             if let Some(page) = direct {
-                return Ok(Hit::plain(*page));
+                return Ok(Hit::plain(page));
             }
         }
+        // 盒在页外时只有文本偏移可以落在自身的可见字素上，不借用其他元素的内容。
+        let own = match landing {
+            Landing::Outside if point.dest == Destination::Text => Some(point.owner),
+            Landing::Outside => return Err(INVALID),
+            _ => None,
+        };
         if self.hidden_contents.contains(&point.owner) && point.dest != Destination::Element {
             return Err(INVALID);
         }
         let mut marks = Markers::new(point.key);
-        self.collect(source, source.dom, model, &mut marks, position);
-        let mark = marks.choose(point.bias).or(*direct).ok_or(INVALID)?;
+        self.collect(source, model, &mut marks, own, position);
+        let mark = marks.choose(point.bias).or(direct).ok_or(INVALID)?;
         Ok(Hit::plain(mark))
     }
 
+    /// 收集候选落点。`own` 有值时只取直接属于该元素的字素。
     fn collect(
         &self,
         source: &Source<'_>,
-        dom: &DomTree,
         model: &Model,
         marks: &mut Markers<T>,
+        own: Option<NodeId>,
         position: impl Fn(&Rect) -> Option<T>,
     ) {
+        let dom = source.dom;
         let ids: HashMap<_, _> = model
             .paths
             .iter()
@@ -371,6 +401,9 @@ impl<T: Copy> Fragments<T> {
             let Some(&text) = dom.node(id).children.get(span.source.node_index as usize) else {
                 continue;
             };
+            if own.is_some_and(|owner| owner != id) {
+                continue;
+            }
             if !self.elements.contains_key(&id) || self.hidden_contents.contains(&id) {
                 continue;
             }
@@ -380,8 +413,11 @@ impl<T: Copy> Fragments<T> {
             }
         }
         // 相邻内容可能只有图，没有字素。不能把包含块本身误当成空锚点前的一段内容。
+        if own.is_some() {
+            return;
+        }
         for (&id, &n) in &self.elements {
-            if let Some(page) = n {
+            if let Some(page) = n.mark() {
                 if matches!(
                     dom.tag_name(id),
                     Some(

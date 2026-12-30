@@ -381,6 +381,7 @@ function installDom(global, native, options) {
 
   // 监听器表：target → (type → 内部列表 [{fn, capture, once}])。列表与记录都不带原型。
   function addListener(target, type, fn, capture, once, passive) {
+    if (type === 'toggle') native.observeToggle();
     let map = mapGet(listenerMap, target);
     if (!map) {
       map = new NativeMap();
@@ -1718,6 +1719,7 @@ function installDom(global, native, options) {
       capture: false,
       once: false,
     };
+    if (type === 'toggle') native.observeToggle();
     let map = mapGet(listenerMap, target);
     if (!map) {
       map = new NativeMap();

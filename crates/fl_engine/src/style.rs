@@ -3819,10 +3819,8 @@ fn apply_writing_and_font_declaration(
             }
             if let Some(mut families) = fl_script::shorthand::font_families(val) {
                 // 空名不参与字体回退。与引号标记一起过滤，避免后续同名通用族错位。
+                // 只有空名时声明仍然有效，须清掉低优先级或继承的字族，随后走默认回退。
                 families.retain(|(name, _)| !name.is_empty());
-                if families.is_empty() {
-                    return true;
-                }
                 style.font_monospace =
                     matches!(&families[..], [(name, false)] if font_size::is_monospace(&[name]));
                 style.family_strings = families
