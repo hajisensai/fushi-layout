@@ -1315,7 +1315,6 @@ impl<'a> LayoutContext<'a> {
                     let piece_start_x = piece_start_x + justify_before;
                     if let Some(a) = a {
                         // 原子盒在 (0, 0) 处按外边距盒排过一次，这里整体平移到行内位置。
-                        self.shift_subtree_x(elem_id, piece_start_x);
                         let y = if self.style(elem_id).align_top {
                             geom.top
                         } else if self.style(elem_id).align_bottom {
@@ -1327,7 +1326,7 @@ impl<'a> LayoutContext<'a> {
                                 - self.inline_shift(owner, container_id, Some(geom))
                                 - a.baseline
                         };
-                        self.shift_subtree_y(elem_id, y);
+                        self.shift_atomic(elem_id, piece_start_x, y);
                         let owner = self.dom.node(elem_id).parent.unwrap_or(container_id);
                         self.record_line_ancestors(
                             inline_elem_bounds,

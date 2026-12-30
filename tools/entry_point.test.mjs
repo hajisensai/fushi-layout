@@ -18,6 +18,7 @@ test('经过目录联接或符号链接启动也必须执行检查，不能悄�
   });
   // 只传无效参数，在没有语料和报告的目录运行。每个入口都必须报错且不产生副作用。
   for (const file of [
+    'crates/fl_engine/scripts/check_imports.mjs',
     'conformance/hosts/corpus/report.mjs',
     'conformance/hosts/srs/run.mjs',
     'third_party/check_vendor.mjs',
@@ -47,4 +48,15 @@ test('从标准输入导入校验工具不触发主程序', () => {
   });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, '');
+});
+
+test('命令行参数不是现存路径时，导入模块不触发主程序也不报错', () => {
+  for (const arg of ['no-such-arg', 'tools/entry_point.mjs/x']) {
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e',
+      "await import('./tools/verify_paragraph_boxes.mjs'); console.log('ok');", arg], {
+      cwd: repo, encoding: 'utf8', windowsHide: true,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), 'ok');
+  }
 });

@@ -9,6 +9,14 @@ if (!files.length || pending.size !== files.length) throw new Error('浏览器�
 
 // 逐文件串行运行，避免多个 Chromium 进程争用同一台机器时干扰取样。
 const tests = run({ files, concurrency: 1 });
+// 整组跳过（describe.skip / todo）不计入汇总的用例数，只在该组自己的事件里带标记。
+/** @param {{name: string, file?: string, skip?: string | boolean, todo?: string | boolean}} event */
+function rejectSkipped({ name, file, skip, todo }) {
+  if (skip === undefined && todo === undefined) return;
+  console.error('浏览器测试被跳过或标为待办', file, name);
+  process.exitCode = 1;
+}
+tests.on('test:pass', rejectSkipped);
 tests.on('test:fail', () => { process.exitCode = 1; });
 tests.on('test:summary', ({ file, counts, success }) => {
   if (!file) return;

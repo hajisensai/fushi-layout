@@ -1167,6 +1167,23 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// 把行内的原子项从排版原点平移到行内位置。
+    ///
+    /// 只有盒边的空行内盒借用原子项占位，但它不建立格式化上下文：其中的浮动（含首字下沉的
+    /// `::first-letter`）属于外层块格式化上下文，已由 [`Self::place_float`] 放在最终坐标
+    /// （CSS 2.1 §9.5），因此只移动盒自身。其余原子盒的内容以盒为原点，整棵子树一起移动。
+    pub(super) fn shift_atomic(&mut self, elem: NodeId, dx: f64, dy: f64) {
+        if !self.is_edge_only_inline(elem) {
+            self.shift_subtree_x(elem, dx);
+            self.shift_subtree_y(elem, dy);
+            return;
+        }
+        if let Some(rect) = self.box_rects.get_mut(&elem) {
+            rect.x = snap_layout_unit(rect.x + dx);
+            rect.y = snap_layout_unit(rect.y + dy);
+        }
+    }
+
     /// 水平平移可见子树（跳过 `display: none` 节点），用于竖排右对齐与水平外边距折叠对齐。
     pub(super) fn shift_subtree_x(&mut self, root: NodeId, dx: f64) {
         if self.reflow_absent(root) {
@@ -1219,6 +1236,8 @@ impl<'a> LayoutContext<'a> {
         }
         self.display_items.transform(root, 1., 1., 0., dy);
         self.exclusions.shift_node(root, 0., dy);
+        // 竖排排除区的行内向是物理 y（vertical_floats.rs）。
+        self.vertical_exclusions.shift_node(root, dy, 0.);
         if self.style(root).display == Display::None {
             return;
         }

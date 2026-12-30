@@ -968,6 +968,8 @@ impl<'a> LayoutContext<'a> {
         // 本容器内容区块起始边在竖排 BFC 中的偏移，以及这里放下的浮动（平行流，不推进 cursor）。
         let base = self.vertical_flow_base;
         let mut floats_placed: Vec<(NodeId, f64, f64)> = Vec::new();
+        // 避让浮动的独立格式化上下文在各自的行内区间内对齐。
+        let mut bands: BTreeMap<NodeId, (f64, f64)> = BTreeMap::new();
 
         // 与横排 `layout_block_children` 及 `vertical_intrinsic_content_heights` 一致：
         // 将混合块级容器内的连续直接文本 / 行内子节点编组为匿名竖排行内流，绝不静默丢弃裸文本。
@@ -1066,15 +1068,11 @@ impl<'a> LayoutContext<'a> {
             }
             let is_none = self.style(child).display == Display::None;
             // 子盒的预期块向位置（排版前）：供其内部浮动与列在 BFC 坐标中求交，并处理 clear。
-            let (expected, cleared) = if is_none {
+            let (mut expected, mut fixed_start) = if is_none {
                 (cursor_b, false)
             } else {
+                let child_start = self.vertical_start_margin(child, content_height, writing_mode);
                 let cs = self.style(child);
-                let (child_start, _) = order_vertical_sides(
-                    is_lr,
-                    cs.resolved_margin(1, content_height),
-                    cs.resolved_margin(3, content_height),
-                );
                 let start_bp = if is_lr {
                     cs.border_width[3] + cs.resolved_padding(3, content_height)
                 } else {
@@ -1094,7 +1092,15 @@ impl<'a> LayoutContext<'a> {
                     .vertical_clearance(child)
                     .map(|c| c - base)
                     .filter(|&c| c > offset + 1e-9);
-                let offset = clearance.unwrap_or(offset);
+                // 清除间隙隔开本盒与首个子盒的外边距，子盒自身的外边距留在间隙之内：
+                // 取它原本使子盒移动的距离与被清除浮动的结束边中较远者。
+                let offset = clearance.map_or(offset, |c| {
+                    if placed.is_empty() && placed_anon.is_empty() && !has_start_barrier {
+                        c.max(collapse_margins(self_start, child_start) - self_start)
+                    } else {
+                        c
+                    }
+                });
                 self.vertical_flow_base = base + offset + start_bp;
                 (offset, clearance.is_some())
             };
@@ -1128,41 +1134,101 @@ impl<'a> LayoutContext<'a> {
                         .insert(child, (size - cursor_b - prev_end).max(0.));
                 }
             }
-            let res = self.layout_vertical_block(
-                child,
-                0.0,
-                content_y,
-                VerticalInlineSpace::definite(content_height),
-                false,
-                false,
-                writing_mode,
+            // CSS 2.1 §9.5：独立格式化上下文的边框盒避开浮动，其余块由各列自行避让。
+            let independent = self.independent_fc_in(child, writing_mode);
+            let retry = (
+                self.flow_checkpoint(),
+                self.vertical_exclusions.len(),
+                self.vertical_annotation_space,
+                self.vertical_flow_base - expected,
             );
+            let beside_floats = !is_none && !self.vertical_exclusions.is_empty() && independent;
+            let mut res = if beside_floats {
+                let (res, band, pushed) = self.layout_beside_vertical_floats(
+                    child,
+                    (content_y, content_height),
+                    base + expected,
+                    rtl,
+                    writing_mode,
+                );
+                bands.insert(child, band);
+                if let Some(start) = pushed {
+                    expected = start - base;
+                    fixed_start = true;
+                }
+                res
+            } else {
+                self.layout_vertical_block(
+                    child,
+                    0.0,
+                    content_y,
+                    VerticalInlineSpace::definite(content_height),
+                    false,
+                    false,
+                    writing_mode,
+                )
+            };
             if is_none {
                 self.vertical_annotation_end = saved_end;
                 continue;
             }
-            if self.independent_fc_in(child, writing_mode) {
+            let first = placed.is_empty() && placed_anon.is_empty();
+            // 由排版结果的折叠外边距定边框盒块起始；有清除间隙或被浮动推后时固定在浮动之后。
+            let settle = |res: &VerticalBlockResult| {
+                let (child_start, _) =
+                    order_vertical_sides(is_lr, res.margin_right, res.margin_left);
+                let offset = if !first {
+                    cursor_b + collapse_margins(prev_end, child_start)
+                } else if has_start_barrier {
+                    child_start
+                } else {
+                    0.0
+                };
+                if fixed_start {
+                    offset.max(expected)
+                } else {
+                    offset
+                }
+            };
+            let mut offset = settle(&res);
+            // 子盒的首个内容被清除或推后时，外边距不再与它折叠，实际位置与排版前的预期不同。
+            // 行与独立格式化上下文须在最终位置与此前的浮动求交，因此重排一次（同横排）。
+            let (checkpoint, floats_before, annotation, content_start) = retry;
+            if !independent
+                && (offset - expected).abs() > 1e-6
+                && self.vertical_retries < vertical_floats::MAX_VERTICAL_RETRIES
+                && self
+                    .vertical_exclusions
+                    .reaches_below(floats_before, base + offset.min(expected))
+            {
+                self.restore_flow(checkpoint);
+                self.vertical_exclusions.truncate(floats_before);
+                self.vertical_annotation_space = annotation;
+                self.vertical_annotation_end = 0.0;
+                self.vertical_flow_base = content_start + offset;
+                self.vertical_retries += 1;
+                res = self.layout_vertical_block(
+                    child,
+                    0.0,
+                    content_y,
+                    VerticalInlineSpace::definite(content_height),
+                    false,
+                    false,
+                    writing_mode,
+                );
+                self.vertical_retries -= 1;
+                offset = settle(&res);
+            }
+            if independent {
                 self.vertical_annotation_end = 0.0;
             }
             self.vertical_flow_base = base;
             let (child_start, child_end) =
                 order_vertical_sides(is_lr, res.margin_right, res.margin_left);
-            let offset = if placed.is_empty() && placed_anon.is_empty() {
-                first_child_start = Some(child_start);
-                if has_start_barrier {
-                    child_start
-                } else {
-                    0.0
-                }
-            } else {
-                cursor_b + collapse_margins(prev_end, child_start)
-            };
-            // 有清除间隙时边框盒块起始固定在被清除浮动之后。
-            let offset = if cleared {
-                offset.max(expected)
-            } else {
-                offset
-            };
+            if first {
+                // 清除间隙或浮动避让把子盒与本盒的外边距隔开（CSS 2.1 §8.3.1）。
+                first_child_start = Some(if fixed_start { 0. } else { child_start });
+            }
             cursor_b = offset + res.border_width;
             prev_end = child_end;
             placed.push((child, offset, res.border_width));
@@ -1193,9 +1259,14 @@ impl<'a> LayoutContext<'a> {
             if !rtl && !style.margin_auto[0] && !style.margin_auto[2] {
                 continue;
             }
+            let style = self.vertical_child_style(child, content_height);
+            let (start, size) = bands
+                .get(&child)
+                .copied()
+                .unwrap_or((content_y, content_height));
             let rect = self.box_rects[&child];
-            let offset = Self::flow_inline_offset(style, [0, 2], content_height, rect.height, rtl);
-            let dy = content_y + offset - rect.y;
+            let offset = Self::flow_inline_offset(&style, [0, 2], size, rect.height, rtl);
+            let dy = start + offset - rect.y;
             if dy.abs() > 1e-6 {
                 self.shift_subtree_y(child, dy);
             }

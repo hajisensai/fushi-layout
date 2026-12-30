@@ -585,6 +585,12 @@ impl<'a> LayoutContext<'a> {
         ) = saved_annot;
     }
 
+    /// 以原子项占位的盒是否为只有盒边、没有行内内容的行内盒。
+    pub(super) fn is_edge_only_inline(&self, elem: NodeId) -> bool {
+        self.style(elem).display == Display::Inline
+            && !crate::images::is_replaced(self.dom.tag_name(elem))
+    }
+
     /// 原子行内盒（`inline-block` / `inline-flex` / `<svg>`）：宽度 `auto` 时按 CSS 2.1 §10.3.9 收缩适应
     /// `min(max(min-content, 可用宽), max-content)`，并建立独立块/弹性格式化上下文。
     pub(super) fn layout_atomic(&mut self, elem: NodeId, avail_width: f64) {
@@ -593,8 +599,7 @@ impl<'a> LayoutContext<'a> {
         let [mt, mr, mb, ml] = style.margin;
         let hp =
             style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
-        if style.display == Display::Inline && !crate::images::is_replaced(self.dom.tag_name(elem))
-        {
+        if self.is_edge_only_inline(elem) {
             let (atom, rect) = self.empty_inline_box(&style);
             self.box_rects.insert(elem, rect);
             self.atomic_boxes.insert(elem, atom);

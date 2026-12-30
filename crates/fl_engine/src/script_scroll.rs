@@ -33,7 +33,7 @@ pub(crate) fn capture(
     if !styles.contains_key(&root) {
         return;
     }
-    let (mode, _) = crate::layout::principal_writing_mode(dom, styles, root);
+    let (mode, _) = crate::scroll_context::principal_flow(dom, styles, root);
     paths.axes = crate::scroll_context::ViewportAxes::new(dom, styles, mode);
     let source = viewport_body(dom, styles, root);
     for (path, id) in super::element_paths(dom) {

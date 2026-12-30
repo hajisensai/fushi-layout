@@ -2,7 +2,9 @@
 //! 只保留影响定位的祖先和目标，不随章节长期持有完整计算样式。
 use crate::dom::{DomTree, NodeId};
 use crate::layout::{scroll_offset::scroll_origin, LayoutOutput};
-use crate::style::{scroll_style::Insets, ComputedStyle, Display, Position};
+use crate::style::{
+    scroll_style::Insets, ComputedStyle, Direction, Display, Position, WritingMode,
+};
 use fl_script::scroll_view::{client_box, Attachment, Context, Element, Offset, Port};
 use fl_script::LayoutRect;
 use std::collections::{BTreeMap, HashMap};
@@ -114,12 +116,40 @@ impl Rule {
     }
 }
 
-pub(crate) fn body(dom: &DomTree, root: NodeId) -> Option<NodeId> {
+/// CSS Containment 2 §2。html 或 body 上有任何包含时，body 的属性不再向初始包含块和视口传播。
+/// 书写模式、方向与 overflow 共用此判断。
+fn propagates_from(styles: &BTreeMap<NodeId, ComputedStyle>, root: NodeId, body: NodeId) -> bool {
+    [root, body].iter().all(|id| {
+        styles
+            .get(id)
+            .is_some_and(|s| s.overflow_ext.effective_contain() == 0)
+    })
+}
+
+/// 向视口传播书写模式与方向的正文：根的第一个 body（CSS Writing Modes 4 §8）。
+/// 没有 body 或传播被包含阻断时为 `None`，此时取根元素自身的值。
+fn flow_body(
+    dom: &DomTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    root: NodeId,
+) -> Option<NodeId> {
     dom.node(root)
         .children
         .iter()
         .copied()
         .find(|&id| dom.tag_name(id) == Some("body"))
+        .filter(|&id| propagates_from(styles, root, id))
+}
+
+/// 文档的主书写模式与方向，决定视口滚动和分页的逻辑轴，不改变子元素继承的计算值。
+pub(crate) fn principal_flow(
+    dom: &DomTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    root: NodeId,
+) -> (WritingMode, Direction) {
+    let source = flow_body(dom, styles, root).unwrap_or(root);
+    let style = &styles[&source];
+    (style.writing_mode, style.direction)
 }
 
 /// CSS Overflow 3 §3.3。只有根的两轴均可见且两端都未建立包含时，
@@ -132,7 +162,6 @@ pub(crate) fn viewport_body(
     let s = styles.get(&root)?;
     if s.overflow_x.clips()
         || s.overflow_y.clips()
-        || s.overflow_ext.effective_contain() != 0
         || s.display == Display::None
         || dom.tag_name(root) != Some("html")
     {
@@ -142,7 +171,7 @@ pub(crate) fn viewport_body(
         dom.tag_name(id) == Some("body")
             && styles.get(&id).is_some_and(|s| s.display != Display::None)
     })?;
-    (styles.get(&id)?.overflow_ext.effective_contain() == 0).then_some(id)
+    propagates_from(styles, root, id).then_some(id)
 }
 
 /// 从源树确定根盒、正文和视口溢出来源。匿名栏组会重挂 body、拆出续片，
@@ -150,6 +179,7 @@ pub(crate) fn viewport_body(
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ViewportBoxes {
     pub root: NodeId,
+    /// 向视口传播书写模式与方向的正文，被包含阻断时为 `None`（见 [`flow_body`]）。
     pub body: Option<NodeId>,
     pub overflow: NodeId,
 }
@@ -162,7 +192,7 @@ impl ViewportBoxes {
     ) -> Self {
         Self {
             root,
-            body: body(dom, root),
+            body: flow_body(dom, styles, root),
             overflow: viewport_body(dom, styles, root).unwrap_or(root),
         }
     }
@@ -188,14 +218,12 @@ impl ViewportAxes {
     pub(crate) fn new(
         dom: &DomTree,
         styles: &BTreeMap<NodeId, ComputedStyle>,
-        mode: crate::style::WritingMode,
+        mode: WritingMode,
     ) -> Self {
         let root = dom.document_element();
         let direction = root
-            .and_then(|id| body(dom, id))
-            .and_then(|id| styles.get(&id))
-            .or_else(|| root.and_then(|id| styles.get(&id)))
-            .map_or(crate::style::Direction::Ltr, |s| s.direction);
+            .filter(|id| styles.contains_key(id))
+            .map_or(Direction::Ltr, |id| principal_flow(dom, styles, id).1);
         let origin = scroll_origin(mode, direction);
         Self {
             vertical: mode.is_vertical(),

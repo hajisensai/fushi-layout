@@ -218,6 +218,7 @@ impl<'a> LayoutContext<'a> {
             pending_column_height: None,
             vertical_exclusions: floats::ExclusionSpace::default(),
             vertical_flow_base: 0.,
+            vertical_retries: 0,
             reflow: None,
             lines: Default::default(),
             paragraphs: None,

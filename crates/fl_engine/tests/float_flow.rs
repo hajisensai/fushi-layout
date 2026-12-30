@@ -255,3 +255,213 @@ fn margin_box_shape_does_not_grow_the_border_radius() {
     let x = flow.children[0].children[1].rect.x;
     assert!(x > 77. && x < 78., "x = {x}");
 }
+
+const WRITING_MODES: [&str; 3] = ["horizontal-tb", "vertical-rl", "vertical-lr"];
+
+/// 逻辑矩形：（行内起点, 块起点, 行内尺寸, 块尺寸），原点在 200×200 视口的块起始、行内起始角。
+type Logical = (f64, f64, f64, f64);
+type Named = Vec<(String, Logical)>;
+
+/// 以 Ahem（每字前进 = 字号 20px，上下伸展恰为一个 em）在指定书写模式下排版，
+/// 返回各元素（按标签）和各字的逻辑矩形，三种书写模式可共用同一组手算值。
+fn logical(mode: &str, body: &str) -> (Named, Named) {
+    let options = RenderOptions {
+        case_id: "test/floats.html".into(),
+        viewport_width: 200.,
+        viewport_height: 200.,
+        device_pixel_ratio: 1.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::None,
+        hyphen_data_dir: None,
+        resource_root: Some(env!("CARGO_MANIFEST_DIR").into()),
+    };
+    let html = format!(
+        "<!doctype html><style>@font-face{{font-family:A;src:url(tests/corpus/assets/ahem.woff)}} \
+         html{{writing-mode:{mode};font:20px/1 A}} body,p,h2{{margin:0}} i,b{{font-style:normal;font-weight:400}} \
+         i{{float:left}} p::first-letter{{float:left;font-size:40px;line-height:1}} \
+         table{{border-spacing:0}} td{{padding:0}}</style><body>{body}</body>"
+    );
+    let output = render_html(&html, Path::new(env!("CARGO_MANIFEST_DIR")), &options).unwrap();
+    let map = |r: fl_tree::Rect| match mode {
+        "vertical-rl" => (r.y, 200. - r.x - r.width, r.height, r.width),
+        "vertical-lr" => (r.y, r.x, r.height, r.width),
+        _ => (r.x, r.y, r.width, r.height),
+    };
+    let (mut boxes, mut text) = (Vec::new(), Vec::new());
+    let mut stack = vec![&output.layout_dump.root.children[1]];
+    while let Some(node) = stack.pop() {
+        boxes.push((node.tag.clone(), map(node.rect)));
+        for cluster in node.texts.iter().flat_map(|t| &t.clusters) {
+            assert_eq!(cluster.rects.len(), 1, "试排不得留下多余的字形矩形");
+            text.push((cluster.text.clone(), map(cluster.rects[0])));
+        }
+        stack.extend(node.children.iter().rev());
+    }
+    (boxes, text)
+}
+
+fn find(list: &[(String, Logical)], name: &str) -> Logical {
+    list.iter().find(|(n, _)| n == name).expect(name).1
+}
+
+#[test]
+fn formatting_context_roots_are_placed_beside_floats_in_every_writing_mode() {
+    // CSS 2.1 §9.5：36px 的浮动旁边还剩 164px，块贴着浮动从 36 开始，与浮动同一块向起点。
+    let float = r#"<i style="inline-size:36px;block-size:30px"></i>"#;
+    for mode in WRITING_MODES {
+        for (tag, block, inline_size) in [
+            (
+                "section",
+                r#"<section style="columns:2;column-gap:0">X</section>"#,
+                164.,
+            ),
+            ("div", r#"<div style="overflow:hidden">X</div>"#, 164.),
+            ("div", r#"<div style="display:flow-root">X</div>"#, 164.),
+            ("div", r#"<div style="display:flex">X</div>"#, 164.),
+            ("div", r#"<div style="display:grid">X</div>"#, 164.),
+            (
+                "h2",
+                r#"<h2 style="column-span:all;font:inherit">X</h2>"#,
+                164.,
+            ),
+            ("table", "<table><td>X</table>", 20.),
+        ] {
+            let (boxes, text) = logical(mode, &format!("{float}{block}"));
+            assert_eq!(
+                find(&boxes, tag),
+                (36., 0., inline_size, 20.),
+                "{mode} {block}"
+            );
+            assert_eq!(find(&text, "X"), (36., 0., 20., 20.), "{mode} {block}");
+        }
+    }
+}
+
+#[test]
+fn formatting_context_roots_move_past_floats_they_cannot_fit_beside() {
+    for mode in WRITING_MODES {
+        // 180px 的盒放不进 164px，移到 30px 的浮动之后；百分比仍相对 200px 的包含块。
+        for size in ["180px", "90%"] {
+            let (boxes, _) = logical(
+                mode,
+                &format!(
+                    r#"<i style="inline-size:36px;block-size:30px"></i><b style="display:flow-root;inline-size:{size};block-size:10px"></b>"#
+                ),
+            );
+            assert_eq!(find(&boxes, "b"), (0., 30., 180., 10.), "{mode} {size}");
+        }
+        // 下方更宽的右浮动从侧面伸入时，按整个块向范围收窄：200 − 40 − 110 = 50。
+        let (boxes, _) = logical(
+            mode,
+            r#"<i style="inline-size:40px;block-size:60px"></i><i style="float:right;inline-size:10px;block-size:10px"></i><i style="float:right;clear:right;inline-size:110px;block-size:20px"></i><b style="display:flow-root;inline-size:50px;block-size:20px"></b>"#,
+        );
+        assert_eq!(find(&boxes, "b"), (40., 0., 50., 20.), "{mode}");
+        // 两侧浮动：200 − 40 − 60 = 100，正的外边距与浮动区域重叠，不再另加。
+        let (boxes, _) = logical(
+            mode,
+            r#"<i style="inline-size:40px;block-size:30px"></i><i style="float:right;inline-size:60px;block-size:30px"></i><b style="display:flow-root;margin-inline:10px;block-size:10px"></b>"#,
+        );
+        assert_eq!(find(&boxes, "b"), (40., 0., 100., 10.), "{mode}");
+    }
+}
+
+#[test]
+fn float_avoidance_uses_the_settled_position_of_nested_blocks() {
+    for mode in WRITING_MODES {
+        // 浮动在带 10px 内边距的块里：占行内 10–50、块向 10–40。之后的块从 20 开始，仍与它相交。
+        let (boxes, _) = logical(
+            mode,
+            r#"<div style="padding:10px;block-size:0"><i style="inline-size:40px;block-size:30px"></i></div><b style="display:flow-root;block-size:10px"></b>"#,
+        );
+        assert_eq!(find(&boxes, "b"), (50., 20., 150., 10.), "{mode}");
+        // 嵌套块的外边距穿过父块：实际从 20 + 20 = 40 开始，已在 30px 的浮动之后，不收窄。
+        let (boxes, _) = logical(
+            mode,
+            r#"<i style="inline-size:40px;block-size:30px"></i><section style="block-size:20px"></section><div><b style="display:flow-root;margin-block:20px;block-size:10px"></b></div>"#,
+        );
+        assert_eq!(find(&boxes, "b"), (0., 40., 200., 10.), "{mode}");
+        // 子块被推到浮动之后时，它的外边距不再与父块折叠：父块仍从 20 开始。
+        let (boxes, _) = logical(
+            mode,
+            r#"<i style="inline-size:40px;block-size:50px"></i><section style="block-size:20px"></section><div><b style="display:flow-root;margin-block:20px;inline-size:180px;block-size:10px"></b></div>"#,
+        );
+        assert_eq!(find(&boxes, "div"), (0., 20., 200., 40.), "{mode}");
+        assert_eq!(find(&boxes, "b"), (0., 50., 180., 10.), "{mode}");
+        // 清除 10px 的浮动时，首个子块自己的 20px 外边距更远，且不穿出 body。
+        let (boxes, _) = logical(
+            mode,
+            r#"<i style="inline-size:70px;block-size:10px"></i><b style="display:flow-root;clear:left;margin-block:20px;block-size:30px"></b><section style="block-size:5px"></section>"#,
+        );
+        assert_eq!(find(&boxes, "body"), (0., 0., 200., 75.), "{mode}");
+        assert_eq!(find(&boxes, "b"), (0., 20., 200., 30.), "{mode}");
+    }
+}
+
+#[test]
+fn vertical_auto_margins_and_rtl_align_inside_the_space_beside_the_float() {
+    // 可用区间是 40–200：自动外边距居中得 40 + (160 − 60) / 2 = 90，RTL 靠 200 − 60 = 140；
+    // 右浮动时可用区间是 0–160，RTL 靠 160 − 60 = 100。
+    for mode in ["vertical-rl", "vertical-lr"] {
+        for (side, style, start) in [
+            ("left", "margin-inline:auto", 90.),
+            ("right", "margin-inline:auto", 50.),
+            ("left;direction:rtl", "", 140.),
+            ("right;direction:rtl", "", 100.),
+        ] {
+            let (float, rtl) = side.split_once(';').unwrap_or((side, ""));
+            let (boxes, _) = logical(
+                mode,
+                &format!(
+                    r#"<div style="{rtl}"><i style="float:{float};inline-size:40px;block-size:30px"></i><b style="display:flow-root;inline-size:60px;block-size:10px;{style}"></b></div>"#
+                ),
+            );
+            assert_eq!(
+                find(&boxes, "b"),
+                (start, 0., 60., 10.),
+                "{mode} {side} {style}"
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_float_avoidance_stays_bounded() {
+    // 每层都要试排两次：不限制重排层数时是 2^40 次。
+    let mut body = String::new();
+    for _ in 0..40 {
+        body += r#"<i style="inline-size:2px;block-size:5px"></i><i style="float:right;clear:left;inline-size:9px;block-size:5px"></i><div style="display:flow-root"><p style="block-size:2px"></p>"#;
+    }
+    let (boxes, _) = logical("vertical-rl", &body);
+    assert_eq!(boxes.iter().filter(|(tag, _)| tag == "div").count(), 40);
+}
+
+#[test]
+fn float_alone_in_an_inline_box_with_edges_is_placed_once() {
+    // CSS 2.1 §9.5：浮动属于段落的块格式化上下文，贴段落的内容边；只有盒边的行内盒移动时不带走它。
+    for mode in WRITING_MODES {
+        for edge in ["border:1px solid", "padding:3px", "margin:0 4px"] {
+            // 首字 40px，紧随其后的正文在它旁边。段落从 50 开始。
+            let (boxes, text) = logical(
+                mode,
+                &format!(
+                    r#"<div style="block-size:50px"></div><p><span style="{edge}">X</span>YZ</p>"#
+                ),
+            );
+            assert_eq!(find(&boxes, "p"), (0., 50., 200., 20.), "{mode} {edge}");
+            assert_eq!(find(&text, "X"), (0., 50., 40., 40.), "{mode} {edge}");
+            assert_eq!(find(&text, "Y").1, 50., "{mode} {edge}");
+            assert!(find(&text, "Y").0 >= 40., "{mode} {edge}");
+            // 普通浮动在段中：前面的字也让到它之后，浮动仍在行首。
+            let (boxes, text) = logical(
+                mode,
+                &format!(
+                    r#"<div style="block-size:50px"></div><section>AB<span style="{edge}"><i>X</i></span>YZ</section>"#
+                ),
+            );
+            assert_eq!(find(&boxes, "i"), (0., 50., 20., 20.), "{mode} {edge}");
+            assert_eq!(find(&text, "X"), (0., 50., 20., 20.), "{mode} {edge}");
+            assert_eq!(find(&text, "A"), (20., 50., 20., 20.), "{mode} {edge}");
+        }
+    }
+}
