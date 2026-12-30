@@ -356,16 +356,37 @@ impl Page {
         Ok(())
     }
 
+    /// 卸载元素已移除或已请求新导航的子文档，返回元素当前的导航。
+    fn unload_stale(&mut self, i: usize) -> Result<Vec<(FrameElement, u64)>, String> {
+        let frames = self.window(i).frame_navigations()?;
+        let stale: Vec<_> = self.contexts[&i]
+            .children
+            .iter()
+            .filter(|(handle, child)| {
+                frames
+                    .iter()
+                    .all(|(e, revision)| e.handle != **handle || *revision != child.revision)
+            })
+            .map(|(handle, _)| *handle)
+            .collect();
+        for handle in stale {
+            self.unload(i, handle);
+        }
+        Ok(frames)
+    }
+
+    fn live_contexts(&self) -> Vec<usize> {
+        self.contexts
+            .keys()
+            .copied()
+            .filter(|i| !self.retired.contains(i))
+            .collect()
+    }
+
     fn load_children(&mut self, i: usize) -> Result<(), String> {
         loop {
-            let frames = self.window(i).frame_navigations()?;
+            let frames = self.unload_stale(i)?;
             let parent = &self.contexts[&i];
-            let gone: Vec<_> = parent
-                .children
-                .keys()
-                .copied()
-                .filter(|handle| frames.iter().all(|(e, _)| e.handle != *handle))
-                .collect();
             let next = frames.into_iter().find(|(element, revision)| {
                 parent
                     .children
@@ -373,13 +394,9 @@ impl Page {
                     .is_none_or(|child| child.revision != *revision)
             });
             let depth = parent.depth;
-            for handle in gone {
-                self.unload(i, handle);
-            }
             let Some((element, revision)) = next else {
                 return Ok(());
             };
-            self.unload(i, element.handle);
             let slot = Cost {
                 children: 1,
                 ..Cost::default()
@@ -509,8 +526,13 @@ impl Page {
     fn discover(&mut self) -> Result<(), String> {
         loop {
             let before = self.next;
-            let live: Vec<_> = self.contexts.keys().copied().collect();
-            for i in live {
+            // 先退还整页已卸载文档的配额再计入新导航，跨父文档移动子框架不会短暂超限。
+            for i in self.live_contexts() {
+                if !self.retired.contains(&i) {
+                    self.unload_stale(i)?;
+                }
+            }
+            for i in self.live_contexts() {
                 if !self.retired.contains(&i) {
                     self.load_children(i)?;
                 }

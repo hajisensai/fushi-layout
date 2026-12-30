@@ -7,7 +7,7 @@ use std::hash::{BuildHasher, DefaultHasher, Hasher, RandomState};
 
 type Digest = [u64; 2];
 
-/// 两路独立随机密钥的 SipHash 合为 128 位。密钥不离开本进程，页面无法离线构造碰撞。
+/// 两把不同密钥（标准库从同一随机种子派生，彼此相关）的 SipHash 合为 128 位。密钥不离开本进程，页面无法离线构造碰撞。
 /// 变长字段都先写长度，相邻字段不能互相借位。
 #[derive(Debug, Clone)]
 struct Key([DefaultHasher; 2]);

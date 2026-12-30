@@ -1280,7 +1280,7 @@ fn p14_gc_timing_is_deterministic() {
               cleared(function (i) { return function () { return i; }; })].join(',')",
         )
         .unwrap();
-    assert_eq!(out, "2907,5655,11337,12059,24483");
+    assert_eq!(out, "2924,5677,11374,12095,24554");
     // FinalizationRegistry 的清理回调在同一时刻入队，随后的任务里执行。
     let out = sess
         .eval_script(
@@ -1291,7 +1291,7 @@ fn p14_gc_timing_is_deterministic() {
              keep2 = null; n + ':' + fired.length",
         )
         .unwrap();
-    assert_eq!(out, "74716:0");
+    assert_eq!(out, "74935:0");
     assert_eq!(sess.eval_script("fired.join(',')").unwrap(), "a");
 }
 
@@ -1328,12 +1328,12 @@ fn p14_memory_limit_trip_point_is_deterministic() {
     assert_eq!(
         got,
         [
-            "49515:null",
+            "49502:null",
             "92171:out of memory",
-            "8027:null",
-            "20607:null",
-            "49514:null",
-            "7851:null"
+            "8025:null",
+            "20602:null",
+            "49501:null",
+            "7849:null"
         ]
     );
 }
@@ -4313,4 +4313,196 @@ fn closing_replaced_frames_reclaims_the_heap_and_keeps_held_objects() {
         "last,null"
     );
     assert!(page.close_frame().is_err());
+}
+
+/// 在 `page` 的第一个 iframe 里打开一份继承源的文档。
+fn open_inherited(page: &mut ScriptSession, html: &str) -> ScriptSession {
+    let handle = page.frame_navigations().unwrap()[0].0.handle;
+    let mut child = page
+        .open_frame(
+            handle,
+            html,
+            ScriptConfig::default(),
+            fl_script::OriginPolicy::Inherit,
+        )
+        .unwrap();
+    assert!(child.run_document_scripts().unwrap().errors.is_empty());
+    child
+}
+
+/// 承载文档卸载时它的子可导航对象一并销毁：嵌套窗口的代理保留最后的文档，不转成跨源，
+/// 与脚本是否另外持有承载文档、宿主按什么次序释放无关。
+#[test]
+fn nested_window_proxies_keep_the_last_document_when_an_ancestor_unloads() {
+    for unload in ["f.remove()", "f.srcdoc = 'x'", "empty"] {
+        for hold in ["f.contentDocument", "null"] {
+            for child_first in [false, true] {
+                let mut page = session("<html><body><iframe id=f></iframe></body></html>");
+                let mut middle =
+                    open_inherited(&mut page, "<body id=cc><iframe id=g></iframe></body>");
+                let inner = open_inherited(
+                    &mut middle,
+                    "<body id=gg><script>var v = 5; function fn() { return document.body.id + v }</script></body>",
+                );
+                page.eval_script(&format!(
+                    "var f = document.getElementById('f'), q = {hold}, w = f.contentWindow.frames[0]; 0"
+                ))
+                .unwrap();
+                let handle = page.frame_navigations().unwrap()[0].0.handle;
+                if unload == "empty" {
+                    page.commit_empty_frame(handle).unwrap();
+                } else {
+                    page.eval_script(&format!("{unload}; 0")).unwrap();
+                }
+                let replaced = (unload == "f.srcdoc = 'x'")
+                    .then(|| open_inherited(&mut page, "<body id=next>"));
+                let order = if child_first {
+                    [inner, middle]
+                } else {
+                    [middle, inner]
+                };
+                for frame in order {
+                    frame.close_frame().unwrap();
+                }
+                assert_eq!(
+                    page.eval_script("[w.document.body.id, w.v, w.fn(), w.window === w].join()")
+                        .unwrap_or_else(|e| e),
+                    "gg,5,gg5,true",
+                    "{unload} {hold} {child_first}"
+                );
+                drop(replaced);
+            }
+        }
+    }
+}
+
+/// OrdinarySet / OrdinaryGet 使用接收者：以窗口为原型的对象写在自身，getter 的 `this` 是接收者。
+#[test]
+fn window_proxy_honours_the_receiver() {
+    let mut page = session("<html><body><iframe id=f></iframe></body></html>");
+    let mut child = open_inherited(&mut page, "<body id=c>");
+    page.eval_script("var w = document.getElementById('f').contentWindow; 0")
+        .unwrap();
+    for (frame, window) in [(&mut child, "window"), (&mut page, "w")] {
+        let code = format!(
+            "(function (win) {{
+               var o = Object.create(win), seen = null;
+               o.foo = 1;
+               var out = [Object.hasOwn(o, 'foo'), 'foo' in win, o.innerWidth === win.innerWidth];
+               Object.defineProperty(win, 'acc', {{
+                 get() {{ return this; }}, set(v) {{ seen = this; }}, configurable: true,
+               }});
+               o.acc = 1;
+               out.push(o.acc === o, seen === o);
+               win.acc = 1;
+               out.push(win.acc === win, seen === win);
+               win.plain = 1; win.plain += 1;
+               var d = Object.getOwnPropertyDescriptor(win, 'plain');
+               out.push(win.plain, d.writable && d.enumerable && d.configurable);
+               delete win.acc; delete win.plain;
+               out.push('acc' in win, 'plain' in win);
+               return out.join();
+             }})({window})"
+        );
+        assert_eq!(
+            frame.eval_script(&code).unwrap(),
+            "true,false,true,true,true,true,true,2,true,false,false"
+        );
+    }
+}
+
+/// HTML WindowProxy [[DefineOwnProperty]]：同源窗口可以定义不可配置的属性，它属于当前文档，
+/// 不跟随导航；跨源仍抛 SecurityError。
+#[test]
+fn window_proxy_defines_non_configurable_properties_on_the_current_document() {
+    let mut page =
+        session("<html><body><iframe id=f></iframe><iframe id=o></iframe></body></html>");
+    let mut child = open_inherited(&mut page, "<body id=c>");
+    let define = |target: &str| {
+        format!(
+            "(function (win) {{
+               'use strict';
+               var fixed = {{value: 1, configurable: false, writable: false}};
+               var out = [
+                 Object.defineProperty(win, 'a', fixed) === win,
+                 Object.defineProperties(win, {{b: fixed, c: {{get() {{ return 3; }}, configurable: false}}}}) === win,
+                 Reflect.defineProperty(win, 'd', fixed), win.a, win.b, win.c, win.d];
+               var attempt = (f) => {{ try {{ return f(); }} catch (e) {{ return e.name; }} }};
+               out.push(attempt(() => Object.defineProperty(win, 'a', {{value: 2}})));
+               out.push(Reflect.defineProperty(win, 'a', {{value: 2}}));
+               out.push(attempt(() => {{ win.a = 2; }}), attempt(() => delete win.a), win.a);
+               return out.join();
+             }})({target})"
+        )
+    };
+    let want = "true,true,true,1,1,3,1,TypeError,false,TypeError,TypeError,1";
+    assert_eq!(child.eval_script(&define("window")).unwrap(), want);
+    assert_eq!(child.eval_script("[a, b, c, d].join()").unwrap(), "1,1,3,1");
+
+    // 导航后同一个代理指向新文档，旧定义不带过去，可以重新定义。
+    page.eval_script(
+        "var f = document.getElementById('f'), w = f.contentWindow; f.srcdoc = 'x'; 0",
+    )
+    .unwrap();
+    let mut next = open_inherited(&mut page, "<body id=next>");
+    child.close_frame().unwrap();
+    assert_eq!(
+        page.eval_script("[w === f.contentWindow, typeof w.a].join()")
+            .unwrap(),
+        "true,undefined"
+    );
+    assert_eq!(page.eval_script(&define("w")).unwrap(), want);
+
+    // 跨源：主文档看不透明源的子窗口，以及子窗口看主文档。
+    let handle = page.frame_navigations().unwrap()[1].0.handle;
+    let mut opaque = page
+        .open_frame(
+            handle,
+            "<body id=opaque>",
+            ScriptConfig::default(),
+            fl_script::OriginPolicy::Opaque,
+        )
+        .unwrap();
+    // 别的 realm 自己没取过这个窗口，只从属性上拿到代理，同样要认得。
+    page.eval_script("var shared = document.getElementById('o').contentWindow; 0")
+        .unwrap();
+    let denied = |target: &str| {
+        format!(
+            "[() => Object.defineProperty({target}, 'z', {{value: 1, configurable: false}}),
+              () => Object.defineProperties({target}, {{z: {{value: 1}}}}),
+              () => Reflect.defineProperty({target}, 'z', {{value: 1}})]
+             .map((f) => {{ try {{ f(); return 'open'; }} catch (e) {{ return e.name; }} }}).join()"
+        )
+    };
+    let blocked = "SecurityError,SecurityError,SecurityError";
+    assert_eq!(page.eval_script(&denied("shared")).unwrap(), blocked);
+    assert_eq!(next.eval_script(&denied("parent.shared")).unwrap(), blocked);
+    assert_eq!(opaque.eval_script(&denied("parent")).unwrap(), blocked);
+    assert_eq!(
+        opaque
+            .eval_script("Reflect.defineProperty(window, 'z', {value: 7}) && window.z")
+            .unwrap(),
+        "7"
+    );
+}
+
+/// 识别窗口代理的登记表不得让已移除的窗口常驻：每份文档 4 MiB，累计超过 64 MiB 的堆上限。
+#[test]
+fn removed_windows_are_not_retained_by_the_proxy_registry() {
+    let mut page = session("<html><body></body></html>");
+    for _ in 0..24 {
+        page.eval_script("document.body.appendChild(document.createElement('iframe')).id = 'f'; 0")
+            .unwrap();
+        let mut child = open_inherited(&mut page, "<body>");
+        child
+            .eval_script(
+                "Object.defineProperty(window, 'junk', {value: new Uint8Array(4 << 20)}); 0",
+            )
+            .unwrap();
+        page.eval_script(
+            "(function (f) { f.contentWindow.junk.length; f.remove(); })(document.getElementById('f')); 0",
+        )
+        .unwrap();
+        child.close_frame().unwrap();
+    }
 }
