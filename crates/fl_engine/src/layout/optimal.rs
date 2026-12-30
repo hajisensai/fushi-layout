@@ -1732,7 +1732,9 @@ impl LayoutContext<'_> {
                 Split::Skip => continue,
                 Split::Cost(v) => v,
             };
-            if !self.legal_end(para, row, to, end, scan.found_fit) {
+            // 柱内断点之后仍是本柱的余下部分，柱后的软连字符不会独自落到下一行。
+            let at_item = until.is_none();
+            if !self.legal_end(para, row, to, end, at_item && scan.found_fit) {
                 continue;
             }
             // 第一个合法断点若是明示 SHY，不能靠省去行尾字形把后文一起
