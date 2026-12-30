@@ -104,7 +104,7 @@ async function inspect(toggle, visible, words, select, disclosure, action) {
       return r.getBoundingClientRect().toJSON();
     });
   }
-  const boxes = select ? words.map(sampleBoxes) : [];
+  const boxes = select ? words.map((word, index) => sampleBoxes(word, index)) : [];
   const rect = select ? DOMRect.fromRect(boxes[0][Math.floor(boxes[0].length / 2)]) :
     range.getBoundingClientRect();
   const hit = document.elementFromPoint(
