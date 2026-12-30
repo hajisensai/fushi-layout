@@ -1,5 +1,5 @@
 // node conformance/hosts/corpus/templates.mjs <Flutter 测试生成目录>
-import { pathToFileURL } from 'node:url';
+import { isEntryPoint } from '../../../tools/entry_point.mjs';
 import { check, fonts, inputSet } from './template_inputs.mjs';
 import { runHost } from './template_host.mjs';
 import { withBrowser } from './template_browser.mjs';
@@ -19,7 +19,7 @@ export async function report(dir, chrome) {
   });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta.url)) {
   try {
     check(process.argv.length === 3);
     const data = await report(process.argv[2], process.env.FL_CHROME);

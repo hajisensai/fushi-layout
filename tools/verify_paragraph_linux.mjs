@@ -1,10 +1,10 @@
 // 使用同一份 Linux CFT 参考，逐项核验主线、全段断行和叠加行内分片修订后的转储。
 // 可选的三份目录用于复算控制实验。工具只读，不改参考、报告或排版策略。
+import { isEntryPoint } from './entry_point.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readdirSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {pathToFileURL} from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
 import {losses, verifyBoxes} from './verify_paragraph_boxes.mjs';
 
@@ -172,7 +172,7 @@ export function verifyMatrix([base,...revisions], controls) {
   });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta.url)) {
   const args = process.argv.slice(2);
   if (args[0] === '--check-hyphen-data') {
     assert.equal(args.length,2,'请给出 Linux Chrome 包内的 hyphen-data 目录');

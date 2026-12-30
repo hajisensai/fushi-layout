@@ -4,32 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fl_view_example/live.dart';
 import 'package:fushi_layout/fushi_layout.dart';
 import 'package:fushi_layout/preview_transport.dart';
-import 'package:fushi_layout/session.dart';
-
-// 控件销毁只能发起异步关闭。记录实际桥接层的退出，不能按固定延时推测进程已经结束。
-final class _Tracked implements FlTransport {
-  _Tracked(this.transport);
-  final FlTransport transport;
-  int closes = 0;
-  bool done = false;
-  Object? failure;
-  @override
-  Future<Map<String, dynamic>> send(Map<String, dynamic> request) =>
-      transport.send(request);
-
-  @override
-  Future<void> close() async {
-    closes++;
-    try {
-      await transport.close();
-    } catch (e) {
-      failure = e;
-      rethrow;
-    } finally {
-      done = true;
-    }
-  }
-}
+import 'tracked_transports.dart';
 
 void main() {
   collection('Windows', 'meiryo.ttc', Platform.isWindows);
@@ -38,13 +13,7 @@ void main() {
 
 void collection(String platform, String file, bool available) {
   testWidgets('$platform 选择集合第二个字面、失败保留当前帧、恢复随包字体', (tester) async {
-    final processes = <_Tracked>[];
-    Future<FlTransport> watch(Future<FlTransport> process) async {
-      final tracked = _Tracked(await process);
-      processes.add(tracked);
-      return tracked;
-    }
-
+    final processes = TrackedTransports();
     final root = Directory.current.parent.parent.parent.path;
     final exe = Platform.environment['FL_TEST_EXE'] ??
         '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}';
@@ -55,11 +24,11 @@ void collection(String platform, String file, bool available) {
     var reject = false;
     await tester.pumpWidget(MaterialApp(
         home: LivePage(
-            connect: () => watch(
+            connect: () => processes.watch(
                 PreviewTransport.start(executable: exe, resourceRoot: fonts)),
             connectDevice: (chain) {
               if (reject) throw const FormatException('拒绝候选');
-              return watch(PreviewTransport.start(
+              return processes.watch(PreviewTransport.start(
                   executable: exe,
                   deviceFonts: chain,
                   read: (_, __, ___) async => null));
@@ -115,11 +84,7 @@ void collection(String platform, String file, bool available) {
     await until(() => frame() != selected);
     expect(await pixels(), equals(original));
     await tester.pumpWidget(const SizedBox.shrink());
-    await until(() => processes.every((p) => p.done));
-    expect(processes, hasLength(3));
-    for (final p in processes) {
-      expect(p.closes, 1);
-      expect(p.failure, isNull);
-    }
+    await until(() => processes.done);
+    processes.verify(count: 3);
   }, skip: !available, timeout: const Timeout(Duration(minutes: 3)));
 }

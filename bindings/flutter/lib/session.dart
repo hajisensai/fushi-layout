@@ -95,7 +95,8 @@ final class FlSession {
   // 不同宿主进程的文档代号可能相同。页和选区还需匹配会话身份。
   final Object _owner = Object();
   Future<void> _tail = Future<void>.value();
-  bool _closed = false;
+  Future<void>? _closing;
+  bool get _closed => _closing != null;
   int _pending = 0;
   Future<T> _serial<T>(Future<T> Function() run) {
     if (_closed) return Future<T>.error(StateError('会话已关闭'));
@@ -1443,9 +1444,10 @@ final class FlSession {
         'color': List<int>.of(rgba)
       });
 
-  Future<void> close() async {
-    if (_closed) return;
-    _closed = true;
+  /// 释放在途请求和缓存后关闭通道。并发或重复关闭共享同一次销毁的结果。
+  Future<void> close() => _closing ??= _shutdown();
+
+  Future<void> _shutdown() async {
     await _tail;
     try {
       await _send({'op': 'close'});

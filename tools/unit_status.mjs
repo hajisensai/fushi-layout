@@ -19,15 +19,14 @@
 //
 // 环境变量：GITHUB_REPOSITORY（默认 hajisensai/fushi-layout）、HEAD_SHA、GH_TOKEN 或 GITHUB_TOKEN。
 
+import { isEntryPoint } from './entry_point.mjs';
 import { createHash } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { resolveExecutable } from '../conformance/reference/proc.mjs';
 
 /** 摘要方案版本：改变工作单元口径或校验语义时递增，旧状态自动失效。 */
-export const UNIT_SCHEME = 'fl-unit-v1';
+export const UNIT_SCHEME = 'fl-unit-v2';
 
 /** 工作单元 commit status 上下文前缀。 */
 export const UNIT_PREFIX = 'fl-unit/';
@@ -653,7 +652,7 @@ async function main() {
   return 64;
 }
 
-if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
+if (isEntryPoint(import.meta.url)) {
   main().then(
     (code) => process.exit(code),
     (e) => {

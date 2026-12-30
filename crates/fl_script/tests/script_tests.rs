@@ -1280,7 +1280,7 @@ fn p14_gc_timing_is_deterministic() {
               cleared(function (i) { return function () { return i; }; })].join(',')",
         )
         .unwrap();
-    assert_eq!(out, "2907,5655,11337,12059,24483");
+    assert_eq!(out, "2945,5708,11431,12140,24914");
     // FinalizationRegistry 的清理回调在同一时刻入队，随后的任务里执行。
     let out = sess
         .eval_script(
@@ -1291,7 +1291,7 @@ fn p14_gc_timing_is_deterministic() {
              keep2 = null; n + ':' + fired.length",
         )
         .unwrap();
-    assert_eq!(out, "74716:0");
+    assert_eq!(out, "76031:0");
     assert_eq!(sess.eval_script("fired.join(',')").unwrap(), "a");
 }
 
@@ -1323,17 +1323,18 @@ fn p14_memory_limit_trip_point_is_deterministic() {
         count("function () { return i; }"),
         count("new Uint8Array(1000)"),
     ];
-    // 行内声明共用简写、物理轴与逻辑轴的解析，改变常驻字节码。触顶时第二种探针还能分配 InternalError，其余抛出 null。
+    // 同名折叠组、ToggleEvent 和折叠任务交付入口改变常驻字节码。
+    // 触顶时第二种探针还能分配 InternalError，其余抛出 null。
     // 同时锁定首次触顶的位置和异常类型，防止跨平台分配序列分岔。
     assert_eq!(
         got,
         [
-            "49515:null",
+            "49470:null",
             "92171:out of memory",
-            "8027:null",
-            "20607:null",
-            "49514:null",
-            "7851:null"
+            "8020:null",
+            "20589:null",
+            "49469:null",
+            "7845:null"
         ]
     );
 }

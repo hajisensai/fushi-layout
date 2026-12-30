@@ -1,11 +1,12 @@
 // 本机卡面复测。输入只来自明确选定的支持目录，Dart 只打开临时副本。
+import { isEntryPoint } from '../../../tools/entry_point.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, resolve } from 'node:path';
 import { DatabaseSync, backup } from 'node:sqlite';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { readTemplates } from '../../../tools/srs_templates.mjs';
 
 const repo = fileURLToPath(new URL('../../../', import.meta.url));
@@ -122,7 +123,7 @@ async function run(perTemplate, paint, cssMode = false) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta.url)) {
   try {
     const args = process.argv.slice(2);
     check(args.length <= 2);

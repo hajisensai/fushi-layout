@@ -63,7 +63,9 @@ DynamicLibrary _load(String? path) {
 
 // 文档代号在进程内唯一。借用同一张进程级只读表，不能在相邻会话间
 // 卸载模块并重置计数器。成功加载每种宿主路径一次，失败不进入缓存。
-final _libraries = <String?, Future<int>>{};
+// 仅在打开过程中共享 Future。已完成的 Future 仍可能把后续监听器调度到
+// 首次打开它的 Zone；该窗口的任务队列退出后，新窗口会一直等不到回复。
+final _libraries = <String?, FutureOr<int>>{};
 
 int _loadTable(String? path) {
   final library = _load(path);
@@ -83,8 +85,11 @@ Future<int> _openLibrary(String? path) async {
   // 单独打开只读模块，避免在界面线程加载动态库。
   final pending = _libraries.putIfAbsent(path,
       () => Isolate.run(() => _loadTable(path), debugName: 'fushi-library'));
+  if (pending is int) return pending;
   try {
-    return await pending;
+    final address = await pending;
+    _libraries[path] = address;
+    return address;
   } catch (_) {
     if (identical(_libraries[path], pending)) _libraries.remove(path);
     throw StateError('原生排版库加载失败或版本不兼容');

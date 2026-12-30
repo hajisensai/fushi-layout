@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // L1 逐例几何、L2 CPU 画面、L3 引擎自绘 WPT。核心矩阵默认全跑，--full 增加两两覆盖。--jobs N 并发运行 N 个组合的引擎比对（默认 1）。
+// --wpt-only [--full] 只在独立目录运行自绘，保留每个变体的像素证据，不更新主对照报告。
 // --output-dir 把参考、转储、格子结果和报告放进同一目录，多轮对照互不覆盖；未给 --reference / --results 时取该目录下的默认位置。
 // --glyph-metrics 指定参考答案来自哪个平台的字形度量后端；不给时取 FL_GLYPH_METRICS，再不给时本轮提取的参考答案
 // 按本机平台推断，--skip-extract 复用的参考答案必须显式指定（见 glyph_metrics.mjs）。
@@ -17,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { formatVariantId } from '../../../conformance/reference/matrix_inject.mjs';
 import { stepVariantId } from '../../../conformance/reference/steps.mjs';
 import { resolveExecutable } from '../../../conformance/reference/proc.mjs';
+import { isEntryPoint } from '../../../tools/entry_point.mjs';
 import { loadCases } from '../../../conformance/corpus/wpt/wpt_manifest.mjs';
 import { outputPaths } from './conformance_output.mjs';
 import { referencePointers } from './reference_pointers.mjs';
@@ -33,7 +35,25 @@ function fail(msg) {
   throw new Error(msg);
 }
 
-function parseArgs(argv) {
+/**
+ * @typedef {{
+ *   jobs: number, painter: string, chrome: string|null, extractor: string, reference: string|null,
+ *   outputDir: string|null, injection: string, hyphenData: string|null, concurrency: string,
+ *   skipExtract: boolean, extractOnly: boolean, shard: ReturnType<typeof parseShard>|null,
+ *   results: string|null, glyphMetrics: string|null, full?: boolean, wptOnly?: boolean, geometryOnly?: boolean
+ * }} RunOptions
+ */
+
+/** @param {string} value @returns {number} */
+function parseJobs(value) {
+  const jobs = Number(value);
+  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(jobs)) fail('--jobs 必须是正整数：' + value);
+  return jobs;
+}
+
+/** @param {string[]} argv @returns {RunOptions} */
+function readOptions(argv) {
+  /** @type {RunOptions} */
   const opt = {
     jobs: 1,
     painter: 'tiny-skia',
@@ -50,37 +70,57 @@ function parseArgs(argv) {
     results: null,
     glyphMetrics: null,
   };
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    const next = () => argv[++i] ?? fail(`${a} 缺参数`);
-    if (a === '--chrome') opt.chrome = resolve(next());
-    else if (a === '--extractor') opt.extractor = resolve(next());
-    else if (a === '--reference') opt.reference = resolve(next());
-    else if (a === '--matrix-injection') opt.injection = next();
-    else if (a === '--hyphen-data') opt.hyphenData = resolve(next());
-    else if (a === '--concurrency') opt.concurrency = next();
-    else if (a === '--jobs') {
-      const value = next();
-      if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) fail('--jobs 必须是正整数：' + value);
-      opt.jobs = Number(value);
+  const args = argv.values();
+  for (const flag of args) {
+    const next = () => args.next().value ?? fail(`${flag} 缺参数`);
+    switch (flag) {
+      case '--chrome': opt.chrome = resolve(next()); break;
+      case '--extractor': opt.extractor = resolve(next()); break;
+      case '--reference': opt.reference = resolve(next()); break;
+      case '--matrix-injection': opt.injection = next(); break;
+      case '--hyphen-data': opt.hyphenData = resolve(next()); break;
+      case '--concurrency': opt.concurrency = next(); break;
+      case '--jobs': opt.jobs = parseJobs(next()); break;
+      case '--painter': opt.painter = next(); break;
+      case '--full': opt.full = true; break;
+      case '--wpt-only': opt.wptOnly = true; break;
+      case '--geometry-only': opt.geometryOnly = true; break;
+      case '--skip-extract': opt.skipExtract = true; break;
+      case '--extract-only': opt.extractOnly = true; break;
+      case '--shard': opt.shard = parseShard(next()); break;
+      case '--output-dir': opt.outputDir = resolve(next()); break;
+      case '--results': opt.results = resolve(next()); break;
+      case '--glyph-metrics': opt.glyphMetrics = next(); break;
+      default: fail(`未知参数 ${flag}`);
     }
-    else if (a === '--painter') opt.painter = next();
-    else if (a === '--full') opt.full = true;
-    else if (a === '--geometry-only') opt.geometryOnly = true;
-    else if (a === '--skip-extract') opt.skipExtract = true;
-    else if (a === '--extract-only') opt.extractOnly = true;
-    else if (a === '--shard') opt.shard = parseShard(next());
-    else if (a === '--output-dir') opt.outputDir = resolve(next());
-    else if (a === '--results') opt.results = resolve(next());
-    else if (a === '--glyph-metrics') opt.glyphMetrics = next();
-    else fail(`未知参数 ${a}`);
   }
+  return opt;
+}
+
+/** @param {RunOptions} opt @returns {void} */
+function validateReferenceOptions(opt) {
   if (opt.injection !== 'layer') fail('七维对照必须使用 layer，旧版注入只适用于单页重放');
   if (!/^[1-9]\d*$/.test(opt.concurrency)) fail(`--concurrency 必须是正整数：${opt.concurrency}`);
   if (!opt.skipExtract && !opt.chrome) fail('需要 --chrome（或 --skip-extract 复用已有参考答案）');
   if (opt.extractOnly && opt.skipExtract) fail('--extract-only 与 --skip-extract 不能同时使用');
   // 引擎比对、批量格子与只升不降守卫都要覆盖全部组合，分片只用于提取。
   if (opt.shard && !opt.extractOnly) fail('--shard 只能与 --extract-only 一起使用');
+}
+
+/**
+ * @param {string[]} argv
+ * @returns {RunOptions & (ReturnType<typeof outputPaths> | {glyphMetrics: 'exact', pointers: Record<string, string>})}
+ */
+export function parseArgs(argv) {
+  const opt = readOptions(argv);
+  if (opt.wptOnly) {
+    const allowed = new Set(['--wpt-only', '--full', '--jobs', '--painter']);
+    for (const flag of argv.filter(arg => arg.startsWith('--'))) {
+      if (!allowed.has(flag)) fail('--wpt-only 不接受 ' + flag);
+    }
+    return { ...opt, glyphMetrics: 'exact', pointers: {} };
+  }
+  validateReferenceOptions(opt);
   // 本轮提取的参考答案由本机 Chrome 生成，参考端平台即本机平台。
   opt.glyphMetrics = resolveGlyphMetrics({ explicit: opt.glyphMetrics, env: process.env.FL_GLYPH_METRICS,
     referencePlatform: opt.skipExtract ? null : process.platform });
@@ -220,7 +260,8 @@ function checkVariant({v, opt, groups, engine, differ, root, wpt}) {
     }
     return record;
   });
-  return {results,failures};
+  // 记录实际从 load 后的 DOM 独立读取的步数。只看结果列表无法发现末步整体丢失。
+  return {results,failures,stepCounts:Object.fromEntries(steps)};
 }
 
 /** 展开本轮矩阵（核心或两两覆盖）。 */
@@ -310,7 +351,9 @@ async function checkAll(opt,engine,differ) {
   const summary = {};
   const failures = [];
   const results = [];
+  scope.stepCounts = {};
   await orderedJobs(variants, opt.jobs, v => dispatch({v, opt, groups, engine, differ, root, wpt}), (part, v) => {
+    scope.stepCounts[v.id] = part.stepCounts;
     failures.push(...part.failures);
     for (const row of part.results) {
       results.push(row);
@@ -334,6 +377,51 @@ async function checkAll(opt,engine,differ) {
   writeFileSync(join(root,'engine-summary.md'), markdown(variants,results,scope.painter));
   progress(true,summary,failures,results);
   return batch.status === 0 && results.every(r => r.pass) ? 0 : 1;
+}
+
+/**
+ * 单独运行全量自绘时，复用与主对照相同的矩阵、渲染器和逐像素判定。
+ * 每次用新目录，故意不给出 engine-checks.json，避免与主对照的 L1/L2 输入混用。
+ * @param {object} opt @param {string} engine @param {string} differ @returns {Promise<number>}
+ */
+async function checkSelfRendered(opt, engine, differ) {
+  const variants = expandMatrix(opt, differ);
+  validateVariants(variants);
+  const wpt = loadCases();
+  if (!wpt.length || new Set(wpt.map(c => c.id)).size !== wpt.length) fail('WPT 清单为空或有重复项');
+  const out = join(repo, 'conformance/out');
+  mkdirSync(out, { recursive: true });
+  const root = mkdtempSync(join(out, 'wpt-self-'));
+  const report = join(root, 'self-rendered.json');
+  const scope = { painter: opt.painter, glyphMetrics: opt.glyphMetrics, variants: variants.map(v => v.id) };
+  const total = wpt.length * variants.length;
+  const results = [];
+  const save = complete => writeFileSync(report, JSON.stringify({ scope, complete, total, results }, null, 2) + '\n');
+  save(false);
+  console.log(report);
+  await orderedJobs(variants, opt.jobs, v => dispatch({ v, opt, groups: [], engine, differ, root, wpt }), (part, v) => {
+    if (part.failures.length) fail('自绘渲染失败 ' + JSON.stringify(part.failures));
+    verifySelfRows(part.results, wpt, v.id);
+    for (const row of part.results) {
+      if (!row.pass) console.log('FAIL', row.id, row.variant, row.failedPixels);
+      results.push(row);
+    }
+    save(false);
+  });
+  if (results.length !== total) fail('自绘结果数量与矩阵不符');
+  save(true);
+  const passed = results.filter(row => row.pass).length;
+  console.log('引擎自绘 WPT', passed + '/' + total, '通过，组合数', variants.length);
+  return passed === total ? 0 : 1;
+}
+
+/** @param {object[]} rows @param {{id:string}[]} wpt @param {string} variant @returns {void} */
+export function verifySelfRows(rows, wpt, variant) {
+  if (rows.length !== wpt.length || rows.some((row, i) =>
+    row.level !== 'L3' || row.group !== 'wpt' || row.id !== wpt[i].id || row.variant !== variant ||
+    !Number.isSafeInteger(row.failedPixels) || row.failedPixels < 0 || row.pass !== (row.failedPixels === 0))) {
+    fail('自绘结果缺项、错配或像素判定不一致 ' + variant);
+  }
 }
 
 /** @param {object} data 本轮只读配置与单个组合 */
@@ -374,19 +462,20 @@ async function main() {
   };
   try {
     if (opt.extractOnly) return extractOnly(opt, binary('fl-conformance'));
+    if (opt.wptOnly) return await checkSelfRendered(opt, binary('fl-engine'), binary('fl-conformance'));
     return await checkAll(opt, binary('fl-engine'), binary('fl-conformance'));
   } finally {
     rmSync(temp, { recursive: true, force: true, maxRetries: 5 });
   }
 }
 
-if (isMainThread) {
+if (!isMainThread) {
+  parentPort.postMessage(checkVariant(workerData));
+} else if (isEntryPoint(import.meta.url)) {
   try {
     process.exitCode = await main();
   } catch (error) {
     console.error(error.message);
     process.exitCode = 2;
   }
-} else {
-  parentPort.postMessage(checkVariant(workerData));
 }

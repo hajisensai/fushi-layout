@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -88,9 +89,53 @@ class _Frames implements FlTransport {
   Future<void> close() async {}
 }
 
+class _DrainingTransport extends _Frames {
+  _DrainingTransport(Object? full) : super(full, Uint8List(0));
+  final closing = Completer<void>();
+  final released = Completer<void>();
+  int calls = 0;
+
+  @override
+  Future<void> close() {
+    calls++;
+    closing.complete();
+    return released.future;
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const settings = FlSettings(size: ui.Size(2, 2));
+  test('多个关闭请求都等候在途帧和底层资源释放', () async {
+    final source = _DrainingTransport(await _png(2, 0xff112233));
+    final session = FlSession(source);
+    final loading = session.load('<p></p>', settings);
+    final first = session.close();
+    bool finished = false;
+    final second = session.close().then<void>((_) => finished = true);
+    (await loading).image.dispose();
+    await source.closing.future;
+    await expectLater(session.load('<p></p>', settings), throwsStateError);
+    try {
+      expect(finished, isFalse);
+    } finally {
+      source.released.complete();
+      await Future.wait([first, second]);
+    }
+    await session.close();
+    expect(source.calls, 1);
+  });
+  test('并发关闭时所有调用方均能观察到同一销毁错误', () async {
+    final source = _DrainingTransport(null);
+    final session = FlSession(source);
+    final failure = StateError('宿主销毁失败');
+    final a = expectLater(session.close(), throwsA(same(failure)));
+    await source.closing.future;
+    final b = expectLater(session.close(), throwsA(same(failure)));
+    source.released.completeError(failure);
+    await Future.wait([a, b]);
+    expect(source.calls, 1);
+  });
   for (final binary in [true, false]) {
     test(binary ? '原生字节视图支持首帧、滚动条带和原生页' : '标准流 Base64 和原生字节的输出一致', () async {
       Object encode(Uint8List png) {

@@ -27,6 +27,8 @@ pub(crate) struct FrameAccess(pub std::collections::BTreeMap<usize, FrameAccess>
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Context<'a> {
     pub annotation: bool,
+    /// 被外层折叠槽或跳过内容的盒隔断。与只排除朗读的 aria-hidden 分开。
+    pub(crate) suppressed: bool,
     names: Option<&'a names::Names<'a>>,
     hidden: bool,
     frames: Option<(&'a fl_engine::transform3d::HitMap, &'a FrameAccess)>,
@@ -47,6 +49,7 @@ impl<'a> Context<'a> {
         Context {
             names: Some(names),
             annotation: self.annotation,
+            suppressed: self.suppressed,
             hidden: self.hidden,
             frames: self.frames,
             group: self.group,
@@ -80,7 +83,7 @@ impl<'a> Context<'a> {
         };
         let child = crate::text::Model::with_context(
             &view.document.dom,
-            &view.document.layout.layout_dump.root,
+            &view.document.layout,
             &view.document.styles,
             Context::for_frames(&view.document.layout.hit_map, allowed),
         );
@@ -117,7 +120,8 @@ impl<'a> Context<'a> {
         out: &mut crate::text::Model,
     ) -> Self {
         let annotation = self.annotation;
-        let hidden = self.hidden
+        let hidden = self.suppressed
+            || self.hidden
             || annotation
             || node.tag == "rp"
             || dom.attr(id, "inert").is_some()
@@ -126,6 +130,7 @@ impl<'a> Context<'a> {
                 .is_some_and(|v| v.eq_ignore_ascii_case("true"));
         let mut next = Self {
             annotation,
+            suppressed: self.suppressed,
             hidden,
             group: self.group,
             frames: self.frames,

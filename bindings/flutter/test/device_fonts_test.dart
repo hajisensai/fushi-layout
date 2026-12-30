@@ -63,6 +63,43 @@ void main() {
         throwsArgumentError);
   });
 
+  test('回退链在总字节预算内选择字面，超出时继续检查较小的同语种候选', () async {
+    final dir = await Directory.systemTemp.createTemp('font-budget-');
+    addTearDown(() => dir.delete(recursive: true));
+    // 只写文件头并延长文件，不读取或复制整份大字体。
+    Future<void> create(String name, int size) async {
+      final file = await File('${dir.path}/$name').open(mode: FileMode.write);
+      try {
+        final header = ByteData(12)
+          ..setUint32(0, 0x74746366)
+          ..setUint32(8, 2);
+        await file.writeFrom(header.buffer.asUint8List());
+        await file.truncate(size);
+      } finally {
+        await file.close();
+      }
+    }
+
+    await create('choice.ttc', FlDeviceFont.maxBytes);
+    await create('msyh.ttc', FlDeviceFont.maxBytes - 24);
+    await create('meiryo.ttc', 25);
+    await create('YuGothM.ttc', 12);
+    await create('Arial.ttf', 12);
+    await create('seguisym.ttf', 12);
+    final catalog = await FlDeviceFont.enumerate(roots: [dir]);
+    final choice = catalog
+        .singleWhere((font) => font.name == 'choice.ttc' && font.index == 1);
+    final chain = FlDeviceFont.fallback(catalog, selected: choice);
+    expect(chain.first, same(choice));
+    expect(chain.map((f) => f.name),
+        ['choice.ttc', 'msyh.ttc', 'YuGothM.ttc', 'Arial.ttf']);
+    expect(chain.fold<int>(0, (n, f) => n + f.file.lengthSync()),
+        FlDeviceFont.maxTotal);
+    // 目录只是选择依据。文件变化时仍须核对本轮实际剩余容量。
+    await create('Arial.ttf', 13);
+    await expectLater(chain.last.load(12), throwsFormatException);
+  });
+
   test('多语种回退链分离拉丁与阿拉伯语并覆盖韩语、天城文、符号与表情', () async {
     final dir = await Directory.systemTemp.createTemp('font-multilingual-');
     addTearDown(() => dir.delete(recursive: true));

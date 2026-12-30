@@ -9,11 +9,11 @@
 // 请求里的路径都相对仓库根（determinism_dump.mjs 生成）。本程序在设备上建好产物目录、推送请求、运行引擎，
 // 引擎的 stdout / stderr / 退出码原样转交；产物留在设备上，由调用方事后 `adb pull`。
 // 退出码：引擎的退出码；adb 或用法错误为 2。
+import { isEntryPoint } from '../../../tools/entry_point.mjs';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, posix, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join, posix } from 'node:path';
 import { OUTPUT_FLAGS } from './determinism.mjs';
 
 const device = process.env.FL_ANDROID_DIR || '/data/local/tmp/fl';
@@ -88,7 +88,7 @@ function main() {
   return run.status ?? 2;
 }
 
-if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
+if (isEntryPoint(import.meta.url)) {
   try {
     process.exitCode = main();
   } catch (error) {

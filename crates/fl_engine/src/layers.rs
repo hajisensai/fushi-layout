@@ -233,6 +233,29 @@ fn device_geometry(
     transformed: bool,
 ) -> (f64, Transform, Bounds, Radii, Option<[f64; 4]>) {
     let (bounds, radii, widths) = paint_hints::snapped_geometry(bounds, radii, widths, transformed);
+    // 整设备像素的外框和边宽必须在转成 f32 前还原。先在 CSS 坐标里用 f32
+    // 算描边中线再缩放，可能使右下角只有 254/255 的覆盖率，透出被遮住的底色。
+    // 要求从设备坐标反算能精确回到输入，不能把变换产生的亚像素当作舍入误差。
+    if transformed && xf.is_identity() && radii == [[0.; 2]; 4] && dpr.fract() != 0. {
+        let on_grid = |v: &f64| (v * dpr).round() / dpr == *v;
+        let [x, y, w, h] = bounds;
+        if [x, y, x + w, y + h].iter().all(on_grid) && widths.iter().flatten().all(on_grid) {
+            let pixel = |v: f64| (v * dpr).round();
+            let device = [
+                pixel(x),
+                pixel(y),
+                pixel(x + w) - pixel(x),
+                pixel(y + h) - pixel(y),
+            ];
+            return (
+                1.,
+                Transform::identity(),
+                device,
+                radii,
+                widths.map(|ws| ws.map(pixel)),
+            );
+        }
+    }
     (1., ctm(dpr, xf), bounds, radii, widths)
 }
 
@@ -256,6 +279,25 @@ pub(crate) fn round_rect(
         ..BoxPaint::default()
     };
     round_rect_with(surface, dpr, bounds, radii, widths, color, opts);
+}
+
+/// 各边分色的圆角环共用一组内外轮廓和当前补片的原点。
+pub(crate) fn rounded_border_group(
+    surface: &mut Pixmap,
+    dpr: f64,
+    group: &crate::frame::border_bands::Group,
+    opts: BoxPaint,
+) {
+    let r = group.rect;
+    let (bounds, opts) = local_box([r.x, r.y, r.width, r.height], opts, dpr);
+    border_sides::paint_ring(
+        surface,
+        opts.device(surface),
+        ctm(dpr, opts.xf),
+        bounds,
+        group,
+        false,
+    );
 }
 
 /// `round_rect` 带上 alpha 折叠与渗色规避（`kBackgroundBleedShrinkBackground` 时背景按半边宽
@@ -380,6 +422,11 @@ pub(crate) fn renderable([_, _, w, h]: Bounds, radii: Radii) -> bool {
         && r[1][1] + r[2][1] <= h
 }
 
+pub(crate) enum LayerBorders<'a> {
+    Pieces(&'a [BorderDraw]),
+    Ring(&'a crate::frame::border_bands::Group),
+}
+
 /// `kBackgroundBleedClipLayer`：`ClipContouredRect(PixelSnappedContouredBorder, AA)` 后
 /// `BeginLayer()`，背景按直角吸附矩形 `FillRect`（`is_rounded_fill` 为假），各边框部分改画
 /// 内框的反向填充（快速路径）或跳过外框裁剪（复杂路径），`EndLayer()` 按同一裁剪以 alpha 1
@@ -390,7 +437,7 @@ pub(crate) fn box_decoration_clip_layer(
     bounds: Bounds,
     radii: Radii,
     bg_color: [u8; 4],
-    borders: &[BorderDraw],
+    borders: LayerBorders,
     opts: BoxPaint,
 ) {
     let band_xf = opts.xf;
@@ -428,6 +475,15 @@ pub(crate) fn box_decoration_clip_layer(
     if bg_color[3] != 0 {
         draw_rect(&mut layer, &open, cdpr, cxf, sk_rect(cbounds), bg_color);
     }
+    let borders = match borders {
+        LayerBorders::Ring(group) => {
+            // 外框在合层时只裁一次。内部仍需裁去内轮廓，并按相邻边颜色做斜接。
+            border_sides::paint_ring(&mut layer, open, cxf, cbounds, group, true);
+            restore_layer(surface, &layer, 1., &clip);
+            return;
+        }
+        LayerBorders::Pieces(draws) => draws,
+    };
     for &(band, widths, color) in borders {
         if color[3] == 0 {
             continue;
@@ -494,22 +550,6 @@ struct BorderBox {
 fn nearly_equal(a: f32, b: f32) -> bool {
     let fin = |v: f32| if v.is_finite() { v } else { 0. };
     (fin(a) - fin(b)).abs() <= 1. / 4096.
-}
-
-/// Blink 的内框半径（`FloatRoundedRect::Radii::Outset(−边宽)`）：每个维度大于 0 才减，结果经
-/// `gfx::SizeF` 钳制（不大于 8ε 记 0）。与 `inset_radii`（任一维塌缩则整角归零）不同。
-fn blink_inner_radii(radii: [[f32; 2]; 4], [t, r, b, l]: [f32; 4]) -> [[f32; 2]; 4] {
-    let trivial = 8. * f32::EPSILON;
-    let mut out = radii;
-    for (c, d) in out.iter_mut().zip([[l, t], [r, t], [r, b], [l, b]]) {
-        for (v, w) in c.iter_mut().zip(d) {
-            if *v > 0. {
-                let n = *v + -w;
-                *v = if n > trivial { n } else { 0. };
-            }
-        }
-    }
-    out
 }
 
 /// `GraphicsContext::FillDRRect` 的 `IsSimpleDRRect`：四边等宽、每个角外内半径都各向同性且
@@ -632,7 +672,7 @@ fn border(
             ((h - t - b) as f32).max(0.),
         ];
         let o_radii = radii.map(|[u, v]| [u as f32, v as f32]);
-        let i_radii = blink_inner_radii(o_radii, widths.map(|v| v as f32));
+        let i_radii = paint_hints::inner_radii(o_radii, widths.map(|v| v as f32));
         if bleed == Bleed::ClipLayer {
             // DrawBleedAdjustedDRRect(kBackgroundBleedClipLayer)：外框已裁在图层上。
             let i = i_rect;
@@ -1431,7 +1471,7 @@ mod tests {
             rect,
             radii,
             [0, 0, 255, 255],
-            &[(None, [3.; 4], [255, 0, 0, 128])],
+            LayerBorders::Pieces(&[(None, [3.; 4], [255, 0, 0, 128])]),
             BoxPaint::default(),
         );
         let px = |x, y| s.pixel(x, y).unwrap();

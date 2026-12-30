@@ -435,7 +435,7 @@ impl Scene {
         }) {
             return key.clone();
         }
-        let key = format!("\u{1}frame-font-{}", self.foreign_fonts.len());
+        let key = format!("\0frame-font-{}", self.foreign_fonts.len());
         self.foreign_fonts.push((key.clone(), font.clone()));
         key
     }

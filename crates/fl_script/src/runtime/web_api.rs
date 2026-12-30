@@ -522,6 +522,7 @@ fn native_parse_html_document<'js>(
         let root = dom.create_element("html")?;
         dom.append_child(doc, root)?;
         dom.set_inner_html(root, &html)?;
+        super::details::normalize_parsed(dom, doc);
         // 片段算法在空输入时不补 head / body；与 DOMParser 一致补上空的。
         if dom.special_node(doc, "head").is_none() {
             let head = dom.create_element("head")?;

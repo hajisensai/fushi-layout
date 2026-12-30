@@ -143,7 +143,7 @@ fn descend<'a>(first: &'a HitRegion, path: &Path, rest: &[Vec<Step>]) -> Result<
         let view = region.embedded_view().ok_or(INVALID)?;
         let child: &'a _ = view.document;
         let dom = &child.dom;
-        let model = Model::build(dom, &child.layout.layout_dump.root, &child.styles);
+        let model = Model::build(dom, &child.layout, &child.styles);
         let clipping =
             fl_engine::scroll_context::collect(dom, &child.styles, &child.layout, &model.paths);
         let fragments = Fragments::build(dom, &model, &child.layout, drawable);

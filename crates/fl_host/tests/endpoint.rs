@@ -66,6 +66,30 @@ fn load_reflow_hit_and_search_on_the_same_session() {
 }
 
 #[test]
+fn search_highlights_the_match_after_a_paragraph_break() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut host = Endpoint::new(&dir).unwrap();
+    let html = r#"<!doctype html><html data-fl-flow="neutral"><link rel="stylesheet" href="fonts.css"><style>body{font-family:var(--fl-font-japanese)}</style><p>あ</p><p>あ<span>あ</span></p>"#;
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let a = call(
+            &mut host,
+            json!({"op":"load","html":html,"view":settings(16,mode)}),
+        )
+        .unwrap();
+        let v = json!({"document":a.metadata["document"],"revision":0});
+        let mark = call(&mut host, json!({"op":"search","version":v,"query":"ああ"})).unwrap();
+        assert_eq!(mark.metadata["matches"], 1);
+        let expected = call(
+            &mut host,
+            json!({"op":"highlight","version":v,"start":1,"end":3,"color":[81,178,235,105]}),
+        )
+        .unwrap();
+        assert!(!expected.metadata["overlay"].as_array().unwrap().is_empty());
+        assert_eq!(mark.metadata["overlay"], expected.metadata["overlay"]);
+    }
+}
+
+#[test]
 fn reject_unsupported_protocol_and_root_override() {
     let mut host = Endpoint::new(Path::new(".")).unwrap();
     assert_eq!(
@@ -84,6 +108,73 @@ fn reject_unsupported_protocol_and_root_override() {
         .err(),
         Some(Error::InvalidRequest)
     );
+}
+
+#[test]
+fn search_marks_the_last_letter_of_a_cross_node_ligature() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut host = Endpoint::new(&root).unwrap();
+    let html = r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>body{font:40px var(--fl-font-latin)}</style><p>of<span style="color:red">fi</span>ce</p>"#;
+    let loaded = call(
+        &mut host,
+        json!({"op":"load","html":html,"view":settings(40,"horizontal-tb")}),
+    )
+    .unwrap();
+    let v = json!({"document":loaded.metadata["document"],"revision":0});
+    let mark = call(&mut host, json!({"op":"search","version":v,"query":"i"})).unwrap();
+    assert_eq!(mark.metadata["matches"], 1);
+    let rect = &mark.metadata["overlay"][1]["rect"];
+    assert!(rect["width"].as_f64().unwrap() > 0.);
+    let direct = call(
+        &mut host,
+        json!({"op":"highlight","version":v,"start":3,"end":4,"color":[81,178,235,105]}),
+    )
+    .unwrap();
+    assert_eq!(mark.metadata["overlay"], direct.metadata["overlay"]);
+}
+
+#[test]
+fn copying_and_searching_part_of_a_split_ligature_use_the_same_rects() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut host = Endpoint::new(&root).unwrap();
+    for lang in ["en", "fr"] {
+        let html = format!(
+            r#"<!doctype html><html lang="{lang}"><link rel="stylesheet" href="fonts.css"><style>body{{font:40px var(--fl-font-latin)}}.skip{{user-select:none}}</style><p><span class="skip">of</span><span>fi</span><span class="skip">ce</span></p>"#
+        );
+        let page = call(
+            &mut host,
+            json!({"op":"load_chapter","html":html,"chapter":"book/ch","units":3,"view":settings(40,"horizontal-tb")}),
+        )
+        .unwrap();
+        let v = json!({"document":page.metadata["document"],"revision":0});
+        let copied = call(
+            &mut host,
+            json!({"op":"flow_select","version":v,"origin":{"kind":"head"},"focus":{"kind":"tail"}}),
+        )
+        .unwrap();
+        let selection = &copied.metadata["selection"];
+        assert_eq!(selection["text"], "fi");
+        assert_eq!(selection["ranges"], json!([[2, 4]]));
+        let search = call(&mut host, json!({"op":"search","version":v,"query":"fi"})).unwrap();
+        assert_eq!(search.metadata["matches"], 1);
+        let boxes = |m: &Value| {
+            m["overlay"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|cmd| cmd.get("rect").cloned())
+                .collect::<Vec<_>>()
+        };
+        let pair = boxes(&search.metadata);
+        assert_eq!(pair.len(), 2);
+        assert_eq!(selection["rects"], json!(pair));
+        let repeated = call(&mut host, json!({"op":"search","version":v,"query":"f"})).unwrap();
+        assert_eq!(repeated.metadata["matches"], 2);
+        let both = boxes(&repeated.metadata);
+        assert_eq!(both.len(), 2);
+        assert_ne!(both[0], both[1]);
+        assert_eq!(both[1], pair[0]);
+    }
 }
 
 #[test]
@@ -222,6 +313,119 @@ impl fl_host::ResourceProvider for TestFonts {
         (key == "ahem.woff")
             .then(|| include_bytes!("../../fl_engine/tests/corpus/assets/ahem.woff").to_vec())
     }
+}
+
+fn details_labels(page: &fl_host::endpoint::Reply) -> String {
+    page.metadata["semantics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["label"].as_str().unwrap())
+        .collect()
+}
+
+fn details_find(host: &mut Endpoint, page: &fl_host::endpoint::Reply, query: &str, shown: bool) {
+    let v = json!({"document":page.metadata["document"],"revision":page.metadata["revision"]});
+    let found = call(host, json!({"op":"search","version":v,"query":query})).unwrap();
+    assert_eq!(found.metadata["matches"], u32::from(shown), "{query}");
+    assert_eq!(
+        !found.metadata["overlay"].as_array().unwrap().is_empty(),
+        shown,
+        "{query}"
+    );
+}
+
+#[test]
+fn details_initial_group_is_the_same_for_static_interactive_and_fallback_pages() {
+    let mut host = Endpoint::interactive(std::sync::Arc::new(TestFonts));
+    let markup = format!(
+        "<!doctype html>{FONT}<style>body{{margin:0;line-height:20px}}details[open]{{padding:2px}}</style>\
+         <body><template><details open name=g></details></template>\
+         <details name=g open><summary>A</summary><article>1</article></details>\
+         <details name=g open><summary>B</summary><article>2</article></details>"
+    );
+    let load = |html: &str, scripts: bool| json!({"op":"load_resilient","scripts":scripts,"html":html,"view":settings(16,"horizontal-tb")});
+    let expected = call(
+        &mut host,
+        load(
+            &markup.replace("name=g open><summary>B", "name=g><summary>B"),
+            false,
+        ),
+    )
+    .unwrap();
+    for (scripts, suffix) in [
+        (false, ""),
+        (true, ""),
+        (true, "<script>throw Error('bad')</script>"),
+    ] {
+        let page = call(&mut host, load(&format!("{markup}{suffix}"), scripts)).unwrap();
+        assert_eq!(
+            page.metadata["diagnostics"]["static_fallback"],
+            !suffix.is_empty()
+        );
+        assert!(page.png == expected.png, "同组重复展开时应仅保留首项");
+        assert_eq!(details_labels(&page), "A1B");
+        details_find(&mut host, &page, "1", true);
+        details_find(&mut host, &page, "2", false);
+        if scripts && suffix.is_empty() {
+            let version = json!({"document":page.metadata["document"],"revision":0});
+            let next = call(
+                &mut host,
+                json!({"op":"activate","version":version,"x":6,"y":52}),
+            )
+            .unwrap();
+            assert_eq!(details_labels(&next), "AB2");
+            details_find(&mut host, &next, "1", false);
+            details_find(&mut host, &next, "2", true);
+            details_find(&mut host, &next, "AB", false);
+            assert_eq!(next.metadata["semantics"][0]["label"], "A");
+            assert_eq!(next.metadata["semantics"][1]["label"], "B");
+        }
+    }
+}
+
+#[test]
+fn details_hidden_slot_does_not_leak_direct_text_nested_titles_or_additional_summaries() {
+    let mut host = Endpoint::interactive(std::sync::Arc::new(TestFonts));
+    let html = format!(
+        "<!doctype html>{FONT}<body><details>HIDDEN\
+        <details open><summary>INNER</summary>SECRET</details>\
+        <summary><span>LIVE</span></summary><summary>SECOND</summary>\
+        <article style='visibility:visible'>LEAK</article></details>\
+        <details>ANOTHER</details><article>TAIL</article>"
+    );
+    let page = call(
+        &mut host,
+        json!({"op":"load","html":html,"view":settings(16,"horizontal-tb")}),
+    )
+    .unwrap();
+    assert_eq!(details_labels(&page), "LIVETAIL");
+    for word in ["HIDDEN", "INNER", "SECRET", "SECOND", "LEAK", "ANOTHER"] {
+        details_find(&mut host, &page, word, false);
+    }
+    details_find(&mut host, &page, "LIVE", true);
+    details_find(&mut host, &page, "TAIL", true);
+}
+
+#[test]
+fn details_do_not_confuse_hidden_content_with_visibility_or_semantics_only() {
+    let mut host = Endpoint::package(std::sync::Arc::new(TestFonts));
+    let html = format!("<!doctype html>{FONT}<body>\
+        <div style='content-visibility:hidden'>SKIP<b style='visibility:visible'>LOCKED</b></div>\
+        <details open><summary>A</summary><div aria-hidden=true>QUIET</div>\
+        <details><summary>B</summary><a href='entry://secret'>SECRET</a></details>\
+        <p style='visibility:hidden'>MASK<span style='visibility:visible'>LIVE</span></p></details>");
+    let page = call(
+        &mut host,
+        json!({"op":"load","html":html,"view":settings(16,"horizontal-tb")}),
+    )
+    .unwrap();
+    assert_eq!(details_labels(&page), "ABLIVE");
+    for word in ["SKIP", "LOCKED", "MASK", "SECRET"] {
+        details_find(&mut host, &page, word, false);
+    }
+    details_find(&mut host, &page, "QUIET", true);
+    details_find(&mut host, &page, "LIVE", true);
 }
 #[test]
 fn resilient_load_keeps_text_and_only_reports_counts() {

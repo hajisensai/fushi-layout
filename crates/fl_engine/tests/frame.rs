@@ -2,8 +2,10 @@
 use fl_engine::{
     dom::DomTree,
     frame::{Command, Frame, SCHEMA},
-    pipeline::{render_frame, Axes},
-    style::MatrixInjection,
+    local_resource::ResourceRoot,
+    paged::PageOptions,
+    pipeline::{render_frame, render_host_pages, Axes},
+    style::{MatrixInjection, Pointers},
     RenderOptions,
 };
 use std::path::Path;
@@ -23,6 +25,357 @@ fn options() -> RenderOptions {
             "/../.."
         ))),
     }
+}
+
+#[test]
+fn native_page_and_continuous_paper_fill_the_rounded_pixel_grid() {
+    // 视口与书写轴保持原值。检查整幅 RGBA，包括四角、画布与正文同色边界以及翻页往返。
+    for (width, height, dpr, margin) in [
+        (342., 476., 2.75, 28),
+        (41.25, 49.5, 1.5, 4),
+        (41., 49., 1.5, 4),
+        (42., 47., 1.25, 4),
+        (43., 46., 2.625, 4),
+    ] {
+        let opts = RenderOptions {
+            viewport_width: width,
+            viewport_height: height,
+            device_pixel_ratio: dpr,
+            ..options()
+        };
+        for (writing_mode, theme, paper, rgba) in [
+            ("horizontal-tb", "dark", "#121212", [18, 18, 18, 255]),
+            ("vertical-rl", "light", "#fffdf5", [255, 253, 245, 255]),
+            ("vertical-lr", "sepia", "#f4ecd8", [244, 236, 216, 255]),
+        ] {
+            let html = format!(
+                r#"<!doctype html><html data-fl-flow="neutral">
+                <style>@page{{margin:{margin}px}}html,body{{background:{paper};color:#eaeaea}}
+                body{{margin:0}}div{{block-size:2px}}div+div{{break-before:page}}</style>
+                <body><div></div><div></div></body></html>"#
+            );
+            let axes = Axes {
+                writing_mode,
+                theme,
+                scale: 1.,
+            };
+            let check = |frame: &Frame, fonts: &fl_engine::fonts::FontRegistry, kind: &str| {
+                assert_eq!(frame.viewport, [width, height]);
+                let pm = fl_engine::rasterize(frame, fonts).unwrap();
+                let (w, h) = (pm.width(), pm.height());
+                assert_eq!(
+                    [w, h],
+                    [(width * dpr).round() as u32, (height * dpr).round() as u32]
+                );
+                if let Some((at, pixel)) = pm
+                    .data()
+                    .chunks_exact(4)
+                    .enumerate()
+                    .find(|(_, p)| *p != rgba)
+                {
+                    panic!("{kind} {writing_mode} {paper} DPR={dpr} {w}×{h} ({}, {}) {pixel:?} != {rgba:?}",
+                         at % w as usize, at / w as usize);
+                }
+            };
+            let (_, fonts, frame) =
+                render_frame(DomTree::parse(&html), Path::new("."), &opts, &axes).unwrap();
+            check(&frame, &fonts, "连续流");
+            let mut pages = render_host_pages(
+                DomTree::parse_document(&html),
+                Path::new("."),
+                &opts,
+                &axes,
+                ResourceRoot::new(Path::new(".")),
+                Pointers::NONE,
+                &PageOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(pages.paint.pages().len(), 2);
+            for page in [0, 1, 0] {
+                let (frame, fonts) = pages.paint.page_frame(page).unwrap();
+                check(frame, fonts, if page == 0 { "分页0" } else { "分页1" });
+            }
+        }
+    }
+}
+
+/// 只有纯色画布前缀需要跟随实际位图尺寸。页盒变化不能挪动其后的变换或重排资源。
+#[test]
+fn canvas_layers_keep_their_color_and_order_on_different_sized_pages() {
+    let opts = RenderOptions {
+        viewport_width: 45.,
+        viewport_height: 39.,
+        device_pixel_ratio: 1.5,
+        ..options()
+    };
+    for (scheme, background, layers) in [
+        ("light", "transparent", 0),
+        ("dark", "transparent", 1),
+        ("light", "rgba(20,90,34,.5)", 1),
+        ("dark", "rgba(20,90,34,.5)", 2),
+    ] {
+        let html = format!(
+            r#"<!doctype html><html data-fl-theme="fixed">
+            <style>@page{{margin:4px}} @page:first{{size:40px 38px}}
+            html{{color-scheme:{scheme};background:{background}}}
+            body{{margin:0}}div{{height:1px}}div+div{{break-before:page}}</style>
+            <body><div></div><div></div></body></html>"#
+        );
+        let (_, fonts, continuous) = render_frame(
+            DomTree::parse(&html),
+            Path::new("."),
+            &opts,
+            &Axes::default(),
+        )
+        .unwrap();
+        let reference = fl_engine::rasterize(&continuous, &fonts).unwrap();
+        let expected = &reference.data()[0..4];
+        assert!(reference.data().chunks_exact(4).all(|p| p == expected));
+        if background == "transparent" {
+            let c = if scheme == "dark" { 18 } else { 255 };
+            assert_eq!(expected, [c, c, c, 255]);
+        } else {
+            assert!(expected[1] > expected[0] && expected[1] > expected[2]);
+        }
+        let mut pages = render_host_pages(
+            DomTree::parse_document(&html),
+            Path::new("."),
+            &opts,
+            &Axes::default(),
+            ResourceRoot::new(Path::new(".")),
+            Pointers::NONE,
+            &PageOptions::new().with_page_gap(2.5),
+        )
+        .unwrap();
+        assert_eq!(pages.paint.pages().len(), 2);
+        for (page, size) in [(1, [45., 39.]), (0, [40., 38.]), (1, [45., 39.])] {
+            let origin = pages.paint.pages()[page].page_box;
+            let (frame, fonts) = pages.paint.page_frame(page).unwrap();
+            assert_eq!(frame.viewport, size);
+            assert!(
+                matches!(frame.commands[layers], Command::PushTransform { matrix, layer:false }
+                if matrix[2] == -origin.x && matrix[5] == -origin.y)
+            );
+            let pm = fl_engine::rasterize(frame, fonts).unwrap();
+            assert!(
+                pm.data().chunks_exact(4).all(|p| p == expected),
+                "{page} {scheme} {background}"
+            );
+        }
+    }
+}
+
+#[test]
+fn paper_under_pictures_does_not_resize_or_reorder_the_image_layers() {
+    let opts = RenderOptions {
+        viewport_width: 43.,
+        viewport_height: 41.,
+        device_pixel_ratio: 1.5,
+        ..options()
+    };
+    let html = format!(
+        r#"<!doctype html><html data-fl-theme="fixed">
+        <style>html{{background:url({PNG16X12}) 2px 2px no-repeat,
+            linear-gradient(red,blue) 20px 2px / 16px 12px no-repeat #121212}}
+        body{{margin:0;height:20px}}</style><body>"#
+    );
+    let (_, fonts, continuous) = render_frame(
+        DomTree::parse(&html),
+        Path::new("."),
+        &opts,
+        &Axes::default(),
+    )
+    .unwrap();
+    let mut pages = render_host_pages(
+        DomTree::parse_document(&html),
+        Path::new("."),
+        &opts,
+        &Axes::default(),
+        ResourceRoot::new(Path::new(".")),
+        Pointers::NONE,
+        &PageOptions::default(),
+    )
+    .unwrap();
+    let (page, page_fonts) = pages.paint.page_frame(0).unwrap();
+    assert_eq!(page.images, continuous.images);
+    assert!(matches!(page.commands[1], Command::PushTransform { .. }));
+    assert_eq!(
+        &page.commands[2..page.commands.len() - 1],
+        &continuous.commands[1..]
+    );
+    assert!(
+        matches!(&continuous.commands[1..], [Command::Image{..}, Command::ImageRect {rect, ..}]
+        if (rect.x, rect.y, rect.width, rect.height) == (2., 2., 16., 12.))
+    );
+    let actual = fl_engine::rasterize(page, page_fonts).unwrap();
+    let reference = fl_engine::rasterize(&continuous, &fonts).unwrap();
+    assert!(actual.data() == reference.data());
+    let pixel = |x: u32, y: u32| actual.pixel(x, y).unwrap();
+    assert_ne!(pixel(12, 10), pixel(64, 61));
+    assert!(pixel(40, 5).red() > pixel(40, 5).blue());
+    assert!(pixel(40, 18).red() < pixel(40, 18).blue());
+    assert!((0..actual.height()).all(|y| pixel(64, y).red() == 18));
+    assert!((0..actual.width()).all(|x| pixel(x, 61).red() == 18));
+}
+
+#[test]
+fn opaque_css_boxes_do_not_leak_underpaint_at_fractional_dpr() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+
+    // 相同的可见色块分别由单层、两层完全重合的背景、以及带实心边框的背景产生。
+    // 上下左右四边都必须遮住底色，且不改变布局坐标。
+    for dpr in [1.25, 1.5, 1.75, 2.] {
+        let opts = RenderOptions {
+            viewport_width: 48.,
+            viewport_height: 48.,
+            device_pixel_ratio: dpr,
+            ..options()
+        };
+        let paint = |css: &str| {
+            let html = format!(
+                "<!doctype html><style>body{{margin:0}}div{{position:absolute;\
+                 top:15px;left:13px;width:16px;height:12px;background:#2468ac}}\
+                 {css}</style><div></div>"
+            );
+            with_backend(GlyphMetricsBackend::Exact, || {
+                let (output, fonts, frame) = render_frame(
+                    DomTree::parse(&html),
+                    Path::new("."),
+                    &opts,
+                    &Axes::default(),
+                )
+                .unwrap();
+                let rect = output.layout_dump.root.children[1].children[0].rect;
+                (rect, fl_engine::rasterize(&frame, &fonts).unwrap())
+            })
+        };
+        let (rect, plain) = paint("");
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (13., 15., 16., 12.)
+        );
+        for css in [
+            "div::after{content:'';position:absolute;inset:0;background:#2468ac}div{background:#f00}",
+            "div{top:3px;border-top:12px solid white}",
+            "div{left:1px;border-left:12px solid white}",
+        ] {
+            let (_, actual) = paint(css);
+            let differences = actual.pixels().iter().zip(plain.pixels()).filter(|(a,b)| a != b).count();
+            assert_eq!(differences, 0, "dpr={dpr} {css}");
+        }
+        let colored = plain
+            .pixels()
+            .iter()
+            .filter(|p| p.red() == 0x24 && p.green() == 0x68 && p.blue() == 0xac)
+            .count();
+        assert_eq!(colored, (16. * 12. * dpr * dpr) as usize);
+    }
+}
+
+#[test]
+fn shared_device_edges_match_one_solid_box_for_even_and_odd_lengths() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+
+    for dpr in [1.25, 1.5, 1.75, 2.25] {
+        let opts = RenderOptions {
+            viewport_width: 32.,
+            viewport_height: 32.,
+            device_pixel_ratio: dpr,
+            ..options()
+        };
+        let paint = |content: &str| {
+            let html = format!(
+                "<!doctype html><style>body{{margin:0}}div{{position:absolute;\
+                left:0;top:0;width:15px;height:15px;background:black}}</style>{content}"
+            );
+            with_backend(GlyphMetricsBackend::Exact, || {
+                let (_, fonts, frame) = render_frame(
+                    DomTree::parse(&html),
+                    Path::new("."),
+                    &opts,
+                    &Axes::default(),
+                )
+                .unwrap();
+                fl_engine::rasterize(&frame, &fonts).unwrap()
+            })
+        };
+        let expected = paint("<div></div>");
+        for first in [7, 8] {
+            let second = 15 - first;
+            for (start, size) in [("left", "width"), ("top", "height")] {
+                let actual = paint(&format!(
+                    "<div style='{size}:{first}px'></div><div style='{start}:{first}px;{size}:{second}px'></div>"
+                ));
+                let different = expected
+                    .pixels()
+                    .iter()
+                    .zip(actual.pixels())
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(different, 0, "dpr={dpr} {size}={first}+{second}");
+            }
+        }
+        // 外框落在整 CSS 像素，内沿却在分数设备像素。裁剪与内外边须取同一条线。
+        let simple = paint("<div style='width:16px;height:16px'></div>");
+        let nested = paint("<div style='width:14px;height:14px;border:1px solid black;overflow:hidden;background:red'><div style='width:14px;height:14px'></div></div>");
+        let different = simple
+            .pixels()
+            .iter()
+            .zip(nested.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(different, 0, "dpr={dpr} 边框和裁剪不同步");
+    }
+}
+
+#[test]
+fn fractional_svg_uses_the_image_viewport_even_without_a_transform_group() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+
+    with_backend(GlyphMetricsBackend::Exact, || {
+        for dpr in [1.25, 1.5, 2.75] {
+            let opts = RenderOptions {
+                viewport_width: 64.,
+                viewport_height: 64.,
+                device_pixel_ratio: dpr,
+                ..options()
+            };
+            let paint = |transform: &str| {
+                let html = format!(
+                    "<!doctype html><style>body{{margin:0}}img{{position:absolute;left:37px;top:35px;width:12px;height:12px;transform:{transform}}}</style>\
+                     <img src='data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2012%2012%22%3E%3Cpath%20d=%22M2%201H9V11H2Z%22%20fill=%22%232769a4%22/%3E%3C/svg%3E'>"
+                );
+                let (_, fonts, frame) = render_frame(
+                    DomTree::parse(&html),
+                    Path::new("."),
+                    &opts,
+                    &Axes::default(),
+                )
+                .unwrap();
+                let image = fl_engine::rasterize(&frame, &fonts).unwrap();
+                (frame, image)
+            };
+            let (frame, plain) = paint("none");
+            let (clip,image) = frame.commands.windows(3).find_map(|cmd|match cmd {
+                [Command::Push{clip:Some(c),..},Command::Image{rect,..},Command::Pop]=>Some((c.rect,*rect)),
+                _=>None,
+            }).expect("小数设备边界必须有同框的内部裁剪");
+            assert_eq!(clip, image);
+            assert_eq!(
+                (image.x, image.y, image.width, image.height),
+                (37., 35., 12., 12.)
+            );
+            assert!(plain
+                .pixels()
+                .iter()
+                .any(|p| p.blue() == 0xa4 && p.red() == 0x27));
+            let (_, group) = paint("matrix(1,0,0,1,0,0)");
+            assert!(
+                plain.data() == group.data(),
+                "恒等变换改变了 SVG 像素，DPR {dpr}"
+            );
+        }
+    });
 }
 
 #[test]

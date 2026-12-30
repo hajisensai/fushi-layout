@@ -261,11 +261,7 @@ pub fn render_host_tree_with_pointers(
     let (layout, styled, scene) =
         env.layout_document(document, base_dir, opts, &frames, FontRegistry::new())?;
     let canvas_prefix = scene.canvas_prefix;
-    let frame = scene.frame(
-        [opts.viewport_width, opts.viewport_height],
-        opts.device_pixel_ratio,
-        &styled.fonts,
-    )?;
+    let frame = document_frame(scene, opts, &styled.fonts)?;
     let scroll_plan = crate::export::ScrollPlan::build(
         &styled.dom,
         &styled.styles,
@@ -408,12 +404,40 @@ fn render_with_mode(
     document_path: Option<&Path>,
 ) -> Result<(LayoutOutput, FontRegistry, Frame), String> {
     let (out, fonts, scene) = layout(document, base_dir, opts, axes, mode, frames, document_path)?;
-    let frame = scene.frame(
-        [opts.viewport_width, opts.viewport_height],
-        opts.device_pixel_ratio,
-        &fonts,
-    )?;
+    let frame = document_frame(scene, opts, &fonts)?;
     Ok((out, fonts, frame))
+}
+
+/// 画布按 round(CSS 尺寸 × DPR) 分配。把物理边界反算回帧坐标，不能用
+/// 尚未取整的 CSS 尺寸作纸面边缘，否则末行或末列会与透明层下面的白底混色。
+fn canvas_extent(viewport: [f64; 2], dpr: f64) -> [f64; 2] {
+    viewport.map(|length| (length * dpr).round() / dpr)
+}
+
+/// 顶层纸面铺到位图的物理边界。只处理登记的底色层，不改 CSS 视口、普通盒、
+/// 子框架或正文的变换。连续流中超出视口的原有画布范围仍然保留。
+fn document_frame(
+    mut scene: Scene,
+    opts: &RenderOptions,
+    fonts: &FontRegistry,
+) -> Result<Frame, String> {
+    let viewport = [opts.viewport_width, opts.viewport_height];
+    let dpr = opts.device_pixel_ratio;
+    let extent = canvas_extent(viewport, dpr);
+    for cmd in &mut scene.commands[..scene.canvas_prefix] {
+        let crate::frame::Command::Box {
+            rect, transformed, ..
+        } = cmd
+        else {
+            return Err("画布底色命令无效".into());
+        };
+        if rect.width < extent[0] || rect.height < extent[1] {
+            rect.width = rect.width.max(extent[0]);
+            rect.height = rect.height.max(extent[1]);
+            *transformed = true;
+        }
+    }
+    scene.frame(viewport, dpr, fonts)
 }
 
 // 与参考端的矩阵输入约定相同。注入前只接受单个正数或长度，不能拼入其它声明。
@@ -580,12 +604,16 @@ impl HostPagePaint {
         use crate::frame::Command;
         let page = self.pages.get(index).ok_or("页号越界")?.page_box;
         self.frame.viewport = [page.width, page.height];
+        let extent = canvas_extent(self.frame.viewport, self.frame.dpr);
         for item in &mut self.frame.commands[..self.origin] {
-            let Command::Box { rect, .. } = item else {
+            let Command::Box {
+                rect, transformed, ..
+            } = item
+            else {
                 return Err("画布底色命令无效".into());
             };
-            rect.width = page.width;
-            rect.height = page.height;
+            [rect.width, rect.height] = extent;
+            *transformed = extent != self.frame.viewport;
         }
         self.frame.commands[self.origin] = Command::PushTransform {
             matrix: [1., 0., -page.x, 0., 1., -page.y, 0., 0., 1.],

@@ -351,12 +351,17 @@ impl<'a> LayoutContext<'a> {
                 &mut shaped,
             );
             self.apply_text_autospace(&mut shaped, &sub, line_items, last_li + 1, false, rtl);
-            let item_advs = distribute_glyph_advances(
+            let item_advs = distribute_and_record_advances(
                 |pos| line_items[sub.item_indices[pos]].paint_owner(),
                 &shaped.glyphs,
                 &sub.local_ranges,
                 rtl,
                 false,
+                |group| {
+                    if self.placing_horizontal_line && !rtl {
+                        self.record_ligature(line_items, &sub, group);
+                    }
+                },
             );
             self.paint_subrun_pieces(
                 line_items,
@@ -370,6 +375,42 @@ impl<'a> LayoutContext<'a> {
             );
         }
     }
+    /// 在最终整形时记录横排跨节点合字。只处理独立的拉丁字母，不能把组合附标、
+    /// 隐形控制符或断字机会误当成独立分量。原字形及其命中宽度仍归首个片段。
+    pub(super) fn record_ligature(
+        &self,
+        items: &[InlineItem],
+        sub: &StyledFontSubrun,
+        group: std::ops::Range<usize>,
+    ) {
+        if !group.clone().all(|p| {
+            let (a, b) = sub.local_ranges[p];
+            b == a + 1 && sub.text.as_bytes()[a].is_ascii_alphabetic()
+        }) {
+            return;
+        }
+        let count = group.len();
+        let mut record = self.caret_runs.borrow_mut();
+        for (i, p) in group.enumerate() {
+            if let InlinePayload::Text {
+                text_node_id,
+                cluster_idx,
+                ..
+            } = items[sub.item_indices[p]].payload
+            {
+                if let Some(slice) = self
+                    .text_clusters
+                    .get(&text_node_id)
+                    .and_then(|v| v.slices.get(cluster_idx))
+                {
+                    record
+                        .ligature_parts
+                        .insert((text_node_id, slice.utf16_offset), (i, count));
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_subrun_pieces(
         &self,

@@ -89,6 +89,10 @@ Q1 几何候选要求节点、字素偏移、矩形数量一致且每个分量�
 
 **锁定字体加载**：静态页面请求仓库的字体表时，先预热其直接引用的锁定字体文件。这个过程不向 DOM 或 document.fonts 注册新内容，作者样式表仍按原路径加载。包含脚本、iframe 或 object 的文档跳过预热。可用 conformance/reference/extract.stress.mjs 对比串行与并发的几何和截图。
 
+**参考浏览器的环境与退出**。静态 Chromium 提取及复测固定浏览器界面语言为 `en-US`，避免默认的详情摘要、文件选择按钮和日期字段随桌面语言改变文案并借用系统字体。页面声明的语言不变。导航前按[媒体查询环境](matrix-injection.md)固定用户偏好，输入设备仍独立记录。普通宿主使用 `launch` 时保留原有环境。调用端在 `finally` 中使用 `await closeBrowser(cdp, browser)`，其中 `browser` 是本次启动的返回值，连接失败时允许 `cdp` 为空。先请求 Chromium 正常退出，再回收管道和临时配置，避免只结束浏览器主进程后遗留子进程。
+
+**行盒支柱与字体分段**。主字体检查将 `display: contents` 内直接参与外层行盒的文字和行内盒归回有盒的祖先，包含不可折叠空格。Chromium 还按生成内容的实际字形检查 `::before`、`::after` 和 `::marker`。WebKit 的静态模型按各分段的 `unicode-range`、cmap 和 VS16 映射核实已加载的字体；同族其他分段已加载，不能证明本段可用。
+
 **静态图像的取样时刻**
 
 静态参考提取器和并发复测器共用 `launchReference`，用 Blink 的 [imageAnimationPolicy](https://github.com/chromium/chromium/blob/main/third_party/blink/renderer/core/frame/settings.json5) 指定 [NoAnimation](https://github.com/chromium/chromium/blob/main/third_party/blink/public/mojom/webpreferences/web_preferences.mojom)。这让多帧图片停在首帧，与引擎静态解码的取样时刻一致。普通宿主启动、交互与计时保留原有浏览器设置。CSS、Web Animations 与脚本照常执行各自的时间模型。
@@ -104,6 +108,8 @@ node conformance/reference/extract.stress.mjs --case-root "$root" --rounds 12 --
 ```
 
 **并发提取与串行逐字节一致（#41）**：参考答案取设备模拟（`Emulation.setDeviceMetricsOverride`）下 Chrome 的渲染结果。模拟对导航后的新文档是异步补发的；若它晚于用例文档的首次布局落地，设备像素比变化即页面缩放变化，全部元素重算样式，Chromium 在首次布局之后的样式重算里会丢掉纵中横在行内的居中偏移（`smoke/japanese/vertical.html` 在 dpr3 下曾见 3.5px 偏移）。所以 `extractCase` 在 about:blank 上先设好模拟，用 `waitEmulatedMetrics` 逐帧等到设备像素比与视口都等于矩阵取值再导航，不符直接判失败。不用 `--force-device-scale-factor` 固定原生设备像素比：实测 Linux CfT 158 在原生 DSF 2 下的字形前进量与行高和模拟 DSF 2 不同，换用它等于换了参考设置（原生 DSF 的保真度另行立项）。截图前 `repaintWholeView` 让整个视图重新光栅化，L2 只取决于最终 DOM，与此前渲染过哪些中间帧无关。另外每个页面开焦点模拟（`Emulation.setFocusEmulationEnabled`），别的用例开关窗口不再改变本页的激活 / 焦点状态。所以 `extract.mjs` 及其上层（`batch.mjs`、`crates/fl_engine/scripts/conformance.mjs`、CI 的基线提取）可以放心用 `--concurrency N` 并发提取，结果与 `--concurrency 1` 逐字节一致；改动参考端的浏览器驱动后，用 `extract.stress.mjs --rounds 8 --concurrency 4` 复核。网页字体到达引起的重排不会丢掉这个偏移，字体预热不是 #41 的修复，只是让首次布局尽量直接用锁定字体。
+
+**截图超时的处理边界**　只有 CDP 请求计时器确认 `Page.captureScreenshot` 到期时，提取器才在原来的隔离世界中重新绘制一次。日志保留用例、矩阵组合和超时时间，过期请求号的迟到回复会被丢弃。重绘不导航、不重复点击、不推进虚拟时钟。替代截图之前及之后都重新检查字体、未结束的动画和全树布局，L1 序列化结果必须与最初取到的内容逐字节相同。协议错误、其他命令超时、第二次超时、截断图像或状态不一致均判失败。用例的全部交互步骤成功才写出参考文件。复测见 [CDP 单测](../conformance/reference/extract.test.mjs)和[真实浏览器的回执丢失实验](../conformance/reference/extract.browser.test.mjs)。
 
 **确定性保护**：页面里任何文字用到非 `@font-face` 锁定字体（`CSS.getPlatformFontsForNode` 报 `isCustomFont=false`），或字体加载失败，该用例直接判失败，不产出参考答案。行盒的支柱（strut）与行内盒度量取自元素的**主字体**（`font-family` 的第一个族），与行里实际画了哪些字形无关：没有文字的行（只有行内块、图片）或主族是系统字体、字形却落到锁定后备族的行，行高都取决于平台的系统字体（例如 Windows 的 Times New Roman 16px 正常行高 18px），所以凡是含行内级内容的元素，其主族也必须是已加载的锁定族（`common.mjs` 的 `PRIMARY_FONT_ERRORS_JS`，两个参考端共用）。
 
@@ -125,23 +131,27 @@ Chromium 核心与全量矩阵在导航前采集每个组合的指针和悬停�
 
 ### 跨平台确定性
 
+每路 `dump` 都要求语料组与引擎回归组分别非空，并把渲染请求的产物路径记在输出目录的 `render-plan.json`。生成 `manifest` 时按计划复核每个组合、后端和交互步的 L1、帧与 PNG。三类产物不得缺失、重复、为空或夹带旧文件。Android 仍先把产物拉回主机。计划表本身不计入渲染摘要。没有执行计划的旧目录需先重新转储。
+
 同一输入、同一选项，引擎在 Linux / Windows / macOS / Android、x86_64 / i686 / aarch64 构建上必须产出逐字节相同的 L1 转储、`fl-display/2` 帧（`--frame-out`）与可移植 CPU 绘制端（tiny-skia）画出的 PNG（`--png-out`）。帧里的 SVG 图片按矢量原样转交，SVG 滤镜与光栅化只在 CPU 绘制里发生，所以 PNG 也纳入比较。
 
 CI 实测（`.github/workflows/ci.yml`）：
 
-- 实际运行并参与逐字节比较的八路：linux-x86_64、linux-i686（`i686-unknown-linux-gnu`，gcc-multilib）、linux-aarch64（`ubuntu-24.04-arm`）、windows-x86_64、windows-i686（`i686-pc-windows-msvc`）、windows-x86_64-skia（`--features fl_engine/windows-skia` 构建）、macos-arm64（`determinism` job，各自构建 release 引擎），以及 x86_64 Android 14 模拟器（`determinism-android` job，NDK 交叉编译 `x86_64-linux-android`，经 adb 运行；`crates/fl_engine/scripts/android_determinism.sh`、`android_engine.mjs`；词典脚本只认编译期仓库根下的语料，引擎因此在主机上与设备镜像相同的绝对路径 `/data/local/tmp/fl` 下构建）。
+- Linux 与 Windows 各有三路。Linux 包括 x86_64、i686 和 aarch64。Windows 包括 x86_64、i686 及启用 windows-skia 特性的 x86_64。六路均在 `determinism` 矩阵内构建。
+- macOS ARM64 在 `webkit-host` 中先编译 WKWebView 宿主并实测虚拟时钟。需要引擎矩阵时，在同一台托管 Mac、同一次检出中继续运行 [桌面端共用的脚本、导入表和转储步骤](../.github/actions/desktop-determinism/action.yml)。结果仍是单独的 `macos-arm64.json`。只有七个桌面端和 Android 的摘要齐全且一致，比较工作才通过。任何一路未分配到机器都不能借用其他提交的结果。
+- Android 在 `determinism-android` 中通过 NDK 交叉编译 `x86_64-linux-android`，用 adb 在 x86_64 模拟器中运行。主机与设备镜像使用相同的绝对路径 `/data/local/tmp/fl`，保证词典脚本只访问编译期仓库根下的语料。见 `crates/fl_engine/scripts/android_determinism.sh`、`android_engine.mjs`。
 - 只交叉编译、不运行：`aarch64-linux-android`、`i686-linux-android`、`armv7-linux-androideabi`（`determinism-android` job 每次编译并链接引擎；GitHub 托管的 arm64 runner 不支持嵌套虚拟化。Linux 和 macOS 的 arm64 结果不能代替 Android 的 bionic 环境）。
 - 没有覆盖：macOS x86_64、Windows ARM64、iOS、32 位 ARM Linux、RISC-V 等，CI 不构建也不运行；其中 `riscv64-linux-android` 没有 QuickJS 预生成绑定。Android 和 iOS 的绑定见 [B1、B2](../third_party/rquickjs-sys/PATCHES.md)。[Flutter 移动端巡检](../bindings/flutter/native/README.md)可在本地验证会话、分页和脚本交互，不计入上述 CI 八路。
 
 **PR 的跨平台检查默认在维护者 fork 上跑**。Actions 的并发名额按仓库所有者计算，主仓库同时只能跑约 20 个 job（macOS 最多 5 个），所有 PR 都在那里排队。因此：
 
-- 主仓库的 `pull_request` 运行只跑 `rust`、`reference`、`windows-painter`；`determinism`（各路）、`determinism-android`、`webkit-host` 跳过，`determinism-compare` 以成功结束并注明原因（不会一直 pending）。主仓库 main 上的 push 始终跑全矩阵。
+- 主仓库普通 PR 默认执行七个工作单元，跨平台部分由维护者在 fork 运行。主仓库 main 的 push、同仓 `codex/full-ci-*` 的 PR 也会执行完整检查。未涉及引擎路径的 PR 在完整检查中仍需验证 WebKit，`determinism-compare` 会注明本次跳过引擎比较的原因。
 - 维护者在本机用 `node tools/ci_offload.mjs push <PR 号>` 把 PR 的 head 提交指向 fork（默认 `W1ght/fushi-layout`，可用 `FL_CI_FORK` 改）的 `pr-<PR 号>` 分支，fork 的 `ci.yml` 在 push 时跑全矩阵；`node tools/ci_offload.mjs status <PR 号>` 按 PR 当前 head SHA 找 fork 上的运行，给出 `determinism-compare` 与 `webkit-host` 的结论（退出码 0 通过、1 失败、3 未跑完）。脚本只调 GitHub REST API，令牌取自本机的 `GH_TOKEN`（如 `GH_TOKEN=$(gh auth token)`），主仓库的 CI 不持有 fork 的凭据。PR 有新提交时重新 `push`。
 - **合并条件**：主仓库的必需检查通过，且维护者 fork 或主仓库同仓 `codex/full-ci-*` PR 上**同一 SHA** 的 `determinism-compare` 与 `webkit-host` 通过（`status` 退出码 0）。
 - **CI 分流与本机门负载均衡（与 Fushi 同架构）**：
   - 本仓库**不注册公开仓库 self-hosted Actions runner**：`.github/workflows/ci.yml` 的全部 job 均固定跑在 GitHub 托管 runner 上，维护者本机离线或停机时 CI 永远照常跑完、不会卡死排队。
   - 托管 CI 与本机门（`tools/local_gate.mjs`）并行竞跑并按 **7 个工作单元**动态分摊（`tools/unit_status.mjs`：`rust`、`script-engine-bench`、`windows-painter`、`reference-tests`、`reference-extract/horizontal-wpt`、`reference-extract/vertical-dark`、`reference`）：
-    - 同仓非 fork、非 dependabot 的 PR 上，托管与本机均检出同一个 `HEAD_SHA`（同一棵 `HEAD^{tree}`），每个单元按 `sha256("fl-unit-v1\n<unit>\n<treeSha>\n")` 前 16 位作摘要，写到 `HEAD_SHA` 的 commit status `fl-unit/<unit>`；
+    - 同仓非 fork、非 dependabot 的 PR 上，托管与本机均检出同一个 `HEAD_SHA`（同一棵 `HEAD^{tree}`），每个单元按 `sha256("fl-unit-v2\n<unit>\n<treeSha>\n")` 前 16 位作摘要，写到 `HEAD_SHA` 的 commit status `fl-unit/<unit>`。v2 要求实际执行宿主快照、阅读器锚点与公开弹窗断点采集，旧版成功记录不能替代这些检查。
     - 两边开跑前先查 `fl-unit/<unit>`：已有匹配摘要的 `success` 即跳过（托管约 5 秒过）；跑绿立刻写 `success`，**永不写 `pending` / `failure` 覆盖另一侧**；
     - 本机门避让托管已在 `in_progress` 的单元，优先抢跑托管还在排队的单元；在 Windows 宿主上，Windows 车道（`windows-painter`）与 WSL 参考发行版车道（`fl-local-ref`：Ubuntu 26.04 / glibc 2.43，复用 ext4 独立 worktree 与持久 `CARGO_TARGET_DIR`、本地 `FL_LOCAL_JOBS=4` 限并发）并行执行；
     - 全部 7 个单元在 `HEAD^{tree}` 上全绿后，先观察到全绿的一侧写入统一门禁 `gate = success`（托管 `gate-status` 绝不检出 PR 代码）。若仓库 ruleset 切为单状态 `gate`（或传 `--cancel-hosted`），本机门写完 `gate = success` 后顺手取消同分支还在排队的托管 run 腾队列；在 ruleset 仍要求 `rust` / `reference` 期间默认不取消，托管读到 `fl-unit/*` 后数秒绿检。
@@ -292,6 +302,7 @@ CI 的「引擎核心矩阵 L1、CPU L2 与引擎 WPT L3」一步在锁定的 Li
 附件 `engine-conformance` 里有摘要和逐项 `.diff`。
 
 - 摘要生成即校验：对照未完整结束、有引擎错误、漏跑页面、通过的组合留有旧 `.diff`、出现 `meta`（环境错配）或未知差异类型、与批量报告计数不符，都令 `reference` job 失败，本轮不建单。
+- 新一轮摘要按 `scope.stepCounts` 核对脚本加载后读取的逐组合、逐词典交互步数，漏掉整个末步同样阻断。初始态失败按完整用例路径、组合、差异总数和首项明细逐条匹配批量报告。公开摘要仍只带分类与计数，历史摘要中的缺测步骤保留原有跟踪语义。
 - 只有本仓库推送到 `main` 且 `rust`、`reference` 均成功后，`sync-l1-issues` 才带 `issues: write` 运行；写前确认 `main` 仍指向本次提交，同步串行执行。PR 上由 `l1-issues-dry-run` 用同一份摘要只读演练，在作业摘要里列出将要执行的操作。
 - 按 fl-conformance 的差异类型（如 `cluster_rect`、`box_rect`）去重：每类一个 Issue，表格按页面和组合列出条数，计数不变时不重复写入。
 - 连续 2 轮完整复测都不再出现该类差异，才关闭该类机器人工单，避免偶发不稳定的用例反复开关；再次出现时重开原单。手工锁定或标记为不计划处理的工单不再改动。删除或改名的页面标为「未复测」，留给维护者确认后从表格删去。
@@ -314,6 +325,10 @@ GITHUB_REPOSITORY=hajisensai/fushi-layout node crates/fl_engine/scripts/conforma
 - **`status = "pass"`** 的自绘 L3 用例在所有登记组合上必须零差异。历史 Chrome L2 图片差异逐项保留，单独报告。两层漏跑、工具失败或输入不完整均阻断。
 - **`status = "unpassed"`（未通过单列项）**：与已通过项分开汇报，同样必须被执行（漏跑即阻断），当前未通过不阻断；当其全部登记组合转绿时，守卫输出升级候选提示，经评审后改为 `status = "pass"`。
 
+清单须覆盖 `matrix.toml` 的每个核心组合。通过的阻断项在 JSON 里以 `passed_checks` 逐项记录，单列追踪项的 `pixels_by_variant` 保存每个组合的失败像素数。离线验收按层级、组、用例和组合逐项核实三种结论，并核对 L1 与 L2 的执行计划及当轮批量报告中的格子。旧的总数报告不含这些明细，须使用当前对照脚本和 `critical check` 重新生成。像素数缺失或与判定矛盾一律作为工具错误。
+
+`node tools/verify_typography_run.mjs <critical检查退出码>` 使用当前清单和 release 目录内的 `fl-conformance` 重新计算报告，核实完整内容、各项判定及批量报告。即使通过数相同，换掉一项登记、混入旧批次、遗漏最后一个交互步骤都不能通过。该工具与主流水线共用 `CARGO_TARGET_DIR`。
+
 ```sh
 cargo run -q -p fl_conformance -- critical validate conformance/critical_regressions.toml --conformance conformance --repo .
 cargo run -q -p fl_conformance -- critical check conformance/critical_regressions.toml conformance/out/engine-checks.json \
@@ -329,4 +344,4 @@ cargo run -q -p fl_conformance -- critical check conformance/critical_regression
 
 ## 切换门槛
 
-见 [GOVERNANCE.md](../GOVERNANCE.md#切换门槛)：按六类内容分别以 Q0 = 100%、Q1 ≥ 95%、Q3 真机关键场景通过、交互/无障碍/沙箱/同设备性能达标放行，默认启用后保留整类回退开关一个完整发布周期。
+按 [GOVERNANCE.md](../GOVERNANCE.md#切换门槛) 对六类内容分别验收 V1–V4、真机画面、核心交互、无障碍与端到端性能。历史 Q1/Q2 与 Chrome 像素差异用于定位问题。默认启用后保留整类回退开关一个完整发布周期。[联测记录](integration-acceptance.md)列出每类实际验证过的输入和仍需的证据。

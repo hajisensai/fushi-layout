@@ -303,7 +303,9 @@ impl LayoutContext<'_> {
         let mut regions: GeometryRegions = BTreeMap::new();
         let mut clips = ClipStack::default();
         let mut map = HitMap::default();
-        map.directions = self.caret_runs.take().directions;
+        let runs = self.caret_runs.take();
+        map.directions = runs.directions;
+        map.ligature_parts = runs.ligature_parts;
         map.mirrors = std::mem::take(&mut self.caret_mirrors);
         self.walk_geometry(
             root,
@@ -410,7 +412,7 @@ impl LayoutContext<'_> {
         let scale = BoxScale::descend(parent_scale, ops);
         clips.scale = Some(scale);
         self.pointer_styles
-            .record(dom, id, style, &plane, scale.factors());
+            .record(dom, id, style, &plane, scale.factors(), self.boxes.viewport);
         if scale.invertible() && style.has_clip_path() {
             if let Some(command) = self.clip_command(id, style, scale) {
                 clips.mask = Some(map.add_mask(clips.mask, screen, command));

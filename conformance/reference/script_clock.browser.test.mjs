@@ -17,7 +17,7 @@ import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { corpusRoot, resolveCaseId } from './common.mjs';
-import { Cdp, createPageTarget, launch, navigateAndWaitLoad } from './extract.mjs';
+import { Cdp, closeBrowser, createPageTarget, launch, navigateAndWaitLoad } from './extract.mjs';
 import { wkwebviewDriver } from './extract_webkit.mjs';
 import { buildScriptClockInjectScript, settleScriptClock } from './script_clock.mjs';
 
@@ -166,9 +166,10 @@ function diff(a, b) {
  * @returns {Promise<string>}
  */
 async function runChromiumPage(file, expr = LOG_JS) {
-  const { proc, transport, profile } = await launch(chrome, 30000);
+  const browser = await launch(chrome, 30000);
+  let cdp;
   try {
-    const cdp = await Cdp.connect(transport, 30000);
+    cdp = await Cdp.connect(browser.transport, 30000);
     const targetId = await createPageTarget(cdp);
     const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
     await cdp.send('Page.enable', {}, sid);
@@ -182,16 +183,9 @@ async function runChromiumPage(file, expr = LOG_JS) {
     await navigateAndWaitLoad(cdp, sid, pathToFileURL(file).href);
     await settleScriptClock(evaluate);
     const log = await evaluate(expr);
-    cdp.ws.close();
     return String(log);
   } finally {
-    proc.kill();
-    await new Promise((ok) => (proc.exitCode !== null ? ok(undefined) : proc.once('exit', ok)));
-    try {
-      rmSync(profile, { recursive: true, force: true });
-    } catch {
-      // Windows 上 Chromium 子进程偶尔晚一点释放文件锁。
-    }
+    await closeBrowser(cdp, browser);
   }
 }
 

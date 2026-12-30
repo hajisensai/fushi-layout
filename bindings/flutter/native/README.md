@@ -27,16 +27,17 @@ Future<int> inspect(String html, List<FlNativeAsset> package) async {
 - 宿主在建立会话前挑选资源，把用途、包根下的规范路径和字节组成一个 `FlNativeAsset`。同一路径用于不同用途时分别授权。空路径段、点路径段、盘符、反斜线、查询串、片段与相同用途的重名键会被拒绝。每个会话只接收本包需要的内容，切换包要另开会话。不要将整个用户目录、书库或未经筛选的压缩包拷入内存。
 - 资源在 `start` 第一次等待前取快照。原生专属线程在不可变表中按用途与 UTF-8 字节查找，并检查每次读取的上限。回调不解析网络 URL、不访问磁盘、不调用 Dart。打开失败由 Dart 归还整批分配，成功后由 C 的 `drop_package` 接管。静态模块表在进程中保留，避免在两个相邻会话之间重置文档号。
 - 工作 isolate 串行持有会话与结果，每个 FFI 结果读完即释放，PNG 用可转移的字节交付。会话并发上限仍是 32。直接发送时每条请求最多 1 MiB，默认最多 8 条待答，超限返回 `queue_full`。收到过期版本、空文档或非法视图等业务错误后可继续使用会话。
-- 先释放应用持有的位图，再等待 `FlSession.close()`。关闭会等待先前的命令、释放所有权并同步销毁原生会话。持有者 isolate 退出也会向已有的工作线程发送关闭消息。窗口重建、页面切换仍须显式关闭旧会话。
+- 先释放应用持有的位图，再等待 `FlSession.close()`。关闭会等待先前的命令、释放所有权并同步销毁原生会话。并发或重复调用会等到同一次销毁结束，任一调用方都能观察到销毁错误。持有者 isolate 退出也会向已有的工作线程发送关闭消息。窗口重建、页面切换仍须显式关闭旧会话。
 - 默认没有脚本权限。只有已获准的内容可由宿主启用 `interactive: true`。动作是待判权的数据，不能直接打开链接或执行命令。库路径只允许可信宿主设置，不能从文档指定。资源和脚本边界见 [H5](../../../docs/host-api.md)。
 
 ## 构建与测试
 
-在仓库根目录用锁定的 Rust 版本、Node 24、对应平台编译器及已安装的 Rust 目标执行。脚本使用 `cargo rustc --locked` 构建选定的库类型。末行打印打包路径。设置 `CARGO_TARGET_DIR` 时下文的 `target` 随之替换。库和 Flutter 进程须具有相同架构。
+在仓库根目录用锁定的 Rust 版本、Node 24、对应平台编译器及已安装的 Rust 目标执行。脚本使用 `cargo rustc --locked` 构建静态库并链接平台适配器。末行打印打包路径。设置 `CARGO_TARGET_DIR` 时下文的 `target` 随之替换。库和 Flutter 进程须具有相同架构。
 
 构建脚本使用[共用工具解析](../../../conformance/reference/proc.mjs)，先核验编译器和辅助工具的绝对路径。可用 `CARGO_HOME` 指定安装根，或用 `CARGO`、`RUSTC`、`FL_CC`、`FL_CL`、`FL_XCRUN` 指定相应可执行文件的绝对路径。只在可信的工具链环境中构建，搜索目录排除空项、相对路径、仓库及其别名、POSIX 下任何用户都能写入的目录。Android 的 `ANDROID_NDK_HOME` 也需为绝对路径。
 
 ```sh
+node conformance/fonts/fetch_fonts.mjs
 node bindings/flutter/native/build.mjs
 # macOS Apple Silicon 本地测试，其他平台按实际输出替换绝对路径
 export FL_DART_LIBRARY="$PWD/target/fl-dart/aarch64-apple-darwin/libfl_dart.dylib"
@@ -44,12 +45,14 @@ cd bindings/flutter
 flutter pub get
 dart analyze lib test tool
 flutter test test/native_transport_test.dart
-flutter test tool/native_transport_test.dart
+flutter test tool/native_transport_test.dart tool/native_view_test.dart
 ```
 
-`test/` 覆盖启动、参数和错误。第二个测试文件不提供替身，缺少实际库时直接失败。覆盖资源权限和快照、PNG 读取、版本失效、连续流、原生分页、脚本点击、队列、隔离和容量回收。
+`test/` 覆盖启动、参数和错误。`tool/` 直接连接原生库，缺库即失败。`native_transport_test.dart` 覆盖资源权限和快照、PNG 读取、版本失效、连续流、原生分页、脚本点击、队列、隔离和容量回收。`native_view_test.dart` 加载锁定的简中字体，在同一会话切换横竖排和明、暗、纸色主题。用 Flutter 的绘制边界读回 DPR 2 的画面，逐像素核对底图和高亮范围，再查验语义顺序和真实点击。该测试覆盖 Flutter 测试环境的离屏合成。移动真机的最终画面与设备读屏仍须单独验收。
 
 ### Android
+
+要在 Windows 上把三个架构的进程内会话直接打入试读 APK，参阅[Android 进程内阅读器预览](../README.md#android-进程内阅读器预览)。下列命令用于单独构建适配器。
 
 ```sh
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
@@ -59,6 +62,8 @@ node bindings/flutter/native/build.mjs x86_64-linux-android
 ```
 
 映射沿用 [abis.json](../android_preview/abis.json)。每个目标的 `libfl_dart.so` 复制到 Flutter 工程的 `android/app/src/main/jniLibs/<abi>/`，只打包应用选择的架构。最低 API 24，链接时要求 16 KiB LOAD 段对齐。也可独立构建 `i686-linux-android`，该目标没有对应的 Flutter 运行时。只导出 `fl_dart_api_v1`。
+
+Windows 由构建工具直接调用 NDK 的 `clang.exe` 并传入 `--target=<三元组>24`。Rust 依赖使用目标专用的 `CC`、`AR`、`CFLAGS` 环境变量，ARMv7 的 Clang 前缀为 `armv7a-linux-androideabi`。工具链约定见 [NDK 跨平台构建说明](https://developer.android.com/ndk/guides/other_build_systems)。APK 内未压缩库的文件偏移与 ELF 加载段需分别核对，见 [Android 16 KiB 页大小指南](https://developer.android.com/guide/practices/page-sizes)。
 
 ### iOS
 
@@ -85,9 +90,23 @@ Dart 通过 `DynamicLibrary.process()` 查找静态入口，链接器需保留�
 
 - macOS 将 `libfl_dart.dylib` 放入签名应用的 `Contents/Frameworks/`，签名前一并嵌入并签署。默认最低版本为 macOS 14，可设置 `MACOSX_DEPLOYMENT_TARGET`。
 - Linux 原生构建将 `libfl_dart.so` 放在可执行文件同目录的 `lib/`。
-- Windows 在匹配 Rust 目标的 MSVC 开发人员环境执行脚本，将 `fl_dart.dll` 和同目标的 `target/<目标>/release/fl_ffi.dll` 一起放在应用程序旁。
+- Windows 在匹配 Rust 目标的 MSVC 开发人员环境执行脚本。适配器静态链接 Rust 的 `fl_ffi.lib`，仅将 `fl_dart.dll` 放在应用程序旁。直接以绝对路径加载时也不依赖额外的 `fl_ffi.dll` 或对 `PATH` 的修改。
+
+Windows x64 在仓库根目录打开开发人员 PowerShell，可用以下命令验证。
+
+```powershell
+node conformance/fonts/fetch_fonts.mjs
+node bindings/flutter/native/build.mjs
+$env:FL_DART_LIBRARY = (Resolve-Path target/fl-dart/x86_64-pc-windows-msvc/fl_dart.dll).Path
+Set-Location bindings/flutter
+flutter pub get
+dart analyze lib test tool
+flutter test --no-pub test tool
+```
 
 ## 阅读器示例
+
+Windows x64 可直接[构建原生阅读器](../README.md#windows-实时示例)。以下步骤适用于自行组装的工程。
 
 在空白 Flutter 工程中添加本仓库 `bindings/flutter` 的路径依赖 `fushi_layout`。把 [native.dart](../example/lib/native.dart)、[page_demo.dart](../example/lib/page_demo.dart) 和 [font_picker.dart](../example/lib/font_picker.dart) 复制到 `lib/`，把 [fonts.css](../../../conformance/fonts/fonts.css) 和[已核验](../../../conformance/fonts/README.md)的 `files/NotoSansSC.ttf` 平放在工程的 `assets/`，在 pubspec 的 `flutter.assets` 下声明 `assets/`。按目标打包上面的库，执行 `flutter run -t lib/native.dart`。示例使用同一书脊与进度实现，支持单页、对开、连续模式、横竖切换和旧书签恢复。字体只用于本地验证，分发时按其许可证附带声明。
 

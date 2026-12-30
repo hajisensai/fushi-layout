@@ -121,6 +121,7 @@ impl<'a> LayoutContext<'a> {
         }
         if style.writing_mode == WritingMode::HorizontalTb {
             self.resolve_inline_keywords(id, &mut style, Some(containing_width));
+            self.size_column_part(id, &mut style, containing_width);
         }
 
         // 若本块建立了正交竖排流（水平父级中的 vertical-rl / vertical-lr 容器），建立独立竖排 BFC 排版。
@@ -237,26 +238,15 @@ impl<'a> LayoutContext<'a> {
         // CSS Multi-column Layout 1 §2：即使只容得下一栏，内外边距也不穿过列盒折叠。
         let multicol = style.columns.active();
         // CSS Overflow：可滚动的值建立独立格式化上下文；clip 单独使用时仍折叠。
-        let scroll_container = [style.overflow_x, style.overflow_y].iter().any(|v| {
-            use crate::style::Overflow;
-            matches!(v, Overflow::Auto | Overflow::Hidden | Overflow::Scroll)
-        });
+        let scroll_container = self.local_scroll_container(id, &style);
         // 建立独立块格式化上下文（`display: flow-root`、layout / paint 包含等，见
         // `finish_overflow_extras`）的盒与子盒之间不折叠外边距（Blink `IsNewFormattingContext`）。
-        // `establishes_independent_fc` 已含 `flow_root`。
+        // 包括 flow-root、分栏和本地滚动容器。传播给视口的 overflow 不隔断外边距。
         let independent = self.establishes_independent_fc(id);
-        let flow_root = style.flow_root;
-        let has_top_barrier =
-            is_bfc_root || independent || multicol || scroll_container || !no_top_edge;
+        let has_top_barrier = is_bfc_root || independent || !no_top_edge;
         // 末子元素下外边距只在本盒 `height: auto`（且无 min-height 撑高）时与本盒下外边距折叠。
-        let has_bottom_barrier = is_bfc_root
-            || independent
-            || multicol
-            || scroll_container
-            || flow_root
-            || !no_bottom_edge
-            || explicit_height.is_some()
-            || has_min_h;
+        let has_bottom_barrier =
+            is_bfc_root || independent || !no_bottom_edge || explicit_height.is_some() || has_min_h;
 
         let content_x = box_x + bl + pl + scrollbar[3];
 
@@ -433,6 +423,11 @@ impl<'a> LayoutContext<'a> {
         }
         self.intrinsic_content_heights
             .insert(id, flow.content_height);
+        if style.columns.part.is_some() {
+            if let Some(part) = self.tracks.part_sizes.get_mut(&id) {
+                part.natural = flow.content_height;
+            }
+        }
 
         // aspect-ratio（CSS Sizing 4 §5）：高度为 auto 时由整个盒的宽度换算（多栏时不取列宽）；
         // min-height: auto 的自动最小尺寸让可见溢出的内容继续撑高盒子。
@@ -586,8 +581,6 @@ impl<'a> LayoutContext<'a> {
         }
         let collapsed_through = !is_bfc_root
             && !independent
-            && !multicol
-            && !scroll_container
             && !is_button
             && !is_details
             && !is_fieldset

@@ -253,12 +253,27 @@ pub struct CaretCandidate {
 pub(crate) struct SplitText {
     pub(crate) plane: Option<(Option<Projective>, TextNodeClusters)>,
     pub(crate) directions: Vec<(usize, bool)>,
+    pub(crate) ligatures: Vec<(usize, (usize, usize))>,
     mask: Option<usize>,
     mirrors: Option<[bool; 2]>,
 }
 
+fn take_marks<T>(
+    marks: &mut BTreeMap<(NodeId, u32), T>,
+    node: NodeId,
+    text: &TextNodeClusters,
+) -> Vec<(usize, T)> {
+    if marks.is_empty() {
+        return Vec::new();
+    }
+    text.slices
+        .iter()
+        .filter_map(|s| Some((s.byte_start, marks.remove(&(node, s.utf16_offset))?)))
+        .collect()
+}
+
 impl HitMap {
-    /// 取出一个拆分片段的局部矩形、视觉方向、裁剪和镜像，供并回来源节点。方向按字节偏移给出。
+    /// 取出一个拆分片段的局部矩形、视觉方向、合字、裁剪和镜像，供并回来源节点。标记按字节偏移给出。
     pub(crate) fn take_split(
         &mut self,
         node: NodeId,
@@ -276,20 +291,10 @@ impl HitMap {
             let slices = text.slices.clone();
             (plane.inverse, TextNodeClusters { slices, rects })
         });
-        let directions = if self.directions.is_empty() {
-            Vec::new()
-        } else {
-            text.slices
-                .iter()
-                .filter_map(|s| {
-                    let rtl = self.directions.remove(&(node, s.utf16_offset))?;
-                    Some((s.byte_start, rtl))
-                })
-                .collect()
-        };
         SplitText {
             plane,
-            directions,
+            directions: take_marks(&mut self.directions, node, text),
+            ligatures: take_marks(&mut self.ligature_parts, node, text),
             mask: self.masks.nodes.get(&node).copied(),
             mirrors: self.mirrors.get(&node).copied(),
         }

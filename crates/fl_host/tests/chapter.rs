@@ -727,6 +727,147 @@ fn native_fragment_uses_first_fragment_and_id_before_named_anchor() {
 }
 
 #[test]
+fn native_fragment_uses_positive_overlap_at_the_outer_page_edge() {
+    let body = concat!(
+        "<p>text</p>",
+        "<a id='left' style='position:absolute;left:-15px;top:10px;width:20px;height:10px'></a>",
+        "<a id='right' style='position:absolute;right:-15px;top:10px;width:20px;height:10px'></a>",
+        "<a id='edge' style='position:absolute;left:-20px;top:10px;width:20px;height:10px'></a>",
+        "<a id='far' style='position:absolute;right:-21px;top:10px;width:20px;height:10px'></a>",
+        "<a id='above' style='position:absolute;left:5px;top:-10px;width:20px;height:10px'></a>",
+        "<a id='scale' style='position:absolute;top:20px;left:80px;width:30px;height:10px;transform:scaleX(0)'></a>",
+    );
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let mut req = chapter(body, 1);
+        req["view"] = settings(mode, 16);
+        let doc = call(&mut host, req).unwrap();
+        let first_page = native(&mut host, &doc, by_page(0)).unwrap();
+        let fragment = |name: &str| json!({"kind":"fragment","chapter":"v1/3","fragment":name});
+        for name in ["left", "right"] {
+            let landed = native(&mut host, &doc, fragment(name)).unwrap();
+            assert_eq!(landed.metadata["page"], 0, "{mode} {name}");
+            assert_eq!(landed.png, first_page.png, "{mode} {name}");
+        }
+        for name in [
+            "edge",
+            "far",
+            "above",
+            "scale",
+            "epubcfi(/4/8[edge])",
+            "epubcfi(/4/14[scale])",
+        ] {
+            assert!(
+                matches!(
+                    native(&mut host, &doc, fragment(name)),
+                    Err(Error::InvalidRange)
+                ),
+                "{mode} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_fragment_respects_both_outer_edges_of_a_reverse_page_strip() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let mut req = chapter(concat!(
+        "<style>p{position:relative;width:240px;height:150px}a{position:absolute;width:20px;height:20px;top:20px}</style>",
+        "<p>first<a id='right' style='right:-15px'></a><a id='no-right' style='right:-20px'></a></p>",
+        "<p style='break-before:page'>second<a id='left' style='left:-15px'></a><a id='no-left' style='left:-20px'></a></p>",
+    ), 2);
+    req["view"] = settings("vertical-rl", 16);
+    let doc = call(&mut host, req).unwrap();
+    for (name, page) in [("right", 0), ("left", 1)] {
+        let landed = cfi_fragment(&mut host, &doc, name).unwrap();
+        assert_eq!(landed.metadata["reverse"], true);
+        assert_eq!(landed.metadata["pages"], 2);
+        assert_eq!(landed.metadata["page"], page);
+        assert!(matches!(
+            cfi_fragment(&mut host, &doc, &format!("no-{name}")),
+            Err(Error::InvalidRange)
+        ));
+    }
+}
+
+#[test]
+fn cross_node_ligature_keeps_exact_learning_positions_in_both_reading_modes() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut host = Endpoint::new(&root).unwrap();
+    let html = r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>
+        body{margin:0;font:40px/60px var(--fl-font-latin)}p{margin:0}
+        </style><p>of<span>fi</span>ce</p>"#;
+    let doc = call(
+        &mut host,
+        json!({"op":"load_chapter","html":html,"chapter":"v1/3",
+        "units":3,"view":settings("horizontal-tb",40)}),
+    )
+    .unwrap();
+    let v = version(&doc);
+    let search = call(&mut host, json!({"op":"search","version":v,"query":"fi"})).unwrap();
+    let rect = &search.metadata["overlay"][1]["rect"];
+    assert!(rect["width"].as_f64().is_some_and(|w| w > 0.));
+    let point = locate(&mut host, &doc, 1);
+    assert_eq!(point["rect"], *rect);
+    assert_eq!(point["start"], 2);
+    assert_eq!(point["end"], 3);
+    let anchor = json!({"chapter":"v1/3","unit":1,"cp":102});
+    let flow = restore(&mut host, &doc, &anchor).unwrap();
+    assert_eq!(flow.metadata["point"], point);
+    let page = native(&mut host, &flow, json!({"kind":"anchor","anchor":anchor})).unwrap();
+    assert_eq!(page.metadata["unplaced"], 0);
+    assert_eq!(page.metadata["count"], 3);
+    assert_eq!(page.metadata["selected"]["rect"], *rect);
+    let cfi = "epubcfi(/4/2/2/1:0)";
+    let paged = cfi_fragment(&mut host, &flow, cfi).unwrap();
+    assert_eq!(paged.metadata["fragment_point"]["unit"], 1);
+    let continuous = jump_fragment(&mut host, &flow, cfi).unwrap();
+    assert_eq!(continuous.metadata["fragment_path"], point["path"]);
+    assert_eq!(continuous.metadata["fragment_rect"], *rect);
+}
+
+#[test]
+fn native_selection_splits_ligatures_after_a_page_width_change() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut host = Endpoint::new(&root).unwrap();
+    let html = r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>
+      @page{size:200px 150px}@page:first{size:240px 150px}
+      body{margin:0;font:40px/60px var(--fl-font-latin)}
+      p{margin:0}p+p{break-before:page}.skip{user-select:none}
+      </style><p class="skip">x</p><p>of<span class="skip">fi</span>ce</p>"#;
+    let doc = call(
+        &mut host,
+        json!({"op":"load_chapter","html":html,"chapter":"v1/3",
+        "units":4,"view":settings("horizontal-tb",40)}),
+    )
+    .unwrap();
+    let flow = call(
+        &mut host,
+        json!({"op":"flow_select","version":version(&doc),
+        "origin":{"kind":"head"},"focus":{"kind":"tail"}}),
+    )
+    .unwrap();
+    let page = native(&mut host, &doc, by_page(1)).unwrap();
+    assert_eq!(page.metadata["viewport"], json!([200., 150.]));
+    let hit = pick(&mut host, &doc, 1, &center(&page, "first"), None).unwrap();
+    let selected = &hit.metadata["selection"];
+    assert_eq!(selected["text"], "ofce");
+    assert_eq!(selected["ranges"], json!([[1, 3], [5, 7]]));
+    let rectangles = selected["rects"].as_array().unwrap();
+    assert_eq!(rectangles.len(), 4);
+    let expected = &flow.metadata["selection"]["rects"];
+    for (i, r) in rectangles.iter().enumerate() {
+        for key in ["x", "width", "height"] {
+            let delta = r[key].as_f64().unwrap() - expected[i][key].as_f64().unwrap();
+            assert!(delta.abs() < 0.02, "{i} {key} {r} {}", expected[i]);
+        }
+    }
+    let start = rectangles[1]["x"].as_f64().unwrap();
+    let gap = rectangles[2]["x"].as_f64().unwrap() - start;
+    assert!((3. * rectangles[1]["width"].as_f64().unwrap() - gap).abs() < 0.02);
+}
+
+#[test]
 fn native_split_paragraph_does_not_cover_another_page_fragment() {
     for mode in ["horizontal-tb", "vertical-rl"] {
         let mut host = Endpoint::package(Arc::new(Pack));

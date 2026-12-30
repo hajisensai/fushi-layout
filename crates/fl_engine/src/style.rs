@@ -3315,46 +3315,49 @@ fn load_font_face_rule(
     verified_dirs: &mut std::collections::HashSet<PathBuf>,
     fonts: &mut FontRegistry,
 ) {
-    let decls = parse_declarations(body);
-    let mut family: Option<String> = None;
-    let mut src_val: Option<String> = None;
+    // 描述符不是样式声明，不能把 font 简写展开到其中。每项只保留最后一个有效值，
+    // 选定 src 后，文件加载失败只能在本次来源列表内回退。
+    let mut family = None;
+    let mut sources = None;
     let mut ranges = Vec::new();
-    let mut descriptors: [Option<String>; 3] = [None, None, None];
-    for d in decls {
-        if let Some(slot) = ["font-weight", "font-stretch", "font-style"]
-            .iter()
-            .position(|k| d.key == *k)
-        {
-            descriptors[slot] = Some(d.value);
-        } else if d.key == "font-family" {
-            let unq = unquote(&d.value);
-            if !unq.is_empty() {
-                family = Some(unq.to_owned());
+    let mut caps = crate::fonts::font_match::FontCapabilities::default();
+    for item in sheet_items::items(body, true) {
+        let sheet_items::Item::Decl(decl) = item else {
+            continue;
+        };
+        let Some((name, value, false)) = sheet_items::declaration_parts(decl) else {
+            continue;
+        };
+        match font_tokens::keywords(name).as_str() {
+            "font-family" => {
+                if let Some(name) = font_tokens::face_name(value).filter(|name| !name.is_empty()) {
+                    family = Some(name);
+                }
             }
-        } else if d.key == "src" {
-            src_val = Some(d.value);
-        } else if d.key == "unicode-range" {
-            if let Some(parsed) = parse_unicode_ranges(&d.value) {
-                ranges = parsed;
+            "src" => {
+                if let Some(urls) = font_tokens::src_urls(value) {
+                    sources = Some(urls);
+                }
             }
+            "unicode-range" => {
+                if let Some(parsed) = parse_unicode_ranges(value) {
+                    ranges = parsed;
+                }
+            }
+            name => caps.apply_descriptor(name, value),
         }
     }
-    let (Some(fam), Some(src)) = (family, src_val) else {
+    let (Some(fam), Some(urls)) = (family, sources) else {
         return;
     };
-    let [weight, stretch, font_style] = &descriptors;
-    let caps = crate::fonts::font_match::FontCapabilities::from_descriptors(
-        weight.as_deref(),
-        stretch.as_deref(),
-        font_style.as_deref(),
-    );
-    for url in extract_src_urls(&src) {
+    for url in urls {
         if is_data_url(&url) {
             if let Ok(data) = parse_data_url(&url) {
                 if fonts
                     .load_bytes_with_capabilities(&fam, data.bytes, &ranges, caps)
                     .is_ok()
                 {
+                    fonts.record_css_family(&fam);
                     return;
                 }
             }
@@ -3373,6 +3376,7 @@ fn load_font_face_rule(
                     .load_package_face(package, &path, &fam, bytes, &ranges, caps)
                     .is_ok()
                 {
+                    fonts.record_css_family(&fam);
                     return;
                 }
                 unsupported::resource_error();
@@ -3391,6 +3395,7 @@ fn load_font_face_rule(
             .load_canonical_file_with_capabilities(&fam, font_path, len, modified, &ranges, caps)
             .is_ok()
         {
+            fonts.record_css_family(&fam);
             return;
         }
         unsupported::resource_error();
@@ -3812,7 +3817,12 @@ fn apply_writing_and_font_declaration(
                 style.font_monospace = parent.font_monospace;
                 return true;
             }
-            if let Some(families) = fl_script::shorthand::font_families(val) {
+            if let Some(mut families) = fl_script::shorthand::font_families(val) {
+                // 空名不参与字体回退。与引号标记一起过滤，避免后续同名通用族错位。
+                families.retain(|(name, _)| !name.is_empty());
+                if families.is_empty() {
+                    return true;
+                }
                 style.font_monospace =
                     matches!(&families[..], [(name, false)] if font_size::is_monospace(&[name]));
                 style.family_strings = families
@@ -6140,81 +6150,6 @@ fn find_matching_paren(s: &str) -> Option<usize> {
     None
 }
 
-/// 从 `@font-face` 的 `src` 描述符中按顺序提取全部候选 `url(...)`：跳过 `local(...)`，并按
-/// CSS Fonts 4 §4.3.1 丢弃 `format()` 提示不受支持的条目（字体数据本身解不开时由调用方回退到下一个条目）。
-fn extract_src_urls(v: &str) -> Vec<String> {
-    let mut urls: Vec<String> = Vec::new();
-    for item in split_top_level(v, b',') {
-        let trimmed = item.trim();
-        if let Some(fmt) = extract_top_level_func_arg(trimmed, b"format(") {
-            if !is_supported_font_format(fmt) {
-                continue;
-            }
-        }
-        if let Some(raw_u) = extract_top_level_func_arg(trimmed, b"url(") {
-            if let Some(url) = css_url::argument(raw_u).filter(|url| !url.is_empty()) {
-                urls.push(url);
-            }
-        }
-    }
-    urls
-}
-
-fn is_supported_font_format(fmt: &str) -> bool {
-    matches!(
-        unquote(fmt).to_ascii_lowercase().as_str(),
-        "truetype"
-            | "opentype"
-            | "woff"
-            | "woff2"
-            | "collection"
-            | "truetype-variations"
-            | "opentype-variations"
-            | "woff-variations"
-            | "woff2-variations"
-    )
-}
-
-fn extract_top_level_func_arg<'a>(s: &'a str, func_prefix: &[u8]) -> Option<&'a str> {
-    let bytes = s.as_bytes();
-    let plen = func_prefix.len();
-    let mut i: usize = 0;
-    let mut quote: Option<u8> = None;
-    let mut paren: usize = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if paren == 0
-            && i + plen <= bytes.len()
-            && bytes[i..i + plen].eq_ignore_ascii_case(func_prefix)
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'-')
-        {
-            let open = i + plen;
-            if let Some(rel_close) = find_matching_paren(&s[open..]) {
-                return Some(&s[open..open + rel_close]);
-            }
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' => paren += 1,
-            b')' => paren = paren.saturating_sub(1),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     if s.len() >= prefix.len()
         && s.is_char_boundary(prefix.len())
@@ -6238,6 +6173,102 @@ fn unquote(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn registers_probe_font(descriptors: &str) -> bool {
+        let html =
+            format!("<!doctype html><style>@font-face{{font-family:Probe;{descriptors}}}</style>");
+        let dom = DomTree::parse(&html);
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/assets");
+        let mut fonts = FontRegistry::new();
+        load_document_styles(&dom, &base, None, &mut fonts).unwrap();
+        fonts.get("Probe").is_some()
+    }
+
+    #[test]
+    fn font_src_invalid_descriptor_preserves_earlier_source() {
+        for invalid in [
+            "invalid",
+            "local()",
+            "local(123)",
+            "local(a,b)",
+            "local(-)",
+            "local(inherit)",
+            "local(SERIF)",
+            "local(default)",
+            "url(name space.ttf)",
+            "url('a' 'b')",
+            "url(absent.ttf) format(woff2-variations)",
+            "url(absent.ttf) format('svg')",
+            "url(absent.ttf) format()",
+            "url(absent.ttf) invalid",
+            "url(absent.ttf) !important",
+            "broken, url(absent.ttf) format('unsupported')",
+            "url(absent.ttf) tech(unknown)",
+        ] {
+            let css = format!("src:url(ahem.woff2);src:{invalid}");
+            assert!(registers_probe_font(&css), "{css}");
+        }
+    }
+
+    #[test]
+    fn font_src_valid_descriptor_replaces_earlier_list_even_when_loading_fails() {
+        for later in [
+            "url(absent.ttf)",
+            "invalid, url(absent.ttf)",
+            "url(absent.ttf), invalid",
+            "url(ahem.woff2) format('svg'), url(absent.ttf)",
+            "local('Missing Local Face')",
+            "local(Missing Local Face)",
+            "local('serif')",
+            "local('')",
+            "url()",
+            "url('')",
+            "url('name space.ttf')",
+            "url(absent.ttf) format('woff2-variations')",
+            "url(data:font/ttf;base64,AA==)",
+            "url(absent.ttf) format(woff2) tech(variations)",
+        ] {
+            let css = format!("src:url(ahem.woff);src:{later}");
+            assert!(!registers_probe_font(&css), "{css}");
+        }
+        assert!(registers_probe_font(
+            "src:url(absent.ttf);src:url(ahem.woff2)"
+        ));
+    }
+
+    #[test]
+    fn font_src_fallback_stays_within_selected_descriptor() {
+        assert!(registers_probe_font(
+            "src:url(absent.ttf);src:local('X; url(absent.ttf)'),url(data:font/woff2;base64,AA==),url(ahem.woff) FORMAT('woff')"
+        ));
+        assert!(!registers_probe_font(
+            "src:url(absent.ttf);src:url(ahem.woff2) invalid"
+        ));
+        assert!(!registers_probe_font(
+            "src:url(absent.ttf);src:url(ahem.woff2) !important"
+        ));
+    }
+
+    #[test]
+    fn font_src_decodes_each_token_once_and_honors_descriptor_boundaries() {
+        for css in [
+            r#"src:u\72 l(ahem\2e woff2) f\6f rmat("w\6f ff2") tech(vari\61 tions,features-opentype)"#,
+            r"src:url(ahem.woff);src:local(s\65 rif)",
+            r"src:url(ahem.woff);src:url(missing.woff) format('collection-variations')",
+            r"src:url(ahem.woff);src:url(missing.woff) tech(variations,)",
+            r"src:url(ahem.woff);src:url(missing.woff) tech(variations) format(woff2)",
+            r"font:16px Other;src:url(ahem.woff)",
+        ] {
+            assert!(registers_probe_font(css), "{css}");
+        }
+        for css in [
+            r"src:url(ahem.woff);src:local(Book\ Family)",
+            r"src:url(ahem.woff);src:local(Book\,Regular)",
+            r#"src:url(ahem.woff);src:url('missing.woff') format("w\6f ff")"#,
+        ] {
+            assert!(!registers_probe_font(css), "{css}");
+        }
+    }
 
     #[test]
     fn package_font_keeps_authorized_bytes_through_recording_tree_and_replay() {

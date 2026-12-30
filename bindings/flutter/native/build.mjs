@@ -35,11 +35,11 @@ function run(command, argv) {
   execFileSync(resolveExecutable(command, env), argv, { cwd: workspace, env, stdio: 'inherit' });
 }
 
-/** @param {'staticlib'|'cdylib'} type @returns {void} */
-function compile(type) {
+/** @returns {void} */
+function compile() {
   mkdirSync(output, { recursive: true });
   run('cargo', ['rustc', '--locked', '--release', '--lib', '-p', 'fl_ffi',
-    '--target', target, '--crate-type', type]);
+    '--target', target, '--crate-type', 'staticlib']);
 }
 
 /** @param {{clang:string}} abi @returns {string} */
@@ -57,7 +57,7 @@ function buildAndroid(abi) {
   env['CC_' + key] = cc;
   env['AR_' + key] = join(bin, 'llvm-ar' + exe);
   env['CFLAGS_' + key] = [env['CFLAGS_' + key], flag].filter(Boolean).join(' ');
-  compile('staticlib');
+  compile();
   const library = join(output, 'libfl_dart.so');
   run(cc, [flag, ...cflags, '-shared', source, archive,
     '-Wl,-soname,libfl_dart.so', '-Wl,-z,max-page-size=16384', '-Wl,-z,defs',
@@ -81,7 +81,7 @@ function buildApple([sdk, arch, suffix]) {
   env[minimum] ??= mac ? '14.0' : '13.0';
   const triple = arch + '-apple-' + (mac ? 'macos' : 'ios') + env[minimum] + suffix;
   const clang = ['--sdk', sdk, 'clang', '-target', triple, ...cflags, source];
-  compile('staticlib');
+  compile();
   if (mac) {
     const library = join(output, 'libfl_dart.dylib');
     run('xcrun', [...clang, '-dynamiclib', archive, '-install_name', '@rpath/libfl_dart.dylib',
@@ -100,19 +100,23 @@ function buildApple([sdk, arch, suffix]) {
 /** @returns {string} */
 function buildHost() {
   if (target === host && process.platform === 'linux') {
-    compile('staticlib');
+    compile();
     const library = join(output, 'libfl_dart.so');
     run('cc', [...cflags, '-shared', source, archive, '-Wl,-soname,libfl_dart.so', '-Wl,--exclude-libs,ALL',
       '-Wl,-z,defs', '-ldl', '-lpthread', '-lrt', '-lm', '-o', library]);
     return library;
   }
   if (target === host && target.endsWith('-windows-msvc')) {
-    // 这里用 MSVC 的导入库。运行时两个 DLL 均放在应用程序目录中。
-    compile('cdylib');
+    // Flutter 测试进程和实际应用不一定与适配器同目录。直接链接 Rust 静态库，
+    // 避免按名称到进程搜索路径中查找另一份 fl_ffi.dll。
+    compile();
     const library = join(output, 'fl_dart.dll');
-    run('cl', ['/nologo', '/std:c11', '/utf-8', '/W4', '/O2', '/MD', '/LD',
+    run('cl', ['/nologo', '/std:c11', '/utf-8', '/W4', '/WX', '/O2', '/MD', '/LD',
       '/I' + include, '/Fo' + join(output, 'binding.obj'), source,
-      join(release, 'fl_ffi.dll.lib'), '/link', '/OUT:' + library]);
+      join(release, 'fl_ffi.lib'), '/link', '/OUT:' + library,
+      '/IMPLIB:' + join(output, 'fl_dart.lib'), '/OPT:REF',
+      // rustc --print native-static-libs 列出的 MSVC 系统库，/MD 选择动态 CRT。
+      'kernel32.lib', 'ntdll.lib', 'userenv.lib', 'ws2_32.lib', 'dbghelp.lib']);
     return library;
   }
   throw new Error('不支持此宿主和目标的组合');

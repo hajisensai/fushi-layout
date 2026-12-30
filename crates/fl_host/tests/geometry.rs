@@ -143,6 +143,63 @@ fn sentence_crosses_inline_boundaries_but_not_paragraphs() {
 }
 
 #[test]
+fn search_consumes_only_complete_non_overlapping_matches() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut session = Session::default();
+    let html = r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>body{font-family:var(--fl-font-japanese)}span{font-family:var(--fl-font-emoji)}</style><p>あ</p><p>ああ</p><p>あああ</p><p>ああああ</p><p><span>👨‍👦👦👦</span>e&#x301;</p><p>東京</p><p>東京東東京東</p>"#;
+    let v = session.load(html, &root, View::default()).unwrap();
+    let text = &session.snapshot(v).unwrap().text.body;
+    assert_eq!(text.find_ranges("ああ"), [1..3, 3..5, 6..8, 8..10]);
+    assert!(text.find_ranges("あああああ").is_empty());
+    assert!(text.find_ranges("").is_empty());
+    // 首个 👦 在 ZWJ 字素内部。跳过它之后，仍应在 UTF-16 偏移 15 处命中。
+    let boys = text.find_ranges("👦👦");
+    assert_eq!(boys.len(), 1);
+    assert_eq!(boys[0], 15..19);
+    assert!(text.find_ranges("e").is_empty());
+    assert_eq!(text.find_ranges("東京東"), [23..26, 26..29]);
+    assert_eq!(text.find_ranges("京東"), [24..26, 27..29]);
+}
+
+#[test]
+fn overlapping_candidates_agree_with_an_exhaustive_utf16_boundary_scan() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut s = Session::default();
+    let html = r#"<!doctype html><link rel="stylesheet" href="fonts.css">
+        <style>body{font-family:var(--fl-font-latin),var(--fl-font-emoji)}</style>
+        <p>aba</p><p>babababa</p><p>aa</p><p>aaaaaaa</p><p>👨‍👦👦👦👦</p><p>e<span>&#x301;</span>ee&#x301;e</p>"#;
+    let v = s.load(html, &root, View::default()).unwrap();
+    let text = &s.snapshot(v).unwrap().text.body;
+    let utf16 = text.value.encode_utf16().collect::<Vec<_>>();
+    let boundaries = text
+        .value
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.value.len()))
+        .collect::<Vec<_>>();
+    for (i, &from) in boundaries.iter().enumerate() {
+        for &to in boundaries.iter().skip(i + 1).take(8) {
+            let query = &text.value[from..to];
+            let needle = query.encode_utf16().collect::<Vec<_>>();
+            let mut expected = Vec::new();
+            let mut next = 0;
+            for (start, sample) in utf16.windows(needle.len()).enumerate() {
+                let end = start + needle.len();
+                if start >= next
+                    && sample == needle
+                    && text.paragraph(start).is_some_and(|p| end <= p.end)
+                    && (end == utf16.len() || text.position(end).is_some())
+                {
+                    expected.push(start..end);
+                    next = end;
+                }
+            }
+            assert_eq!(text.find_ranges(query), expected, "{query:?}");
+        }
+    }
+}
+
+#[test]
 fn visibility_inherits_but_descendants_can_restore_it() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
     let mut s = Session::default();

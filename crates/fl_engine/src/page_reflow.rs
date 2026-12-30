@@ -863,6 +863,26 @@ fn item_x(item: &DisplayItem) -> Option<f64> {
 }
 
 fn stitch_clusters(segments: &mut [Segment], spans: &[Span]) -> BTreeMap<NodeId, TextNodeClusters> {
+    // 合字随实际保留的字素片段归段。变页宽重排后可能拆开或产生新的合字。
+    let mut parts = BTreeMap::new();
+    for (segment, span) in segments.iter_mut().zip(spans) {
+        let run = &mut segment.run;
+        for (key @ (id, offset), part) in std::mem::take(&mut run.hit_map.ligature_parts) {
+            let Some(text) = run.text_clusters.get(&id) else {
+                continue;
+            };
+            if let Ok(i) = text
+                .slices
+                .binary_search_by_key(&offset, |s| s.utf16_offset)
+            {
+                if text.rects[i].iter().any(|&r| span.contains_rect(r)) {
+                    parts.insert(key, part);
+                }
+            }
+        }
+    }
+    segments[0].run.hit_map.ligature_parts = parts;
+
     // 字素簇：逐簇取各段落在本段区间里的矩形（按段序拼接）。
     let mut text_clusters = std::mem::take(&mut segments[0].run.text_clusters);
     for clusters in text_clusters.values_mut() {

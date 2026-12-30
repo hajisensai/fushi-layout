@@ -520,7 +520,7 @@ pub(crate) fn autospace_offsets(
     let mut skip = skip.iter().peekable();
     let visible = text.char_indices().filter(|&(at, _)| {
         while skip.next_if(|&&(_, hi)| hi <= at).is_some() {}
-        !skip.peek().is_some_and(|&&(lo, _)| lo <= at)
+        skip.peek().is_none_or(|&&(lo, _)| lo > at)
     });
     let mut end = 0;
     for (at, ch) in visible.chain(next.map(|ch| (text.len(), ch))) {

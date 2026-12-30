@@ -10,6 +10,9 @@ use std::time::SystemTime;
 use rustybuzz::ttf_parser;
 use rustybuzz::{Direction as HbDirection, Face, Language, UnicodeBuffer};
 
+#[path = "family_fold.rs"]
+mod family_fold;
+
 /// CSS Fonts 4 字体样式匹配与合成（族内按描述符选面、可变轴映射、合成粗斜体）。
 #[path = "font_match.rs"]
 pub mod font_match;
@@ -528,15 +531,22 @@ impl EmojiPresentation {
 }
 
 /// 文档级字体注册表（只加载 `@font-face` 声明的锁定字体，不做系统字体回退）。
+///
+/// 族名参数和族栈条目一律是**已经解析的名称**。例如 CSS 的 `"Book"` 传 `Book`，
+/// CSS 的 `'"Book"'` 才传含双引号的 `"Book"`。首尾空白也是名称的一部分。
+/// 按 CSS Fonts 4 §5.1 做 Unicode 默认完整大小写折叠，不做语言特化或规范化。
+/// U+0000 只用于内部键。由注册表返回的实例和分片键应原样交给查询与绘制。
 #[derive(Debug, Default, Clone)]
 pub struct FontRegistry {
     /// 只在宿主提供字体时有值，各子文档独立注册，共享字体字节。
     fallback: Vec<String>,
+    /// 作者用引号声明的同名具体字族，不能替代正文里的无引号通用族。
+    named_generics: std::collections::BTreeSet<String>,
     /// 同一族可以按 Unicode 分片，重叠的范围按样式表逆序匹配。
     faces: BTreeMap<String, Vec<RegisteredFace>>,
-    /// `@font-feature-values` 按小写字族名登记的命名值。
+    /// `@font-feature-values` 按完整折叠后的字族名登记的命名值。
     feature_values: crate::font_features::FeatureValuesMap,
-    /// 字体匹配登记过的实例族（见 [`font_match::FontBindings`]）；登记新字体时清空。
+    /// 字体匹配的请求和实例缓存。只在对应源族发生变化时失效。
     bindings: font_match::FontBindings,
 }
 
@@ -551,9 +561,13 @@ struct RegisteredFace {
 
 impl RegisteredFace {
     fn same_layout(&self, other: &Self) -> bool {
+        self.font.family == other.font.family && self.same_source(other)
+    }
+
+    /// 匹配时已经按族名归一化查找。重载只看分片来源和匹配能力，不比较标签的大小写。
+    fn same_source(&self, other: &Self) -> bool {
         self.ranges == other.ranges
             && self.caps == other.caps
-            && self.font.family == other.font.family
             && self.font.face_index == other.font.face_index
             && self.font.instance == other.font.instance
             && (Arc::ptr_eq(&self.font.data, &other.font.data) || self.font.data == other.font.data)
@@ -600,6 +614,7 @@ impl FontRegistry {
     /// 不读取其他段落是否用某个字号调用过 bind_family 的查询历史。
     pub(crate) fn same_resolved_faces(&self, other: &Self) -> bool {
         self.fallback == other.fallback
+            && self.named_generics == other.named_generics
             && self.feature_values == other.feature_values
             && self.faces.len() == other.faces.len()
             && self.faces.iter().zip(&other.faces).all(|((k, a), (l, b))| {
@@ -613,7 +628,7 @@ impl FontRegistry {
 
     pub(crate) fn add_fallback_fonts(&mut self, fonts: &[LoadedFont]) {
         for font in fonts {
-            let key = format!("\u{3}host-{}", self.fallback.len());
+            let key = format!("\0host-{}", self.fallback.len());
             self.adopt(&key, font);
             self.fallback.push(key);
         }
@@ -625,6 +640,7 @@ impl FontRegistry {
         Self {
             faces: BTreeMap::new(),
             fallback: Vec::new(),
+            named_generics: Default::default(),
             // `@font-feature-values` 与字体族一样按文档作用域，子文档从空表开始。
             feature_values: Default::default(),
             bindings: Default::default(),
@@ -646,22 +662,39 @@ impl FontRegistry {
             .map(|f| f.family.as_str())
     }
 
-    /// 登记子文档帧里引用、本文档没有的字体。`key` 只作帧内键，不含 NUL，
-    /// 以控制字符开头，不会与作者样式里的任何族名相同，因而不参与本文档的字体匹配。
+    /// 匹配只依赖本族分片。未注册的族在 bind_family 建立缓存前已返回。
+    fn faces_for_append(&mut self, family: &str) -> &mut Vec<RegisteredFace> {
+        use std::collections::btree_map::Entry;
+        match self.faces.entry(normalize_family(family)) {
+            Entry::Vacant(entry) => entry.insert(Vec::new()),
+            Entry::Occupied(entry) => {
+                self.bindings.invalidate_family(entry.key());
+                entry.into_mut()
+            }
+        }
+    }
+
+    /// 只记录实际加载成功的作者声明，宿主直接登记的同名字体仍按原键使用。
+    pub(crate) fn record_css_family(&mut self, family: &str) {
+        // 具体族 ſerif 会折叠到 serif。裸 serif 仍是 ASCII 关键字，不能因此选中该字体。
+        let key = normalize_family(family);
+        if is_generic_family(&key) {
+            self.named_generics.insert(key);
+        }
+    }
+
+    /// 登记宿主回退字体或子文档帧中的独立字面。内部键以 NUL 开头，
+    /// 避免和 CSS 可转义得到的 U+0001、U+0003 等字面字符混淆。
     pub(crate) fn adopt(&mut self, key: &str, font: &LoadedFont) {
-        debug_assert!(!key.contains('\0'));
+        debug_assert!(key.starts_with('\0'));
         let mut font = font.clone();
         font.family = key.to_owned();
-        self.bindings = font_match::FontBindings::default();
-        self.faces
-            .entry(normalize_family(key))
-            .or_default()
-            .push(RegisteredFace {
-                font,
-                ranges: Vec::new(),
-                // 子文档的字体已带匹配实例，本文档不再按描述符分组。
-                caps: FontCapabilities::default(),
-            });
+        self.faces_for_append(key).push(RegisteredFace {
+            font,
+            ranges: Vec::new(),
+            // 子文档的字体已带匹配实例，本文档不再按描述符分组。
+            caps: FontCapabilities::default(),
+        });
     }
 
     /// 合并一条 `@font-feature-values` 规则。
@@ -675,11 +708,24 @@ impl FontRegistry {
     }
 
     /// 注册一个 @font-face 字体文件（TrueType / OpenType / WOFF / WOFF2）。
+    /// 同名加载成功后替换原族，失败时原族及已缓存的匹配结果不变。
     pub fn load_file(&mut self, family: &str, path: &Path) -> Result<(), String> {
+        check_family_name(family)?;
         // 注册表 API 的再次加载替换旧族；样式表内部仍通过带范围的入口追加字体分片。
         let mut replacement = Self::new();
         replacement.load_file_with_ranges(family, path, &[])?;
-        self.faces.extend(replacement.faces);
+        for (name, faces) in replacement.faces {
+            self.named_generics.remove(&name);
+            if let Some(previous) = self.faces.get(&name) {
+                // 重复加载相同的单面字体时可复用实例。即便字节相同，描述符和范围仍可能改变。
+                let unchanged = matches!((previous.as_slice(), faces.as_slice()), ([old], [new])
+                    if old.same_source(new));
+                if !unchanged {
+                    self.bindings.invalidate_family(&name);
+                }
+            }
+            self.faces.insert(name, faces);
+        }
         Ok(())
     }
 
@@ -724,6 +770,7 @@ impl FontRegistry {
 
     /// 从原始字节注册一个 @font-face 字体（供本地文件与 data: URL 共用）。
     pub fn load_bytes(&mut self, family: &str, bytes: Vec<u8>) -> Result<(), String> {
+        check_family_name(family)?;
         self.load_bytes_with_ranges(family, bytes, &[])
     }
 
@@ -771,8 +818,7 @@ impl FontRegistry {
         ranges: &[(u32, u32)],
         caps: FontCapabilities,
     ) {
-        self.bindings = font_match::FontBindings::default();
-        let faces = self.faces.entry(normalize_family(family)).or_default();
+        let faces = self.faces_for_append(family);
         // 字形 ID 只在对应字体内有意义。多分片时为每个分片保留独立的帧内键，
         // 使整形、度量和显示列表回查到同一个文件。CSS 输入的 NUL 不是合法族名字符。
         if let [first] = faces.as_mut_slice() {
@@ -799,13 +845,12 @@ impl FontRegistry {
     /// 零堆分配按字族名查找已注册分片（短 ASCII 名称用栈缓冲规范化，避免反复分配 `String`）。
     #[inline]
     fn lookup_faces(&self, family: &str) -> Option<&[RegisteredFace]> {
-        let trimmed = family.trim().trim_matches(|c| c == '"' || c == '\'');
-        if trimmed.len() <= 128 && trimmed.is_ascii() {
+        if family.len() <= 128 && family.is_ascii() {
             let mut buf = [0_u8; 128];
-            for (dst, &src) in buf.iter_mut().zip(trimmed.as_bytes()) {
+            for (dst, &src) in buf.iter_mut().zip(family.as_bytes()) {
                 *dst = src.to_ascii_lowercase();
             }
-            if let Ok(key) = std::str::from_utf8(&buf[..trimmed.len()]) {
+            if let Ok(key) = std::str::from_utf8(&buf[..family.len()]) {
                 return self.faces.get(key).map(Vec::as_slice);
             }
         }
@@ -829,11 +874,10 @@ impl FontRegistry {
         None
     }
 
-    /// 按字体族或分片键查找已加载字体。
+    /// 按已解析的字体族名或注册表返回的实例、分片键查找字体。
     pub fn get(&self, family: &str) -> Option<&LoadedFont> {
-        let face = if let Some((family, index)) = family.rsplit_once('\0') {
-            self.lookup_faces(family)?
-                .get(index.parse::<usize>().ok()?)?
+        let face = if let Some((base, index)) = shard_key(family) {
+            self.lookup_faces(base)?.get(index)?
         } else {
             self.lookup_faces(family)?.last()?
         };
@@ -1672,10 +1716,20 @@ fn compute_han_kerning_font_data(
     }
 }
 
-/// 去掉字族名两侧的空白与引号，保留大小写（注册实例族名时用作显示部分）。
-pub(crate) fn unquote_family(family: &str) -> &str {
-    family.trim().trim_matches('"').trim_matches('\'').trim()
+/// CSS 字符串里的 NUL 由词法层替换成 U+FFFD，公共注册入口也不能登记内部键。
+fn check_family_name(family: &str) -> Result<(), String> {
+    if family.contains('\0') {
+        return Err("字体族名不能含 U+0000".into());
+    }
+    Ok(())
 }
+
+fn shard_key(family: &str) -> Option<(&str, usize)> {
+    let (base, suffix) = family.rsplit_once('\0')?;
+    Some((base, suffix.parse().ok()?))
+}
+
+const INSTANCE_MARKER: &str = "\0instance-";
 
 /// CSS 通用字族按关键字比较。带引号的同名具体字族由调用方区分。
 pub(crate) fn is_generic_family(family: &str) -> bool {
@@ -1698,16 +1752,17 @@ pub(crate) fn is_generic_family(family: &str) -> bool {
     GENERIC.iter().any(|name| family.eq_ignore_ascii_case(name))
 }
 
-/// 字族名的规范形：去引号、去空白、ASCII 小写。注册表、`@font-feature-values` 等
-/// 按族查找的地方都用它。
+/// CSS Fonts 4 §5.1。语法引号只在 CSS 词法层解析一次，具体族名始终按字面折叠。
 pub(crate) fn normalize_family(family: &str) -> String {
-    unquote_family(family).to_ascii_lowercase()
+    family_fold::fold(family)
 }
 
-/// [`LoadedFont::family`] 对应的源字族名规范形：去掉同族多个字体文件的 `\0n` 后缀与
-/// 字体匹配实例的 `\u{1}N` 后缀（见 `font_match`），再规范化。
+/// [`LoadedFont::family`] 的源族键。依次去掉末尾分片号和实例标记，保留字面控制字符。
 pub(crate) fn source_family_key(family: &str) -> String {
-    let base = family.split(['\0', '\u{1}']).next().unwrap_or(family);
+    let family = shard_key(family).map_or(family, |(name, _)| name);
+    let base = family
+        .split_once(INSTANCE_MARKER)
+        .map_or(family, |(name, _)| name);
     normalize_family(base)
 }
 
@@ -1944,10 +1999,83 @@ mod tests {
     #[test]
     fn source_family_key_strips_instance_suffixes_and_case() {
         assert_eq!(source_family_key("My Font"), "my font");
-        assert_eq!(source_family_key("\"My Font\""), "my font");
-        assert_eq!(source_family_key("My Font\u{1}12"), "my font");
-        assert_eq!(source_family_key("My Font\u{1}12\u{0}1"), "my font");
+        assert_eq!(source_family_key("\"My Font\""), "\"my font\"");
+        assert_eq!(source_family_key("My Font\u{1}12"), "my font\u{1}12");
+        assert_eq!(source_family_key("My Font\u{1}12\u{0}1"), "my font\u{1}12");
+        assert_eq!(source_family_key("My Font\0instance-12"), "my font");
+        assert_eq!(source_family_key("My Font\0instance-12\u{0}1"), "my font");
         assert_eq!(source_family_key("My Font\u{0}3"), "my font");
+    }
+
+    #[test]
+    fn parsed_family_names_preserve_literal_characters_in_every_lookup() {
+        let path = Path::new("tests/corpus/assets/ahem.woff");
+        let mut fonts = FontRegistry::new();
+        fonts.load_file("Book", path).unwrap();
+        for literal in ["\"Book\"", "'Book'", " Book ", "Book ", " Book"] {
+            assert!(fonts.get(literal).is_none());
+            fonts.load_bytes(literal, fs::read(path).unwrap()).unwrap();
+            let stack = [literal.to_ascii_uppercase()];
+            assert_eq!(fonts.get(&stack[0]).unwrap().family, literal);
+            assert_eq!(fonts.resolve_for_char(&stack, 'A').unwrap().family, literal);
+            assert_eq!(
+                fonts
+                    .resolve_for_presentation(&stack, 'A', None)
+                    .unwrap()
+                    .family,
+                literal
+            );
+            assert_eq!(fonts.primary_font(&stack).unwrap().family, literal);
+            assert_eq!(fonts.get("book").unwrap().family, "Book");
+        }
+        let name = format!("{}ß", "É".repeat(140));
+        let alias = format!("{}SS", "é".repeat(140));
+        fonts.load_file(&name, path).unwrap();
+        assert_eq!(fonts.get(&alias).unwrap().family, name);
+        assert!(fonts.get(&format!("\"{alias}\"")).is_none());
+        assert!(fonts.load_file("Book\0instance-12", path).is_err());
+        assert!(fonts
+            .load_bytes("Book\u{0}1", fs::read(path).unwrap())
+            .is_err());
+        assert!(fonts.get("Book\u{0}1").is_none());
+    }
+
+    #[test]
+    fn unicode_replacement_and_shards_use_the_same_key_without_normalizing() {
+        let path = Path::new("tests/corpus/assets/ahem.woff");
+        let mut fonts = FontRegistry::new();
+        fonts.load_file("Café", path).unwrap();
+        fonts.load_file("Cafe\u{301}", path).unwrap();
+        assert_eq!(fonts.get("CAFÉ").unwrap().family, "Café");
+        assert_eq!(fonts.get("CAFE\u{301}").unwrap().family, "Cafe\u{301}");
+        fonts.load_bytes("CAFÉ", fs::read(path).unwrap()).unwrap();
+        assert_eq!(fonts.get("café\u{0}0").unwrap().family, "Café\u{0}0");
+        assert_eq!(fonts.get("Café").unwrap().family, "CAFÉ\u{0}1");
+        assert!(fonts.load_bytes("café", vec![0; 4]).is_err());
+        assert_eq!(fonts.get("CAFÉ").unwrap().family, "CAFÉ\u{0}1");
+        fonts.load_file("café", path).unwrap();
+        assert_eq!(fonts.get("CAFÉ").unwrap().family, "café");
+        assert!(fonts.get("Café\u{0}1").is_none());
+        assert_eq!(fonts.get("Cafe\u{301}").unwrap().family, "Cafe\u{301}");
+    }
+
+    #[test]
+    fn css_control_characters_cannot_alias_host_fallbacks_or_subframes() {
+        let path = Path::new("tests/corpus/assets/ahem.woff");
+        let mut fonts = FontRegistry::new();
+        fonts.load_file("Source", path).unwrap();
+        let original = fonts.get("source").unwrap().clone();
+        fonts.add_fallback_fonts(std::slice::from_ref(&original));
+        fonts.adopt("\0frame-font-0", &original);
+        for (author, private) in [
+            ("\u{1}frame-font-0", "\0frame-font-0"),
+            ("\u{3}host-0", "\0host-0"),
+        ] {
+            assert!(fonts.get(author).is_none());
+            fonts.load_bytes(author, fs::read(path).unwrap()).unwrap();
+            assert_eq!(fonts.get(author).unwrap().family, author);
+            assert_eq!(fonts.get(private).unwrap().family, private);
+        }
     }
 
     /// 不同目录的文档以不同的相对路径引用同一字体文件时，必须命中同一份解码数据，

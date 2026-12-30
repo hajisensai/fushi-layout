@@ -33,7 +33,7 @@ function installWebApis(api) {
     // form.elements / fieldset.elements 的活集合（dom_shim.js）。
     controlCollection,
     // 单选按钮组成员的节点 id（HTML §4.10.5.1.15，dom_shim.js）。
-    radioGroupOf,
+    radioGroupOf, treeRoot, treeQuery,
   } = api;
 
   // ---------- 捕获内建 ----------
@@ -463,8 +463,9 @@ function installWebApis(api) {
     if (registrationCount > 0 && anyInterest(id, 'attributes', name)) {
       made = queueRecord('attributes', id, name, before, null, null, null, null);
     }
+    let result;
     try {
-      return reflectApply(raw.setAttr, native, entries === undefined ?
+      result = reflectApply(raw.setAttr, native, entries === undefined ?
         [id, name, value] : [id, name, value, entries]);
     } catch (err) {
       if (made !== null) retract(made);
@@ -472,6 +473,15 @@ function installWebApis(api) {
     } finally {
       pastNamesRecheck();
     }
+    if (name.length === 4) {
+      const key = asciiLower(name);
+      if (before === null && key === 'open') closeOtherDetails(id);
+      if (key === 'name' && before !== value && value && native.hasAttr(id, 'open') &&
+          jsonParse(native.getNodeInfoJson(id)).tag === 'details') {
+        reconcileDetails([id]);
+      }
+    }
+    return result;
   };
 
   native.removeAttr = function removeAttr(id, name) {
@@ -498,7 +508,8 @@ function installWebApis(api) {
       removed = wrapHandles(childHandles(target));
     }
     const commit = prepareTraversalRemoval(target, -1, -1);
-    const r = reflectApply(rawFn, native, [id, value]);
+    const r = reflectApply(rawFn, native, rawFn === raw.setInnerHtml
+      ? [id, value, insertedDetails] : [id, value]);
     if (commit && !failed(r)) commit();
     if (removed !== null && !failed(r)) {
       const added = wrapHandles(childHandles(target));
@@ -569,11 +580,11 @@ function installWebApis(api) {
   }
 
   native.appendChild = function appendChild(parentId, childId) {
-    return insertWith(raw.appendChild, [parentId, childId], parentId, childId);
+    return insertWith(raw.appendChild, [parentId, childId, insertedDetails], parentId, childId);
   };
 
   native.insertBefore = function insertBefore(parentId, childId, refId) {
-    return insertWith(raw.insertBefore, [parentId, childId, refId], parentId, childId);
+    return insertWith(raw.insertBefore, [parentId, childId, refId, insertedDetails], parentId, childId);
   };
 
   native.removeChild = function removeChild(parentId, childId) {
@@ -611,7 +622,7 @@ function installWebApis(api) {
       }
     }
     const commit = prepareTraversalRemoval(-1, newId, oldId);
-    const r = reflectApply(raw.replaceChild, native, [parentId, newId, oldId]);
+    const r = reflectApply(raw.replaceChild, native, [parentId, newId, oldId, insertedDetails]);
     if (commit && !failed(r)) commit();
     if (failed(r)) retract(concatMade(prep.removals, made));
     pastNamesRecheck();
@@ -2830,6 +2841,69 @@ function installWebApis(api) {
       this.pseudoElement = o.pseudoElement === undefined ? '' : str(o.pseudoElement);
     }
   }
+  class ToggleEvent extends Event {
+    #oldState;
+    #newState;
+    #source;
+    constructor(type, init) {
+      if (!arguments.length) throw new NativeTypeError('ToggleEvent requires an event type');
+      super(type, init);
+      const { oldState = '', newState = '', source = null } = init ?? { __proto__: null };
+      if (source !== null && jsonParse(native.getNodeInfoJson(idOf(source, 'source'))).nodeType !== 1) {
+        throw new NativeTypeError('ToggleEvent source must be an Element');
+      }
+      this.#oldState = str(oldState);
+      this.#newState = str(newState);
+      this.#source = source;
+    }
+    get oldState() { return this.#oldState; }
+    get newState() { return this.#newState; }
+    get source() { return this.#source; }
+  }
+
+  function deliverToggle(id, wasOpen, open) {
+    const event = new ToggleEvent('toggle', {
+      __proto__: null, oldState: wasOpen ? 'open' : 'closed', newState: open ? 'open' : 'closed',
+    });
+    reflectApply(originalDispatch, wrapNode(id), [event]);
+  }
+
+  // HTML §4.11.1：主动展开先排自己的通知，随后关闭同树同组的旧项。
+  // 组名按原字符串比较，不拼进选择器。
+  function closeOtherDetails(id) {
+    const name = native.getAttr(id, 'name');
+    if (!name || jsonParse(native.getNodeInfoJson(id)).tag !== 'details') return;
+    const group = treeQuery(treeRoot(id), 'details[name][open]');
+    for (let i = 0; i < group.length; i++) {
+      const peer = group[i];
+      if (peer !== id && native.getAttr(peer, 'name') === name) native.removeAttr(peer, 'open');
+    }
+  }
+
+  // 新插入或改名加入组时方向相反：保留组内已展开的项，即使插入位置在它之前。
+  // 一批中首次出现的组按插入树序保留第一项，跨文档片段移动时只查询目标树。
+  // 两份列表来自宿主。按下标读取，避免在组状态尚未确定时调用页面可改写的数组迭代器。
+  function reconcileDetails(added) {
+    if (!added.length) return;
+    const names = new NativeMap();
+    const incoming = new NativeMap();
+    for (let i = 0; i < added.length; i++) mapSet(incoming, added[i], true);
+    const peers = treeQuery(treeRoot(added[0]), 'details[name][open]');
+    for (let i = 0; i < peers.length; i++) {
+      if (!mapHas(incoming, peers[i])) mapSet(names, native.getAttr(peers[i], 'name'), true);
+    }
+    for (let i = 0; i < added.length; i++) {
+      const id = added[i], name = native.getAttr(id, 'name');
+      if (!name || !native.hasAttr(id, 'open')) continue;
+      if (!mapHas(names, name)) mapSet(names, name, true);
+      else native.removeAttr(id, 'open');
+    }
+  }
+
+  function insertedDetails(ids) {
+    reconcileDetails(jsonParse(ids));
+  }
+
   class StorageEvent extends Event {
     constructor(type, init) {
       super(type, init);
@@ -3101,6 +3175,8 @@ function installWebApis(api) {
       // 用户点击期间产生宿主动作；脚本自行 dispatch 的点击不会。
       native.activateAnchor(thisId(el));
     } else if (state.kind === 'summary') {
+      // HTML §4.11.2：click 监听器可以移动标题或在前面插入新标题，激活时重新判断。
+      if (activationKind(el) !== 'summary') return;
       const details = parentElementOf(el);
       if (details !== null) setOpen(thisId(details), !native.hasAttr(thisId(details), 'open'));
     } else if (state.kind === 'label') {
@@ -4602,7 +4678,7 @@ function installWebApis(api) {
     ['WheelEvent', WheelEvent], ['KeyboardEvent', KeyboardEvent], ['FocusEvent', FocusEvent],
     ['InputEvent', InputEvent], ['CompositionEvent', CompositionEvent],
     ['AnimationEvent', AnimationEvent], ['TransitionEvent', TransitionEvent],
-    ['StorageEvent', StorageEvent],
+    ['StorageEvent', StorageEvent], ['ToggleEvent', ToggleEvent],
     ['AbortController', AbortController], ['AbortSignal', AbortSignal], ['Storage', Storage],
     ['DOMParser', DOMParser], ['XMLSerializer', XMLSerializer], ['TextEncoder', TextEncoder],
     ['TextDecoder', TextDecoder], ['HTMLDocument', Document], ['CharacterData', Text],
@@ -4629,6 +4705,7 @@ function installWebApis(api) {
     /* HOST_VIEWPORT_HOOK */
     preActivation,
     postActivation,
+    deliverToggle,
     clickElement,
     onAbort,
     epoch: currentEpoch,

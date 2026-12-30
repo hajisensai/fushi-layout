@@ -70,17 +70,13 @@ impl Hit<Rect> {
                 Origin::Body(i) => next
                     .text
                     .body
-                    .spans
-                    .get(i)?
-                    .rects
+                    .reading_rects(next.text.body.spans.get(i)?)
                     .iter()
                     .find_map(drawable)?,
                 Origin::Ruby(i) => next
                     .text
                     .ruby
-                    .spans
-                    .get(i)?
-                    .rects
+                    .reading_rects(next.text.ruby.spans.get(i)?)
                     .iter()
                     .find_map(drawable)?,
             }

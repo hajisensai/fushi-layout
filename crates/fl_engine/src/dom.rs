@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
@@ -321,6 +321,29 @@ impl DomTree {
         }
     }
 
+    /// HTML §4.11.1：静态文档和脚本失败后的静态重排也要执行同名折叠组的插入规则。
+    /// 按所属树的顺序保留首个展开项，属性选择器与布局读取同一份解析结果。
+    fn reconcile_details(&mut self, root: NodeId) {
+        let mut opened = BTreeSet::new();
+        let mut close = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            stack.extend(self.node(id).children.iter().rev().copied());
+            if self.tag_name(id) == Some("details") && self.attr(id, "open").is_some() {
+                if let Some(name) = self.attr(id, "name").filter(|s| !s.is_empty()) {
+                    if !opened.insert(name) {
+                        close.push(id);
+                    }
+                }
+            }
+        }
+        for id in close {
+            if let NodeKind::Element { attrs, .. } = &mut self.nodes[id].kind {
+                attrs.remove("open");
+            }
+        }
+    }
+
     pub fn tag_name(&self, id: NodeId) -> Option<&str> {
         match &self.nodes[id].kind {
             NodeKind::Element { tag, .. } => Some(tag.as_str()),
@@ -386,6 +409,7 @@ impl DomTree {
 
 struct ArenaSink {
     mode: Cell<QuirksMode>,
+    named_open_details: Cell<usize>,
     nodes: RefCell<Vec<DomNode>>,
     qual_names: RefCell<Vec<Option<QualName>>>,
     /// `<template>` → 它的模板内容片段（HTML §4.12.3：解析器把模板里的标记放进一个游离的
@@ -403,6 +427,7 @@ impl ArenaSink {
         };
         Self {
             mode: Cell::new(QuirksMode::NoQuirks),
+            named_open_details: Cell::new(0),
             nodes: RefCell::new(vec![doc]),
             qual_names: RefCell::new(vec![None]),
             template_contents: RefCell::new(BTreeMap::new()),
@@ -439,13 +464,21 @@ impl TreeSink for ArenaSink {
         Self: 'a;
 
     fn finish(self) -> Self::Output {
+        let mut dom = DomTree {
+            nodes: self.nodes.into_inner(),
+            document: 0,
+            default_lang: None,
+            host_matrix_css: None,
+        };
+        // 只有潜在冲突才扫描。每个 template 的内容都是独立树。
+        if self.named_open_details.get() > 1 {
+            dom.reconcile_details(dom.document);
+            for root in self.template_contents.into_inner().into_values() {
+                dom.reconcile_details(root);
+            }
+        }
         ParsedDocument {
-            dom: DomTree {
-                nodes: self.nodes.into_inner(),
-                document: 0,
-                default_lang: None,
-                host_matrix_css: None,
-            },
+            dom,
             mode: self.mode.get(),
             scripting: true,
         }
@@ -473,6 +506,13 @@ impl TreeSink for ArenaSink {
         let tag = name.local.as_ref().to_ascii_lowercase();
         let mut map: BTreeMap<String, String> = BTreeMap::new();
         insert_attrs(&mut map, attrs);
+        if tag == "details"
+            && map.contains_key("open")
+            && map.get("name").is_some_and(|s| !s.is_empty())
+        {
+            self.named_open_details
+                .set(self.named_open_details.get() + 1);
+        }
         self.alloc(NodeKind::Element { tag, attrs: map }, Some(name))
     }
 
@@ -1104,6 +1144,38 @@ fn expand_xhtml_self_closing_tags(html: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn details_groups_are_per_tree_and_keep_exact_nonempty_names() {
+        let source =
+            "<template><details name=g open></details><details name=g open></details></template>\
+            <details name=g open='yes'><details name=g open></details></details>\
+            <details name=G open></details><details name=' g' open></details>\
+            <details name='' open></details><details name='' open></details>\
+            <details name='&#103;' open></details><details open></details>";
+        for scripting in [true, false] {
+            let dom = DomTree::parse_document_scripting(source, scripting).dom;
+            let states: Vec<_> = (0..dom.nodes.len())
+                .filter(|&id| dom.tag_name(id) == Some("details"))
+                .map(|id| dom.attr(id, "open"))
+                .collect();
+            assert_eq!(
+                states,
+                [
+                    Some(""),
+                    None,
+                    Some("yes"),
+                    None,
+                    Some(""),
+                    Some(""),
+                    Some(""),
+                    Some(""),
+                    None,
+                    Some("")
+                ]
+            );
+        }
+    }
 
     #[test]
     fn template_contents_stay_out_of_the_tree() {

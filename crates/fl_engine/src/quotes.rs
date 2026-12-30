@@ -244,7 +244,7 @@ impl Quotes {
     }
 }
 
-fn css_string(value: &str) -> String {
+pub(crate) fn css_string(value: &str) -> String {
     use std::fmt::Write;
     let mut out = String::from("\"");
     for c in value.chars() {

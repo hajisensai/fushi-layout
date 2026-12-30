@@ -1,6 +1,6 @@
 // 只消费脱敏的 report.mjs 输出。原文、样本名、来源路径和错误字符串不进入 README。
+import { isEntryPoint } from './entry_point.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
 
 const types = new Map([
   ['popup', '查词与混排弹窗'], ['lyrics', '歌词与有声书'], ['reader', '阅读器'],
@@ -22,7 +22,13 @@ function checkCounts(row) {
     valid(c && [c.pass, c.fail, c.unverified].every(natural) &&
       c.pass + c.fail + c.unverified === row.documents);
   }
-  valid(row.q1.pass <= row.q1Geometry.pass);
+  const { q0Text, q1Geometry, q1, q2 } = row;
+  // 严格几何通过必为几何候选，几何候选要求可见文本一致。
+  // 这三项仅在变体出错时才可能未验证。失败优先，因此更严格的项不会有更多未验证文档。
+  valid(q2.pass <= q1Geometry.pass && q1Geometry.pass <= q0Text.pass);
+  valid(q2.unverified <= q1Geometry.unverified && q1Geometry.unverified <= q0Text.unverified);
+  // 缺断点可单独导致 Q1 未验证，几何已失败则 Q1 必须失败。
+  valid(q1.pass <= q1Geometry.pass && q1Geometry.fail <= q1.fail);
 }
 
 export function table(reports) {
@@ -31,14 +37,19 @@ export function table(reports) {
     valid(types.has(report.category) && !byType.has(report.category));
     valid(natural(report.errors) && Array.isArray(report.groups) && report.groups.length);
     checkCounts(report);
-    for (const g of report.groups) {
+    // publicSummary 按清单顺序从零编号，仅核对总计会漏掉计数相同的重复组。
+    for (const [index, g] of report.groups.entries()) {
+      valid(g.index === index);
       checkCounts(g);
-      valid(natural(g.minimum) && g.minimum > 0);
+      valid(natural(g.minimum) && g.minimum > 0 && g.insufficient === (g.documents < g.minimum));
     }
     valid(report.groups.reduce((n, g) => n + g.documents, 0) === report.documents);
     for (const k of keys) for (const field of ['pass', 'fail', 'unverified']) {
       valid(report[k][field] === report.groups.reduce((n, g) => n + g[k][field], 0));
     }
+    // 错误按变体计数，每份文本未验证的文档至少有一次错误，文本已失败的文档也可能有错误。
+    valid(report.errors >= report.q0Text.unverified &&
+      (report.errors === 0 || report.q0Text.pass < report.documents));
     byType.set(report.category, report);
   }
   const rows = [start, '| 内容 | 文档 | 可见文本一致 | Q1 几何候选 | Q1 含断点 | Q2 | 证据缺口 |',
@@ -49,7 +60,7 @@ export function table(reports) {
       rows.push(`| ${title} | — | — | — | — | — | 未验证 |`);
       continue;
     }
-    const missing = r.groups.filter(g => g.documents < g.minimum).length;
+    const missing = r.groups.filter(g => g.insufficient).length;
     const gaps = ['运行时、Q3、交互、性能待测'];
     if (missing) gaps.push(`${missing} 组样本不足`);
     if (r.errors) gaps.push(`${r.errors} 次输入或工具错误`);
@@ -68,15 +79,17 @@ export function update(text, reports) {
     + text.slice(text.indexOf(end) + end.length);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta.url)) {
   try {
     const [, , mode, ...inputs] = process.argv;
     valid(['--check', '--write', '--preview'].includes(mode) && inputs.length);
-    const reports = inputs.map(p => JSON.parse(readFileSync(p, 'utf8')));
+    // 报告与 README 均须是完整的 UTF-8。损坏的字节不能当作替换字符继续写出。
+    const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    const reports = inputs.map(p => JSON.parse(utf8.decode(readFileSync(p))));
     if (mode === '--preview') console.log(table(reports));
     else {
       const path = new URL('../README.md', import.meta.url);
-      const original = readFileSync(path, 'utf8');
+      const original = utf8.decode(readFileSync(path));
       const updated = update(original, reports);
       if (mode === '--check') {
         if (updated !== original) process.exitCode = 1;

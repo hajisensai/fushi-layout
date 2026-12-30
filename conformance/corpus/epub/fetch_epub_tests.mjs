@@ -13,6 +13,7 @@
 //     --out              输出目录，默认 conformance/out/epub-tests
 //     --group            只打包某一组（layout / pagination / reading-order），可重复
 //     --check-upstream   忽略缓存重新下载全部文件，逐个比对摘要（升级提交前后手动跑）
+import { isEntryPoint } from '../../../tools/entry_point.mjs';
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -226,7 +227,7 @@ async function main() {
   console.error(`${verb}：${index.length} 本 EPUB（提交 ${up.commit.slice(0, 12)}），目录 ${books}`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isEntryPoint(import.meta.url)) {
   main().catch((e) => {
     console.error(e.message);
     process.exit(1);

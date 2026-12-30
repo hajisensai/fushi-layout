@@ -9,11 +9,15 @@ use fl_engine::{
 use std::path::Path;
 
 fn frame_for(contents: &str) -> Frame {
+    frame_for_view(contents, [360., 640.], 1.5)
+}
+
+fn frame_for_view(contents: &str, [width, height]: [f64; 2], dpr: f64) -> Frame {
     let opts = RenderOptions {
         case_id: "transform.html".into(),
-        viewport_width: 360.,
-        viewport_height: 640.,
-        device_pixel_ratio: 1.5,
+        viewport_width: width,
+        viewport_height: height,
+        device_pixel_ratio: dpr,
         font_size_px: 16.,
         line_height: "normal".to_owned(),
         matrix_injection: MatrixInjection::Layer,
@@ -32,6 +36,188 @@ fn frame_for(contents: &str) -> Frame {
     )
     .unwrap();
     frame
+}
+
+/// 同一个几何图形可写作绝对定位后绕自身旋转，也可从本地原点旋转后再平移。
+/// 最终图像应一致，包含抗锯齿的斜边、重合的转角和整组透明度。
+#[test]
+fn affine_boxes_do_not_depend_on_the_choice_of_layout_origin() {
+    use fl_engine::{fonts::FontRegistry, select_painter, RasterCache};
+    let fonts = FontRegistry::new();
+    let cache = RasterCache::default();
+    for painter in [
+        "tiny-skia",
+        #[cfg(all(windows, feature = "windows-skia"))]
+        "windows-skia",
+    ] {
+        let (_, draw) = select_painter(painter).unwrap();
+        for (transform, decoration) in [
+            (
+                "rotate(45deg)",
+                "border-right:2px solid;border-bottom:2px solid",
+            ),
+            (
+                "rotate(45deg)",
+                "border-right:2px solid;border-bottom:2px solid;opacity:.8",
+            ),
+            ("rotate(-45deg)", "border-right:2px solid"),
+            ("rotateZ(50grad)", "border-bottom:2px solid"),
+            ("rotate(31deg)", "background:currentColor"),
+            ("skew(13deg,-21deg)", "border:1px solid"),
+            (
+                "rotate(45deg)",
+                "background:#f3edf7;border-right:2px solid;border-bottom:2px solid",
+            ),
+            ("rotate(-31deg)", "background:#87b088;border:1px solid"),
+            ("rotate(-45deg)", "background:currentColor;opacity:.6"),
+            (
+                "rotate(.125turn) scale(.95,1.25)",
+                "border-top:1px solid;opacity:.7",
+            ),
+        ] {
+            let make = |x: i32, y: i32, dpr: f64| -> Frame {
+                let (dx, dy) = (28 - x, 25 - y);
+                let html = format!(
+                    "<div style='box-sizing:border-box;position:absolute;left:{x}px;top:{y}px;
+                    width:8px;height:8px;color:#2a4968;{decoration};
+                    transform:translate({dx}px,{dy}px) {transform}'></div>"
+                );
+                frame_for_view(&html, [72., 64.], dpr)
+            };
+            for dpr in [1., 1.5, 2., 2.75] {
+                let local = make(0, 0, dpr);
+                let expected = draw(&local, &fonts).unwrap();
+                assert!(
+                    expected.pixels().iter().any(|p| p.red() < 200),
+                    "画面中应有前景"
+                );
+                for (x, y) in [(28, 25), (141, 98), (-295, 153), (65_564, -65_511)] {
+                    let placed = make(x, y, dpr);
+                    let actual = draw(&placed, &fonts).unwrap();
+                    let diff = expected
+                        .pixels()
+                        .iter()
+                        .zip(actual.pixels())
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    assert_eq!(
+                        diff, 0,
+                        "{painter} {transform} {decoration} {x},{y} DPR {dpr}"
+                    );
+                    if painter == "tiny-skia" {
+                        let cached = cache.rasterize(&placed, &fonts).unwrap();
+                        assert!(actual.data() == cached.data());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn affine_box_origin_obeys_nested_group_clip_and_restore() {
+    use fl_engine::{fonts::FontRegistry, fragments::Rect, frame::Clip, select_painter};
+    let fonts = FontRegistry::new();
+    let translate = |x: f64, y: f64| -> Command {
+        Command::PushTransform {
+            matrix: [1., 0., x, 0., 1., y, 0., 0., 1.],
+            layer: false,
+        }
+    };
+    let square = |x: f64, y: f64, color: [u8; 4]| -> Command {
+        Command::Box {
+            rect: Rect {
+                x,
+                y,
+                width: 10.,
+                height: 12.,
+            },
+            radii: [[0.; 2]; 4],
+            widths: None,
+            color,
+            source: None,
+            bleed: None,
+            transformed: false,
+        }
+    };
+    let sample = |x: f64, y: f64, dpr: f64| -> Frame {
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let mut frame = frame_for_view("", [84., 72.], dpr);
+        frame.commands.extend([
+            translate(8., 6.),
+            Command::Push {
+                opacity: 0.75,
+                fold: false,
+                transformed: false,
+                clip: Some(Clip {
+                    rect: Rect {
+                        x: 12.,
+                        y: 8.,
+                        width: 20.,
+                        height: 28.,
+                    },
+                    radii: [[0.; 2]; 4],
+                    transform: None,
+                }),
+            },
+            Command::PushTransform {
+                matrix: [c, -c, 25., c, c, 14., 0., 0., 1.],
+                layer: false,
+            },
+            translate(-x, -y),
+            square(x + 0.25, y + 0.5, [20, 100, 50, 255]),
+            Command::Pop,
+            square(8., 6., [198, 28, 18, 255]),
+            Command::Pop,
+            Command::Pop,
+            Command::Pop,
+            square(60., 10., [2, 88, 225, 255]),
+        ]);
+        frame
+    };
+    for painter in [
+        "tiny-skia",
+        #[cfg(all(windows, feature = "windows-skia"))]
+        "windows-skia",
+    ] {
+        let (_, draw) = select_painter(painter).unwrap();
+        for dpr in [1., 1.5, 2., 2.75] {
+            let local = sample(0., 0., dpr);
+            let expected = draw(&local, &fonts).unwrap();
+            for (x, y) in [
+                (1_048_576., -1_048_576.),
+                (28.125, 25.625),
+                (-34.875, 19.75),
+            ] {
+                let distant = sample(x, y, dpr);
+                let actual = draw(&distant, &fonts).unwrap();
+                assert!(
+                    actual.data() == expected.data(),
+                    "{painter} DPR {dpr} ({x},{y})"
+                );
+                assert!(actual
+                    .pixels()
+                    .iter()
+                    .any(|p| p.green() > p.red() && p.green() > p.blue()));
+                assert!(actual.pixels().iter().any(|p| p.red() > p.green()));
+                assert_eq!(
+                    actual
+                        .pixel((64. * dpr) as u32, (16. * dpr) as u32)
+                        .unwrap()
+                        .blue(),
+                    225
+                );
+                // 右侧裁剪线在 x=40，所有被裁掉的像素都应留白。
+                assert_eq!(
+                    actual
+                        .pixel((41. * dpr) as u32, (27. * dpr) as u32)
+                        .unwrap()
+                        .blue(),
+                    255
+                );
+            }
+        }
+    }
 }
 
 #[test]

@@ -1,9 +1,9 @@
 // 离线核验同一份 Linux Chrome 参考下的格子，保留现有 ratchet，不执行更新。
+import { isEntryPoint } from './entry_point.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {pathToFileURL} from 'node:url';
 import {linuxScope} from './verify_paragraph_linux.mjs';
 
 const read = path => JSON.parse(readFileSync(path, 'utf8'));
@@ -96,6 +96,6 @@ export function verifyCells(paths) {
   return {格子数:snapshot.cells,归档L1通过数:passed};
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta.url)) {
   console.log(verifyCells(process.argv.slice(2)));
 }

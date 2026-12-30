@@ -275,6 +275,8 @@ impl<'a> LayoutContext<'a> {
             // CSS Text 3 §6.3。强制换行前也应用末行对齐，但分页仍须知道下一行存在。
             let align_as_last =
                 is_last_line || line_items.last().is_some_and(InlineItem::is_forced_break);
+            #[cfg(test)]
+            popup_probe::line(container_id, line_idx, line_items);
             if line_items.is_empty() {
                 line_edges.push((origin_x, origin_x));
                 continue;

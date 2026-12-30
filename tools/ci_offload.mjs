@@ -14,8 +14,7 @@
 // 环境变量：GH_TOKEN 或 GITHUB_TOKEN（需能写 fork 的 contents）；FL_CI_UPSTREAM（默认
 // hajisensai/fushi-layout）；FL_CI_FORK（默认 W1ght/fushi-layout）。
 // 退出码：0 通过（push：已推送）；1 有检查失败；2 用法 / 网络 / 权限错误；3 还没跑完或还没有运行。
-import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
+import { isEntryPoint } from './entry_point.mjs';
 
 /** fork 上要看的 job（名字与 ci.yml 的 job 名一致）。 */
 export const OFFLOADED_JOBS = Object.freeze(['determinism-compare', 'webkit-host']);
@@ -165,7 +164,7 @@ async function main() {
   return s.state === 'success' ? 0 : s.state === 'failure' ? 1 : 3;
 }
 
-if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
+if (isEntryPoint(import.meta.url)) {
   main().then(
     (code) => process.exit(code),
     (e) => {

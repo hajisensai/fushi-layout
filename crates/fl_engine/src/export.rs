@@ -112,6 +112,8 @@ fn dump(cfg: &LayoutConfig, mut tree: FragmentTree<'_>) -> LayoutDump {
 }
 
 fn build_box_node(tree: &mut FragmentTree<'_>, id: NodeId, path: String) -> BoxNode {
+    #[cfg(test)]
+    crate::layout::popup_probe::element(id, &path);
     let dom = tree.dom;
     let mut texts = Vec::new();
     let mut children = Vec::new();
@@ -122,6 +124,8 @@ fn build_box_node(tree: &mut FragmentTree<'_>, id: NodeId, path: String) -> BoxN
                 let Some(text) = tree.text_clusters.remove(&child) else {
                     continue;
                 };
+                #[cfg(test)]
+                crate::layout::popup_probe::node(child, &path, node_index);
                 debug_assert_eq!(text.slices.len(), text.rects.len());
                 let clusters = text
                     .slices

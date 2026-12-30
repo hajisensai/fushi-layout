@@ -10,8 +10,14 @@
 //   - 末尾补上按章节和段内语种选的锁定字体栈（conformance/fonts 的 Noto 系列）。
 // 锁定字体的 @font-face 追加在 Fushi 注入的 <style id="fushi-reader-style"> 末尾，不新增元素，
 // 不改变正文元素路径。参考与引擎使用同一份锁定后的输入。
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { createHash } from 'node:crypto';
+import { closeSync, copyFileSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { assertLockedFontHash, parseLockedFaces } from '../../reference/font_coverage.mjs';
+import { familyTokens, maskCssValues, trimCssEnd, urlText } from '../../reference/font_families.mjs';
+import { foldFamily } from '../../reference/family_fold.mjs';
+
+export { decodeCssText, maskCssValues } from '../../reference/font_families.mjs';
 
 // 字体与字重只登记在公共字体清单及其样式表。Ahem 仅用于 WPT。
 const registry = JSON.parse(readFileSync(new URL('../../fonts/fonts.json', import.meta.url), 'utf8')).files;
@@ -27,20 +33,20 @@ const sheets = Object.fromEntries(
 export const supplementalFamilies = (() => {
   const m = sheets['supplemental.css'].match(/--fl-font-supplemental\s*:\s*([^;}]+)/);
   if (!m) throw new Error('supplemental.css 缺 --fl-font-supplemental');
-  return [...m[1].matchAll(/"([^"]+)"|'([^']+)'/g)].map((q) => q[1] ?? q[2]);
+  return [...familyTokens(m[1])].map(f => f.name);
 })();
 // 两份样式表的 @font-face 都要读到：emoji 族在 fonts.css，数学 / 符号 / 遍黑体在 supplemental.css。
 const rules = Object.values(sheets).flatMap((css) =>
   [...css.matchAll(/@font-face\s*\{[^}]+\}/gi)].map((m) => m[0]).filter((rule) => !rule.includes('FL Ahem')),
 );
 
-/** 锁定字体在解包目录里的子目录名。 */
+/** 锁定字体在解包目录里的首选子目录名。 */
 export const LOCK_DIR = '__fl_fonts';
 
 // 前缀和优先级取公共样式表。未被主字体覆盖的码点也必须走登记字体，不能落到系统字体。
 const stacks = new Map([...sheets['fonts.css'].matchAll(/--fl-font-([a-z-]+)\s*:\s*([^;}]+)/g)]
   .filter(([, key]) => key !== 'ahem')
-  .map(([, key, value]) => [key, splitFamilies(value).map(unquote)]));
+  .map(([, key, value]) => [key, [...familyTokens(value)].map(f => f.name)]));
 const otherFamilies = [...stacks.values()].flat();
 const scripts = new Map(Object.entries({
   Arab: 'arabic', Armn: 'armenian', Beng: 'bengali', Deva: 'devanagari', Ethi: 'ethiopic',
@@ -96,95 +102,120 @@ export function languageRules(tags) {
 }
 
 /**
- * 把锁定字体复制进解包目录，返回相对 [fromDir] 的 @font-face 规则文本。
- * @param {string} fontsDir conformance/fonts/files
+ * 每本书独占一个新目录。已有同名目录或文件属于原书，不能覆盖或拿来充当锁定字体。
  * @param {string} extractDir
- * @param {string} fromDir 引用这些规则的文档所在目录
  * @returns {string}
  */
-export function lockedFontFaces(fontsDir, extractDir, fromDir) {
-  const dest = join(extractDir, LOCK_DIR);
-  mkdirSync(dest, { recursive: true });
-  return rules.join('\n').replace(/url\("files\/([^"]+)"\)/g, (_, file) => {
+function reserveFontDir(extractDir) {
+  mkdirSync(extractDir, { recursive: true });
+  for (let i = 0; ; i++) {
+    const dest = join(extractDir, i ? `${LOCK_DIR}-${i}` : LOCK_DIR);
+    try {
+      mkdirSync(dest);
+      return dest;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+  }
+}
+
+/**
+ * 每本书复制一次锁定字体，返回按章节所在目录生成相对 @font-face 引用的函数。
+ * @param {string} fontsDir conformance/fonts/files
+ * @param {string} extractDir
+ * @returns {(fromDir: string) => string}
+ */
+export function prepareLockedFontFaces(fontsDir, extractDir) {
+  const dest = reserveFontDir(extractDir);
+  const css = rules.join('\n');
+  const url = /url\("files\/([^"]+)"\)/g;
+  for (const [, file] of css.matchAll(url)) {
     if (!registry.some((f) => f.file === file)) throw new Error('锁定字体登记不完整');
-    const target = join(dest, file);
-    if (!existsSync(target)) copyFileSync(join(fontsDir, file), target);
-    return 'url("' + relative(fromDir, target).split(sep).join('/') + '")';
+    copyFileSync(join(fontsDir, file), join(dest, file));
+  }
+  return (fromDir) => css.replace(url, (_, file) => {
+    const path = relative(fromDir, join(dest, file)).split(sep).join('/');
+    return `url("${path}")`;
   });
 }
 
 /**
- * 按逗号切分 font-family 列表（尊重引号）。
- * @param {string} list
- * @returns {string[]}
+ * 只有独立的 url() 候选才读路径。仅有 local() 的声明清空前一个 src 的 URL，
+ * 完全没有候选的无效声明则忽略。
+ * @param {string} value @param {string} masked
+ * @returns {string[] | null}
  */
-function splitFamilies(list) {
-  /** @type {string[]} */
-  const out = [];
-  let cur = '';
-  /** @type {string | null} */
-  let quote = null;
-  for (const ch of list) {
-    if (quote) {
-      cur += ch;
-      if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-      cur += ch;
-    } else if (ch === ',') {
-      out.push(cur.trim());
-      cur = '';
-    } else {
-      cur += ch;
-    }
+function sourceUrls(value, masked) {
+  /** @type {string[] | null} */
+  let urls = null;
+  for (const src of masked.matchAll(/(?:^|,)\s*(url|local)\(([^)]*)\)/gi)) {
+    urls ??= [];
+    if (src[1].toLowerCase() !== 'url') continue;
+    const end = src.index + src[0].length - 1;
+    const raw = value.slice(end - src[2].length, end);
+    const href = urlText(raw);
+    if (href) urls.push(href);
   }
-  if (cur.trim()) out.push(cur.trim());
-  return out;
-}
-
-/** @param {string} f @returns {string} */
-function unquote(f) {
-  const t = f.trim();
-  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
-    return t.slice(1, -1);
-  }
-  return t.replace(/\s+/g, ' ');
+  return urls;
 }
 
 /**
- * 从 CSS 文本收集「书自带字体」族名：@font-face 的 src 含指向本地文件的 url()（非 http(s)）。
+ * 解析 @font-face 的族名和 src 时，使用同一套声明边界。
+ * @param {string} block
+ * @returns {{family:string, urls:string[]}}
+ */
+function fontDescriptors(block) {
+  let family = '';
+  /** @type {string[]} */
+  let urls = [];
+  const masked = maskCssValues(block);
+  for (const m of masked.matchAll(/(?:^|[;{])[ \t\r\n\f]*(font-family|src)[ \t\r\n\f]*:[ \t\r\n\f]*([^;{}]+)/gi)) {
+    const start = m.index + m[0].length - m[2].length;
+    const value = block.slice(start, start + m[2].length);
+    if (m[1].toLowerCase() === 'font-family') {
+      const [first, extra] = familyTokens(value);
+      if (!extra && first.named) family = first.name;
+    } else {
+      urls = sourceUrls(value, m[2]) ?? urls;
+    }
+  }
+  return { family, urls };
+}
+
+/** 族名收集、锁定以及诊断必须找到同一组规则。 */
+const facePattern = /@font-face\s*{[^{}]*}/gi;
+
+/**
+ * 只将书内相对 URL 和 data URL 视作书自带字体来源。
  * @param {string} css
- * @returns {Set<string>} 小写族名
+ * @returns {Set<string>} 按 Unicode 默认完整折叠的具体族名
  */
 export function embeddedFamilies(css) {
   const out = new Set();
-  for (const m of css.matchAll(/@font-face\s*{([^}]*)}/gi)) {
-    const body = m[1];
-    const fam = body.match(/font-family\s*:\s*([^;]+)/i);
-    const src = body.match(/src\s*:\s*([^;]+)/i);
-    if (!fam || !src) continue;
-    const urls = [...src[1].matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi)].map((u) => u[2]);
-    if (urls.some((u) => !/^(https?:|\/\/)/i.test(u))) out.add(unquote(fam[1]).toLowerCase());
+  for (const m of maskCssValues(css).matchAll(facePattern)) {
+    const { family, urls } = fontDescriptors(css.slice(m.index, m.index + m[0].length));
+    if (family && urls.some(u => /^data:/i.test(u) || !/^(?:[a-z][a-z0-9+.-]*:|[\\/])/i.test(u.trim()))) {
+      out.add(foldFamily(family));
+    }
   }
   return out;
 }
 
 /**
  * 改写一个 family 列表：保留书自带字体，其余去掉，末尾补锁定栈。
- * @param {string} value 声明值（可带 !important）
+ * @param {string} value 族名区间，不含末尾的 !important 和注释
  * @param {Set<string>} embedded
  * @param {readonly string[]} stack
  * @param {string} quote 给锁定族名加的引号（style 属性里要避开属性自己的引号）
  * @returns {string}
  */
 function rewriteFamilyList(value, embedded, stack, quote) {
-  const important = /!\s*important\s*$/i.test(value);
-  const bare = value.replace(/!\s*important\s*$/i, '').trim();
-  if (/^(inherit|initial|unset|revert|revert-layer|var\()/i.test(bare)) return value;
-  const kept = splitFamilies(bare).filter((f) => embedded.has(unquote(f).toLowerCase()));
-  const lockedNames = stack.map((s) => `${quote}${s}${quote}`);
-  const merged = [...kept, ...lockedNames.filter((n) => !kept.includes(n))];
-  return `${merged.join(', ')}${important ? ' !important' : ''}`;
+  const names = [...familyTokens(value)];
+  if ((names.length === 1 && names[0].wide) || /^var\(/i.test(names[0].css)) return value;
+  const kept = names.filter(f => f.named && embedded.has(foldFamily(f.name)));
+  const keys = new Set(kept.map(f => foldFamily(f.name)));
+  const locked = stack.filter(name => !keys.has(foldFamily(name))).map(name => quote + name + quote);
+  return [...kept.map(f => f.css), ...locked].join(', ');
 }
 
 /**
@@ -196,35 +227,91 @@ function rewriteFamilyList(value, embedded, stack, quote) {
  * @returns {string}
  */
 export function lockCss(css, embedded, stack, quote = '"') {
-  // @font-face 块原样保留（不改它们的 font-family 描述符），只改写块与块之间的文本。
-  let out = '';
-  let last = 0;
-  for (const m of css.matchAll(/@font-face\s*{[^}]*}/gi)) {
-    out += lockDeclarations(css.slice(last, m.index), embedded, stack, quote) + m[0];
-    last = m.index + m[0].length;
-  }
-  return out + lockDeclarations(css.slice(last), embedded, stack, quote);
+  // 屏蔽整条字体规则，保留所有描述符的原始写法。
+  const masked = maskCssValues(css).replace(facePattern, block => ' '.repeat(block.length));
+  return lockDeclarations(css, masked, embedded, stack, quote);
 }
 
 /**
- * 改写一段不含 @font-face 的 CSS 文本里的 font-family 与 font 简写。
+ * 正数若不带单位表示字重，只有零可以作无单位字号。斜体角度也不是字号。
+ * @param {string} token
+ * @returns {'prefix' | 'function' | 'size' | 'other'}
+ */
+function fontTokenKind(token) {
+  if (/^(?:calc|min|max|clamp|var)\(/i.test(token)) return 'function';
+  if (/^(?:normal|italic|oblique|small-caps|bold(?:er)?|lighter)$/i.test(token)) return 'prefix';
+  if (/^(?:(?:ultra|extra|semi)-)?(?:condensed|expanded)$/i.test(token)) return 'prefix';
+  if (/^[+-]?[\d.]+(?:deg|grad|rad|turn)$/i.test(token)) return 'prefix';
+  const number = /^([+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?)([a-z]+|%)?$/i.exec(token);
+  if (number) {
+    const amount = Number(number[1]);
+    if (!number[2] && amount > 0) return 'prefix';
+    return amount >= 0 ? 'size' : 'other';
+  }
+  return /^(?:x{1,2}-small|small|medium|(?:x{1,3}-)?large|smaller|larger|math)$/i.test(token) ? 'size' : 'other';
+}
+
+/**
+ * 在已屏蔽注释、引号和函数参数的 font 简写中，定位字号和可选行高之后的族名。
+ * @param {string} value
+ * @returns {number}
+ */
+function shorthandFamilyStart(value) {
+  const tokens = [...value.matchAll(/[^ \t\r\n\f/]+|\//g)];
+  let size = -1;
+  for (const [i, m] of tokens.entries()) {
+    const kind = fontTokenKind(m[0]);
+    if (kind === 'prefix') continue;
+    if (kind === 'other') break;
+    // 函数也可能提供字重。若后面还有明确字号，优先采用后者。
+    size = i;
+    if (kind === 'size') break;
+  }
+  if (size < 0) return -1;
+  const family = size + (tokens[size + 1]?.[0] === '/' ? 3 : 1);
+  return tokens[family]?.index ?? -1;
+}
+
+/**
+ * 改写已屏蔽 @font-face 的 CSS 文本里的 font-family 与 font 简写。
  * @param {string} css
+ * @param {string} masked
  * @param {Set<string>} embedded
  * @param {readonly string[]} stack
  * @param {string} quote
  * @returns {string}
  */
-function lockDeclarations(css, embedded, stack, quote) {
-  const out = css.replace(
-    /(^|[;{\s])(font-family\s*:\s*)([^;{}]+)/gi,
-    (_m, pre, head, value) => `${pre}${head}${rewriteFamilyList(value, embedded, stack, quote)}`,
-  );
-  // font 简写：<…> <size>[/<line-height>] <family-list>
-  return out.replace(
-    /(^|[;{\s])(font\s*:\s*)([^;{}]*?(?:\d|\))(?:[a-z%]*)(?:\s*\/\s*[^\s;{}]+)?\s+)([^;{}]+)/gi,
-    (_m, pre, head, lead, value) => `${pre}${head}${lead}${rewriteFamilyList(value, embedded, stack, quote)}`,
-  );
+function lockDeclarations(css, masked, embedded, stack, quote) {
+  // 原文只替换族名区间，保留前置属性、注释和末尾优先级。
+  let out = '';
+  let last = 0;
+  for (const m of masked.matchAll(/(?:^|[;{])[ \t\r\n\f]*(font(?:-family)?)[ \t\r\n\f]*:[ \t\r\n\f]*([^;{}]+)/gi)) {
+    const value = trimCssEnd(trimCssEnd(m[2]).replace(/![ \t\r\n\f]*important$/i, ''));
+    const offset = m[1].toLowerCase() === 'font' ? shorthandFamilyStart(value) : 0;
+    if (offset < 0 || !value) continue;
+    const valueStart = m.index + m[0].length - m[2].length;
+    const start = valueStart + offset;
+    const end = valueStart + value.length;
+    out += css.slice(last, start) + rewriteFamilyList(css.slice(start, end), embedded, stack, quote);
+    last = end;
+  }
+  return out + css.slice(last);
 }
+
+/**
+ * EPUB 净化后序列化到属性里的字符引用先还原一次。style 块是原始 CSS，不做此转换。
+ * @param {string} text @returns {string}
+ */
+export function decodeAttribute(text) {
+  const named = { quot: '"', apos: "'", amp: '&', lt: '<', gt: '>', nbsp: '\u00a0' };
+  return text.replace(/&(quot|apos|amp|lt|gt|nbsp|#\d+|#x[\da-f]+);/gi, (ref, name) => {
+    if (!name.startsWith('#')) return named[name.toLowerCase()];
+    const cp = Number(name.slice(1).replace(/^x/i, '0x'));
+    return cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? '\ufffd' : String.fromCodePoint(cp);
+  });
+}
+
+const htmlStyles = /<!--[\s\S]*?-->|(<style\b[^>]*>)([\s\S]*?)(<\/style\s*>)|<[a-z][^>]*>/gi;
 
 /**
  * 改写 HTML 文本里的 <style> 块与 style 属性；在 Fushi 的 reader style 末尾追加锁定 @font-face。
@@ -235,21 +322,29 @@ function lockDeclarations(css, embedded, stack, quote) {
  * @returns {string}
  */
 export function lockHtml(html, embedded, stack, faces) {
-  let out = html.replace(
-    /(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi,
-    (_m, open, body, close) => `${open}${lockCss(body, embedded, stack)}${close}`,
-  );
-  out = out.replace(/(\sstyle\s*=\s*)(["'])([\s\S]*?)\2/gi, (_m, head, q, body) => {
-    return `${head}${q}${lockCss(body, embedded, stack, q === '"' ? "'" : '"')}${q}`;
+  let found = false;
+  const out = html.replace(htmlStyles, (tag, open, css, close) => {
+    if (tag.startsWith('<!--')) return tag;
+    if (open) {
+      const insert = !found && open === '<style id="fushi-reader-style">';
+      if (insert) found = true;
+      return open + lockCss(css, embedded, stack) + (insert ? '\n' + faces + '\n' : '') + close;
+    }
+    return tag.replace(/(\s([^\s"'=<>]+)\s*=\s*)(["'])([\s\S]*?)\3/gi, (attr, head, name, q, value) => {
+      if (name.toLowerCase() !== 'style') return attr;
+      const decoded = decodeAttribute(value);
+      const locked = lockCss(decoded, embedded, stack, q === '"' ? "'" : '"');
+      if (locked === decoded) return attr;
+      const encoded = locked.replaceAll('&', '&amp;').replaceAll(q, q === '"' ? '&quot;' : '&#39;');
+      return head + q + encoded + q;
+    });
   });
+  if (!found) throw new Error('served 章节里找不到 <style id="fushi-reader-style">');
   // 阅读器下发章节时 HTTP 头声明 UTF-8（原生 sanitize 输出恒为 UTF-8），优先于文档内声明；
   // file:// 没有响应头，把文档内的编码声明改成 utf-8 等效还原（只动 <head> 里不可见的属性）。
-  out = out
+  return out
     .replace(/(<\?xml[^>]*?encoding\s*=\s*)(["'])[^"']*\2/i, '$1$2UTF-8$2')
     .replace(/(<meta\b[^>]*?\bcharset\s*=\s*)(["']?)[^"'\s/>;]+/gi, '$1$2utf-8');
-  const marker = /(<style id="fushi-reader-style">[\s\S]*?)(<\/style>)/;
-  if (!marker.test(out)) throw new Error('served 章节里找不到 <style id="fushi-reader-style">');
-  return out.replace(marker, (_m, body, close) => `${body}\n${faces}\n${close}`);
 }
 
 /**
@@ -276,8 +371,8 @@ export function collectEmbedded(cssFiles, htmlFiles) {
   for (const f of cssFiles) for (const n of embeddedFamilies(readFileSync(f, 'utf8'))) out.add(n);
   for (const f of htmlFiles) {
     const html = readFileSync(f, 'utf8');
-    for (const m of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
-      for (const n of embeddedFamilies(m[1])) out.add(n);
+    for (const m of html.matchAll(htmlStyles)) {
+      if (m[2]) for (const n of embeddedFamilies(m[2])) out.add(n);
     }
   }
   return out;
@@ -286,6 +381,18 @@ export function collectEmbedded(cssFiles, htmlFiles) {
 /** @param {string} p @returns {string} */
 export function dirOf(p) {
   return dirname(resolve(p));
+}
+
+/** 书内样式表和字体均须是解包目录内的普通文件，目录链接不能指向书外。
+ * @param {string} file @param {string} root @returns {boolean}
+ */
+export function isBookFile(file, root) {
+  /** @param {string} rel @returns {boolean} */
+  const inside = (rel) => !!rel && !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
+  if (!inside(relative(root, file))) return false;
+  try {
+    return inside(relative(realpathSync(root), realpathSync(file))) && statSync(file).isFile();
+  } catch { return false; }
 }
 
 /**
@@ -298,8 +405,8 @@ export function dirOf(p) {
  */
 export function engineFontFaceProblem(block, cssDir, bookRoot = cssDir) {
   let error = null;
-  for (const m of block.matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi)) {
-    const href = m[2].trim();
+  for (const url of fontDescriptors(block).urls) {
+    const href = url.trim();
     if (/^data:/i.test(href)) return null;
     if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href)) {
       error = 'remote';
@@ -312,13 +419,19 @@ export function engineFontFaceProblem(block, cssDir, bookRoot = cssDir) {
       error = 'format';
       continue;
     }
-    const rel = relative(bookRoot, file);
-    if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep) || !existsSync(file)) {
+    if (!isBookFile(file, bookRoot)) {
       error = 'missing';
       continue;
     }
-    const head = readFileSync(file).subarray(0, 4).toString('hex');
-    if (['00010000', '4f54544f', '74727565', '74746366', '774f4646', '774f4632'].includes(head)) return null;
+    // 诊断只看容器头。每章都可能引用全部锁定字体，不能为四个字节整份读入。
+    const fd = openSync(file, 'r');
+    try {
+      const head = Buffer.alloc(4);
+      if (readSync(fd, head) === 4 &&
+        ['00010000', '4f54544f', '74727565', '74746366', '774f4646', '774f4632'].includes(head.toString('hex'))) return null;
+    } finally {
+      closeSync(fd);
+    }
     error = 'format';
   }
   return error;
@@ -334,11 +447,47 @@ export function engineFontFaceProblem(block, cssDir, bookRoot = cssDir) {
 export function stripEngineUnloadableFontFaces(css, cssDir, bookRoot = cssDir) {
   /** @type {Record<string, number>} */
   const problems = {};
-  const out = css.replace(/@font-face\s*{[^}]*}/gi, (block) => {
-    const p = engineFontFaceProblem(block, cssDir, bookRoot);
-    if (!p) return block;
+  let last = 0;
+  let out = '';
+  for (const m of maskCssValues(css).matchAll(facePattern)) {
+    const end = m.index + m[0].length;
+    const p = engineFontFaceProblem(css.slice(m.index, end), cssDir, bookRoot);
+    if (!p) continue;
     problems[p] = (problems[p] ?? 0) + 1;
-    return '';
-  });
-  return { css: out, problems };
+    out += css.slice(last, m.index);
+    last = end;
+  }
+  return { css: out + css.slice(last), problems };
+}
+
+/**
+ * 导出前将阅读器引用的字体复制到本批独立目录，校验副本本身。导出后只从该目录取用。
+ * @param {string} fontsDir
+ * @param {string} staged
+ * @returns {void}
+ */
+export function stageReaderFonts(fontsDir, staged) {
+  const buffer = Buffer.allocUnsafe(256 * 1024);
+  // 样式表中的 files/ 是公共目录前缀，清单键只取文件名。
+  const faces = parseLockedFaces(rules.join('\n'), fontsDir);
+  const files = new Set(faces.map(({ file }) => basename(file)));
+  for (const file of files) {
+    const entry = registry.find((f) => f.file === file);
+    if (!entry) throw new Error('锁定字体登记不完整');
+    const path = join(staged, file);
+    try {
+      copyFileSync(join(fontsDir, file), path);
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      throw new Error(`锁定字体文件不存在：${file}（先跑 node conformance/fonts/fetch_fonts.mjs）`);
+    }
+    const hash = createHash('sha256');
+    const fd = openSync(path, 'r');
+    try {
+      for (let n; (n = readSync(fd, buffer)) > 0;) hash.update(buffer.subarray(0, n));
+    } finally {
+      closeSync(fd);
+    }
+    assertLockedFontHash(file, hash.digest('hex'), entry.sha256);
+  }
 }

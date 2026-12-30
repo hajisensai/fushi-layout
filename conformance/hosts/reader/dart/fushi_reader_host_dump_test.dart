@@ -24,10 +24,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show Size;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/epub/epub_spread_map.dart';
+import 'package:fushi/src/reader/reader_chapter_head.dart';
 import 'package:fushi/src/reader/reader_engine_bundle.dart';
 import 'package:fushi/src/reader/font_vertical_baseline_flag.dart';
 import 'package:fushi/src/reader/reader_content_styles.dart';
 import 'package:fushi/src/reader/reader_engine_config.dart';
+import 'package:fushi/src/reader/reader_layout_geometry.dart';
 import 'package:fushi/src/reader/reader_page_spread.dart';
 import 'package:fushi/src/reader/reader_pagination_scripts.dart';
 import 'package:fushi/src/reader/reader_resource_sanitizer.dart';
@@ -43,10 +45,6 @@ import 'package:fushi_engine/stats/study_char_count.dart'
     show studyCharClassOf, StudyCharClass;
 import 'package:html/parser.dart' as html_parser;
 import 'package:path/path.dart' as p;
-
-/// 与 webview.part.dart `_buildSanitizedChapterHtmlBytes` 的 hideUntilReady 逐字相同。
-const String _kCloak =
-    '<style id="fushi-cloak">body{visibility:hidden!important}</style>';
 
 /// 一组阅读器设置 + 视口（宿主还原的「矩阵组合」）。
 class _Profile {
@@ -115,25 +113,27 @@ Future<ReaderSettings> _settingsFor(
   return s;
 }
 
-// 连续模式主对照不执行安装脚本。按 install.js 中 __fushiApplyReaderMargins
+// 连续模式主对照不执行安装脚本。按 geometry.js 中 margins
 // 的同一套设置和逻辑视口结算四边；否则静态页面会误用回退的 vw/vh 小数。
 // 在已有样式表写入，避免插入额外节点、改变书签路径。
-String _viewportCss(ReaderSettings s, _Profile prof) {
-  if (!prof.staticPage) return '';
+String _viewportCss(ReaderLayoutGeometry layout) {
   int pixels(double size, double value) =>
       value.isFinite ? (size * value.clamp(0, 50) / 100).round() : 0;
+  final double width = layout.pageWidth!;
+  final double height = layout.pageHeight!;
   return ':root{'
-      '--reader-margin-top:${pixels(prof.height, s.marginTop)}px;'
-      '--reader-margin-bottom:${pixels(prof.height, s.marginBottom)}px;'
-      '--reader-margin-left:${pixels(prof.width, s.marginLeft)}px;'
-      '--reader-margin-right:${pixels(prof.width, s.marginRight)}px;'
-      '--chrome-top-inset:${prof.topInset}px;'
-      '--chrome-bottom-inset:${prof.bottomInset}px;'
-      '--chrome-left-inset:0px;--chrome-right-inset:0px;'
-      '--fushi-continuous-height:${prof.height}px;}';
+      '--reader-margin-top:${pixels(height, layout.marginTop)}px;'
+      '--reader-margin-bottom:${pixels(height, layout.marginBottom)}px;'
+      '--reader-margin-left:${pixels(width, layout.marginLeft)}px;'
+      '--reader-margin-right:${pixels(width, layout.marginRight)}px;'
+      '--chrome-top-inset:${layout.chromeTopInset}px;'
+      '--chrome-bottom-inset:${layout.chromeBottomInset}px;'
+      '--chrome-left-inset:${layout.chromeLeftInset}px;'
+      '--chrome-right-inset:${layout.chromeRightInset}px;'
+      '--fushi-continuous-height:${height}px;}';
 }
 
-String _engineConfigBoot(ReaderSettings s, _Profile prof) {
+String _engineConfigBoot(ReaderSettings s, ReaderLayoutGeometry layout) {
   final ({int dist, int fastDist, int fastVelocity}) swipe =
       ReaderSettings.swipePageTurnDistThresholds(s.swipePageTurnSensitivity);
   final ReaderEngineConfig config = ReaderEngineConfig(
@@ -158,20 +158,13 @@ String _engineConfigBoot(ReaderSettings s, _Profile prof) {
     pageTurnFollowDrag: s.pageTurnFollowDrag,
     furiganaMode: s.furiganaMode,
     caretColor: 'rgba(0, 0, 0, 0.98)',
-    caretInsetTop: prof.topInset,
-    caretInsetBottom: prof.bottomInset,
+    caretInsetTop: layout.chromeTopInset,
+    caretInsetBottom: layout.chromeBottomInset,
     initialProgress: 0,
     initialCharOffset: -1,
     initialCharOffsetEnd: -1,
     initialFragment: null,
-    chromeTopInset: prof.topInset,
-    chromeBottomInset: prof.bottomInset,
-    dartPageWidth: prof.width,
-    dartPageHeight: prof.height,
-    marginTop: s.marginTop,
-    marginBottom: s.marginBottom,
-    marginLeft: s.marginLeft,
-    marginRight: s.marginRight,
+    layout: layout,
     blurImages: s.blurImages,
     revealedKeys: const <String>[],
     perfTraceEnabled: false,
@@ -340,6 +333,17 @@ void main() {
           debugDefaultTargetPlatformOverride = prof.targetPlatform;
           try {
             final ReaderSettings s = await _settingsFor(prof, book, db);
+            // 静态主对照和实际安装脚本使用同一份视口与四边让位参数。
+            final ReaderLayoutGeometry layout = ReaderLayoutGeometry(
+              chromeTopInset: prof.topInset,
+              chromeBottomInset: prof.bottomInset,
+              pageWidth: prof.width,
+              pageHeight: prof.height,
+              marginTop: s.marginTop,
+              marginBottom: s.marginBottom,
+              marginLeft: s.marginLeft,
+              marginRight: s.marginRight,
+            );
             final ReaderSpreadLayout spread = resolveReaderSpreadLayout(
               preference: s.pageSpread,
               viewMode: s.viewMode,
@@ -366,10 +370,11 @@ void main() {
               raw,
               contentLanguage: language,
               mergedImagesHtml: _mergedImages(book, index, map),
-              headStart: prof.staticPage ? '' : _kCloak,
+              headStart: prof.staticPage ? '' : ReaderChapterHead.cloak,
               headEnd:
                   '${ReaderPaginationScripts.readerViewportMetaTag}\n'
-                  '<style id="fushi-reader-style">\n$css\n${_viewportCss(s, prof)}\n</style>',
+                  '<style id="fushi-reader-style">\n$css\n'
+                  '${prof.staticPage ? _viewportCss(layout) : ''}\n</style>',
             ).bytes;
             if (served.isEmpty) {
               final doc = html_parser.parse(utf8.decode(html));
@@ -400,7 +405,7 @@ void main() {
             served[prof.id] = <String, Object?>{
               'file': servedPath,
               'engine': engineFiles[engineKey],
-              'boot': _engineConfigBoot(s, prof),
+              'boot': _engineConfigBoot(s, layout),
               'writingMode': s.writingMode,
               'viewMode': s.viewMode.storedName,
               'spreadColumns': spread.columns,

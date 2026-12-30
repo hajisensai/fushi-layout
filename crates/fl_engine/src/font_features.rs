@@ -639,7 +639,7 @@ pub struct FeatureValues {
     pub annotation: BTreeMap<String, Vec<u32>>,
 }
 
-/// 小写字族名 → 命名值。
+/// 字族名按 Unicode 默认完整折叠比较，具体特性别名区分大小写。
 pub type FeatureValuesMap = BTreeMap<String, FeatureValues>;
 
 /// 解析 `@font-feature-values <family-name>#{ ... }` 并合并进 `map`。

@@ -92,9 +92,19 @@ typedef struct {
     uint32_t (*destroy)(uint32_t);
 } Binding;
 
+/* MSVC 的动态 CRT 以 dllimport 声明 calloc 和 free，直接取其地址初始化
+ * 只读函数表会触发 C4232。表中使用本模块的固定入口，仍由同一 CRT 配对释放。 */
+static void *allocate_buffer(size_t count, size_t size) {
+    return calloc(count, size);
+}
+
+static void free_buffer(void *memory) {
+    free(memory);
+}
+
 FL_DART_EXPORT const Binding *fl_dart_api_v1(void) {
     static const Binding api = {
-        calloc, free, open_session, fl_session_send, fl_session_read,
+        allocate_buffer, free_buffer, open_session, fl_session_send, fl_session_read,
         fl_session_release, fl_session_destroy
     };
     if (fl_abi_major() != 1 || fl_protocol_version() != 1 ||

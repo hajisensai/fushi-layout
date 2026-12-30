@@ -36,11 +36,8 @@ impl FontUnits {
 
     pub(super) fn new(style: &ComputedStyle, fonts: &FontRegistry) -> Self {
         let weight = style.weight_axis.unwrap_or(style.font_weight);
-        let face = |c| {
-            fonts
-                .resolve_for_char(&style.font_family, c)?
-                .rustybuzz_face(weight)
-        };
+        let families = fonts.families_for_metrics(style);
+        let face = |c| fonts.resolve_for_char(&families, c)?.rustybuzz_face(weight);
         let aspect = face('x')
             .and_then(|face| {
                 let height = face.x_height().filter(|&h| h > 0).or_else(|| {
@@ -52,11 +49,11 @@ impl FontUnits {
             .unwrap_or(0.5);
         let ic_aspect = || {
             fonts
-                .resolve_for_char(&style.font_family, '\u{6C34}')
+                .resolve_for_char(&families, '\u{6C34}')
                 .and_then(crate::fonts::LoadedFont::ideographic_em_ratio)
                 .or_else(|| {
                     fonts
-                        .resolve_for_char(&style.font_family, '\u{3007}')
+                        .resolve_for_char(&families, '\u{3007}')
                         .and_then(crate::fonts::LoadedFont::ideographic_em_ratio)
                 })
                 .unwrap_or(1.0)
@@ -65,16 +62,15 @@ impl FontUnits {
             None => style.font_size,
             Some(FontSizeAdjust::ExHeight(v)) => style.font_size * v / aspect,
             Some(FontSizeAdjust::ExFromFont) => fonts
-                .primary_font(&style.font_family)
+                .primary_font(&families)
                 .and_then(crate::fonts::LoadedFont::x_height_ratio)
                 .map_or(style.font_size, |target| style.font_size * target / aspect),
             Some(FontSizeAdjust::IcWidth(v)) => style.font_size * v / ic_aspect(),
             Some(FontSizeAdjust::IcFromFont) => fonts
-                .primary_font(&style.font_family)
+                .primary_font(&families)
                 .and_then(crate::fonts::LoadedFont::ideographic_em_ratio)
                 .or_else(|| {
-                    style
-                        .font_family
+                    families
                         .iter()
                         .find_map(|fam| fonts.get(fam))
                         .and_then(crate::fonts::LoadedFont::ideographic_em_ratio)

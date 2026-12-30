@@ -207,7 +207,7 @@ export async function wkwebviewDriver(hostPath, timeout) {
     },
     close: async () => {
       proc.stdin?.end();
-      await new Promise((ok) => (proc.exitCode !== null ? ok(undefined) : proc.once('exit', ok)));
+      if (proc.exitCode === null && proc.signalCode === null) await new Promise((ok) => proc.once('exit', ok));
     },
   };
 }

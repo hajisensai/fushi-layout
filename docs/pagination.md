@@ -20,7 +20,8 @@
 - **推进方向**：分栏的碎片容器沿行内方向依次排列：横排向右（`direction: rtl` 时向左），竖排向下（`rtl` 时向上）。分页的页面沿页面推进方向排开：横排按 `direction`，竖排沿块流方向（`vertical-rl` 向左、`vertical-lr` 向右）。EPUB 的 `page-progression-direction` 只决定翻页顺序的呈现，不改变碎片化本身。
 - **块轴抽象**：引擎用逻辑块坐标描述碎片化（`column_layout.rs` 的 `Flow`）：横排沿 y 向下，`vertical-rl` 沿 x 向左（逻辑坐标取物理右边沿的相反数），`vertical-lr` 沿 x 向右。断点算法只看逻辑坐标，横排与竖排共用一套代码。
 - **主书写模式**由根盒的使用值确定。HTML 中第一个 `body` 的书写模式和方向传播到根盒与初始包含块，仍按原来的计算值继承。根盒排版、首页视口和后续分页采用一致的方向。见 [CSS Writing Modes 4 §8](https://www.w3.org/TR/css-writing-modes-4/#principal-writing-mode)。
-- **浮动**：浮动不参与块级兄弟的断点，含浮动的块容器照常断开。浮动是平行流（Blink 的 parallel flow）：`column_layout.rs::place_floats` 按块起点查到所在的碎片容器，`fragment_float` 从那里起在独立的一次碎片化里像普通块一样断开（行间断点、只有高度的块按块向尺寸拆开），越过末端的部分续到下一个碎片容器的块起点；不可分的浮动（替换元素等）整体放置，放不下时排版期就断在它之前（`floats.rs::place_float_in_flow`）。浮动的 `display` 按 CSS Display 3 块化后再判断可不可分。
+- **浮动起点**。浮动不参与块级兄弟的断点，含浮动的块容器照常断开。普通换栏、跳栏和多栏容器最后一排都登记源坐标与片段位置的对应关系。`column_layout.rs::collect_floats` 据此记录每个浮动的起点。浮动的 `display` 按 CSS Display 3 块化后判断是否可分。替换元素等不可分浮动整体放置，放不下时排版期就断在它之前（`floats.rs::place_float_in_flow`）。
+- **平行流**。按 [CSS Fragmentation 3 §2.1](https://www.w3.org/TR/css-break-3/#parallel-flows)，主流确定页序后，`place_floats` 才让每个浮动从各自起点独立分片。浮动内部的指定页侧可以跳过正文页，不能改写正文和其他浮动的页序。跳过的正文页上不绘制该浮动的装饰。只有各流都未占用的跳过页才匹配 [CSS Paged Media 3 §4.2.3](https://www.w3.org/TR/css-page-3/#blank-pseudo)，正式放置前按空白页尺寸确定胶片带位置。
 - **续接部分的排除区**：Blink 在每个碎片容器里带着上一栏延续下来的排除区排版。本引擎先排在一条连续的长条上再事后分片；排除区与行盒求交依赖绝对块向位置，所以含浮动的顺序填充、定高横排分栏在排版期就把行盒排在栏坐标里（`floats.rs::align_lines_to_columns`：越过栏底的行按与碎片化一侧相同的孤行寡行规则选段内断点，移到下一栏栏顶），浮动内部的行同样如此。这样长条位置就是栏内位置，浮动续到下一栏的部分在那一栏的行盒旁边占据排除区；整个落在当前栏之后的内容（被续接的浮动挤下去的行）留在长条位置所在的那一栏（`column_layout.rs::jump`）。段内选不出断点的情形（首行放不下、本栏不从栏顶开始且没有完美断点）交给事后碎片化，这时排除区按长条位置近似。
 - **分段**。跨页盒的 `BoxNode.fragments` 按正文次序保存各段矩形，`rect` 给出并集。空白页没有对应正文段。
 
@@ -147,6 +148,7 @@ python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source
 
 - `column_span.rs` 把跨栏盒前后的内容分成独立的多栏行。跨栏前平衡栏高，末排沿用作者的填充模式。确定块向尺寸要先减去先前各排和跨栏盒的占用，横排与竖排沿各自块轴计算。
 - 穿过跨栏盒的祖先保留首末片段及各自的装饰。空首片的外边距、边框、内边距照常占位。只有不产生栏盒的空白和脱流对象夹在两个跨栏盒之间时，两者仍可折叠外边距。不可拆块以实际高度参与栏高试排，空间不足时仍遵守碎片化规则。
+- 按 [CSS Fragmentation 3 §5.3](https://www.w3.org/TR/css-break-3/#splitting-boxes)，祖先的指定块尺寸和上下限在整盒上解析。前片只占内容所需，断点到栏尾的空白也计入进度，末片接收余量。跨栏盒自身和 `clone` 重复的装饰不重复消耗内容尺寸。百分比子盒仍以原祖先的完整确定尺寸为基准。横排与左右竖排的连续、分页回归见 [chained_fragmentation.rs](../crates/fl_engine/tests/chained_fragmentation.rs)。
 - 同一栏中行内内容与块混排时，`page_anon.rs` 按盒序包裹行内段，保留透明祖先两侧的同一行。分页接续沿用块或行的起点，换到不同宽度的页面时重算栏宽。源 DOM 的文字、片段、脚本几何与命中不暴露匿名栏组。检查 `getClientRects()` 可区分真实跨栏盒和在两栏中分片的普通块。
 - `column_spanners.rs` 和 `script_scroll_style.rs` 覆盖跨栏前后平衡与顺序填充、同轴嵌套、正反向竖排、保留空白、大小页交替、强制分页、动态样式与命中。
 

@@ -9,7 +9,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { MECHANISMS, STANDARD_COUNTER_STYLES, attribute, labelOf } from './classify.mjs';
-import { HOSTS } from './snapshot.mjs';
+import { HOSTS, loadJobs } from './snapshot.mjs';
+import { accountForRuntime } from './engine.mjs';
+import { ENGINE_FILE, SNAPSHOT_FILE, digest, measuredDirection, validateResults, verifySnapshots } from './snapshot-batch.mjs';
 
 const HOST_LABELS = /** @type {Record<string, string>} */ ({
   popup: '查词弹窗 480×480',
@@ -79,8 +81,22 @@ export function scCssToken(k) {
  * @returns {void}
  */
 export function writeReport(opt) {
-  const results = JSON.parse(readFileSync(join(opt.work, 'results.local.json'), 'utf8'));
+  const source = readFileSync(join(opt.work, 'results.local.json'), 'utf8');
+  const results = JSON.parse(source);
   const meta = JSON.parse(readFileSync(join(opt.work, 'export', 'dictionaries.local.json'), 'utf8'));
+  const engProv = existsSync(join(opt.work, ENGINE_FILE))
+    ? JSON.parse(readFileSync(join(opt.work, ENGINE_FILE), 'utf8'))
+    : {};
+  const legacy = meta.caseIds === undefined && !existsSync(join(opt.work, SNAPSHOT_FILE)) && engProv.complete === undefined;
+  if (!legacy) {
+    if (engProv.complete !== true || !Array.isArray(engProv.only) ||
+        typeof engProv.offline !== 'boolean' || typeof engProv.pixels !== 'boolean' || engProv.resultsDigest !== digest(source)) {
+      throw new Error('缺少当前宿主对照结果或记录不完整，请重跑 engine');
+    }
+    const { jobs } = loadJobs({ work: opt.work, only: engProv.only });
+    if (engProv.snapshotDigest !== verifySnapshots(opt.work, jobs, engProv.offline, engProv.pixels)) throw new Error('宿主结果与快照批次不符');
+    validateResults(jobs, results, engProv.pixels);
+  }
   const prov = existsSync(join(opt.work, 'provenance.local.json'))
     ? JSON.parse(readFileSync(join(opt.work, 'provenance.local.json'), 'utf8'))
     : {};
@@ -112,7 +128,14 @@ export function writeReport(opt) {
         }
       }
     }
-    r.judged = r.reference && (r.fidelity === 'exact' || r.fidelity === 'table-rowgroup') && r.pass !== null;
+    if (f?.stable && r.reference) {
+      if (!legacy && r.articleWritingMode !== f.stable.articleWritingMode) throw new Error('整条阅读的实测排向与记录不符');
+      const before = r.fidelity;
+      accountForRuntime(r, f.stable);
+      if (!legacy && before !== r.fidelity) throw new Error('运行时失真与落盘保真结论矛盾');
+    }
+    r.judged = r.snapshot && r.reference && measuredDirection(r) &&
+      (r.fidelity === 'exact' || r.fidelity === 'table-rowgroup') && typeof r.pass === 'boolean';
     if (r.judged && !r.pass) {
       if (r.engineError) r.mechanism = `engine-error:${r.engineError}`;
       else if (r.cause && f) {
@@ -145,15 +168,15 @@ export function writeReport(opt) {
   push();
   push('> 本报告由 `conformance/hosts/fushi/run.mjs report` 生成，已脱敏：只含计数、机制名、匿名词典编号与 CSS 属性名，');
   push('> 不含词典名、词头、查询词、条目正文、标签或文件名。');
+  if (meta.sampleKind === 'original') push('> 使用原创回归条目和本机 Fushi 资源，未访问用户词典。');
+  if (legacy) push('> 历史记录缺少批次与完整运行时证据，仅供回顾。');
+  else if (engProv.only.length) push('> 本次为指定样本的调试子集，不能作为全量结论。');
   push();
   push('## 环境');
   push();
-  push(`- Fushi 弹窗资源（查词弹窗）：develop @ \`${String(prov.fushiCommit || '?').slice(0, 12)}\`（popup.html / popup.css / popup.js / dict-media.js / selection.js）`);
-  if (results.some((r) => r.host.startsWith("article-"))) push(`- 翻阅整条阅读：mdx-browse 工作树 @ \`${String(prov.articleCommit || '?').slice(0, 12)}\`（PR #5140，\`__fushiSetArticle\`）`);
-  push('- 查词管线：Fushi 工作区的 `fushi_dictionary`（FushiDicts FFI + `runLocalLookup + LookupDocument.toPopupJson`，与 app / 无头服务端同一条链），请使用与工作区匹配的 fushidicts_ffi');
-  const engProv = existsSync(join(opt.work, 'engine-provenance.local.json'))
-    ? JSON.parse(readFileSync(join(opt.work, 'engine-provenance.local.json'), 'utf8'))
-    : {};
+  push(`- Fushi 弹窗资源（查词弹窗）@ \`${String(prov.fushiCommit || '?').slice(0, 12)}\`（popup.html / popup.css / popup.js / dict-media.js / selection.js）`);
+  if (results.some((r) => r.host.startsWith("article-"))) push(`- 整条阅读资源 @ \`${String(prov.articleCommit || '?').slice(0, 12)}\`（\`__fushiSetArticle\`）`);
+  if (meta.sampleKind !== 'original') push('- 查词管线：Fushi 工作区的 `fushi_dictionary`（FushiDicts FFI + `runLocalLookup + LookupDocument.toPopupJson`，与 app / 无头服务端同一条链），请使用与工作区匹配的 fushidicts_ffi');
   push(`- 参考端：${safeToken(String(engProv.browser ?? '?'))}（实际使用的 \`--chrome\`，经 CDP Browser.getVersion 取得），\`conformance/reference/extract.mjs\`（\`--remote-debugging-pipe\`），DPR 1、16px、line-height normal`);
   push(`- 引擎：fl_engine @ \`${String(engProv.engineCommit || '?').slice(0, 12)}\`，\`--matrix-injection layer\`，断字数据取参考端 Chromium 的 hyphen-data`);
   push();
@@ -169,10 +192,12 @@ export function writeReport(opt) {
   const nLookup = results.filter((/** @type {any} */ r) => r.format === 'lookup' && r.host === 'popup').length;
   push(`| ${FORMAT_LABELS.lookup} | — | ${nLookup} |`);
   push();
-  const missingMedia = entryDicts.reduce((a, d) => a + d.missingMedia, 0);
-  push(`来源格式判定：Fushi 不落库来源（index.json 只有 format=3 的 Yomitan 包版本号，fushi.db 的 format_key 全是 \`yomichan\`），`);
-  push('按条目形态判：glossary 为 JSON（structured-content）→ Yomitan；整段 HTML 且读音恒空 → MDX（importer.cpp 的 MDX 导入不写读音）。');
-  push(`条目引用但 Fushi 取不到的媒体（\`FushiDicts.mediaFile\` 返回空，Fushi 里同样是坏图 / 空样式表）：${missingMedia} 处。`);
+  if (meta.sampleKind !== 'original') {
+    const missingMedia = entryDicts.reduce((a, d) => a + d.missingMedia, 0);
+    push(`来源格式判定：Fushi 不落库来源（index.json 只有 format=3 的 Yomitan 包版本号，fushi.db 的 format_key 全是 \`yomichan\`），`);
+    push('按条目形态判：glossary 为 JSON（structured-content）→ Yomitan；整段 HTML 且读音恒空 → MDX（importer.cpp 的 MDX 导入不写读音）。');
+    push(`条目引用但 Fushi 取不到的媒体（\`FushiDicts.mediaFile\` 返回空，Fushi 里同样是坏图 / 空样式表）：${missingMedia} 处。`);
+  }
   push();
 
   // ---- 快照保真 ----
@@ -193,6 +218,21 @@ export function writeReport(opt) {
   push();
   /** @type {Record<string, number>} */
   const badKinds = {};
+  for (const host of ['article-h', 'article-v']) {
+    const attempts = results.filter((r) => r.host === host && r.reference);
+    if (!attempts.length) continue;
+    const measured = attempts.filter((r) => measuredDirection(r)).length;
+    push(HOST_LABELS[host] + ' 实测排向符合请求 ' + ratio(measured, attempts.length) +
+      '。宿主自动切换方向或缺少实际排向证据时，不计入该组引擎成绩。');
+    push();
+  }
+  if (engProv.pixels) {
+    const compared = results.filter((r) => r.snapshotFailedPixels !== undefined);
+    push('同版 Chromium 活页与静态页截图逐像素一致 ' +
+      ratio(compared.filter((r) => r.snapshotFailedPixels === 0).length, compared.length) +
+      '。已确认失真或缺少参考答案的页面未参加这项复核。');
+    push();
+  }
   for (const r of results.filter((/** @type {any} */ r) => r.fidelity === 'mismatch')) {
     for (const [k, n] of Object.entries(r.fidelityKinds)) bump(badKinds, safeToken(k), Number(n));
   }
@@ -200,8 +240,23 @@ export function writeReport(opt) {
     const bad = results.filter((/** @type {any} */ r) => r.fidelity === 'mismatch');
     const nested = bad.filter((/** @type {any} */ r) => r.nestedAnchors > 0).length;
     push(`失真用例的差异类型：${Object.entries(badKinds).map(([k, n]) => `${k} ${n}`).join('，')}。`);
+    if (badKinds.scroll_offset) {
+      push('其中 ' + badKinds.scroll_offset + ' 个活页存在非零滚动偏移，静态快照未保存滚动位置，按失真排除。');
+    }
+    if (badKinds.live_pixels) push('其中 ' + badKinds.live_pixels + ' 个用例的静态截图与活页像素不一致，已排除出引擎计分。');
+    if (badKinds.form_state) push('其中 ' + badKinds.form_state + ' 个用例无法静态还原表单状态，未将实时输入写到快照。');
+    if (badKinds.adopted_styles) push('其中 ' + badKinds.adopted_styles + ' 个用例的构造样式表无法由矩阵注入还原。');
+    if (badKinds.missing_frame) push('其中 ' + badKinds.missing_frame + ' 个用例未能逐一还原子文档。');
+    if (badKinds.host_script) push('其中 ' + badKinds.host_script + ' 个用例触发脚本异常、未处理的异步拒绝或宿主错误回报。');
     const split = bad.filter((/** @type {any} */ r) => r.nestedAnchors > 0 && r.nestedAnchorSplit === true).length;
     push(`其中 ${nested}/${bad.length} 个含嵌套 \`<a>\`，${split} 个观察到内层链接变为外层链接的相邻兄弟，另 ${nested - split} 个未确认此结构变化（含旧结果未检测的用例）。快照用占位标签在两端恢复链接，保真仍以原始宿主 DOM 对照为准；该结构变化不一定是唯一原因，仍按失真排除。`);
+    if (badKinds.canvas_context) {
+      push(`其中 ${badKinds.canvas_context} 个活页观察到仍连接的画布取得绘图上下文或移交离屏。静态快照未保存画布位图，故保守排除，未验证可见笔迹。`);
+    }
+    push();
+  }
+  if (badKinds.modal_dialog || badKinds.open_popover) {
+    push(`活页中有 ${badKinds.modal_dialog ?? 0} 个用例含模态对话框，${badKinds.open_popover ?? 0} 个含已打开的弹出层。静态快照无法恢复这些顶层状态，保守排除。两种原因可同时出现。`);
     push();
   }
   /** @type {Record<string, number>} */
@@ -230,7 +285,7 @@ export function writeReport(opt) {
   );
   const errCases = results.filter((/** @type {any} */ r) => r.snapshot && r.pageErrors > 0);
   push(
-    `页面脚本错误（原宿主页面 window error 事件，主文档）：${errCases.length} 个用例共 ${errCases.reduce((a, r) => a + r.pageErrors, 0)} 次；` +
+    `页面脚本错误（主文档异常与未处理的异步拒绝）：${errCases.length} 个用例共 ${errCases.reduce((a, r) => a + r.pageErrors, 0)} 次；` +
       `按宿主 ${hosts.map((h) => `${HOST_LABELS[h]} ${errCases.filter((/** @type {any} */ r) => r.host === h).length}`).join('，')}。`,
   );
   const cssom = results.filter((/** @type {any} */ r) => r.snapshot && r.cssomStyles > 0);
@@ -254,7 +309,7 @@ export function writeReport(opt) {
   }
   push();
 
-  const measured = results.filter((/** @type {any} */ r) => r.pixels);
+  const measured = results.filter((/** @type {any} */ r) => r.judged && r.fidelity === 'exact' && r.pixels);
   if (measured.length) {
     const painters = new Set(measured.map((row) => row.pixels.painter ?? 'tiny-skia'));
     if (painters.size !== 1) throw new Error('同一轮 L2 报告中混入了多个绘制端');
@@ -364,7 +419,7 @@ export function writeReport(opt) {
   push();
   const lk = results.filter((/** @type {any} */ r) => r.format === 'lookup' && r.host === 'popup');
   const lkJ = lk.filter((/** @type {any} */ r) => r.judged);
-  push(`- 查询数 ${lk.length}（日文常用词 + 活用形 + 英文；查询词不入报告）；参考端可判且保真 ${lkJ.length}；引擎通过 ${ratio(lkJ.filter((/** @type {any} */ r) => r.pass).length, lkJ.length)}。`);
+  push(`- 查询数 ${lk.length}；参考端可判且保真 ${lkJ.length}；引擎通过 ${ratio(lkJ.filter((/** @type {any} */ r) => r.pass).length, lkJ.length)}。`);
   const lkRefErr = {};
   for (const r of lk.filter((/** @type {any} */ r) => r.snapshot && !r.reference)) bump(lkRefErr, safeToken(r.referenceError ?? 'missing'));
   if (Object.keys(lkRefErr).length) push(`- 参考端不可判：${Object.entries(lkRefErr).map(([k, n]) => `${k} ${n}`).join('，')}。`);

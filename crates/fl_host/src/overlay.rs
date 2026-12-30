@@ -115,36 +115,39 @@ pub(crate) fn layer_commands(
         output: Vec::new(),
     };
     for range in ranges {
-        let spans = text.spans_in(range.clone()).ok_or(Error::InvalidRange)?;
-        for span in spans {
-            for (i, view) in span.rects.iter().enumerate() {
-                if a == 0 || !scope.visible(view, b) {
-                    continue;
-                }
-                let piece = span.fragment(i);
-                let Some(rect) = map.text_rect(piece) else {
-                    continue;
-                };
-                if layer.output.is_empty() {
-                    layer.output.push(group(b, f64::from(a) / 255.));
-                    if b.x != 0. || b.y != 0. {
-                        layer.output.push(Command::PushTransform {
-                            matrix: [1., 0., -b.x, 0., 1., -b.y, 0., 0., 1.],
-                            layer: false,
-                        });
-                    }
-                }
-                if layer.begin(piece.node) {
-                    layer.output.push(Command::Box {
-                        rect,
-                        radii: [[0.; 2]; 4],
-                        widths: None,
-                        color: [r, g, blue, 255],
-                        bleed: None,
-                        transformed: layer.transformed,
-                        source: None,
+        let fragments = text
+            .range_fragments(range.clone())
+            .ok_or(Error::InvalidRange)?;
+        for part in fragments {
+            if a == 0 || !scope.visible(&part.view, b) {
+                continue;
+            }
+            let piece = part.source;
+            let Some(rect) = part.local.or_else(|| map.text_rect(piece)) else {
+                continue;
+            };
+            if rect.width <= 0. || rect.height <= 0. {
+                continue;
+            }
+            if layer.output.is_empty() {
+                layer.output.push(group(b, f64::from(a) / 255.));
+                if b.x != 0. || b.y != 0. {
+                    layer.output.push(Command::PushTransform {
+                        matrix: [1., 0., -b.x, 0., 1., -b.y, 0., 0., 1.],
+                        layer: false,
                     });
                 }
+            }
+            if layer.begin(piece.node) {
+                layer.output.push(Command::Box {
+                    rect,
+                    radii: [[0.; 2]; 4],
+                    widths: None,
+                    color: [r, g, blue, 255],
+                    bleed: None,
+                    transformed: layer.transformed,
+                    source: None,
+                });
             }
         }
     }

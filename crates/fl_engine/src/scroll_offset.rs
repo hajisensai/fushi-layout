@@ -36,7 +36,7 @@
 //!
 //! **视口**（Blink 的 `LayoutView` 滚动区域）：滚动视口是 `(0, 0, 视口宽, 视口高)`，可滚动溢出是
 //! 根元素（带末端外边距）及其所有非 `fixed` 后代的并集；根元素与 `<body>` 的 `overflow` 传播给
-//! 视口，所以它们自身不作为滚动容器（[`propagates_to_viewport`]）。原点由视口的书写模式决定：
+//! 视口，所以它们自身不作为滚动容器（见 `ViewportBoxes`）。原点由视口的书写模式决定：
 //! 书写模式与排版一致（根元素，根元素为横排时取 `<body>` 的），方向按 CSS Writing Modes §8 取
 //! `<body>` 的（没有 `<body>` 时取根元素的）。视口滚动时除 `fixed` 子树外的所有内容（含根元素
 //! 自身的盒）一起平移，绝对定位元素的初始包含块随文档滚动。视口先于元素滚动容器处理。
@@ -56,7 +56,7 @@ use std::collections::BTreeMap;
 use super::LayoutContext;
 use crate::dom::{NodeId, NodeKind};
 use crate::fragments::Rect;
-use crate::style::{ComputedStyle, Direction, Display, Overflow, Position, WritingMode};
+use crate::style::{ComputedStyle, Direction, Display, Position, WritingMode};
 use crate::text::snap_layout_unit;
 
 /// 排版快照里携带元素滚动偏移的保留属性的基础名。须与 `fl_script::SCROLL_OFFSET_ATTR` 一致；实际属性名
@@ -289,7 +289,7 @@ impl LayoutContext<'_> {
     ) -> ScrollOutcome {
         let mut out = ScrollOutcome::default();
         self.apply_viewport_scroll(root, root_wm, viewport, &mut out);
-        out.ports.viewport(self.dom, root, self.styles);
+        out.ports.viewport(self.boxes.viewport, self.styles);
         for id in self.collect_scroll_containers(root, &mut out.ports) {
             let Some(ScrollExtent { range, size }) = self.scroll_range(id) else {
                 continue;
@@ -342,7 +342,9 @@ impl LayoutContext<'_> {
             return;
         }
         let direction = self
-            .body_of(root)
+            .boxes
+            .viewport
+            .body
             .and_then(|b| self.styles.get(&b))
             .unwrap_or_else(|| self.style(root))
             .direction;
@@ -416,28 +418,6 @@ impl LayoutContext<'_> {
         }
     }
 
-    /// 根元素的 `<body>` 子元素。
-    fn body_of(&self, root: NodeId) -> Option<NodeId> {
-        self.dom
-            .node(root)
-            .children
-            .iter()
-            .copied()
-            .find(|&c| self.dom.tag_name(c) == Some("body"))
-    }
-
-    /// `overflow` 传播给视口的元素（CSS Overflow 3 §3.3）：根元素总是；根元素 `overflow` 为
-    /// `visible` 时还有 `<body>`。它们自身不是滚动容器。
-    fn propagates_to_viewport(&self, id: NodeId, root: NodeId) -> bool {
-        if id == root {
-            return true;
-        }
-        let root_visible = self.styles.get(&root).is_some_and(|s| {
-            s.overflow_x == Overflow::Visible && s.overflow_y == Overflow::Visible
-        });
-        root_visible && self.body_of(root) == Some(id)
-    }
-
     /// 文档先序的滚动容器（跳过 `display: none` 子树；不含把 overflow 传给视口的元素）。
     fn collect_scroll_containers(
         &self,
@@ -458,9 +438,7 @@ impl LayoutContext<'_> {
             if s.display == Display::None {
                 continue;
             }
-            if (s.overflow_x.scrollable() || s.overflow_y.scrollable())
-                && !self.propagates_to_viewport(id, root)
-            {
+            if self.local_scroll_container(id, s) {
                 out.push(id);
             }
             // 沿用滚动位移和裁剪选包含块的规则。普通流无须为每个节点存一份父指针。
@@ -607,7 +585,7 @@ impl LayoutContext<'_> {
                     };
                     let mut next_clip = clip;
                     let is_vp_propagated =
-                        viewport_root.is_some_and(|vr| self.propagates_to_viewport(n, vr));
+                        viewport_root.is_some() && self.boxes.viewport.propagates(n, s);
                     if s.display != Display::Contents {
                         if let Some(r) = self.box_rects.get(&n) {
                             let mut b = [r.x, r.y, r.x + r.width, r.y + r.height];

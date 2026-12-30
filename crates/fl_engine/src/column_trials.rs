@@ -44,6 +44,8 @@ pub(super) struct Observations {
     /// 已遇到的强制断点序列（相对首个外栏的位置与取值），第 0 项为空。
     forces: RefCell<Vec<Vec<Force>>>,
     state: Cell<usize>,
+    /// 结果还取决于外层已经选定的断点，不能只按空间与页边界重放。
+    sealed: Cell<bool>,
 }
 
 impl Default for Observations {
@@ -53,6 +55,7 @@ impl Default for Observations {
             edges: RefCell::default(),
             forces: RefCell::new(vec![Vec::new()]),
             state: Cell::new(0),
+            sealed: Cell::new(false),
         }
     }
 }
@@ -83,6 +86,10 @@ impl Observations {
             .borrow()
             .get(&(self.state.get(), n))
             .map_or(f64::INFINITY, |r| r.low)
+    }
+
+    pub(super) fn seal(&self) {
+        self.sealed.set(true);
     }
 
     pub(super) fn state(&self) -> usize {
@@ -245,6 +252,9 @@ impl Rows<'_> {
     }
 
     pub(super) fn remember(&self, g: &Group, bands: &[Row], needs: &Needs) {
+        if self.observations.sealed.get() {
+            return;
+        }
         let forces = self.observations.forces.borrow();
         let Some(trials) = self.trials() else {
             return;

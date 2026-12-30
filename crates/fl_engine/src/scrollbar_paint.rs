@@ -185,12 +185,11 @@ impl LayoutContext<'_> {
         scroll: &ScrollOutcome,
     ) -> Option<Bars> {
         let style = self.style(root);
-        let body = crate::scroll_context::body(self.dom, root).and_then(|id| self.styles.get(&id));
-        let overflow = if crate::scroll_context::propagates(style) {
-            body.unwrap_or(style)
-        } else {
-            style
-        };
+        let body = self.boxes.viewport.body.and_then(|id| self.styles.get(&id));
+        let overflow = self
+            .styles
+            .get(&self.boxes.viewport.overflow)
+            .unwrap_or(style);
         // overflow 可从 body 传播，颜色与粗细只能取根元素（CSS Scrollbars 1 §2、§3）。
         let axis = |v: Overflow| {
             if v == Overflow::Visible {

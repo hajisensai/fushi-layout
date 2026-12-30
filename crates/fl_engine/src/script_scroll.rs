@@ -1,6 +1,6 @@
 //! 脚本布局把滚动规则和内嵌窗口尺寸绑定到同一份快照。中间索引只持有影响滚动的样式。
 use crate::dom::DomTree;
-use crate::scroll_context::{body, propagates, Rule};
+use crate::scroll_context::{viewport_body, Rule};
 use crate::style::ComputedStyle;
 use fl_script::scroll_view::{client_box, Context};
 use fl_script::LayoutSnapshot;
@@ -30,18 +30,17 @@ pub(crate) fn capture(
     let Some(root) = dom.document_element() else {
         return;
     };
-    let Some(style) = styles.get(&root) else {
+    if !styles.contains_key(&root) {
         return;
-    };
+    }
     let (mode, _) = crate::layout::principal_writing_mode(dom, styles, root);
     paths.axes = crate::scroll_context::ViewportAxes::new(dom, styles, mode);
-    let body = body(dom, root);
-    let propagate = propagates(style);
+    let source = viewport_body(dom, styles, root);
     for (path, id) in super::element_paths(dom) {
         let Some(style) = styles.get(&id) else {
             continue;
         };
-        if let Some(rule) = Rule::new(style, id == root, body == Some(id) && propagate) {
+        if let Some(rule) = Rule::new(style, id == root, source == Some(id)) {
             rules.insert(path.clone(), rule);
         }
         if let Some(key) = anchor_properties(style) {

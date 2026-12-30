@@ -929,8 +929,8 @@ fn forced_segments_beyond_the_column_count_do_not_stretch_the_columns() {
 /// 排版不终止时按失败处理，不让测试一直挂着。
 fn finishes(body: String) -> BoxNode {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(layout_body(&body)));
-    rx.recv_timeout(std::time::Duration::from_secs(60))
+    std::thread::spawn(move || tx.send(Box::new(layout_body(&body))));
+    *rx.recv_timeout(std::time::Duration::from_secs(60))
         .expect("连续排版没有终止")
 }
 

@@ -1,20 +1,16 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi_layout/session.dart';
 import 'package:fushi_layout/flow.dart';
 import 'package:fushi_layout/fushi_layout.dart';
 import 'package:fl_view_example/page_demo.dart';
-import 'package:fl_view_example/preview_transport.dart';
+import 'reader_transport.dart';
+import 'tracked_transports.dart';
 
 void main() {
   testWidgets('连续试读同屏命中、裁切高亮、滚动回书签和方向切换', (tester) async {
-    final root = Directory.current.parent.parent.parent.path;
-    Future<FlTransport> connect() => PreviewTransport.start(
-        executable: Platform.environment['FL_TEST_EXE'] ??
-            '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}',
-        resourceRoot:
-            Platform.environment['FL_TEST_FONTS'] ?? '$root/conformance/fonts');
+    final processes = TrackedTransports();
+    Future<FlTransport> connect() => processes.watch(connectReader());
     await tester.binding.setSurfaceSize(const Size(900, 720));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.pumpWidget(MaterialApp(home: PageDemo(connect: connect)));
@@ -129,8 +125,7 @@ void main() {
     await tester.drag(target, const Offset(140, 0));
     await until(() => view().viewport != beforeDrag);
     await tester.pumpWidget(const SizedBox());
-    await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 150)));
-    await tester.pump();
+    await until(() => processes.done);
+    processes.verify();
   });
 }

@@ -18,7 +18,7 @@ use crate::text::{
     can_trim_han_kerning_close, can_trim_han_kerning_open, is_space_for_ruby_overhang,
     maybe_han_kerning_middle,
 };
-use icu_properties::{maps, Script};
+use icu_properties::{maps, GraphemeClusterBreak, Script};
 
 /// Blink `kHanKerningHalf` / `kHanKerningQuarter`。
 const HAN_KERNING_HALF: f64 = 0.5;
@@ -60,6 +60,16 @@ fn is_control(it: &InlineItem) -> bool {
 /// Blink 文本项（`kText`）的一个字素簇。
 fn is_text(it: &InlineItem) -> bool {
     it.is_plain_text() && !is_control(it)
+}
+
+/// UAX #29 GB9。浊点、异体选择符等可能因 DOM 节点边界独立成项。
+fn extends_grapheme(item: &InlineItem) -> bool {
+    is_text(item)
+        && !item.shaped_text.is_empty()
+        && item
+            .shaped_text
+            .chars()
+            .all(|ch| maps::grapheme_cluster_break().get(ch) == GraphemeClusterBreak::Extend)
 }
 
 /// 字素簇是否整个由空格分隔符组成。
@@ -546,24 +556,34 @@ impl LayoutContext<'_> {
         if !is_text(prev) {
             return 0.0;
         }
-        let ruby_style = self.style(q.ruby_elem);
-        let prev_style = self.style(prev.owner_elem);
-        if prev_style.font_size.max(0.0) > ruby_style.font_size.max(0.0)
-            || emphasis_on_ruby_side(ruby_style, prev_style)
-        {
-            return 0.0;
-        }
-        if !spaces
-            && !prev
+        let mut neighbor = q.idx - 1;
+        if !spaces {
+            // 按完整前邻字素的基字判定。只在同一行内越过没有盒边的组合附标。
+            while extends_grapheme(&items[neighbor]) {
+                if neighbor == 0
+                    || !is_text(&items[neighbor - 1])
+                    || self.intervening_inline_edge(&items[neighbor - 1..=neighbor])
+                {
+                    return 0.;
+                }
+                neighbor -= 1;
+            }
+            if !items[neighbor]
                 .shaped_text
                 .chars()
-                .next_back()
+                .next()
                 .is_some_and(allows_auto_overhang)
+            {
+                return 0.;
+            }
+        }
+        if !items[neighbor..q.idx]
+            .iter()
+            .all(|item| self.neighbor_allows(q, item))
         {
-            // JLREQ §3.3.7：严禁注音探入前邻汉字，避免造成相邻汉字误读。
             return 0.0;
         }
-        let begin = Self::text_run_start(items, q.idx - 1);
+        let begin = Self::text_run_start(items, neighbor);
         let run = &items[begin..q.idx];
         let advances = self.shape_ruby_run(run, q.vertical).advances;
         if spaces {
@@ -576,7 +596,8 @@ impl LayoutContext<'_> {
             return if ok { start } else { 0.0 };
         }
         if crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact {
-            return start.min(advances.last().copied().unwrap_or(0.).max(0.) * 0.5);
+            let width = advances[neighbor - begin..].iter().sum::<f64>();
+            return start.min(width.max(0.) * 0.5);
         }
         let prev_size = ceil_layout_unit(advances.iter().sum());
         start.min(floor_layout_unit(prev_size / 2.0))
@@ -598,8 +619,8 @@ impl LayoutContext<'_> {
         q.line_items[q.idx + 1..].iter().chain(following.iter())
     }
 
-    /// 相邻文本是否允许末端探出（字号与着重号条件）。
-    fn end_neighbor_allows(&self, q: &RubyOverhangQuery<'_>, text: &InlineItem) -> bool {
+    /// 相邻文本是否允许探出（字号与着重号条件）。
+    fn neighbor_allows(&self, q: &RubyOverhangQuery<'_>, text: &InlineItem) -> bool {
         let ruby_style = self.style(q.ruby_elem);
         let text_style = self.style(text.owner_elem);
         ruby_style.font_size.max(0.0) >= text_style.font_size.max(0.0)
@@ -629,7 +650,7 @@ impl LayoutContext<'_> {
             return 0.0;
         };
         if !is_text(first)
-            || !self.end_neighbor_allows(q, first)
+            || !self.neighbor_allows(q, first)
             || !first
                 .shaped_text
                 .chars()
@@ -638,14 +659,34 @@ impl LayoutContext<'_> {
         {
             return 0.0;
         }
+        if crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact {
+            // 末端也要核对同一个字素的所有附标，尤其是单独设了字号或着重号的浊点。
+            // 仅整形本行内的内容，保留基字原有的同元素上下文。
+            let items = &q.line_items[q.idx + 1..];
+            let mut end = 1;
+            while end < items.len() && extends_grapheme(&items[end]) {
+                if self.intervening_inline_edge(&items[end - 1..=end]) {
+                    break;
+                }
+                if !self.neighbor_allows(q, &items[end]) {
+                    return 0.;
+                }
+                end += 1;
+            }
+            let run_end = items
+                .iter()
+                .take_while(|it| is_text(it) && it.owner_elem == first.owner_elem)
+                .count()
+                .max(end);
+            let run = self.shape_ruby_run(&items[..run_end], q.vertical);
+            let width = run.advances[..end].iter().sum::<f64>();
+            return pending.min(width.max(0.) * 0.5);
+        }
         let next: Vec<InlineItem> = after
             .take_while(|it| is_text(it) && it.owner_elem == first.owner_elem)
             .cloned()
             .collect();
         let advances = self.shape_ruby_run(&next, q.vertical).advances;
-        if crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact {
-            return pending.min(advances.first().copied().unwrap_or(0.).max(0.) * 0.5);
-        }
         let next_size = advances.iter().sum::<f64>();
         pending.min(floor_layout_unit(floor_layout_unit(next_size) / 2.0))
     }
@@ -674,7 +715,7 @@ impl LayoutContext<'_> {
             if is_control(it) {
                 after.next();
                 k += 1;
-                if !self.end_neighbor_allows(q, it) {
+                if !self.neighbor_allows(q, it) {
                     prev_char = it.shaped_text.chars().next_back();
                     continue;
                 }
@@ -709,7 +750,7 @@ impl LayoutContext<'_> {
                 run.push(x.clone());
             }
             k += run.len();
-            if !self.end_neighbor_allows(q, it) {
+            if !self.neighbor_allows(q, it) {
                 prev_char = run.last().and_then(|x| x.shaped_text.chars().next_back());
                 continue;
             }

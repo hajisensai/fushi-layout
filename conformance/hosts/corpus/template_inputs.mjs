@@ -9,19 +9,22 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 export const repo = resolve(here, '../../..');
 export const view = { width: 440, height: 620, dpr: 2 };
+const lyrics = ['風が静かに吹いた。', '港へ歩いた。', '明かりが見えた。'];
+const manga = ['朝の空', '船が来た'];
 export const cases = [
-  ['popup', ['食べる', 'たべる', 'JMdict'], ['popup.css', 'dict-media.js', 'selection.js', 'popup.js']],
-  ['lyrics-horizontal', ['風が静かに吹いた。', '港へ歩いた。', '明かりが見えた。'], []],
-  ['lyrics-vertical', ['風が静かに吹いた。', '港へ歩いた。', '明かりが見えた。'], ['vertical-punctuation.woff2']],
-  ['manga-horizontal', ['朝の空', '船が来た'], []],
-  ['manga-vertical', ['朝の空', '船が来た'], []],
-  ['manga-touch-horizontal', ['朝の空', '船が来た'], []],
-  ['manga-touch-vertical', ['朝の空', '船が来た'], []],
-  ['srs-question', ['通う', '図書館'], ['srs-question.js', 'srs-lookup.js']],
-  ['srs-answer', ['通う', '図書館', 'かよう', '五段'], ['srs-answer.js', 'srs-lookup.js']],
-  ['tools', ['港', '船着き場', '灯台'], []],
-].map(([name, words, resources]) => ({
-  name, words, resources,
+  { name:'popup', words:['食べる', 'たべる', 'JMdict'], resources:['popup.css', 'dict-media.js', 'selection.js', 'popup.js'] },
+  { name:'lyrics-horizontal', words:lyrics, resources:[] },
+  { name:'lyrics-vertical', words:lyrics, resources:['vertical-punctuation.woff2'] },
+  { name:'manga-horizontal', words:manga, resources:[] },
+  { name:'manga-vertical', words:manga, resources:[] },
+  { name:'manga-touch-horizontal', words:manga, resources:[] },
+  { name:'manga-touch-vertical', words:manga, resources:[] },
+  { name:'srs-question', words:['通う', '図書館'], resources:['srs-question.js', 'srs-lookup.js'] },
+  { name:'srs-answer', words:['通う', '図書館', 'かよう', '五段'], resources:['srs-answer.js', 'srs-lookup.js'],
+    disclosure:{ label:'All definitions', hidden:['五段'] } },
+  { name:'tools', words:['港', '船着き場', '灯台'], resources:[] },
+].map(({ name, words, resources, disclosure }) => ({
+  name, words, resources, disclosure,
   vertical: name.endsWith('-vertical'),
   orient: name.endsWith('-vertical') || name.endsWith('-horizontal'),
   scripts: name !== 'tools',
@@ -35,6 +38,17 @@ const types = {
 export const sha = data => createHash('sha256').update(data).digest('hex');
 export function check(ok, reason = '公开模板输入无效') {
   if (!ok) throw new Error(reason);
+}
+
+/** 闭合态先查可见部分，展开后仍须验证原清单里的全部词。 */
+export function foldedPage(page) {
+  if (!page.disclosure) return page;
+  const { label, hidden } = page.disclosure;
+  check(page.scripts && label?.trim() && hidden.length && new Set(hidden).size === hidden.length &&
+    hidden.every(word => word.trim() && page.words.includes(word)), '折叠步骤与正文清单不匹配');
+  const words = page.words.filter(word => !hidden.includes(word));
+  check(words.length > 0, '闭合态没有可验证的正文');
+  return { ...page, words };
 }
 
 function read(path, limit, digest) {

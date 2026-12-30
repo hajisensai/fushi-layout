@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import {
   ALLOWED_AUTHORS,
   MERGE_APPROVAL_LABEL,
@@ -39,6 +40,19 @@ test('unitDigest 对同一 (unit, treeSha) 确定性一致，不同 unit 或 tre
   assert.notEqual(d1, d4);
   assert.throws(() => unitDigest('unknown-unit', TREE_A));
   assert.throws(() => unitDigest('rust', 'short'));
+});
+
+test('同一棵树在旧版门跳过了浏览器与锚点检查，不得据其成功记录跳过新版单元', () => {
+  const legacy = PR_UNITS.map((unit, index) => ({
+    id: index + 1,
+    context: unitContext(unit),
+    state: 'success',
+    description: unitDescription({
+      by: 'local',
+      digest: createHash('sha256').update(`fl-unit-v1\n${unit}\n${TREE_A}\n`).digest('hex').slice(0, 16),
+    }),
+  }));
+  assert.deepEqual(allUnitsGreen(legacy, TREE_A).missing, PR_UNITS);
 });
 
 test('unitDescription 保证超长 detail 也不会截断 digest 字段且总长 <= 140', () => {

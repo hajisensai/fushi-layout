@@ -1,12 +1,14 @@
 # Flutter 宿主原型
 
-`FlView` 接收一张已解码的 CPU 位图、`fl-display/2` 元数据、可选高亮层和阅读节点。示例用 [fl_host](../../docs/host-api.md) 的真实静态会话生成元数据，并用同版本的 fl-engine 绘制原图。支持切换横竖排、平移和缩放、首句高亮开关、点按坐标、长按与语义操作。组件不执行网页脚本，不打开链接。符合平移条件的页面可以在滚动时只绘制新露出的区域。正式 FFI 和 Fushi 生产页面尚未接入。
+`FlView` 接收一张已解码的 CPU 位图、`fl-display/2` 元数据、可选高亮层和阅读节点。示例用 [fl_host](../../docs/host-api.md) 的真实静态会话生成元数据，并用同版本的 fl-engine 绘制原图。支持切换横竖排、平移和缩放、首句高亮开关、点按坐标、长按与语义操作。组件不执行网页脚本，不打开链接。符合平移条件的页面可以在滚动时只绘制新露出的区域。独立阅读器已通过 `dart:ffi` 调用原生会话，Fushi 生产页面仍须另行接入和验收。
 
 ## 进程内原生会话
 
 [原生接入](native/README.md)说明如何构建 Android、iOS 和桌面库。独立导入 [FlNativeTransport](lib/native_transport.dart)，即可用同一套 FlSession 控制原生会话。阅读器示例见 [native.dart](example/lib/native.dart)。
 
 ## Windows 实时示例
+
+要验证进程内的阅读器，在 x64 MSVC 开发人员 PowerShell 中从仓库根目录运行 `./bindings/flutter/build_windows.ps1 -NativeReader`。它将 [native.dart](example/lib/native.dart) 编译为 Windows 发布版，随附单个排版适配器 `fl_dart.dll`、原创章节、锁定简中字体和许可。打包前先核验 Flutter 资源，再用随包 DLL 运行原生分页、横竖排切换、拖选、跨章、书签和连续流组件测试。通过后输出 `fl-reader-native-windows-x64.zip`。目标电脑需要 x64 的 Visual C++ 运行库。解压整个目录后运行 `fl_view_example.exe`。这个入口不依赖预览子进程。构建原生库及真机验收范围见[原生接入](native/README.md)。
 
 从仓库根目录运行 `./bindings/flutter/build_windows.ps1`。需要 Windows x64、PowerShell 7、Node、Rust、Flutter 和 C++ 桌面工具链。可传 `-Flutter <flutter.bat 绝对路径>` 指定 SDK，`-Offline` 仅限制 pub 使用已有缓存。构建会核对锁定字体与对应许可的 SHA-256。首次从同一上游提交获取许可，后续从 conformance/fonts/files 复用已核验的副本。脚本生成独立桌面工程，验证实际随包进程，再输出压缩包路径和 SHA-256。解压整个目录后启动 `fl_view_example.exe`，不要单独复制 EXE。
 
@@ -32,9 +34,40 @@ final fonts = FlDeviceFont.fallback(catalog, selected: chosen, japaneseFirst: tr
 final transport = await PreviewTransport.start(read: readPackage, deviceFonts: fonts);
 ```
 
-其中 `chosen` 为宿主选中的字面，`readPackage` 为原有包资源回调。文件和索引不得取自内容输入。每个进程只在启动时接收一次字体字节，最多 12 项、单项 48 MiB、总计 96 MiB。对照与普通预览不启用该通道。Windows 实时排版和 Android 试读共用选字与回退规则。Android 只允许两个系统字体目录内的直接子文件。
+其中 `chosen` 为宿主选中的字面，`readPackage` 为原有包资源回调。文件和索引不得取自内容输入。每个进程只在启动时接收一次字体字节，最多 12 项、单项 48 MiB、总计 96 MiB。枚举得到的字体按整份文件长度计算，优先保留所选字面，遇到超出剩余额度的回退项就继续查找同语种的较小候选。读取时仍复核实际长度和总量。对照与普通预览不启用该通道。Windows 实时排版和 Android 试读共用选字与回退规则。Android 只允许两个系统字体目录内的直接子文件。
 
 在安装 Meiryo 的 Windows 上，构建 `fl_view_host` 的 release 示例后，进入 `bindings/flutter/example` 执行 `flutter test tool/device_fonts_test.dart`，验证字体选择、失败回退及恢复原始像素。自定义 `FL_TEST_EXE` 和 `FL_TEST_FONTS` 可改测打包后的宿主及其随包字体。
+
+## Android 进程内阅读器预览
+
+在 Windows 上从仓库根目录运行 [build_android_native.ps1](build_android_native.ps1)，生成独立包 `dev.fushilayout.fl_native_reader`。它以 [native.dart](example/lib/native.dart) 为入口，使用 `FlNativeTransport` 加载随包的 `libfl_dart.so`，保留 Flutter 模板的渲染器设置。试读使用内置原创章节和锁定简中字体，可与下方的进程版同时安装。
+
+准备 PowerShell 7、Node 24、Python 3.10 以上、JDK 21、Flutter 3.50、Android SDK Build Tools 36.0.0 和 NDK 28.2.13676358。设置 `ANDROID_HOME`、`JAVA_HOME`，可传入 `-Flutter`、`-Ndk` 和 `-BuildTools`。首次准备资源时执行以下命令，离线环境可从已核验的缓存复制同一字体和许可。
+
+```powershell
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+node conformance/fonts/fetch_fonts.mjs
+./bindings/flutter/copy_preview_fonts.ps1 -ReaderOnly -pack (Join-Path $PWD 'target/native-reader-fonts')
+./bindings/flutter/build_android_native.ps1 -Offline
+```
+
+`-Offline` 限制 Cargo、pub 和 Gradle 的依赖解析，请先准备匹配版本的 Flutter 引擎、Gradle 分发包和依赖缓存。每轮都在 `target/fl-native-<随机编号>` 中创建新工程。脚本末行给出 APK 绝对路径，同一工程的 `size-report.json` 记录 APK、每个架构的适配器、Flutter 引擎、AOT 库和资源摘要。默认使用 `target` 下的 Rust 构建缓存，设置 `CARGO_TARGET_DIR` 时请用绝对路径。
+
+APK 为 **release 模式、本轮独立调试签名**，只供本机试用。不同轮次的证书不同，请勿用它覆盖已安装的同包名应用。脚本不安装 APK，不使用产品签名。最低 API 24，支持 ARM64、ARMv7 和 x86_64。打包后同时检查证书、包名、原生符号、ELF 加载段、APK 内 16 KiB 对齐、字体和许可。验包与设备画面、交互和无障碍验收分别进行。
+
+可先运行 `python -B bindings/flutter/android_preview/test_verify.py`。在保留本轮 Rust 产物的条件下，可用 `python -B bindings/flutter/android_preview/native_reader.py verify <APK路径>` 重新核对二进制和资源。自定义缓存时保持构建时的 `CARGO_TARGET_DIR`，可在 `verify` 前加 `--target <缓存目录>` 校验该值。复核只读本次工程里的原始 APK。需要生成报告时，`--out` 只接受该工程内尚不存在的 `size-report.json`。
+
+### 两种 Android 入口共用的模拟器复测
+
+两种入口都可以从标题栏切换明亮、深色、纸色。分页与连续阅读分别保留当前位置，屏幕密度变化后按原文锚点重排。选句和书签提示按系统字号预留固定行高。进入连续阅读时沿用当前纸色，返回后仍保留原来的分页设置。
+
+在空闲的专用模拟器上安装本轮 APK。`$apk` 取当前仓库构建脚本末行输出的路径，进程版把 `native` 换为 `process` 并选择对应 APK。测试将核对指定模拟器里的 APK 并重启该试读应用。操作前关闭读屏手势接管，另行检查 TalkBack 焦点和朗读。
+
+```powershell
+python -B bindings/flutter/android_preview/reader_flow.py --serial emulator-5554 --variant native --apk $apk
+```
+
+脚本先核对 APK 摘要和入口。所有点击按应用当前无障碍节点定位，窗口切走时停止。它检查注记往返、点按选句前后的正文位置、翻页、跨章书签、横竖排和对开、三种主题入口、连续滚动与恢复。只输出包名、摘要和已完成步骤。图像颜色、末列覆盖和实际合成仍需通过像素测试和设备画面另外核验。
 
 ## Android 阅读器调试预览
 

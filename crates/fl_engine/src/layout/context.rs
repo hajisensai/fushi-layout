@@ -5,6 +5,7 @@ use super::*;
 /// 布局、分页试排和各绘制阶段共享同一份顺序，不改动继承、脚本及源位置使用的树。
 #[derive(Default)]
 pub(super) struct BoxRelations {
+    pub(super) viewport: crate::scroll_context::ViewportBoxes,
     parents: BTreeMap<NodeId, NodeId>,
     children: BTreeMap<NodeId, Vec<NodeId>>,
     adjacent: BTreeMap<NodeId, PositionedSiblings>,
@@ -17,13 +18,20 @@ struct PositionedSiblings {
 }
 
 impl BoxRelations {
-    pub(super) fn new(dom: &DomTree, styles: &BTreeMap<NodeId, ComputedStyle>) -> Self {
+    pub(super) fn new(
+        dom: &DomTree,
+        styles: &BTreeMap<NodeId, ComputedStyle>,
+        viewport: crate::scroll_context::ViewportBoxes,
+    ) -> Self {
         let transparent = |n| {
             styles
                 .get(&n)
                 .is_some_and(|s| s.display == Display::Contents)
         };
-        let mut out = Self::default();
+        let mut out = Self {
+            viewport,
+            ..Self::default()
+        };
         let mut positioned = BTreeSet::new();
         for (&id, style) in styles {
             if style.display != Display::Contents {
@@ -103,8 +111,14 @@ impl<'a> LayoutContext<'a> {
     /// 新的排版上下文。`tracks` 为是否记录行盒供碎片化使用。
     pub(super) fn new(env: &RunEnv<'a>, viewport: [f64; 2], tracks: bool) -> Self {
         let (dom, cfg) = (env.dom, env.cfg);
-        let (wm, direction) = super::principal_writing_mode(dom, env.styles, env.root);
         let computed = &env.styles[&env.root];
+        let source = env
+            .boxes
+            .viewport
+            .body
+            .and_then(|id| env.styles.get(&id))
+            .unwrap_or(computed);
+        let (wm, direction) = (source.writing_mode, source.direction);
         let principal =
             (wm != computed.writing_mode || direction != computed.direction).then(|| {
                 let mut used = Box::new(computed.clone());
@@ -310,15 +324,16 @@ impl<'a> LayoutContext<'a> {
         let pad = self.resolved_padding(container_id);
         let mut room_start = pad[start_side].max(0.0);
         let mut room_end = pad[end_side].max(0.0);
-        let clips_axis = |st: &ComputedStyle| -> bool {
+        let clips_axis = |id: NodeId, st: &ComputedStyle| -> bool {
+            let (x, y) = self.clip_axes(id, st);
             if vertical {
-                st.overflow_y.clips()
+                y
             } else {
-                st.overflow_x.clips()
+                x
             }
         };
         let mut clipped_axis = false;
-        if clips_axis(style) {
+        if clips_axis(container_id, style) {
             clipped_axis = true;
             lo = lo.max(origin_inline - room_start);
             if max_inline.is_finite() {
@@ -328,15 +343,13 @@ impl<'a> LayoutContext<'a> {
         let m = self.resolved_margin(container_id);
         room_start += style.border_width[start_side] + m[start_side].max(0.0);
         room_end += style.border_width[end_side] + m[end_side].max(0.0);
-        let root_id = self.dom.document_element();
         let mut cur = self.dom.node(container_id).parent;
         while let Some(anc) = cur {
-            let is_vp_root = Some(anc) == root_id || self.dom.tag_name(anc) == Some("body");
             if let Some(st) = self.styles.get(&anc) {
                 let ap = self.resolved_padding(anc);
                 room_start += ap[start_side].max(0.0);
                 room_end += ap[end_side].max(0.0);
-                if !is_vp_root && clips_axis(st) {
+                if clips_axis(anc, st) {
                     clipped_axis = true;
                     lo = lo.max(origin_inline - room_start);
                     if max_inline.is_finite() {
@@ -473,7 +486,7 @@ impl<'a> LayoutContext<'a> {
             || style.columns.active()
             || style.span_context()
             || style.flow_root
-            || style.overflow_scroll_or_clip
+            || self.local_scroll_container(id, style)
             || style.writing_mode != parent_wm
             // LayoutFieldset 与其匿名内容盒都建立独立格式化上下文。
             || self.is_fieldset_container(id)

@@ -102,7 +102,7 @@ impl SizeOrigin {
 /// `font-family` 是否恰为单个 `monospace` 通用族（Blink `FontDescription::IsMonospace`：
 /// 通用族为 monospace、族表只有一项且就是该通用族）。带引号的 `"monospace"` 是普通族名。
 pub(crate) fn is_monospace(families: &[&str]) -> bool {
-    matches!(families, [only] if only.trim().eq_ignore_ascii_case("monospace"))
+    matches!(families, [only] if only.eq_ignore_ascii_case("monospace"))
 }
 
 /// 单个字体相对长度（不含 `rem`）。Blink 只把这类值视为「跟随父字号」；`rem`、视口单位、
@@ -201,6 +201,8 @@ mod tests {
     fn monospace_is_exactly_the_single_generic() {
         assert!(is_monospace(&["monospace"]));
         assert!(is_monospace(&["MONOSPACE"]));
+        assert!(!is_monospace(&["monospace "]));
+        assert!(!is_monospace(&["monoſpace"]));
         assert!(!is_monospace(&["monospace", "serif"]));
         assert!(!is_monospace(&["monospace", "monospace"]));
         assert!(!is_monospace(&["Courier New", "monospace"]));

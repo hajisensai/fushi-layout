@@ -631,6 +631,7 @@ impl<'a> LayoutContext<'a> {
         let vp = bt + bb + pt + pb;
         let height_base = space.percent_base;
         self.resolve_inline_keywords(id, &mut style, Some(containing_height));
+        self.size_column_part(id, &mut style, containing_height);
         let preferred_h = space
             .fixed
             .or_else(|| {
@@ -808,6 +809,11 @@ impl<'a> LayoutContext<'a> {
                         self.shift_subtree_x(id, grow);
                     }
                 }
+            }
+        }
+        if style.columns.part.is_some() {
+            if let Some(part) = self.tracks.part_sizes.get_mut(&id) {
+                part.natural = natural_content_w;
             }
         }
         // aspect-ratio：块轴（宽度）auto 时由边框盒高度按比例换算，自动最小尺寸为内容宽度；

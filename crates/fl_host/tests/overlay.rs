@@ -28,6 +28,270 @@ fn overlay_box_rects(cmds: &[Command]) -> Vec<Rect> {
 }
 
 #[test]
+fn partial_ligature_highlights_keep_the_original_hit_owner() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    for (content, word, hit_offset) in [
+        ("f<span>i</span>", "fi", 0),
+        ("f<span>l</span>", "fl", 0),
+        ("ff<span>i</span>", "ffi", 1),
+        ("f<span>fi</span>", "ffi", 0),
+        ("f<span>f</span>i", "ffi", 0),
+    ] {
+        let html = format!(
+            r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>body{{font:40px var(--fl-font-latin)}}span{{color:red}}</style><a href="entry://word">{content}</a>"#
+        );
+        let mut session = Session::default();
+        let v = session.load(&html, &root, View::default()).unwrap();
+        let snapshot = session.snapshot(v).unwrap();
+        let body = &snapshot.text.body;
+        assert_eq!(body.value, word);
+        assert_eq!(glyph_ids(&snapshot.frame).len(), 1);
+        let end = word.len();
+        let full = body.rects(0..end).unwrap();
+        assert_eq!(full.last().unwrap().width, 0.);
+        let left = full[0].x;
+        let right = full.iter().map(|r| r.x + r.width).fold(left, f64::max);
+        let ranges = body.find_ranges(&word[end - 1..]);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0], end - 1..end);
+        let layer = Highlight {
+            track: Track::Body,
+            ranges,
+            color: [81, 178, 235, 105],
+        };
+        let layers = [layer];
+        let extra = session.overlay_commands(v, &layers).unwrap();
+        let marked = session.highlighted_frame(v, &layers).unwrap();
+        assert_eq!(
+            marked.commands[..snapshot.frame.commands.len()],
+            snapshot.frame.commands
+        );
+        let boxes = overlay_box_rects(&extra);
+        assert_eq!(boxes.len(), 1, "{content}");
+        let part = boxes[0];
+        assert!((part.x + part.width - right).abs() < 0.02);
+        assert!((part.width - (right - left) / end as f64).abs() < 0.02);
+        let mut x = left;
+        for i in 0..end {
+            let r = body.rects(i..i + 1).unwrap()[0];
+            assert!((r.x - x).abs() < 0.02 && r.width > 0., "{content}");
+            x = r.x + r.width;
+        }
+        assert!((x - right).abs() < 0.02);
+        let hit = session
+            .hit(v, part.x + part.width / 2., part.y + part.height / 2.)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.position, body.position(hit_offset));
+        assert_eq!(hit.href, Some("entry://word"));
+        assert_eq!(body.spans.last().unwrap().rects[0].width, 0.);
+    }
+}
+
+fn assert_ligature_halves(
+    full: fl_tree::Rect,
+    parts: [fl_tree::Rect; 2],
+    vertical: bool,
+    reversed: bool,
+    transform: &str,
+) {
+    let along = |r: fl_tree::Rect| {
+        if vertical {
+            (r.y, r.height)
+        } else {
+            (r.x, r.width)
+        }
+    };
+    let (x, w) = along(full);
+    for (r, tail) in parts.into_iter().zip([false, true]) {
+        let (u, v) = along(r);
+        let start = if tail ^ reversed { x + w / 2. } else { x };
+        assert!(
+            (u - start).abs() < 0.02 && (v - w / 2.).abs() < 0.02,
+            "{transform}，原始 {full:?}，切片 {r:?}"
+        );
+    }
+}
+
+#[test]
+fn transformed_ligatures_are_sliced_in_the_owner_plane_before_clipping() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    for (transform, vertical, reversed) in [
+        ("translate(9px, 11px)", false, false),
+        ("scale(1.2)", false, false),
+        ("scaleX(-1)", false, true),
+        ("rotate(90deg)", true, false),
+        ("rotate(-90deg)", true, true),
+    ] {
+        let html = format!(
+            r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>
+            body{{margin:0}}div{{position:absolute;top:100px;left:100px;width:80px;height:60px;
+            font:40px/60px var(--fl-font-latin);transform-origin:0 0;transform:{transform};
+            clip-path:inset(0 0 50% 0)}}</style><div>f<span>i</span></div>"#,
+        );
+        let mut s = Session::default();
+        let v = s.load(&html, &root, View::default()).unwrap();
+        let snap = s.snapshot(v).unwrap();
+        let text = &snap.text.body;
+        let full = text.spans[0].rects[0];
+        let first = text.rects(0..1).unwrap()[0];
+        let last = text.rects(1..2).unwrap()[0];
+        assert_ligature_halves(full, [first, last], vertical, reversed, transform);
+        let mut frame = snap.frame.clone();
+        frame.commands = s
+            .overlay_commands(
+                v,
+                &[Highlight {
+                    track: Track::Body,
+                    ranges: text.find_ranges("i"),
+                    color: [255, 0, 0, 255],
+                }],
+            )
+            .unwrap();
+        let pixels = fl_engine::rasterize(&frame, &snap.fonts).unwrap();
+        // 局部上半部保留、下半部裁掉。左右旋转时它们在视口中的方向相反。
+        for (rect, visible, red) in [
+            (first, true, false),
+            (last, true, true),
+            (last, false, false),
+        ] {
+            let (fx, fy) = if vertical {
+                (if visible ^ reversed { 0.75 } else { 0.25 }, 0.5)
+            } else {
+                (0.5, if visible { 0.25 } else { 0.75 })
+            };
+            let px = rect.x + rect.width * fx;
+            let py = rect.y + rect.height * fy;
+            let p = pixels.pixel(px as u32, py as u32).unwrap();
+            let expected = if red { [255, 0, 0] } else { [255; 3] };
+            assert_eq!(
+                [p.red(), p.green(), p.blue()],
+                expected,
+                "{transform} {px} {py}"
+            );
+            let hit = s.hit(v, px, py).unwrap().and_then(|h| h.position);
+            assert_eq!(
+                hit,
+                visible.then_some(&text.spans[0].source),
+                "{transform} {px} {py}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ligature_after_first_letter_and_surrogate_keeps_source_offsets() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let html = r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>
+        p{font:40px var(--fl-font-latin),var(--fl-font-emoji)}
+        p::first-letter{color:red}</style><p>👦of<span>fi</span>ce</p>"#;
+    let mut s = Session::default();
+    let v = s.load(html, &root, View::default()).unwrap();
+    let text = &s.snapshot(v).unwrap().text.body;
+    assert_eq!(text.value, "👦office");
+    assert_eq!(
+        text.find_ranges("fi"),
+        std::iter::once(4..6).collect::<Vec<_>>()
+    );
+    assert!(text.position(1).is_none());
+    assert!(text.rects(1..4).is_none());
+    let ligature = text.rects(3..6).unwrap();
+    assert!(ligature[0].width > 0. && ligature[2].width == 0.);
+    for start in 3..6 {
+        let piece = text.rects(start..start + 1).unwrap()[0];
+        assert!((piece.width * 3. - ligature[0].width).abs() < 0.02);
+    }
+}
+
+#[test]
+fn ligatures_on_lines_with_ruby_survive_absolute_scroll_projection() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    for adjacent in ["", "<ruby>a<rt>y</rt></ruby>"] {
+        let html = format!(
+            r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>
+            body{{margin:0;height:1200px;font:40px/60px var(--fl-font-latin)}}
+            p{{margin:0;padding-top:160px}}</style><p>f<span>i</span>{adjacent}</p>"#
+        );
+        let mut session = Session::default();
+        let mut v = session.load(&html, &root, View::default()).unwrap();
+        let first = session.snapshot(v).unwrap().text.body.spans[0].rects[0];
+        let layers = [Highlight {
+            track: Track::Body,
+            ranges: std::iter::once(1..2).collect(),
+            color: [64, 32, 16, 128],
+        }];
+        for y in [0., 80., 125., 0.] {
+            v = session.scroll_to(v, [0., y]).unwrap();
+            let snap = session.snapshot(v).unwrap();
+            let text = &snap.text.body;
+            assert_eq!(text.spans[1].rects[0].width, 0.);
+            let part = text.rects(1..2).unwrap()[0];
+            assert!(
+                (part.width * 2. - first.width).abs() < 0.02,
+                "{adjacent} {part:?}"
+            );
+            assert!((part.y - first.y + y).abs() < 0.02);
+            let boxes = overlay_box_rects(&session.overlay_commands(v, &layers).unwrap());
+            assert_eq!(boxes, vec![Rect::from(part)]);
+        }
+    }
+}
+
+#[test]
+fn ordinary_glyphs_and_zero_width_controls_keep_their_own_geometry() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    for (mode, content) in [
+        ("horizontal-tb", "fi"),
+        ("vertical-rl", "fi"),
+        ("vertical-rl", "f<span>i</span>"),
+        (
+            "horizontal-tb",
+            "f<span style='font-variant-ligatures:none'>i</span>",
+        ),
+        ("horizontal-tb", "a<span>&#x200b;</span>"),
+    ] {
+        let html = format!(
+            r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>body{{font:40px var(--fl-font-latin);writing-mode:{mode}}}span{{color:red}}</style><p>{content}</p>"#
+        );
+        let mut session = Session::default();
+        let v = session.load(&html, &root, View::default()).unwrap();
+        let body = &session.snapshot(v).unwrap().text.body;
+        let last = body.rects(1..2).unwrap();
+        assert_eq!(last, body.spans[1].rects, "{mode} {content}");
+        if body.value.ends_with('\u{200b}') {
+            assert_eq!(last[0].width, 0.);
+        } else {
+            assert!(last[0].width > 0. && last[0].height > 0.);
+        }
+    }
+}
+
+#[test]
+fn split_script_clusters_do_not_become_latin_ligature_parts() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    for (lang, font, first, rest) in [
+        ("my", "myanmar", "စ", "ာ"),
+        ("ja", "japanese", "か", "\u{3099}"),
+        ("fr", "latin", "e", "\u{301}"),
+        ("und", "emoji", "👩", "\u{200d}💻"),
+    ] {
+        let html = format!(
+            r#"<!doctype html><html lang="{lang}"><link rel="stylesheet" href="fonts.css"><style>body{{font:40px var(--fl-font-{font})}}</style><p>{first}<span style="color:red">{rest}</span></p>"#
+        );
+        let mut session = Session::default();
+        let v = session.load(&html, &root, View::default()).unwrap();
+        let text = &session.snapshot(v).unwrap().text.body;
+        let end = text.value.encode_utf16().count();
+        let full = text.rects(0..end).unwrap();
+        assert!(full[0].width > 0. && full.len() > 1);
+        assert!(full[1..].iter().all(|r| r.width == 0.), "{lang}");
+        if let Some(part) = text.rects(first.encode_utf16().count()..end) {
+            assert!(part.iter().all(|r| r.width == 0.), "{lang}");
+        }
+    }
+}
+
+#[test]
 fn highlight_uses_real_vertical_and_horizontal_ruby_geometry() {
     for mode in ["horizontal-tb", "vertical-rl"] {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");

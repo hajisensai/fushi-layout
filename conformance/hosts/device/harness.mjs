@@ -56,13 +56,18 @@ export function summary(runs, stages) {
       };
     }
   }
-  // 不把两个进程各自的历史最高值相加。第二项取每次读回附近的同时采样和，再取峰值。
+  // 各进程历史峰值不能相加。逐帧合计读回附近的当前值，再取每轮的峰值。
   const peak = f => percentiles(runs.map(rows => Math.max(...rows.map(f))));
+  const webview2 = all[0].backend === 'webview2';
   const footprints = {
     hostBytes: peak(r => r.host.peak),
-    sampledBytes: peak(r => r.host.current + (r.content?.current ?? 0)),
+    sampledBytes: peak(r => r.host.current + (r.content?.current ?? 0) + (webview2 ? r.browser.current : 0)),
   };
   if (all[0].backend === 'webkit') footprints.webBytes = peak(r => r.content.peak);
+  if (webview2) {
+    footprints.contentBytes = peak(r => r.content.peak);
+    footprints.browserBytes = peak(r => r.browser.peak);
+  }
   const result = { metrics, footprints };
   if (all[0].backend === 'flutter') {
     result.backgroundBytes = runs.reduce((s, rows) => s + rows.at(-1).phases.backgroundBytes, 0);
@@ -90,7 +95,10 @@ export function checkFrame(row, job, step, expectedUnits, maxRequests = 2) {
   }
   if (job.backend === 'webkit') {
     if (!positive(row.contentPid) || !memory(row.content)) fail('WebKit 内容进程或内存数值无效');
-  } else if (row.content !== undefined || row.contentPid !== undefined || !positive(p.transport) ||
+  } else if (job.backend === 'webview2') {
+    if (!positive(row.contentPid) || !positive(row.browserPid) || row.contentPid === row.browserPid ||
+        !memory(row.content) || !memory(row.browser)) fail('WebView2 进程或内存数值无效');
+  } else if (job.backend !== 'flutter' || row.content !== undefined || row.contentPid !== undefined || !positive(p.transport) ||
       !positive(p.decoded) || !positive(p.paint) || !(p.transport <= p.decoded && p.decoded <= p.paint &&
       p.paint <= p.ready) || !count(p.bytes) || !count(p.backgroundBytes) || !positive(p.requests) || p.requests > maxRequests) {
     fail('Flutter 分段计时不完整');
