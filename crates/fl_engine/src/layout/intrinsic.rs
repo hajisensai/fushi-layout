@@ -767,10 +767,13 @@ impl<'a> LayoutContext<'a> {
         }
         let children = self.flatten_display_contents_readonly(&raw_children);
         if style.grid.active {
-            return self.intrinsic_grid(id, &style, &children);
+            return self
+                .with_unresolved_items(&children, |ctx| ctx.intrinsic_grid(id, &style, &children));
         }
         if matches!(style.display, Display::Flex | Display::InlineFlex) {
-            return self.flex_intrinsic_widths(id, &style, &children);
+            return self.with_unresolved_items(&children, |ctx| {
+                ctx.flex_intrinsic_widths(id, &style, &children)
+            });
         }
         let has_block_child = children.iter().any(|&c| self.is_block_level(c));
         let marker_w = self.inside_marker_width(id);
@@ -983,9 +986,8 @@ impl<'a> LayoutContext<'a> {
                 // `min-content` 每行独立折断，行尾 `<ruby>` 不得向下一行文本探出而低估最小宽度。
                 let para = if use_min {
                     ParagraphContext {
-                        before: &[],
-                        after: &[],
                         tab_origin: indent,
+                        ..ParagraphContext::default()
                     }
                 } else {
                     ParagraphContext::around(&items, line.range.start, end).with_tab_origin(indent)

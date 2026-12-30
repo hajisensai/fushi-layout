@@ -543,9 +543,21 @@ impl<'a, 'b> Metrics<'a, 'b> {
             &ends[1..ends.len() - 1]
         };
         let range = eligible_ends(to_range, starts, guide);
-        if monotone {
-            return self.cheapest_steps(key, starts, range, positive);
-        }
+        let mut out = if monotone {
+            self.cheapest_steps(key, starts, range, positive)
+        } else {
+            self.all_steps(key, starts, range)
+        };
+        self.column.exhaust(key, starts, |from, to| {
+            let (width, side) = self.reading(k, from, to);
+            out.push((side.unwrap_or_default(), Step { from, to, width }));
+        });
+        out.sort_by(|(s, a), (t, b)| s.total_cmp(t).then_with(|| a.width.total_cmp(&b.width)));
+        out
+    }
+
+    fn all_steps(&self, key: EventKey, starts: &[usize], range: &[usize]) -> Vec<(f64, Step)> {
+        let k = key.axis;
         let mut out = Vec::new();
         for &to in range {
             let mut least = None;
@@ -564,7 +576,6 @@ impl<'a, 'b> Metrics<'a, 'b> {
                 out.push((0., step));
             }
         }
-        out.sort_by(|(s, a), (t, b)| s.total_cmp(t).then_with(|| a.width.total_cmp(&b.width)));
         out
     }
 
@@ -589,7 +600,6 @@ impl<'a, 'b> Metrics<'a, 'b> {
                 break;
             }
         }
-        out.sort_by(|(_, a), (_, b)| a.width.total_cmp(&b.width));
         out
     }
 
@@ -619,6 +629,31 @@ impl<'a, 'b> Metrics<'a, 'b> {
 }
 
 impl Column {
+    /// 注音只剩一个断行单位时，从这里起可以整个留在当前片。
+    fn final_unit(&self, first: bool, k: usize) -> usize {
+        let ends = &self.tracks[k].cuts;
+        let inner = self
+            .opening
+            .as_ref()
+            .map_or(&ends[..ends.len() - 1], |v| v.legal(first, k));
+        inner.last().copied().unwrap_or(0)
+    }
+
+    /// CSS Ruby 允许基文断在注音末尾。只剩一个单位的注音可以在此用完，
+    /// 其后各片没有注音。仍能继续分配时不提前用完。
+    fn exhaust(&self, key: EventKey, starts: &[usize], mut offer: impl FnMut(usize, usize)) {
+        let end = *self.tracks[key.axis].cuts.last().unwrap();
+        if starts.last() == Some(&end) {
+            offer(end, end);
+        }
+        if !key.last {
+            let last = self.final_unit(key.first, key.axis);
+            for &from in starts.iter().filter(|&&from| last <= from && from < end) {
+                offer(from, end);
+            }
+        }
+    }
+
     fn word_tail(&self) -> bool {
         self.last_word.iter().any(Option::is_some)
     }
@@ -643,7 +678,11 @@ impl Column {
                     .any(|it| !it.is_space())
                     .then_some(gap + 1)
             }),
-            tracks: std::array::from_fn(|k| Track::new(items[k], &data.cuts[k])),
+            tracks: std::array::from_fn(|k| {
+                // 轨首断点只见于没有可见内容的注音轨。
+                let blank = k > 0 && data.cuts[k].first().is_some_and(|c| c.0 == 0);
+                Track::new(if blank { &[] } else { items[k] }, &data.cuts[k])
+            }),
             special,
             required_tail,
             events: RefCell::default(),

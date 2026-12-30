@@ -1794,6 +1794,8 @@ struct RealmHooks {
     make_window: Persistent<Function<'static>>,
     /// 把本 realm 的 `window` / `self` / `frames` 换成窗口代理。
     bind_window: Persistent<Function<'static>>,
+    /// 识别窗口代理的 WeakMap，由主框架建立，全部 realm 共用。
+    window_proxies: Persistent<Object<'static>>,
 }
 
 /// 可导航对象在一个源里的 WindowProxy（HTML §7.2.3）。同源的 realm 共用同一个对象，导航提交时
@@ -1861,6 +1863,16 @@ impl AgentState {
         if let Some(proxy) = known {
             return Ok(proxy.restore(ctx)?.into_value());
         }
+        // 同源文档已随可导航对象销毁并释放：没有窗口（HTML `parent` / `top` 的「可导航对象为空」）。
+        // 不能建成跨源代理。
+        let released = self
+            .realms
+            .borrow()
+            .get(active)
+            .is_some_and(|link| link.origin == origin && link.global.is_none());
+        if released {
+            return Ok(Value::new_null(ctx.clone()));
+        }
         let hooks = self
             .realms
             .borrow()
@@ -1900,11 +1912,15 @@ impl AgentState {
         Ok(())
     }
 
-    /// iframe 元素的这次插入是否还在。
+    /// iframe 元素的这次插入是否还在，且承载它的文档仍完全活跃。文档卸载时它的子可导航对象随之
+    /// 销毁（HTML「销毁文档及其后代」），与脚本是否还持有那个文档无关。
     fn navigable_exists(&self, navigable: usize) -> bool {
         let Some((parent, owner)) = self.navigables.borrow()[navigable].container else {
             return true;
         };
+        if !self.fully_active(parent) {
+            return false;
+        }
         self.shared(parent).is_some_and(|parent| {
             let inner = parent.state.borrow();
             inner
@@ -1924,7 +1940,7 @@ impl AgentState {
             link.hooks = None;
             link.navigable
         };
-        // iframe 已移除：代理留给仍持有它的脚本，继续指向最后一份文档，登记表不再保留。
+        // iframe 已移除或承载它的文档已卸载：代理留给仍持有它的脚本，继续指向最后一份文档，登记表不再保留。
         // 某个源的文档全部释放后，为它建的代理也不再需要。
         let origins: Vec<_> = self
             .realms
@@ -4609,6 +4625,16 @@ fn install_shim<'js>(
             1.0
         },
     )?;
+    let registry = shared
+        .agent
+        .realms
+        .borrow()
+        .first()
+        .and_then(|link| link.hooks.as_ref())
+        .map(|hooks| hooks.window_proxies.clone());
+    if let Some(registry) = registry {
+        options.set("windowProxies", registry.restore(ctx)?)?;
+    }
     let entry: Object = init.call((ctx.globals(), bridge.clone(), options))?;
     let hooks: Object = entry.get("animationHooks")?;
     let realtime = shared.state.borrow().config.realtime;
@@ -4668,6 +4694,7 @@ fn install_shim<'js>(
         wrap_node: get_fn("wrapNode")?,
         make_window: get_fn("makeWindow")?,
         bind_window: get_fn("bindWindow")?,
+        window_proxies: Persistent::save(ctx, entry.get::<_, Object>("windowProxies")?),
     };
     // 最后一步才存进 Shared：之后 Worker 一定建成，由它的 Drop 负责清空。
     *shared.invalid_node_error.borrow_mut() = Some(get_fn("invalidNodeError")?);

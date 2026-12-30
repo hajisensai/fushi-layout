@@ -74,7 +74,15 @@ impl LayoutContext<'_> {
         }
         let [mt, _, mb, _] = s.margin;
         let vp = s.padding[0] + s.padding[2] + s.border_width[0] + s.border_width[2];
-        let content = match self.resolve_length_raw(s.height, Some(inline_size)) {
+        let specified = self.resolve_length_raw(s.height, Some(inline_size));
+        if specified.is_none() && !s.writing_mode.is_vertical() {
+            // 正交横排浮动的行内占用是它的块尺寸，按实际宽度排版后才知道。
+            let outer = self
+                .with_resolved_box(id, &s, |ctx| ctx.measure_orthogonal_block(id))
+                .height;
+            return ((outer - vp).max(0.), mt + outer + mb);
+        }
+        let content = match specified {
             Some(h) => Self::to_content_size(h, vp, s.box_sizing),
             None => {
                 let (min, max) = self.vertical_intrinsic_heights(id);
@@ -107,13 +115,29 @@ impl LayoutContext<'_> {
         } else {
             (s.margin[1], s.margin[3])
         };
-        // 正交横排浮动的上外边距由 `layout_orthogonal_horizontal_block` 加上。
-        let mt = if s.writing_mode.is_vertical() {
-            s.margin[0]
-        } else {
-            0.
+        let vertical = s.writing_mode.is_vertical();
+        // 正交横排浮动先排版再定位：行内占用是排出的高度；上外边距由
+        // `layout_orthogonal_horizontal_block` 加上。
+        let layout = |ctx: &mut Self, y: f64, fixed: Option<f64>| {
+            ctx.layout_vertical_block(
+                id,
+                0.,
+                y,
+                VerticalInlineSpace::definite(inline_size).with_fixed(fixed),
+                true,
+                false,
+                writing_mode,
+            )
+            .border_width
         };
-        let (content_h, outer_inline) = self.vertical_float_sizes(id, inline_size);
+        let (laid, content_h, outer_inline) = if vertical {
+            let (content_h, outer) = self.vertical_float_sizes(id, inline_size);
+            (None, content_h, outer)
+        } else {
+            let width = layout(self, content_y, None);
+            let height = self.box_rects.get(&id).map_or(0., |r| r.height);
+            (Some(width), height, s.margin[0] + height + s.margin[2])
+        };
         let mut top = block_start;
         if let Some(t) = self.vertical_exclusions.last_float_top() {
             top = top.max(t);
@@ -133,24 +157,24 @@ impl LayoutContext<'_> {
         } else {
             opp.right - outer_inline
         };
-        let height_override = matches!(s.height, LengthOrAuto::Auto).then_some(content_h);
-        let res = self.layout_vertical_block(
-            id,
-            0.,
-            inline_start + mt,
-            VerticalInlineSpace::definite(inline_size).with_fixed(height_override),
-            true,
-            false,
-            writing_mode,
-        );
-        let outer_block = (ms + res.border_width + me).max(0.);
+        let border_width = match laid {
+            Some(width) => {
+                self.shift_subtree_y(id, inline_start - content_y);
+                width
+            }
+            None => {
+                let fixed = matches!(s.height, LengthOrAuto::Auto).then_some(content_h);
+                layout(self, inline_start + s.margin[0], fixed)
+            }
+        };
+        let outer_block = (ms + border_width + me).max(0.);
         self.vertical_exclusions.push_box(
             id,
             s.float,
             (inline_start, inline_start + outer_inline.max(0.)),
             (opp.top, opp.top + outer_block),
         );
-        (opp.top + ms, res.border_width)
+        (opp.top + ms, border_width)
     }
 
     /// 竖排流内块的清除位置（BFC 逻辑坐标）：被清除一侧浮动外边距盒块结束边的最大值。

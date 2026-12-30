@@ -3,6 +3,118 @@ use std::cell::Cell;
 
 thread_local! {
     static CHECK_WIDTHS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    /// 测量过的候选行数与送去整形的字数。
+    static LOAD: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+pub(in crate::layout) fn count(edges: usize, chars: usize) {
+    let load = LOAD.get();
+    LOAD.set((load.0 + edges, load.1 + chars));
+}
+
+/// Ahem 每字恰为 1em，返回候选数、整形字数与段落高度。
+fn load(css: &str, text: &str) -> (usize, usize, f64) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let options = crate::RenderOptions {
+        case_id: "spec/load.html".to_owned(),
+        viewport_width: 800.,
+        viewport_height: 600.,
+        device_pixel_ratio: 1.,
+        font_size_px: 16.,
+        line_height: "normal".to_owned(),
+        matrix_injection: crate::style::MatrixInjection::Layer,
+        hyphen_data_dir: None,
+        resource_root: Some(root.join("../..")),
+    };
+    let html = format!(
+        r#"<!doctype html><style>@font-face{{font-family:T;src:url("tests/corpus/assets/ahem.woff")}}
+        body,p{{margin:0}}p{{font:16px/20px T;{css}}}img{{width:16px;height:16px}}</style>
+        <body><p>{text}</p></body>"#
+    );
+    LOAD.set((0, 0));
+    let out = crate::render_html(&html, root, &options).unwrap();
+    let (edges, chars) = LOAD.get();
+    let p = out.layout_dump.root.children[1].children[0].rect;
+    (edges, chars, p.height)
+}
+
+/// 每个起点只能考察一行以内的断点，候选数随段长成比例增长。
+/// 行宽 20em，词长 3em，一行至多容纳 5 词，超宽后再测一两个候选。
+#[test]
+fn overfull_candidates_stop_the_scan_whatever_the_line_contains() {
+    let words = |n: usize| vec!["aaa"; n].join(" ");
+    let image = r#"<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">"#;
+    let shy = |n: usize| vec!["aaa&shy;bbb&shy;ccc"; n / 3].join(" ");
+    for (name, css, make) in [
+        (
+            "行内图片",
+            "width:320px",
+            Box::new(|n: usize| format!("{} {image} {}", words(20), words(n)))
+                as Box<dyn Fn(usize) -> String>,
+        ),
+        (
+            "段末图片",
+            "width:320px",
+            Box::new(|n| format!("{} {image}", words(n))),
+        ),
+        (
+            "负字距",
+            "width:320px;letter-spacing:-.2px",
+            Box::new(words),
+        ),
+        ("负词距", "width:320px;word-spacing:-1px", Box::new(words)),
+        (
+            "负边距",
+            "width:320px",
+            Box::new(|n| {
+                format!(
+                    "{} <b style='margin-left:-8px'>aaa</b> {}",
+                    words(20),
+                    words(n)
+                )
+            }),
+        ),
+        ("软连字符", "width:320px", Box::new(shy)),
+        (
+            "竖排图片",
+            "height:320px;writing-mode:vertical-rl",
+            Box::new(|n| format!("{} {image} {}", words(20), words(n))),
+        ),
+    ] {
+        for wrap in ["auto", "balance"] {
+            let css = format!("{css};text-wrap-style:{wrap}");
+            let (small, _, _) = load(&css, &make(150));
+            let (large, _, _) = load(&css, &make(600));
+            assert!(small >= 150, "{name} {wrap} 未进入全段断行：{small}");
+            assert!(large <= 5 * small, "{name} {wrap} {small} -> {large}");
+            assert!(large <= 600 * 16, "{name} {wrap} {large}");
+        }
+    }
+}
+
+/// 逐行截断时每行只整形一行附近的字，不重测整个剩余词。
+#[test]
+fn an_unbreakable_run_is_shaped_a_line_at_a_time() {
+    for wrap in ["auto", "stable"] {
+        for (sep, n) in [("", 4000), ("&nbsp;", 1000)] {
+            let css = format!("width:160px;overflow-wrap:anywhere;text-wrap-style:{wrap}");
+            let text = |n: usize| {
+                if sep.is_empty() {
+                    "a".repeat(n)
+                } else {
+                    vec!["aaa"; n].join(sep)
+                }
+            };
+            let (_, small, short) = load(&css, &text(n / 4));
+            let (_, large, tall) = load(&css, &text(n));
+            let total = if sep.is_empty() { n } else { 4 * n - 1 };
+            // 每行 10em，行高 20px。
+            assert_eq!(tall, (total as f64 / 10.).ceil() * 20., "{wrap} {sep}");
+            assert!(short < tall);
+            assert!(small >= total / 4, "{wrap} {sep} {small}");
+            assert!(large <= 5 * small, "{wrap} {sep} {small} -> {large}");
+        }
+    }
 }
 
 pub(super) fn observe(quick: Option<f64>, direct: impl FnOnce() -> f64, start: usize, fit: usize) {

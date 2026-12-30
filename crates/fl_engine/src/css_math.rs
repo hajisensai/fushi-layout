@@ -11,8 +11,25 @@ pub struct LengthContext {
     pub percent_base: Option<f64>,
 }
 
+/// 可支持的最大长度，与 Blink `kMaxValueForCssLength`（`INT_MAX / 64 - 2`）相同。
+const MAX_LENGTH: f64 = 33_554_429.0;
+
+/// 超出支持范围的长度取最接近的可支持值（CSS Values 4 §5.1）。布局里分栏、分页的片段数与长度
+/// 成正比，不设范围时一条声明就能要求无限多的片段。非有限值表示不定尺寸，原样返回。
+pub(crate) fn saturate_length(px: f64) -> f64 {
+    if px.is_finite() {
+        px.clamp(-MAX_LENGTH, MAX_LENGTH)
+    } else {
+        px
+    }
+}
+
 /// 解析 CSS 长度表达式（支持纯长度与 `calc()` / `min()` / `max()` / `clamp()`）为 CSS px。
 pub fn eval_length_px(raw: &str, ctx: LengthContext) -> Option<f64> {
+    eval_length_unclamped(raw, ctx).map(saturate_length)
+}
+
+fn eval_length_unclamped(raw: &str, ctx: LengthContext) -> Option<f64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -378,6 +395,18 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lengths_beyond_the_supported_range_take_the_closest_value() {
+        assert_eq!(eval_length_px("1e12px", ctx()), Some(MAX_LENGTH));
+        assert_eq!(eval_length_px("-1e12em", ctx()), Some(-MAX_LENGTH));
+        assert_eq!(
+            eval_length_px("calc(1px * 1000000000000)", ctx()),
+            Some(MAX_LENGTH)
+        );
+        assert_eq!(eval_length_px("33554429px", ctx()), Some(MAX_LENGTH));
+        assert_eq!(saturate_length(f64::INFINITY), f64::INFINITY);
+    }
 
     fn ctx() -> LengthContext {
         LengthContext {

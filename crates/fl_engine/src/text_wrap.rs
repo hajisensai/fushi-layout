@@ -332,8 +332,8 @@ impl LayoutContext<'_> {
                 && self.lines.alternate.is_none()
                 && !paragraph_overflowed(&probe, &lines)
                 && !items.iter().any(|it| {
-                    matches!(&it.payload, InlinePayload::RubyColumn { base_items, rt_items, .. }
-                    if base_items.len() > 1 && rt_items.len() > 1)
+                    matches!(&it.payload, InlinePayload::RubyColumn { base_items, .. }
+                    if base_items.len() > 1)
                 }))
         {
             return lines;
@@ -833,8 +833,7 @@ impl LayoutContext<'_> {
                     // 安全点，重整形末尾切片并叠加未取整的 `ShapeResult::Width()`（`f32`）。
                     let tail = ParagraphContext {
                         before: &items[..safe],
-                        after: &[],
-                        tab_origin: 0.0,
+                        ..ParagraphContext::default()
                     };
                     u.positions[safe_rel] + self.measure_unsnapped_text(&items[safe..trimmed], tail)
                 }

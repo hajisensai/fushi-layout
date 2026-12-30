@@ -1043,6 +1043,20 @@ pub(super) struct Fragmentainer {
     pub(super) align_lines: bool,
 }
 
+impl Fragmentainer {
+    /// 长条位置 `y` 所在栏的栏底。贴着栏底（1e-6 px 内）的位置属于下一栏：调用方用同一个容差
+    /// 判断「已经落在后面的栏里」，两边不一致时会反复停在同一栏。
+    fn end_after(&self, y: f64) -> f64 {
+        let k = libm::floor((y - self.top) / self.height + EPS).max(0.);
+        let end = self.top + (k + 1.) * self.height;
+        if y >= end - 1e-6 {
+            end + self.height
+        } else {
+            end
+        }
+    }
+}
+
 /// 行间断点的吸引力（与 column_layout.rs 的 `line_appeal` 同一规则）：断点前本栏至少
 /// `orphans` 行、断点后至少 `widows` 行才是完美断点。
 fn line_break_perfect(before: usize, after: usize, orphans: usize, widows: usize) -> bool {
@@ -1084,10 +1098,7 @@ impl LayoutContext<'_> {
         end_y += skip;
         let (orphans, widows) = (style.orphans as usize, style.widows as usize);
         let mut shift = 0.;
-        let column_end = |y: f64| {
-            let k = libm::floor((y - frag.top) / frag.height + EPS).max(0.);
-            frag.top + (k + 1.) * frag.height
-        };
+        let column_end = |y: f64| frag.end_after(y);
         let mut first = 0;
         let mut i = 0;
         while i < count {
@@ -1156,6 +1167,18 @@ mod tests {
             .all(|s| (s.offset, s.width, s.skip) == (20., 80., 0.)));
         let slots = space.extrapolate_slots(Vec::new(), 99990., 10., 0.0..100., 5073, &rounds);
         assert_eq!(slots.len(), 1);
+    }
+
+    #[test]
+    fn a_line_touching_the_column_end_belongs_to_the_next_column() {
+        let frag = Fragmentainer {
+            top: 0.,
+            height: 100.,
+            align_lines: true,
+        };
+        assert_eq!(frag.end_after(99.), 100.);
+        assert_eq!(frag.end_after(100. - 5e-7), 200.);
+        assert_eq!(frag.end_after(100.), 200.);
     }
 
     #[test]

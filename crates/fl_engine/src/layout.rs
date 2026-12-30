@@ -156,9 +156,9 @@ use crate::style::{
 };
 use crate::text::cjk_spacing::{should_trim_adjacent, should_trim_end};
 use crate::text::{
-    bidi_visual_runs, capitalize_boundaries, capitalize_cluster, ceil_layout_unit,
-    floor_layout_unit, is_vertical_upright, line_break_opportunities_with_white_space,
-    segment_graphemes, snap_layout_unit, ShapeOptions,
+    capitalize_boundaries, capitalize_cluster, ceil_layout_unit, floor_layout_unit,
+    is_vertical_upright, line_break_opportunities_with_white_space, segment_graphemes,
+    snap_layout_unit, ShapeOptions,
 };
 use text_wrap::BreakProbe;
 
@@ -1393,6 +1393,7 @@ mod korean;
 mod optimal;
 mod orthogonal_flow;
 mod paint;
+mod paragraph_bidi;
 #[cfg(test)]
 pub(crate) mod popup_probe;
 mod ruby_bidi;
@@ -1566,6 +1567,27 @@ impl LayoutContext<'_> {
 }
 
 impl LineVisualOrder {
+    /// 第 `item` 项所在的视觉段是否为 RTL。
+    fn rtl_at(&self, item: Option<usize>) -> bool {
+        item.is_some_and(|item| {
+            self.runs
+                .iter()
+                .any(|run| run.rtl && run.items.contains(&item))
+        })
+    }
+
+    /// 扩展机会按逻辑前后给出（`(前置, 后置)`），摆放时要的是行左与行右两侧：
+    /// RTL 段内逻辑上的后一项在左边。归档后端不区分。
+    fn physical_spacing(&self, logical: &[(f64, f64)]) -> Vec<(f64, f64)> {
+        let mut out = logical.to_vec();
+        if crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact {
+            for &i in self.runs.iter().filter(|r| r.rtl).flat_map(|r| &r.items) {
+                out[i] = (out[i].1, out[i].0);
+            }
+        }
+        out
+    }
+
     /// 按视觉顺序（行左到行右）列出 `(项下标, 视觉段下标)`：RTL 段内逻辑倒序。
     fn visual_items(&self) -> Vec<(usize, usize)> {
         let mut out: Vec<(usize, usize)> = Vec::new();
@@ -1978,7 +2000,7 @@ fn context_placeholder(item: &InlineItem) -> char {
 /// Blink 先按整段文本内容整形再断行，断行后重整形的行（`ShapingLineBreaker::ShapeLine`）
 /// 也只是取整段文本的 `[start, end)`，行外字符仍是 HarfBuzz 的 pre/post context。
 /// 所以行首的字能看到上一行末尾的字符，行尾的字也能看到下一行开头的字符。
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct ParagraphContext<'a> {
     /// 行首之前的整段项（逻辑顺序）。
     before: &'a [InlineItem],
@@ -1988,6 +2010,8 @@ struct ParagraphContext<'a> {
     /// （`LineBreaker::PrepareNextLine`），制表位再加上浮动让出的偏移
     /// （`ComputeFloatOffset`，`TabAlignmentWithFloats` 已稳定）。只影响制表符前进量。
     tab_origin: f64,
+    /// 整段的双向层级。只在排布与按视觉顺序取空隙时需要。
+    bidi: Option<&'a paragraph_bidi::BidiLevels>,
 }
 
 impl<'a> ParagraphContext<'a> {
@@ -1997,7 +2021,7 @@ impl<'a> ParagraphContext<'a> {
         Self {
             before: &items[..start],
             after: items.get(end.max(start)..).unwrap_or(&[]),
-            tab_origin: 0.0,
+            ..Self::default()
         }
     }
 
@@ -2005,6 +2029,13 @@ impl<'a> ParagraphContext<'a> {
     fn with_tab_origin(self, origin: f64) -> Self {
         Self {
             tab_origin: origin,
+            ..self
+        }
+    }
+
+    fn with_bidi(self, levels: &'a paragraph_bidi::BidiLevels) -> Self {
+        Self {
+            bidi: Some(levels),
             ..self
         }
     }

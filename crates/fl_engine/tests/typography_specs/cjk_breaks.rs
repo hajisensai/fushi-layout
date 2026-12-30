@@ -147,6 +147,12 @@ fn chinese_single_quotes_break_outside_like_double_quotes() {
                 // 撇号两侧不断，也不结束外层引号。
                 ("说‘don’t go’了", "说|‘don’t |go’|了"),
                 ("在’97年", "在’97|年"),
+                // 引号内词首的撇号。结束引号不会紧跟空格或开始标点。
+                ("说‘the ’90s’了", "说|‘the |’90s’|了"),
+                ("说‘rock ’n’ roll’了", "说|‘rock |’n’ |roll’|了"),
+                ("说‘’Tis so’了", "说|‘’Tis |so’|了"),
+                ("说‘（’90年）’了", "说|‘（’90|年）’|了"),
+                ("说“‘the ’90s’”了", "说|“‘the |’90s’”|了"),
                 ("‘字’abc", "‘字’|abc"),
             ] {
                 assert_eq!(normal(text, line, lang), expected, "{lang} {line:?}");
@@ -255,6 +261,24 @@ fn break_spaces_offers_a_break_after_each_preserved_space() {
     assert_eq!(wrap, "a  |b");
 }
 
+/// CSS Text 3 §3：保留的空白序列末尾可断，制表符与空格相同，行首禁则不作用于它之后。
+#[test]
+fn marks_may_follow_a_preserved_tab_across_lines() {
+    for mark in ["·", "～", "／", "—"] {
+        for (space, glue) in [("\t", "|"), (" ", "|"), ("", "")] {
+            let text = format!("汉{space}{mark}");
+            let got = split(
+                &text,
+                Auto,
+                WordBreak::Normal,
+                WhiteSpace::PreWrap,
+                "zh-Hans",
+            );
+            assert_eq!(got, format!("汉{space}{glue}{mark}"));
+        }
+    }
+}
+
 #[test]
 fn break_spaces_wraps_the_spaces_that_do_not_fit() {
     // Ahem 每格 16px，每行 10 格。
@@ -287,6 +311,17 @@ fn break_spaces_wraps_the_spaces_that_do_not_fit() {
         collect(&optimal_paragraph("aaaaaaa    bbbb", &css), &mut c);
         assert_eq!((c[9].2, c[10].2, c[11].2), (144., 0., 16.), "{axis}");
         assert_ne!(c[10].1, c[9].1, "{axis}");
+    }
+    // 每 8 格一个制表位，`aa` 之后的制表符越过行宽。它后面仍可断，三段各占一行。
+    for wrap in ["auto", "stable", "pretty"] {
+        for width in [60, 80, 90, 100, 110, 120] {
+            let css = format!("width:{width}px;text-wrap-style:{wrap};white-space:break-spaces");
+            let mut c = Vec::new();
+            collect(&optimal_paragraph("aa\taa\tbb", &css), &mut c);
+            let top = c[0].2;
+            let starts = [0, 3, 6].map(|i| (c[i].1, c[i].2 - top));
+            assert_eq!(starts, [(0., 0.), (0., 24.), (0., 48.)], "{css}");
+        }
     }
     // 最小内容宽度由最长的不可断段 `aa` 加其后一个空格决定。
     let p = optimal_paragraph("aa   b", "width:min-content;white-space:break-spaces");

@@ -1305,7 +1305,7 @@ pub(crate) fn keep_japanese_digits(lang: Option<&str>, line: LineBreak, word: Wo
 /// 普通软换行与溢出应急换行都必须尊重的文字边界。调用方已检查字节与音节边界。
 ///
 /// CSS Text 3 §5.2 的 anywhere 只保留排印字符单元，loose 允许拆开相邻的不可分字符，
-/// 两者都不保护 cl-08 的成对字符。〳〵 是一个反复记号，只有 loose 放开。
+/// 两者都不保护 cl-08 的成对字符。〳〵 是一个反复记号，任何取值都不拆。
 pub(crate) fn protected_script_boundary(text: &str, pos: usize, line_break: LineBreak) -> bool {
     let (Some(left), Some(right)) = (text[..pos].chars().next_back(), text[pos..].chars().next())
     else {
@@ -1314,7 +1314,7 @@ pub(crate) fn protected_script_boundary(text: &str, pos: usize, line_break: Line
     (!matches!(line_break, LineBreak::Loose | LineBreak::Anywhere)
         && left == right
         && cjk_spacing::jlreq_char_class(left) == cjk_spacing::JlreqCharClass::Cl08Inseparable)
-        || (line_break != LineBreak::Loose && matches!((left, right), ('〳' | '〴', '〵')))
+        || matches!((left, right), ('〳' | '〴', '〵'))
         || crate::akshara::mongolian_forbids_break_or_spacing(left, right)
         || ((matches!(left, '\u{0F00}'..='\u{0FFF}') || matches!(right, '\u{0F00}'..='\u{0FFF}'))
             && crate::akshara::tibetan_allows_line_break_at(text, pos) == Some(false))
@@ -2109,13 +2109,11 @@ mod tests {
             }
         }
         for repeat in ["〳〵", "〴〵"] {
-            let breaks = line_break_opportunities_for_lang(
-                repeat,
-                LineBreak::Anywhere,
-                WordBreak::Normal,
-                Some("ja"),
-            );
-            assert_eq!(breaks.into_iter().collect::<Vec<_>>(), [6], "{repeat}");
+            for mode in [LineBreak::Anywhere, LineBreak::Loose] {
+                let breaks =
+                    line_break_opportunities_for_lang(repeat, mode, WordBreak::Normal, Some("ja"));
+                assert_eq!(breaks.into_iter().collect::<Vec<_>>(), [6], "{repeat}");
+            }
         }
     }
 
@@ -2906,6 +2904,14 @@ pub struct ShapedRun {
 }
 
 impl ShapedRun {
+    /// RTL 段的字形按视觉顺序给出，簇字节递减。
+    pub(crate) fn is_rtl(&self) -> bool {
+        self.glyphs
+            .first()
+            .zip(self.glyphs.last())
+            .is_some_and(|(first, last)| first.cluster_byte > last.cluster_byte)
+    }
+
     /// 结构体本身加字形数组与族名的字节数估计（整形缓存按字节封顶用）。
     pub(crate) fn heap_bytes(&self) -> usize {
         std::mem::size_of::<Self>()

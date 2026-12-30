@@ -1,12 +1,34 @@
 //! 横排注音行与分栏定位。
 use super::*;
 
+/// 含注音行按视觉顺序排列的一个单元：连续的正文、一个非文字项或行尾断字符。
+struct RubyLineUnit {
+    items: std::ops::Range<usize>,
+    rtl: bool,
+    /// 正文与制表符的整形结果，下标相对 `items.start`。
+    run: Option<RubyRun>,
+    hyphen: Option<(NodeId, Vec<crate::text::ShapedRun>)>,
+}
+
+impl RubyLineUnit {
+    fn hyphen(hyphen: (NodeId, Vec<crate::text::ShapedRun>)) -> Self {
+        Self {
+            items: 0..0,
+            rtl: false,
+            run: None,
+            hyphen: Some(hyphen),
+        }
+    }
+}
+
 impl<'a> LayoutContext<'a> {
     /// 注音行的正文、控制项、原子盒与柱共用普通行的祖先边框计算。柱自身
     /// 的几何由基文和注音决定，挂在柱项上的边属于包裹它的行内祖先。
+    #[allow(clippy::too_many_arguments)]
     fn record_ruby_line_edges(
         &self,
         bounds: &mut BTreeMap<NodeId, Rect>,
+        fragments: &mut Option<client_rects::LineFragments>,
         item: &InlineItem,
         container: NodeId,
         range: [f64; 2],
@@ -20,7 +42,14 @@ impl<'a> LayoutContext<'a> {
         } else {
             item.owner_elem
         };
-        self.record_inline_ancestors(bounds, owner, container, range, geom, &item.edges);
+        let mut boxes = BTreeMap::new();
+        self.record_inline_ancestors(&mut boxes, owner, container, range, geom, &item.edges);
+        for (id, rect) in boxes {
+            record_inline_bound(bounds, id, rect);
+            if let Some(frags) = fragments {
+                frags.widen_box(id, rect);
+            }
+        }
     }
 
     /// 排布包含 `<ruby>` 列的水平行（依次处理普通文本片段、原子盒、盒边与 Ruby 列，支持 overhang 与连字符）。
@@ -39,24 +68,38 @@ impl<'a> LayoutContext<'a> {
         hyphen_owner: Option<NodeId>,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> (f64, f64) {
-        let relocated = line_items
-            .iter()
-            .any(|item| !item.edges.is_empty())
-            .then(|| {
-                let order = self.line_visual_runs(line_items, container_id, container_style);
-                self.edges_at_visual_extremes(line_items, &order, container_id)
-            })
-            .flatten();
-        let line_items = relocated.as_deref().unwrap_or(line_items);
-        let mut line_width = self.measure_line_inline_size_at(line_items, false, para, trim_start);
-        let tab_distances = self.line_tab_distances(line_items, para, trim_start);
-        let hyphen = hyphen_owner.map(|owner| (owner, self.shaped_hyphen(owner)));
-        if let Some((_, runs)) = &hyphen {
-            line_width += ceil_layout_unit(runs.iter().map(|r| r.total_advance).sum::<f64>());
-        }
         // 复合柱参与整行调整，柱内字形和注音仍在各自的轨道上独立对齐。
         let exact =
             crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
+        let has_edges = line_items.iter().any(|item| !item.edges.is_empty());
+        let order = (exact || has_edges)
+            .then(|| self.line_visual_runs(line_items, Some(para), container_id, container_style));
+        let relocated = order
+            .as_ref()
+            .filter(|_| has_edges)
+            .and_then(|order| self.edges_at_visual_extremes(line_items, order, container_id));
+        let line_items = relocated.as_deref().unwrap_or(line_items);
+        // 归档后端按逻辑顺序摆放整行，柱间文字各自解双向。
+        let order = order.filter(|_| exact);
+        let hyphen_rtl = order.as_ref().is_some_and(|order| {
+            order.rtl_at(line_items.iter().rposition(|it| !it.is_forced_break()))
+        });
+        let tab_distances = self.line_tab_distances(line_items, para, trim_start);
+        let hyphen = hyphen_owner.map(|owner| (owner, self.shaped_hyphen(owner, hyphen_rtl)));
+        let hyphen_width = hyphen.as_ref().map_or(0., |(_, runs)| {
+            ceil_layout_unit(runs.iter().map(|r| r.total_advance).sum::<f64>())
+        });
+        let compress_end =
+            exact && self.end_trim(line_items, para, None, max_width, false, trim_start);
+        let mut units =
+            self.ruby_line_units(line_items, para, order.as_ref(), trim_start, compress_end);
+        // 对齐用的行宽取自将要绘制的同一批字形，不另行测量。
+        let mut line_width = hyphen_width
+            + if exact {
+                self.ruby_line_width(line_items, para, &units, &tab_distances)
+            } else {
+                self.measure_line_inline_size_at(line_items, false, para, trim_start)
+            };
         let (first, end, body_start, body_end) = if exact {
             self.horizontal_hanging(
                 container_id,
@@ -70,14 +113,17 @@ impl<'a> LayoutContext<'a> {
                 trim_start,
                 hyphen.is_some(),
                 |i| {
-                    self.shape_ruby_run_with_trim(&line_items[i..=i], false, trim_start && i == 0)
-                        .advances[0]
+                    units
+                        .iter()
+                        .find(|unit| unit.items.contains(&i))
+                        .and_then(|unit| unit.run.as_ref()?.advances.get(i - unit.items.start))
+                        .copied()
+                        .unwrap_or(0.)
                 },
             )
         } else {
             (0., 0., 0, line_items.len())
         };
-        self.last_line_hung_inline = first + end;
         line_width = (line_width - first - end).max(0.);
         let align = if exact && is_last_line {
             container_style
@@ -89,16 +135,12 @@ impl<'a> LayoutContext<'a> {
         let justify = exact
             && align == TextAlign::Justify
             && (!is_last_line || container_style.text_align_last.is_some());
+        let has_room = justify && max_width.is_finite() && max_width > line_width;
         let spacing = self
             .compression_plan(line_items, container_style, line_width - max_width)
             .unwrap_or_else(|| {
-                let slots = if justify && max_width.is_finite() && max_width > line_width {
-                    let mut slots = self
-                        .justification_slots(&line_items[body_start..body_end], hyphen.is_some());
-                    for slot in &mut slots {
-                        slot.unit = slot.unit.saturating_add(body_start);
-                    }
-                    slots
+                let slots = if has_room {
+                    self.body_slots(line_items, body_start, body_end, hyphen.is_some())
                 } else {
                     Vec::new()
                 };
@@ -110,7 +152,26 @@ impl<'a> LayoutContext<'a> {
                     &|i| i,
                 )
             });
-        line_width += spacing.iter().map(|(a, b)| a + b).sum::<f64>();
+        if let Some(hyphen) = hyphen {
+            // 断字符在断开处所在视觉段的行尾侧，与普通行一致。
+            let last = line_items.iter().rposition(|it| !it.is_forced_break());
+            let at = last
+                .filter(|_| exact)
+                .and_then(|last| units.iter().position(|unit| unit.items.contains(&last)))
+                .map_or(units.len(), |at| at + usize::from(!hyphen_rtl));
+            units.insert(at, RubyLineUnit::hyphen(hyphen));
+        }
+        let spacing = match &order {
+            Some(order) => order.physical_spacing(&spacing),
+            None => spacing,
+        };
+        // 行内盒被双向重排隔开时，每个视觉段各是一个盒片段。
+        let mut fragments = order
+            .as_ref()
+            .filter(|order| order.runs.len() > 1)
+            .map(|_| client_rects::LineFragments::default());
+        self.last_line_hung_inline = first + end;
+        let line_width = line_width + spacing.iter().map(|(a, b)| a + b).sum::<f64>();
         let align = alignment_after_justification(container_style, align, max_width, line_width);
         let start_x = compute_horizontal_start_x(
             origin_x,
@@ -124,102 +185,119 @@ impl<'a> LayoutContext<'a> {
             first
         };
 
+        // 先记方向再摆放：记录会清除旧的合字标记，摆放时重新记下。
+        if let Some(order) = &order {
+            self.record_caret_runs(line_items, order);
+        }
         let mut cursor_x = start_x;
-        let mut i: usize = 0;
-        while i < line_items.len() {
-            if tab_stops::is_preserved_tab(&line_items[i]) {
-                cursor_x += line_items[i].edge_width(3);
-                // 制表符独立成项，按制表位前进，不绘制字形。
-                let run = RubyRun {
-                    advances: vec![ceil_layout_unit(tab_distances[i])],
-                    ..Default::default()
-                };
-                let end = self.place_ruby_run(
-                    &line_items[i..i + 1],
-                    &run,
-                    cursor_x,
-                    geom.baseline,
-                    false,
-                    inline_elem_bounds,
-                );
-                let item = &line_items[i];
-                self.record_ruby_line_edges(
-                    inline_elem_bounds,
-                    item,
-                    container_id,
-                    [cursor_x, end],
-                    geom,
-                );
-                cursor_x = ceil_layout_unit(end) + item.edge_width(1);
-                i += 1;
+        for unit in units {
+            let RubyLineUnit {
+                items,
+                rtl,
+                run,
+                hyphen,
+            } = unit;
+            if let Some((owner, runs)) = hyphen {
+                cursor_x = self.paint_ruby_line_hyphen(owner, runs, cursor_x, geom);
                 continue;
             }
-            match &line_items[i].payload {
-                InlinePayload::Text { .. } | InlinePayload::WordBreakOpportunity { .. } => {
-                    // 盒边改变相邻正文的起笔位置，必须在这一处推进，不能等到整段文字排完才合计。
-                    let start = i;
-                    i += 1;
-                    while i < line_items.len()
-                        && line_items[i].is_shape_text()
-                        && !tab_stops::is_preserved_tab(&line_items[i])
-                        && line_items[i - 1].edge_width(1) == 0.
-                        && line_items[i].edge_width(3) == 0.
-                    {
-                        i += 1;
-                    }
-                    let slice = &line_items[start..i];
-                    cursor_x += slice[0].edge_width(3);
-                    let mut run =
-                        self.shape_ruby_run_with_trim(slice, false, trim_start && start == 0);
-                    for (k, &(before, after)) in spacing[start..i].iter().enumerate() {
+            let i = items.start;
+            let slice = &line_items[items.clone()];
+            if let Some(mut run) = run {
+                // RTL 段从逻辑末项开始摆放。
+                let slots: Vec<usize> = if rtl {
+                    (0..slice.len()).rev().collect()
+                } else {
+                    (0..slice.len()).collect()
+                };
+                let (left, right) = (slots[0], slots[slots.len() - 1]);
+                let is_tab = tab_stops::is_preserved_tab(&slice[0]);
+                if is_tab {
+                    // 制表符独立成项，按制表位前进，不绘制字形。
+                    run.advances = vec![ceil_layout_unit(tab_distances[i])];
+                }
+                // 盒边改变相邻正文的起笔位置，必须在这一处推进，不能等到整段文字排完才合计。
+                cursor_x += slice[left].edge_width(3);
+                if !is_tab {
+                    for (k, &slot) in slots.iter().enumerate() {
+                        let (before, after) = spacing[i + slot];
                         if k == 0 {
                             cursor_x += before;
                         } else {
-                            run.advances[k - 1] += before;
+                            run.advances[slots[k - 1]] += before;
                         }
-                        run.advances[k] += after;
+                        run.advances[slot] += after;
                     }
-                    let (end, origins) = self.place_ruby_run_on_line(
-                        slice,
-                        &run,
-                        cursor_x,
-                        geom.baseline,
-                        Some(geom.top),
-                        false,
-                        inline_elem_bounds,
-                    );
-                    self.paint_ruby_emphasis(slice, &run, &origins, geom.baseline, false, 0.0, 0.0);
-                    for (k, item) in slice
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, it)| !it.edges.is_empty())
-                    {
-                        let x = origins[k];
-                        self.record_ruby_line_edges(
-                            inline_elem_bounds,
-                            item,
-                            container_id,
-                            [x, x + run.advances[k]],
-                            geom,
-                        );
-                    }
-                    cursor_x = ceil_layout_unit(end) + slice[slice.len() - 1].edge_width(1);
                 }
+                let line_top = (!is_tab).then_some(geom.top);
+                let (end, origins) = self.place_ruby_run_on_line(
+                    slice,
+                    &run,
+                    cursor_x,
+                    geom.baseline,
+                    line_top,
+                    false,
+                    inline_elem_bounds,
+                    &mut fragments,
+                );
+                if !is_tab {
+                    self.paint_ruby_emphasis(slice, &run, &origins, geom.baseline, false, 0.0, 0.0);
+                }
+                for (k, item) in slice
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, it)| !it.edges.is_empty())
+                {
+                    let x = origins[k];
+                    self.record_ruby_line_edges(
+                        inline_elem_bounds,
+                        &mut fragments,
+                        item,
+                        container_id,
+                        [x, x + run.advances[k]],
+                        geom,
+                    );
+                }
+                cursor_x = ceil_layout_unit(end) + slice[right].edge_width(1);
+                continue;
+            }
+            // 非文字项各占一个视觉槽，其祖先盒链决定行内盒片段是否连续。
+            if let Some(frags) = &mut fragments {
+                let owner = match line_items[i].payload {
+                    // 同一 `<ruby>` 的各柱相接，合成一个盒片段。
+                    InlinePayload::RubyColumn { ruby_elem, .. } => ruby_elem,
+                    _ => line_items[i].owner_elem,
+                };
+                frags.enter_slot(&self.inline_chain(owner, container_id), false);
+            }
+            match &line_items[i].payload {
                 InlinePayload::RubyColumn { .. } => {
                     cursor_x += line_items[i].edge_width(3) + spacing[i].0;
-                    let m = self.measure_ruby_column(line_items, i, false, para.after);
+                    let mut m = self.measure_ruby_column(line_items, i, false, para.after);
+                    if rtl {
+                        // 探出量按逻辑首尾求得，RTL 段的首端在右。
+                        std::mem::swap(&mut m.start_overhang, &mut m.end_overhang);
+                    }
                     let metrics = self.resolve_font_metrics(self.style(line_items[i].owner_elem));
+                    let mut column = BTreeMap::new();
                     self.place_ruby_column_horizontal(
                         &line_items[i],
                         &m,
                         cursor_x,
                         geom,
                         metrics,
-                        inline_elem_bounds,
+                        &mut column,
                     );
+                    for (id, rect) in column {
+                        record_inline_bound(inline_elem_bounds, id, rect);
+                        if let Some(frags) = &mut fragments {
+                            frags.record_box(id, rect);
+                        }
+                    }
                     let item = &line_items[i];
                     self.record_ruby_line_edges(
                         inline_elem_bounds,
+                        &mut fragments,
                         item,
                         container_id,
                         [cursor_x, cursor_x + m.advance],
@@ -227,11 +305,9 @@ impl<'a> LayoutContext<'a> {
                     );
                     cursor_x =
                         snap_layout_unit(cursor_x + m.advance + item.edge_width(1) + spacing[i].1);
-                    i += 1;
                 }
                 InlinePayload::ListMarker { width } => {
                     cursor_x = snap_layout_unit(cursor_x + *width);
-                    i += 1;
                 }
                 InlinePayload::ForcedBreak { .. } => {
                     let item = &line_items[i];
@@ -246,13 +322,13 @@ impl<'a> LayoutContext<'a> {
                     );
                     self.record_ruby_line_edges(
                         inline_elem_bounds,
+                        &mut fragments,
                         item,
                         container_id,
                         [cursor_x; 2],
                         geom,
                     );
                     cursor_x += item.edge_width(1);
-                    i += 1;
                 }
                 InlinePayload::Atomic { elem_id } => {
                     cursor_x += line_items[i].edge_width(3) + spacing[i].0;
@@ -279,6 +355,7 @@ impl<'a> LayoutContext<'a> {
                         let item = &line_items[i];
                         self.record_ruby_line_edges(
                             inline_elem_bounds,
+                            &mut fragments,
                             item,
                             container_id,
                             [cursor_x, cursor_x + atom.margin_width],
@@ -291,52 +368,174 @@ impl<'a> LayoutContext<'a> {
                                 + spacing[i].1,
                         );
                     }
-                    i += 1;
                 }
-                InlinePayload::TextCombine { .. } => {
-                    i += 1;
-                }
+                InlinePayload::Text { .. }
+                | InlinePayload::WordBreakOpportunity { .. }
+                | InlinePayload::TextCombine { .. } => {}
             }
         }
-        if let Some((owner, runs)) = hyphen {
-            let style = self.style(owner).clone();
-            for run in runs {
-                let mut pen = cursor_x;
-                let mut glyphs = Vec::with_capacity(run.glyphs.len());
-                for g in &run.glyphs {
-                    glyphs.push(PositionedGlyph {
-                        glyph_id: g.glyph_id,
-                        x: pen + g.x_offset,
-                        y: geom.baseline - g.y_offset,
-                        x_advance: g.x_advance,
-                        y_advance: g.y_advance,
-                    });
-                    pen += g.inline_advance(false);
-                }
-                if !glyphs.is_empty() {
-                    let paint_start = self.display_items.len();
-                    let eff_size = self.subrun_effective_font_size(&style, &run.font_family);
-                    let linear = self.glyph_transform(&style, &run.font_family, IDENTITY);
-                    self.display_items.push_linear(
-                        owner,
-                        linear,
-                        DisplayItem::GlyphRun {
-                            font_family: run.font_family,
-                            font_size: eff_size,
-                            font_weight: style.font_weight,
-                            color: style.glyph_color(),
-                            baseline_y: geom.baseline,
-                            glyphs,
-                            source: style.glyph_paint().source,
-                        },
-                    );
-                    self.display_items
-                        .record_horizontal(paint_start, geom.baseline - geom.top);
-                }
-                cursor_x = ceil_layout_unit(cursor_x + run.total_advance);
-            }
+        if let Some(frags) = fragments {
+            self.ruby_fragments
+                .extend(frags.boxes.into_iter().filter(|(_, parts)| parts.len() > 1));
         }
         (start_x, cursor_x)
+    }
+
+    /// 含注音行的断字符，返回其右端。
+    fn paint_ruby_line_hyphen(
+        &mut self,
+        owner: NodeId,
+        runs: Vec<crate::text::ShapedRun>,
+        mut cursor_x: f64,
+        geom: LineGeom,
+    ) -> f64 {
+        let style = self.style(owner).clone();
+        for run in runs {
+            let mut pen = cursor_x;
+            let mut glyphs = Vec::with_capacity(run.glyphs.len());
+            for g in &run.glyphs {
+                glyphs.push(PositionedGlyph {
+                    glyph_id: g.glyph_id,
+                    x: pen + g.x_offset,
+                    y: geom.baseline - g.y_offset,
+                    x_advance: g.x_advance,
+                    y_advance: g.y_advance,
+                });
+                pen += g.inline_advance(false);
+            }
+            if !glyphs.is_empty() {
+                let paint_start = self.display_items.len();
+                let eff_size = self.subrun_effective_font_size(&style, &run.font_family);
+                let linear = self.glyph_transform(&style, &run.font_family, IDENTITY);
+                self.display_items.push_linear(
+                    owner,
+                    linear,
+                    DisplayItem::GlyphRun {
+                        font_family: run.font_family,
+                        font_size: eff_size,
+                        font_weight: style.font_weight,
+                        color: style.glyph_color(),
+                        baseline_y: geom.baseline,
+                        glyphs,
+                        source: style.glyph_paint().source,
+                    },
+                );
+                self.display_items
+                    .record_horizontal(paint_start, geom.baseline - geom.top);
+            }
+            cursor_x = ceil_layout_unit(cursor_x + run.total_advance);
+        }
+        cursor_x
+    }
+
+    /// 把一行拆成按视觉顺序排列的单元。`order` 为 `None`（归档后端）时沿用逻辑顺序，
+    /// 每段文字单独解双向。
+    fn ruby_line_units(
+        &self,
+        items: &[InlineItem],
+        para: ParagraphContext<'_>,
+        order: Option<&LineVisualOrder>,
+        trim_start: bool,
+        compress_end: bool,
+    ) -> Vec<RubyLineUnit> {
+        let whole = LineVisualOrder {
+            runs: vec![LineVisualRun {
+                rtl: false,
+                items: (0..items.len()).collect(),
+            }],
+            has_rtl: false,
+        };
+        let mut units = Vec::new();
+        for run in &order.unwrap_or(&whole).runs {
+            let from = units.len();
+            // 盒边两侧分开整形。边按物理左右记录，RTL 段内逻辑前一项在右。
+            let (end_side, start_side) = if run.rtl { (3, 1) } else { (1, 3) };
+            let joined = |&a: &usize, &b: &usize| {
+                a + 1 == b
+                    && items[a].is_shape_text()
+                    && items[b].is_shape_text()
+                    && !tab_stops::is_preserved_tab(&items[a])
+                    && !tab_stops::is_preserved_tab(&items[b])
+                    && items[a].edge_width(end_side) == 0.
+                    && items[b].edge_width(start_side) == 0.
+            };
+            for group in run.items.chunk_by(joined) {
+                let range = group[0]..group[group.len() - 1] + 1;
+                let slice = &items[range.clone()];
+                let shaped = slice[0].is_shape_text().then(|| {
+                    if tab_stops::is_preserved_tab(&slice[0]) {
+                        RubyRun::default()
+                    } else if order.is_some() {
+                        self.shape_ruby_line_run(
+                            items,
+                            range.clone(),
+                            run.rtl,
+                            para,
+                            trim_start,
+                            compress_end,
+                        )
+                    } else {
+                        self.shape_ruby_run_with_trim(slice, false, trim_start && range.start == 0)
+                    }
+                });
+                units.push(RubyLineUnit {
+                    items: range,
+                    rtl: run.rtl,
+                    run: shaped,
+                    hyphen: None,
+                });
+            }
+            if run.rtl {
+                units[from..].reverse();
+            }
+        }
+        units
+    }
+
+    /// 各单元的自然行宽，与摆放时的取整一致。
+    fn ruby_line_width(
+        &self,
+        items: &[InlineItem],
+        para: ParagraphContext<'_>,
+        units: &[RubyLineUnit],
+        tab_distances: &[f64],
+    ) -> f64 {
+        let mut width = 0.;
+        for unit in units {
+            let i = unit.items.start;
+            for item in &items[unit.items.clone()] {
+                width += item.edge_width(3) + item.edge_width(1);
+            }
+            if tab_stops::is_preserved_tab(&items[i]) {
+                width += ceil_layout_unit(tab_distances[i]);
+            } else if let Some(run) = &unit.run {
+                let mut pen = 0.;
+                let mut previous = None;
+                for slot in 0..run.advances.len() {
+                    let at = run.slot_item(slot);
+                    let owner = items[i + at].paint_owner();
+                    if previous.is_some_and(|last| last != owner) {
+                        pen = ceil_layout_unit(pen);
+                    }
+                    previous = Some(owner);
+                    pen += run.advances[at];
+                }
+                width += ceil_layout_unit(pen);
+            } else {
+                width += match &items[i].payload {
+                    InlinePayload::RubyColumn { .. } => {
+                        self.measure_ruby_column(items, i, false, para.after)
+                            .advance
+                    }
+                    InlinePayload::Atomic { elem_id } => {
+                        self.line_atomic(elem_id).map_or(0., |a| a.margin_width)
+                    }
+                    InlinePayload::ListMarker { width } => *width,
+                    _ => 0.,
+                };
+            }
+        }
+        width
     }
 
     /// `<ruby>` 在本柱内的行内起点与尺寸（`cursor` 为扣除探出前的柱起点）。
@@ -471,7 +670,43 @@ impl<'a> LayoutContext<'a> {
         vertical: bool,
         bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> (f64, Vec<f64>) {
-        self.place_ruby_run_on_line(items, run, start, baseline, None, vertical, bounds)
+        self.place_ruby_track(items, run, start, baseline, None, vertical, bounds)
+    }
+
+    /// 独立求解双向的一条轨：自行记录光标方向，并保留被重排隔开的行内盒片段。
+    #[allow(clippy::too_many_arguments)]
+    fn place_ruby_track(
+        &mut self,
+        items: &[InlineItem],
+        run: &RubyRun,
+        start: f64,
+        baseline: f64,
+        line_top: Option<f64>,
+        vertical: bool,
+        bounds: &mut BTreeMap<NodeId, Rect>,
+    ) -> (f64, Vec<f64>) {
+        if let Some(visual) = &run.visual {
+            self.record_caret_runs(items, &visual.order);
+        }
+        let mut fragments = run
+            .visual
+            .as_ref()
+            .map(|_| client_rects::LineFragments::default());
+        let placed = self.place_ruby_run_on_line(
+            items,
+            run,
+            start,
+            baseline,
+            line_top,
+            vertical,
+            bounds,
+            &mut fragments,
+        );
+        if let Some(frags) = fragments {
+            self.ruby_fragments
+                .extend(frags.boxes.into_iter().filter(|(_, parts)| parts.len() > 1));
+        }
+        placed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -484,18 +719,12 @@ impl<'a> LayoutContext<'a> {
         line_top: Option<f64>,
         vertical: bool,
         bounds: &mut BTreeMap<NodeId, Rect>,
+        fragments: &mut Option<client_rects::LineFragments>,
     ) -> (f64, Vec<f64>) {
         let mut pen = start;
-        if let Some(visual) = &run.visual {
-            self.record_caret_runs(items, &visual.order);
-        }
         for (i, group) in &run.ligatures {
             self.record_ligature(items, &run.shaped[*i].0, group.clone());
         }
-        let mut fragments = run
-            .visual
-            .as_ref()
-            .map(|_| client_rects::LineFragments::default());
         let mut origins = vec![0.; run.advances.len()];
         let mut previous_owner = None;
         for slot in 0..run.advances.len() {
@@ -523,7 +752,7 @@ impl<'a> LayoutContext<'a> {
                         width,
                         height: metrics.line_height_normal,
                     };
-                    self.ruby_slot(it.owner_elem, rect, Some(baseline), bounds, &mut fragments);
+                    self.ruby_slot(it.owner_elem, rect, Some(baseline), bounds, fragments);
                 }
                 continue;
             }
@@ -560,12 +789,8 @@ impl<'a> LayoutContext<'a> {
                 rect,
                 (!vertical).then_some(baseline),
                 bounds,
-                &mut fragments,
+                fragments,
             );
-        }
-        if let Some(frags) = fragments {
-            self.ruby_fragments
-                .extend(frags.boxes.into_iter().filter(|(_, parts)| parts.len() > 1));
         }
         for (sub, shaped) in &run.shaped {
             if vertical {
@@ -578,11 +803,16 @@ impl<'a> LayoutContext<'a> {
             let mut active_font_size = self
                 .subrun_effective_font_size(self.style(fragment.owner_elem), &shaped.font_family);
             let mut origin = start;
+            let rtl = shaped.is_rtl();
+            let mut group_end = sub.item_indices.len();
             for g in &shaped.glyphs {
                 if previous != Some(g.cluster_byte) {
                     let i = sub
                         .local_ranges
                         .partition_point(|&(_, end)| end <= g.cluster_byte);
+                    // RTL 连字从它覆盖的逻辑末项起笔。
+                    let lead = if rtl { group_end.max(i + 1) - 1 } else { i };
+                    group_end = i;
                     if let Some(&idx) = sub.item_indices.get(i) {
                         let next_item = &items[idx];
                         let next_base = self.subrun_effective_font_size(
@@ -604,7 +834,7 @@ impl<'a> LayoutContext<'a> {
                             fragment = next_item;
                             active_font_size = next_size;
                         }
-                        origin = origins[idx];
+                        origin = origins[sub.item_indices[lead]];
                     }
                     previous = Some(g.cluster_byte);
                 } else if let Some(sz) = g.synthetic_size {
@@ -670,7 +900,7 @@ impl<'a> LayoutContext<'a> {
                 |pos| items[sub.item_indices[pos]].paint_owner(),
                 &shaped.glyphs,
                 &sub.local_ranges,
-                false,
+                shaped.is_rtl(),
                 shape_vert,
             );
             for (&li, adv) in sub.item_indices.iter().zip(advs) {
@@ -910,7 +1140,7 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
-        self.place_ruby_run_on_line(
+        self.place_ruby_track(
             vis,
             ann_run,
             col_start_x,
@@ -1022,7 +1252,7 @@ impl<'a> LayoutContext<'a> {
         let base_baseline = text_top_y + base_metrics.ascent;
 
         // 放置基文字素簇。
-        let (_, base_origins) = self.place_ruby_run_on_line(
+        let (_, base_origins) = self.place_ruby_track(
             base_items,
             &m.base,
             col_start_x,

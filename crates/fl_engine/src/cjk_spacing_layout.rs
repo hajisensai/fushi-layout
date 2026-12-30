@@ -299,9 +299,40 @@ pub(super) fn apply_kaiming_punctuation(
     }
 }
 
+/// 行首、行尾的 `<wbr>` 与 U+200B 不可见，标点是否位于行缘须越过它们判断。
+/// 归档度量后端只认紧邻行缘的一项。
+pub(super) fn at_line_edge(item: &InlineItem) -> bool {
+    crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+        && item.is_invisible()
+}
+
+/// `at` 之前没有可见内容。
+pub(super) fn is_line_head(items: &[InlineItem], at: usize) -> bool {
+    items[..at].iter().all(at_line_edge)
+}
+
+/// 行内最后一个可见项。
+pub(super) fn line_tail(items: &[InlineItem]) -> Option<usize> {
+    item_before(items, items.len(), at_line_edge)
+}
+
+/// 行内最后一个可见项在整形子段文本中的字节区间。
+pub(super) fn tail_range(items: &[InlineItem], sub: &StyledFontSubrun) -> Option<(usize, usize)> {
+    let tail = line_tail(items)?;
+    let local = sub.item_indices.iter().position(|&i| i == tail)?;
+    Some(sub.local_ranges[local])
+}
+
+/// 行内第一个可见项。
+pub(super) fn line_head(items: &[InlineItem]) -> Option<usize> {
+    item_after(items, 0, at_line_edge)
+}
+
 /// 行首开标点挤压使用的 OpenType 特性：直立竖排为 `vhal`，其余为 `halt`。
 pub(super) fn line_start_trim_feature(text: &str, axis_vertical: bool) -> Option<Feature> {
-    let ch = text.chars().next()?;
+    let (at, ch) = text
+        .char_indices()
+        .find(|&(_, c)| !cjk_spacing::is_default_ignorable(c))?;
     if !maybe_han_kerning_open(ch) {
         return None;
     }
@@ -310,7 +341,7 @@ pub(super) fn line_start_trim_feature(text: &str, axis_vertical: bool) -> Option
     } else {
         Tag::from_bytes(b"halt")
     };
-    Some(Feature::new(tag, 1, 0..ch.len_utf8()))
+    Some(Feature::new(tag, 1, at..at + ch.len_utf8()))
 }
 
 /// 压缩机会存左右两项的下标，两项之间可夹断行标记。试排可只核算容量，落字时才分配位移数组。
@@ -416,7 +447,7 @@ impl LayoutContext<'_> {
     /// （`ShapingLineBreaker::IsStartOfWrappedLine`）认 `space-first` 与 `trim-start`。
     /// 取值看行首字符所属元素的样式。行首被丢弃的可折叠空白不算前文。
     pub(super) fn line_start_trim(&self, items: &[InlineItem], line_start: usize) -> bool {
-        let Some(first) = items.get(line_start) else {
+        let Some(first) = item_after(items, line_start, at_line_edge).map(|at| &items[at]) else {
             return false;
         };
         if !first.is_plain_text() {
@@ -434,7 +465,7 @@ impl LayoutContext<'_> {
         }
         let value = first_style.text_spacing_trim;
         let mut k = line_start;
-        while k > 0 && items[k - 1].is_space() {
+        while k > 0 && (items[k - 1].is_space() || at_line_edge(&items[k - 1])) {
             k -= 1;
         }
         let paragraph_start = k == 0 || items[k - 1].is_forced_break();
@@ -582,7 +613,7 @@ impl LayoutContext<'_> {
             return forward;
         }
         // 只有方向会改变判定的非对称盒边才需解析双向顺序。
-        let order = self.line_visual_runs(pair, root, style);
+        let order = self.line_visual_runs(pair, None, root, style);
         if order
             .visual_items()
             .into_iter()
@@ -1035,7 +1066,7 @@ impl LayoutContext<'_> {
     ///
     /// 文本项取字素簇首字符，原子行内盒按 U+FFFC，纵中横按 U+3042；强制换行与列表标记不参与。
     /// `hyphen` 为行尾插入的连字符：它参与机会判定（使前一字符的后置机会不再是行末），
-    /// 本身的机会记在 `usize::MAX` 上，不分配到任何项。最后若停在后置机会上，
+    /// 归档后端把它本身的机会记在 `usize::MAX` 上，不分配到任何项。最后若停在后置机会上，
     /// 去掉行末那一处（`allows_trailing_expansion = false`）。
     pub(super) fn justification_slots(
         &self,
@@ -1162,6 +1193,10 @@ impl LayoutContext<'_> {
             if added {
                 slots.sort_by_key(|s| (s.unit, !s.before));
             }
+        }
+        if exact {
+            // 连字符前无法落到任何项的机会不能分走余量，否则行填不满（CSS Text 3 §6.4）。
+            slots.retain(|s| s.unit != usize::MAX);
         }
         slots
     }

@@ -363,6 +363,12 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
+        // 超长词逐行截断时共用的扫描结果，避免每行重扫整个剩余词。
+        // `unbroken` 之前、自当前行首起没有任何断点。断字机会与行首有关，不作此假设。
+        let mut unbroken = 0;
+        let fixed_breaks =
+            exact && hyphen_points.is_empty() && !items.iter().any(InlineItem::is_soft_hyphen);
+        let akshara_bounds = std::cell::OnceCell::new();
         while line_start < items.len() {
             while line_start < items.len() && items[line_start].is_space() {
                 line_start += 1;
@@ -381,6 +387,7 @@ impl<'a> LayoutContext<'a> {
                     }));
                 }
                 if let Some((lo, hi)) = changed {
+                    unbroken = 0;
                     self.apply_inline_break_styles(
                         items,
                         container_style,
@@ -546,6 +553,7 @@ impl<'a> LayoutContext<'a> {
                                             before: &items[..line_start],
                                             after: &items[last_safe..],
                                             tab_origin,
+                                            ..ParagraphContext::default()
                                         },
                                         trim_start,
                                     );
@@ -553,8 +561,7 @@ impl<'a> LayoutContext<'a> {
                                         &items[last_safe..fit_end],
                                         ParagraphContext {
                                             before: &items[..last_safe],
-                                            after: &[],
-                                            tab_origin: 0.0,
+                                            ..ParagraphContext::default()
                                         },
                                         false,
                                     );
@@ -589,13 +596,32 @@ impl<'a> LayoutContext<'a> {
                             for_min_content,
                         )
                 };
+            // 前缀和已超出可用宽度与行缘调整的总和时，不必整形即可判定放不下。
+            // 每个压缩机会至多让出所在字形的一半，两端对齐时按半宽判断。
+            let overflow_margin = shape_data
+                .as_ref()
+                .filter(|s| {
+                    exact
+                        && !for_min_content
+                        && !s.negative_advance
+                        && !s.has_tab
+                        && clones.is_empty()
+                })
+                .map(|s| (s, max_inline_size + s.edge_margin()));
+            let far_over = |end: usize| {
+                overflow_margin.is_some_and(|(s, limit)| {
+                    let width = s.prefix_adv[end] - s.prefix_adv[line_start];
+                    let squeezed = CompressionIndex::enabled(container_style, width);
+                    width * if squeezed { 0.5 } else { 1. } > limit
+                })
+            };
             // O(L) 快进：基于整段一次整形得到的前缀和，跳过远低于可用行宽的前缀断点，
             // 只在逼近行宽边界时做精确整形复核，消除 CJK / 多断点文本上的 O(L²) 重复整形。
             // 存在负间距、制表符或 `line-break: anywhere` 时退回逐点扫描，保证边界条件完全等价。
             let mut idx = if best.is_some() {
                 items.len()
             } else {
-                line_start
+                line_start.max(unbroken)
             };
             let mut known_overflow: Option<usize> = None;
             if best.is_none()
@@ -607,15 +633,12 @@ impl<'a> LayoutContext<'a> {
                     .as_ref()
                     .filter(|s| !s.has_negative && !s.has_tab)
                 {
-                    let base_margin = (if sd.has_rtl_or_complex { 3.0 } else { 1.5 })
-                        * sd.max_font_size
-                        + sd.max_ruby_overhang
-                        + 2.0;
+                    let base_margin = sd.edge_margin();
                     let mut safe_cand: Option<(usize, usize)> = None;
                     let mut safe_breaks: usize = 0;
                     let mut target_cand: Option<(usize, usize)> = None;
                     let mut target_breaks: usize = 0;
-                    let mut scan = line_start;
+                    let mut scan = idx;
                     while scan < items.len() {
                         let next_idx = scan + 1;
                         if forced_after(scan) {
@@ -723,7 +746,9 @@ impl<'a> LayoutContext<'a> {
                 }
                 if is_break_after {
                     let fits_cand =
-                        if !forced && hyphen.is_none() && known_overflow == Some(next_idx) {
+                        if (!forced && hyphen.is_none() && known_overflow == Some(next_idx))
+                            || far_over(compute_fit_end(next_idx, forced))
+                        {
                             false
                         } else {
                             evaluate_candidate(next_idx, forced, hyphen)
@@ -736,6 +761,9 @@ impl<'a> LayoutContext<'a> {
                     } else {
                         if best.is_none() {
                             first_overflow = Some((next_idx, hyphen));
+                            if fixed_breaks {
+                                unbroken = idx;
+                            }
                         }
                         overflowed = true;
                         break;
@@ -781,8 +809,19 @@ impl<'a> LayoutContext<'a> {
                     // `HandleTextForFastMinContent`，逐个断行机会量词宽，不经过这一步。
                     let (legal_end, legal_hyphen) = match first_overflow {
                         Some((end, hyphen)) if !vertical && !for_min_content => {
-                            let floor =
-                                self.overflow_break_floor(items, line_start, end, max_inline_size);
+                            // 只需整形到必然超宽处，不必取整个剩余词。
+                            let window = overflow_margin.map_or(end, |(s, limit)| {
+                                let from = s.prefix_adv[line_start];
+                                let over = s.prefix_adv[line_start..end]
+                                    .partition_point(|&x| x - from <= limit);
+                                line_start + over
+                            });
+                            let floor = self.overflow_break_floor(
+                                items,
+                                line_start,
+                                window,
+                                max_inline_size,
+                            );
                             if end > floor {
                                 (end, hyphen)
                             } else {
@@ -811,12 +850,6 @@ impl<'a> LayoutContext<'a> {
                     if allow_midword && legal_end > line_start + 1 {
                         // `Exact` 模式下词内应急截断必须按完整 Akshara 音节簇步进，
                         // 绝不拆碎婆罗米系/缅/高棉/泰/老挝/藏文正字法音节。
-                        let word_has_non_ascii = exact
-                            && items[line_start..legal_end]
-                                .iter()
-                                .any(|it| !it.shaped_text.is_ascii());
-                        let akshara_bounds = word_has_non_ascii
-                            .then(|| crate::akshara::akshara_boundaries(logical_buf));
                         let inside_akshara = |idx: usize| -> bool {
                             if exact
                                 && (!self.item_allows_wrap(&items[idx - 1])
@@ -825,9 +858,12 @@ impl<'a> LayoutContext<'a> {
                             {
                                 return true;
                             }
-                            let Some(bounds) = akshara_bounds.as_deref() else {
+                            let ascii = |it: &InlineItem| it.shaped_text.is_ascii();
+                            if !exact || (ascii(&items[idx - 1]) && ascii(&items[idx])) {
                                 return false;
-                            };
+                            }
+                            let bounds: &Vec<usize> = akshara_bounds
+                                .get_or_init(|| crate::akshara::akshara_boundaries(logical_buf));
                             let pos = items[idx].buf_start;
                             pos > 0
                                 && pos < logical_buf.len()
@@ -943,7 +979,9 @@ impl<'a> LayoutContext<'a> {
             && hyphen.is_none()
             && fit_end > line_start
         {
-            let last = &items[fit_end - 1];
+            let tail = cjk_spacing_layout::line_tail(&items[line_start..fit_end])
+                .map_or(fit_end - 1, |at| line_start + at);
+            let last = &items[tail];
             if last.is_plain_text() && !last.is_space() && !last.is_soft_hyphen() {
                 if let Some(ch) = last.shaped_text.chars().next() {
                     let hangable = crate::text::cjk_spacing::is_hanging_stop_or_comma(ch)
@@ -952,9 +990,9 @@ impl<'a> LayoutContext<'a> {
                     let font_size = self.style(last.owner_elem).font_size;
                     if hangable && w <= max_inline_size + font_size + (1.0 / 64.0) {
                         let w_without_hang = self.measure_line_inline_size_at(
-                            &items[line_start..fit_end - 1],
+                            &items[line_start..tail],
                             vertical,
-                            ParagraphContext::around(items, line_start, fit_end - 1)
+                            ParagraphContext::around(items, line_start, tail)
                                 .with_tab_origin(tab_origin),
                             trim_start,
                         );
@@ -1105,7 +1143,8 @@ impl<'a> LayoutContext<'a> {
                     next_line_char(items, end),
                     &items[first],
                     (&before, &after),
-                    first == 0 && self.line_start_trim(items, 0),
+                    cjk_spacing_layout::is_line_head(items, first)
+                        && self.line_start_trim(items, 0),
                 );
                 let is_rtl = !vertical && self.style(sub.owner_elem).direction == Direction::Rtl;
                 has_rtl_or_complex |= is_rtl;
@@ -1320,6 +1359,19 @@ pub(super) struct ParagraphShapeData {
 }
 
 impl ParagraphShapeData {
+    /// 行首、行尾重整形、注音探出与悬挂相对整段前缀和的偏差上限。
+    fn edge_margin(&self) -> f64 {
+        let ems = if self.has_rtl_or_complex { 3. } else { 1.5 };
+        ems * self.max_font_size + self.max_ruby_overhang + 2.
+    }
+
+    /// 整段一次整形所得的逐项前进量，含行内盒边。
+    pub(super) fn advances(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = f64> + '_ {
+        self.prefix_adv[range.start..=range.end]
+            .windows(2)
+            .map(|p| p[1] - p[0])
+    }
+
     /// 同元素的单向文字按字簇推进。保留原始前进量，避免前缀差的浮点消减影响词距交集。
     pub(super) fn simple_advances(&self, start: usize, end: usize) -> Option<&[f64]> {
         if self.has_negative
@@ -2035,8 +2087,14 @@ impl<'a> LayoutContext<'a> {
         if self.style(owner).direction == Direction::Rtl {
             return line_start;
         }
+        // 制表符与空格一样隔开字形簇，字形前进量也不是它占的宽度。
+        let exact =
+            crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
         let same_text = |item: &InlineItem| {
-            item.is_plain_text() && !item.is_space() && item.owner_elem == owner
+            item.is_plain_text()
+                && !item.is_space()
+                && item.owner_elem == owner
+                && !(exact && tab_stops::is_preserved_tab(item))
         };
         let mut window_start = line_start;
         while window_start > 0
@@ -2391,7 +2449,7 @@ impl<'a> LayoutContext<'a> {
 
     /// 行尾连字符的行进宽度。
     pub(super) fn hyphen_advance(&self, owner: NodeId) -> f64 {
-        self.shaped_hyphen(owner)
+        self.shaped_hyphen(owner, false)
             .iter()
             .map(|run| run.total_advance)
             .sum()
@@ -2400,14 +2458,15 @@ impl<'a> LayoutContext<'a> {
     /// Blink `HyphenResult::Shape`：按元素字体整形连字符串。相邻字素簇命中同一字体时合并
     /// （默认的 U+2010 / U+002D 走这条）；否则按字素簇沿 font-family 回退栈分段整形，
     /// 对应 HarfBuzzShaper 的逐段字体回退。空串（`hyphenate-character: ""`）返回空。
-    pub(super) fn shaped_hyphen(&self, owner: NodeId) -> Vec<crate::text::ShapedRun> {
+    /// 连字符延续断开的词，`rtl` 取该词的嵌入方向。各段按从左到右的顺序返回。
+    pub(super) fn shaped_hyphen(&self, owner: NodeId, rtl: bool) -> Vec<crate::text::ShapedRun> {
         let style = self.style(owner);
         let (text, primary) = self.hyphen_text(style);
         let lang = self.dom.effective_lang(owner);
         let opts = ShapeOptions {
             font_size: style.font_size,
             font_weight: style.font_weight,
-            rtl: false,
+            rtl,
             vertical: false,
             lang: lang.as_deref(),
             letter_spacing: 0.0,
@@ -2419,14 +2478,18 @@ impl<'a> LayoutContext<'a> {
             font: crate::font_features::FontContext::new(style, self.fonts),
         };
         let segments = style.cluster_fonts(self.fonts, text, Some(&self.face_pool), primary);
-        segments
+        let mut runs: Vec<_> = segments
             .into_iter()
             .map(|(range, font)| {
                 style
                     .font_emoji
                     .shape_pooled(&text[range], font, opts, &self.face_pool)
             })
-            .collect()
+            .collect();
+        if rtl {
+            runs.reverse();
+        }
+        runs
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_wrapped_space_rects(
@@ -2435,6 +2498,8 @@ impl<'a> LayoutContext<'a> {
         lines: &[LineInfo],
         line_edges: &[(f64, f64)],
         geoms: &[LineGeom],
+        levels: &paragraph_bidi::BidiLevels,
+        container_id: NodeId,
         container_style: &ComputedStyle,
         origin_x: f64,
         max_width: f64,
@@ -2467,13 +2532,14 @@ impl<'a> LayoutContext<'a> {
                     };
                     let tc = self.text_clusters.get(&text_node_id)?;
                     let r = tc.rects.get(cluster_idx)?.last()?;
-                    let content: String = items[range.start..trim_end]
-                        .iter()
-                        .map(|it| it.shaped_text.as_str())
-                        .collect();
-                    let rtl = bidi_visual_runs(&content, container_style.direction)
-                        .iter()
-                        .any(|run| run.rtl && run.byte_end == content.len());
+                    let rtl = self.item_run_rtl(
+                        items,
+                        range.start..trim_end,
+                        i,
+                        levels,
+                        container_id,
+                        container_style,
+                    );
                     Some(if rtl {
                         r.x
                     } else {
@@ -2491,7 +2557,9 @@ impl<'a> LayoutContext<'a> {
                 &lines[line_idx + 1].range,
                 origin_x,
                 max_width,
-                container_style.direction,
+                levels,
+                container_id,
+                container_style,
             );
 
             // Range 只会与本 DOM 文本节点的片段相交。空格在节点边界时，不能
@@ -2590,15 +2658,18 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 计算下一行首个逻辑非空字素簇的逻辑起点 x（LTR 取左边界，RTL 取右边界）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn next_line_logical_caret_x(
         &self,
         items: &[InlineItem],
         next_range: &std::ops::Range<usize>,
         origin_x: f64,
         max_width: f64,
-        base_direction: Direction,
+        levels: &paragraph_bidi::BidiLevels,
+        container_id: NodeId,
+        container_style: &ComputedStyle,
     ) -> f64 {
-        let fallback = match base_direction {
+        let fallback = match container_style.direction {
             Direction::Ltr => snap_layout_unit(origin_x),
             Direction::Rtl => snap_layout_unit(origin_x + max_width),
         };
@@ -2624,16 +2695,14 @@ impl<'a> LayoutContext<'a> {
         else {
             return fallback;
         };
-        // 按下一行文本运行 UAX #9 判断首个字符的解析方向。
+        // 首个字符的方向取段落层级。
         let trim_end = trim_trailing_spaces(items, next_range.start, next_range.end);
-        let next_str: String = items[next_range.start..trim_end]
+        let line = next_range.start..trim_end;
+        let head = items[line.clone()]
             .iter()
-            .map(|it| it.shaped_text.as_str())
-            .collect();
-        let first_rtl = bidi_visual_runs(&next_str, base_direction)
-            .into_iter()
-            .find(|r| r.byte_start == 0)
-            .map_or(base_direction == Direction::Rtl, |r| r.rtl);
+            .position(|it| !it.shaped_text.is_empty())
+            .map_or(line.start, |i| line.start + i);
+        let first_rtl = self.item_run_rtl(items, line, head, levels, container_id, container_style);
         if first_rtl {
             floor_layout_unit(
                 self.cluster_caret_end

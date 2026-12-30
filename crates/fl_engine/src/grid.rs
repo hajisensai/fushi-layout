@@ -881,8 +881,11 @@ impl LayoutContext<'_> {
         let setup = self.grid_setup(&ss, &kids, None, None, None, gaps, Some(&entry));
         let own_gap = if own_columns { gaps.0 } else { gaps.1 };
         let delta = subgrid::gap_delta(own_gap, axis.gap);
-        let kid_contrib =
-            self.grid_axis_contributions(sub, &ss, &kids, &setup, own_columns, own_gap, horizontal);
+        // 子项目的四边以列区域为百分比基准，求列轴贡献时它尚未确定。
+        let unresolved: &[NodeId] = if own_columns { &flat } else { &[] };
+        let kid_contrib = self.with_unresolved_items(unresolved, |ctx| {
+            ctx.grid_axis_contributions(sub, &ss, &kids, &setup, own_columns, own_gap, horizontal)
+        });
         let (_, own_rev) = subgrid::axis_physical(ss.writing_mode, ss.direction, own_columns);
         let (start, end) = axis_insets(&ss, horizontal, own_rev);
         for mut c in kid_contrib {
@@ -1768,9 +1771,9 @@ impl LayoutContext<'_> {
         &mut self,
         id: NodeId,
         style: &ComputedStyle,
+        children: &[NodeId],
     ) -> (f64, f64) {
-        let flat = self.flatten_display_contents_readonly(&self.dom.node(id).children);
-        let items = self.flex_items_from_flat(&flat);
+        let items = self.flex_items_from_flat(children);
         self.grid_intrinsic_inline(id, style, &items, true)
     }
 

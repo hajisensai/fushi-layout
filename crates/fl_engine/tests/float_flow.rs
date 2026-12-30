@@ -465,3 +465,22 @@ fn float_alone_in_an_inline_box_with_edges_is_placed_once() {
         }
     }
 }
+
+#[test]
+fn beside_a_float_percentage_padding_stays_zero_in_the_intrinsic_width() {
+    // CSS Sizing 3 §5.2.1：求浮动的内在宽度时项目的百分比内边距按 0 计，宽度只来自 48px 的
+    // 子盒；内边距随后按 48px 解析为每边 36px，高 72px。浮动旁的断行会反复排版这个浮动，
+    // 每一轮都要得到同一结果。
+    for display in ["flex", "grid"] {
+        let flow = container(&format!(
+            r#"x<div style="display:{display};float:left"><div style="padding:75%"></div><div style="width:48px"></div></div>"#
+        ));
+        let rect = flow.children[0].rect;
+        assert_eq!((rect.width, rect.height), (48., 72.), "{display}");
+        let flow = container(&format!(
+            r#"<div style="writing-mode:vertical-rl;height:200px">x<div style="display:{display};float:left"><div style="padding:75%"></div><div style="height:48px"></div></div></div>"#
+        ));
+        let rect = flow.children[0].children[0].rect;
+        assert_eq!((rect.width, rect.height), (72., 48.), "vertical {display}");
+    }
+}

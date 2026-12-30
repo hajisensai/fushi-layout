@@ -125,7 +125,8 @@
 - **汉谚混排与横竖排句读适配**：现代横排半角句读配空格与传统竖排全角句读定位自适应。
 
 ### 3.3 阿拉伯 / 波斯 / 乌尔都 / 希伯来 — 参照 [W3C ALREQ](https://www.w3.org/TR/alreq/) 与 HLREQ
-- **Kashida（Tatweel）书法基线延展对齐**：两端对齐结合词间空格与词内安全连接点平滑延展基线，遵循 ALREQ 词内位置优先级与每词单次上限。
+- **Kashida（Tatweel）书法基线延展对齐**：两端对齐结合词间空格与词内安全连接点平滑延展基线，遵循 ALREQ 词内位置优先级与每词单次上限。连接点不在基线上的接缝（Nastaliq 的斜向连接）不延展，余量留给空格（[CSS Text 3 §6.4](https://www.w3.org/TR/css-text-3/#justify-property) 要求扩展不破坏连接）。目前只在不含注音的横排行绘制，含注音的行与竖排行的余量全部落在空格。
+- **双向层级按段落求解**：依 [UAX #9 §3.4](https://www.unicode.org/reports/tr9/#Reordering_Resolved_Levels) 先对整个段落求层级，断行后逐行重排，强制换行分隔双向段落。连字符与所断的词同层级，RTL 词的连字符在词的左侧。
 - **密集附标（Harakat / Tashkeel / Niqqud）与 Nastaliq 保护**：针对语言学习全音标文本，按真实附标与 Nastaliq 斜向字群包围盒动态保护最小行高，下划线精确避让下部元音与点符。
 - **不断连写的字素级高亮（Non-destructive Shaping Highlight）**：查词、朗读与选区高亮在完整整形后的字形流上按字素簇墨迹区间着色/叠加，**绝不拆分整形文本段、绝不破坏阿拉伯连写形态（`init`/`medi`/`fina`）**。
 

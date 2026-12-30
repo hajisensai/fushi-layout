@@ -769,7 +769,7 @@ impl<'a> LayoutContext<'a> {
             is_first_in_ruby,
             is_last_in_ruby,
             base_items,
-            rt_elem: Some(rt_elem),
+            rt_elem,
             rt_items,
             rtc_elem,
             rtc_items,
@@ -780,6 +780,9 @@ impl<'a> LayoutContext<'a> {
         };
         let exact =
             crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
+        if !exact && rt_elem.is_none() {
+            return None;
+        }
         if !base_items
             .iter()
             .chain(rt_items)
@@ -798,7 +801,7 @@ impl<'a> LayoutContext<'a> {
         let base = self.ruby_sub_line(base_items, *ruby_elem, 0, vertical);
         // 注音子行以 `WhitespaceState::kLeading` 开始：行首空格折叠，不占宽度、不作断点。
         let lead = rt_items.iter().take_while(|it| it.is_space()).count();
-        let ann = self.ruby_sub_line(rt_items, *rt_elem, lead, vertical);
+        let ann = self.ruby_sub_line(rt_items, rt_elem.unwrap_or(*ruby_elem), lead, vertical);
         let rtc_lead = rtc_items.iter().take_while(|it| it.is_space()).count();
         let rtc_sub = rtc_elem
             .filter(|_| !rtc_items.is_empty())
@@ -896,9 +899,21 @@ impl<'a> LayoutContext<'a> {
                 }
                 cuts
             };
+            // 空注音不约束基文。只有一个断行单位的注音整体留在前片，
+            // 整柱放得下时则不为它拆柱。
+            let reading = |track: &RubySubLine| {
+                if track.items.iter().all(InlineItem::is_space) {
+                    return Some(vec![(0, 0.)]);
+                }
+                let found = cuts(track);
+                if !found.is_empty() {
+                    return Some(found);
+                }
+                (ruby_size > limit).then(|| vec![(track.len(), track.width(track.len()))])
+            };
             let bases = cuts(&base);
-            let readings = cuts(&ann);
-            let secondary = rtc_sub.as_ref().map(cuts).unwrap_or_else(|| vec![(0, 0.)]);
+            let readings = reading(&ann)?;
+            let secondary = rtc_sub.as_ref().map_or(Some(vec![(0, 0.)]), reading)?;
             // 三轨最大宽度的最小值等于各轨最短合法前缀中的最大值。
             // 只枚举达到最小溢出的前缀，避免长双轨注音遍历整段的笛卡尔积。
             let shortest = |cuts: &[(usize, f64)]| cuts.iter().map(|c| c.1).reduce(f64::min);
@@ -986,7 +1001,7 @@ impl<'a> LayoutContext<'a> {
             is_first_in_ruby: *is_first_in_ruby,
             is_last_in_ruby: false,
             base_items: base_items[..kb].to_vec(),
-            rt_elem: Some(*rt_elem),
+            rt_elem: *rt_elem,
             rt_items: rt_items[..ka].to_vec(),
             rtc_elem: left_rtc_elem,
             rtc_items: left_rtc_items,
@@ -997,7 +1012,7 @@ impl<'a> LayoutContext<'a> {
             is_first_in_ruby: false,
             is_last_in_ruby: *is_last_in_ruby,
             base_items: base_items[kb..].to_vec(),
-            rt_elem: Some(*rt_elem),
+            rt_elem: *rt_elem,
             rt_items: rt_items[space_start..].to_vec(),
             rtc_elem: right_rtc_elem,
             rtc_items: right_rtc_items,
