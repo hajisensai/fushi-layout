@@ -560,6 +560,57 @@ fn a_stable_proxy_rechecks_the_origin_of_the_committed_document() {
     );
 }
 
+/// 祖先框架移除或再次导航后，脚本持有的嵌套窗口仍指向最后一份文档，持有承载文档与否结果相同。
+#[test]
+fn held_nested_windows_survive_an_ancestor_unloading() {
+    for unload in ["f.remove()", "f.srcdoc='x'"] {
+        for hold in ["f.contentDocument", "null"] {
+            let mut host = Endpoint::interactive(Arc::new(Package::default()));
+            let body = format!(
+                r#"<button id=log onclick="turn()">S</button><script>
+        let w=null,q=null;
+        function show(s){{document.getElementById('log').textContent=s}}
+        function turn(){{
+          if(w===null){{const f=document.getElementById('f');q={hold};w=f.contentWindow.frames[0];{unload};show('R');return}}
+          try{{show([w.document.body.id,w.v].join())}}catch(e){{show(e.name)}}
+        }}</script>
+        <iframe id=f srcdoc="<body id=cc><iframe srcdoc='<body id=gg><script>var v=5</script>'></iframe>"></iframe>"#
+            );
+            let mut page = call(&mut host, request(&body)).unwrap();
+            for want in ["R", "gg,5", "gg,5"] {
+                page = click(&mut host, &page).unwrap();
+                assert_eq!(
+                    page.metadata["semantics"][0]["label"], want,
+                    "{unload} {hold}"
+                );
+            }
+        }
+    }
+}
+
+/// 配额按结果计：跨父文档移动子框架，总数始终为 16，不因先计入新增、后退还移除而超限。
+#[test]
+fn moving_a_child_between_parents_stays_within_the_live_quota() {
+    let page_with = |change: &str| {
+        let siblings = "<iframe></iframe>".repeat(14);
+        request(&format!(
+            r#"<button id=log onclick="turn()">S</button><script>
+        function turn(){{{change};document.getElementById('log').textContent='Done'}}</script>
+        <iframe id=f srcdoc="<iframe></iframe>"></iframe>{siblings}"#
+        ))
+    };
+    let remove = "document.getElementById('f').contentDocument.querySelector('iframe').remove();";
+    let add = "document.body.append(document.createElement('iframe'))";
+    let run = |change: &str| {
+        let mut host = Endpoint::interactive(Arc::new(Package::default()));
+        let page = call(&mut host, page_with(change)).unwrap();
+        click(&mut host, &page).map(|page| page.metadata["semantics"][0]["label"].clone())
+    };
+    assert_eq!(run(&format!("{remove}{add}")).unwrap(), "Done");
+    // 不移除就是第 17 个，仍然拒绝。
+    assert!(matches!(run(add), Err(Error::Render(_))));
+}
+
 #[test]
 fn child_load_that_replaces_itself_does_not_publish_a_stale_load_event() {
     let mut host = Endpoint::interactive(Arc::new(Package::default()));

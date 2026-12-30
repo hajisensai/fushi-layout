@@ -1090,8 +1090,14 @@ function installDom(global, native, options) {
   const selfRealm = native.selfRealm();
   // 按下标取子框架（`window[i]`）的访问器个数。
   const MAX_INDEXED_FRAMES = 64;
-  // 本 realm 见过的窗口代理。
-  const windowProxies = new NativeWeakMap();
+  // 整页共用的登记表：窗口代理 → 它的 `view`。别的 realm 建的、只从属性上拿到的代理也要认得。
+  const windowProxies = options.windowProxies || new NativeWeakMap();
+
+  // `value` 是同源的窗口代理时为它当前的全局对象，否则为 null。
+  function proxiedWindow(value) {
+    const view = weakMapGet(windowProxies, value);
+    return view === undefined ? null : view.win;
+  }
 
   function securityError(what) {
     let detail = '.';
@@ -1123,16 +1129,13 @@ function installDom(global, native, options) {
   function windowFor(realm) {
     if (realm < 0) return null;
     if (realm === selfRealm) return selfWindow;
-    const proxy = native.windowOf(realm);
-    if (proxy !== null) weakMapSet(windowProxies, proxy, true);
-    return proxy;
+    return native.windowOf(realm);
   }
 
   // 子框架文档的 window 是自己的窗口代理，与父文档看到的 contentWindow 是同一个对象。
   // 顶层与非严格函数里的 `this` 由引擎固定为全局对象本身，与代理共用全部属性。
   function bindWindow(proxy) {
     selfWindow = proxy;
-    weakMapSet(windowProxies, proxy, true);
     defineData(global, 'window', proxy);
     defineData(global, 'self', proxy);
     objectDefineProperty(global, 'globalThis', {
@@ -1142,7 +1145,8 @@ function installDom(global, native, options) {
   }
 
   function makeWindow(realm, win) {
-    // win 为 null 表示当前文档跨源。只由 Rust 在导航提交时更换。
+    // view.win 为 null 表示当前文档跨源。只由 Rust 在导航提交时更换。
+    const view = { __proto__: null, win };
     let proxy = null;
     const noop = function () {};
     const post = function postMessage(message, targetOrigin, transfer) {
@@ -1187,30 +1191,31 @@ function installDom(global, native, options) {
       }
       return { __proto__: null, found: false };
     };
-    // 目标是空对象，不可配置的属性只能报告为可配置，也不能经代理定义（Proxy 不变式）。
+    // 目标是空对象，不可配置的属性只能报告为可配置，也不能经陷阱定义（Proxy 不变式）。后者由
+    // Object / Reflect 的定义入口直接作用于当前窗口（installWindowDefiners）。
     proxy = new NativeProxy({ __proto__: null }, {
       __proto__: null,
-      get(_target, key) {
-        if (win !== null) return reflectGet(win, key, win);
+      get(_target, key, receiver) {
+        if (view.win !== null) return reflectGet(view.win, key, receiver);
         const r = lookup(key);
         if (!r.found) throw securityError(key);
         return r.value;
       },
-      set(_target, key, value) {
-        if (win !== null) return reflectSet(win, key, value, win);
+      set(_target, key, value, receiver) {
+        if (view.win !== null) return reflectSet(view.win, key, value, receiver);
         // 跨源只能写 location（导航），引擎不导航子框架：静默忽略。
         if (key === 'location') return true;
         throw securityError(key);
       },
       has(_target, key) {
-        if (win !== null) return reflectHas(win, key);
+        if (view.win !== null) return reflectHas(view.win, key);
         const r = lookup(key);
         if (!r.found) throw securityError(key);
         return true;
       },
       getOwnPropertyDescriptor(_target, key) {
-        if (win !== null) {
-          const desc = objectGetOwnPropertyDescriptor(win, key);
+        if (view.win !== null) {
+          const desc = objectGetOwnPropertyDescriptor(view.win, key);
           if (desc !== undefined) desc.configurable = true;
           return desc;
         }
@@ -1219,15 +1224,15 @@ function installDom(global, native, options) {
         return { __proto__: null, value: r.value, writable: false, enumerable: false, configurable: true };
       },
       defineProperty(_target, key, desc) {
-        if (win !== null) return desc.configurable !== false && reflectDefineProperty(win, key, desc);
+        if (view.win !== null) return desc.configurable !== false && reflectDefineProperty(view.win, key, desc);
         throw securityError(key);
       },
       deleteProperty(_target, key) {
-        if (win !== null) return reflectDeleteProperty(win, key);
+        if (view.win !== null) return reflectDeleteProperty(view.win, key);
         throw securityError(key);
       },
       ownKeys() {
-        if (win !== null) return reflectOwnKeys(win);
+        if (view.win !== null) return reflectOwnKeys(view.win);
         const keys = [];
         const kids = childRealms(realm);
         for (let i = 0; i < kids.length; i++) keys[keys.length] = intrinsicString(i);
@@ -1236,21 +1241,22 @@ function installDom(global, native, options) {
         return keys;
       },
       getPrototypeOf() {
-        return win !== null ? objectGetPrototypeOf(win) : null;
+        return view.win !== null ? objectGetPrototypeOf(view.win) : null;
       },
       setPrototypeOf(_target, proto) {
-        return proto === (win !== null ? objectGetPrototypeOf(win) : null);
+        return proto === (view.win !== null ? objectGetPrototypeOf(view.win) : null);
       },
       preventExtensions() {
         return false;
       },
     });
+    weakMapSet(windowProxies, proxy, view);
     return {
       __proto__: null,
       proxy,
       update(nextRealm, nextWindow) {
         realm = nextRealm;
-        win = nextWindow;
+        view.win = nextWindow;
       },
     };
   }
@@ -3206,6 +3212,32 @@ function installDom(global, native, options) {
     defineHidden(target, name, wrapped);
   }
 
+  // HTML §7.2.3 WindowProxy [[DefineOwnProperty]]：同源时等同于在当前窗口上定义，允许不可配置的属性。
+  function installWindowDefiners() {
+    const nativeDefineProperties = intrinsicObject.defineProperties;
+    const onObject = {
+      defineProperty(target, key, desc) {
+        const win = proxiedWindow(target);
+        objectDefineProperty(win === null ? target : win, key, desc);
+        return target;
+      },
+      defineProperties(target, props) {
+        const win = proxiedWindow(target);
+        nativeDefineProperties(win === null ? target : win, props);
+        return target;
+      },
+    };
+    const onReflect = {
+      defineProperty(target, key, desc) {
+        const win = proxiedWindow(target);
+        return reflectDefineProperty(win === null ? target : win, key, desc);
+      },
+    };
+    installWrapper(intrinsicObject, 'defineProperty', objectDefineProperty, onObject.defineProperty);
+    installWrapper(intrinsicObject, 'defineProperties', nativeDefineProperties, onObject.defineProperties);
+    installWrapper(intrinsicReflect, 'defineProperty', reflectDefineProperty, onReflect.defineProperty);
+  }
+
   function isSmallArray(value) {
     const len = native.arrayLength(value);
     return len >= 0 && len <= ARRAY_NATIVE_LIMIT;
@@ -3768,6 +3800,8 @@ function installDom(global, native, options) {
   }
   if (typeof intrinsicArrayBuffer.prototype.slice === 'function') checkpointed(intrinsicArrayBuffer.prototype, 'slice');
 
+  installWindowDefiners();
+
   // 宿主入口：作为返回值交给 Rust 持有，不挂到全局。函数体只用初始化时捕获的原始实现，
   // 词典脚本改写 EventTarget.prototype 等只会影响它自己的监听器，不影响宿主点击的匹配结果
   // （选择器匹配在 Rust 侧完成）。
@@ -3842,6 +3876,7 @@ function installDom(global, native, options) {
     },
     makeWindow,
     bindWindow,
+    windowProxies,
     // anim_shim.js（Web Animations / CSS 动画与过渡）用的内部构件，只交给 Rust 转手，不挂到全局。
     animationHooks: {
       __proto__: null,
