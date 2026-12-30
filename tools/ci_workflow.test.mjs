@@ -112,6 +112,9 @@ test('WebKit 与 macOS 确定性共用一台 Mac，八平台的完整摘要和�
   assert.ok(compare.includes('[ "$MACOS" != success ]'));
   const streams = ['linux-x86_64', 'linux-i686', 'linux-aarch64', 'windows-x86_64', 'windows-i686',
     'windows-x86_64-skia', 'macos-arm64', 'android-x86_64'];
+  // 入口误判时导入表守卫会静默通过，各平台须先验证入口再运行守卫。
+  const entry = action.indexOf('run: node --test tools/entry_point.test.mjs');
+  assert.ok(entry > 0 && entry < action.indexOf('node crates/fl_engine/scripts/check_imports.mjs'));
   const hashes = [...compare.matchAll(/determinism-hash\/([a-z0-9_-]+)\.json/g)].map(m => m[1]);
   assert.deepEqual(hashes, streams);
   assert.deepEqual([...desktop.matchAll(/\{ name: ([a-z0-9_-]+), os:/g)].map(m => m[1]), streams.slice(0, 6));
@@ -174,6 +177,14 @@ test('必跑浏览器用例有部分跳过、空文件或漏测时，其他文�
   assert.equal(check([ok, sample]), 0);
   writeFileSync(sample, pass + "test('父用例', async t => { await t.test('子用例', { skip: true }, () => {}); });");
   assert.equal(check([ok, sample]), 1);
+  // 整组跳过或待办不计入用例数，同一文件的其他用例通过也不能掩盖。
+  for (const group of ["describe.skip('组', () => { it('甲', () => {}); });", "describe.todo('组', () => { it('甲', () => {}); });",
+    "describe('外', () => { describe('内', { skip: '缺依赖' }, () => { it('甲', () => {}); }); });"]) {
+    writeFileSync(sample, "import {describe, it} from 'node:test';it('通过', () => {});" + group);
+    assert.equal(check([ok, sample]), 1, group);
+  }
+  writeFileSync(sample, "import {describe, it} from 'node:test';describe('组', () => { it('通过', () => {}); });");
+  assert.equal(check([ok, sample]), 0);
   writeFileSync(sample, '');
   assert.equal(check([ok, sample]), 1);
   assert.equal(check([ok, ok]), 1);

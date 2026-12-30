@@ -15,5 +15,12 @@ export function isEntryPoint(metaUrl) {
     const real = realpathSync(p);
     return process.platform === 'win32' ? real.toLowerCase() : real;
   };
-  return norm(resolve(process.argv[1])) === norm(fileURLToPath(metaUrl));
+  const self = norm(fileURLToPath(metaUrl));
+  try {
+    return norm(resolve(process.argv[1])) === self;
+  } catch (error) {
+    // node -e 带位置参数时 argv[1] 是用户参数而不是脚本；不存在的路径不可能是入口。
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false;
+    throw error;
+  }
 }

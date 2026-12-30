@@ -37,7 +37,6 @@ mod cjk_spacing_layout;
 pub use chapter_flow::ChapterFlow;
 #[path = "column_layout.rs"]
 mod column_layout;
-pub(crate) use column_layout::principal_writing_mode;
 #[path = "inline_clone.rs"]
 mod inline_clone;
 #[path = "page_margin_layout.rs"]
@@ -545,10 +544,12 @@ struct LayoutContext<'a> {
     /// 分栏容器交给块流入口的栏高（块流入口取走，并以自己的临时原点为长条顶边）。
     pending_column_height: Option<f64>,
     /// 竖排块格式化上下文的浮动排除区（逻辑坐标：块向为距 BFC 根内容区块起始边的距离，
-    /// 行内向为距内容区顶边的距离；见 vertical_floats.rs）。
+    /// 行内向为物理 y；见 vertical_floats.rs）。
     vertical_exclusions: floats::ExclusionSpace,
     /// 当前竖排容器内容区块起始边在所属竖排 BFC 中的块向偏移。
     vertical_flow_base: f64,
+    /// 竖排浮动避让中正在进行的重排层数，限制嵌套内容的重复排版（见 `vertical_floats`）。
+    vertical_retries: usize,
     /// 原生分页的续排状态（page_reflow.rs）：首段记下兄弟块的排版摘要，续排段只排窗口内的块。
     reflow: Option<page_reflow::Reflow>,
     /// 首行样式替换、逐行浮动避让与首字下沉（inline_lines.rs）。

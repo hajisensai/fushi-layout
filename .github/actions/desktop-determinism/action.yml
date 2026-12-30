@@ -48,6 +48,10 @@ runs:
     - name: 构建引擎与对照工具
       shell: bash
       run: cargo build --locked --release $TARGET_ARGS $FEATURE_ARGS -p fl_engine -p fl_conformance
+    # 下面的守卫和转储脚本都靠 tools/entry_point.mjs 判断是否执行 main；误判时会不检查就以 0 退出，先在本平台验证。
+    - name: 命令行入口判断
+      shell: bash
+      run: node --test tools/entry_point.test.mjs
     # 链接结果层面的守卫：引擎二进制不得从平台 C 库导入超越函数与 fma（scripts/check_imports.mjs）。
     # windows-skia 构建另给出 Skia 静态库：Skia 自身对 CRT 数学函数的引用归属原生绘制端（只在
     # --painter windows-skia 下执行，比较的产物不经过它），其余禁用导入照样判红（check_imports.mjs 头注释）。

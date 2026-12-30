@@ -272,11 +272,8 @@ impl<'a> LayoutContext<'a> {
                         if let Some(&r) = self.box_rects.get(elem_id) {
                             let dx = item_x - r.x;
                             let dy = item_y - r.y;
-                            if dx.abs() > 1e-9 {
-                                self.shift_subtree_x(*elem_id, dx);
-                            }
-                            if dy.abs() > 1e-9 {
-                                self.shift_subtree_y(*elem_id, dy);
+                            if dx.abs() > 1e-9 || dy.abs() > 1e-9 {
+                                self.shift_atomic(*elem_id, dx, dy);
                             }
                         }
                         let item = &line_items[i];
@@ -518,8 +515,7 @@ impl<'a> LayoutContext<'a> {
                 // 基文里的原子盒：首项的对齐内缩在盒前（Blink `ApplyLeftAndRightExpansion`），
                 // 外边距盒的基线落在基文基线上；所属行内盒按字体高度覆盖该项的行内跨度。
                 if let Some(atom) = self.placing_atomic(&elem_id).filter(|_| !vertical) {
-                    self.shift_subtree_x(elem_id, origins[i]);
-                    self.shift_subtree_y(elem_id, baseline - atom.baseline);
+                    self.shift_atomic(elem_id, origins[i], baseline - atom.baseline);
                     let metrics = self.resolve_font_metrics(self.style(it.owner_elem));
                     let rect = Rect {
                         x: a,

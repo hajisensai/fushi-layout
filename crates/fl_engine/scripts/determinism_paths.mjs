@@ -26,6 +26,7 @@ export const ENGINE_PATHS = Object.freeze([
   /^conformance\/matrix\.toml$/, // 确定性转储用核心矩阵
   /^\.github\/workflows\/ci\.yml$/,
   /^\.github\/actions\/desktop-determinism\//,
+  /^tools\/entry_point(?:\.test)?\.mjs$/, // 矩阵各脚本据此决定是否执行 main，矩阵里也跑它的测试
 ]);
 
 /**

@@ -7,7 +7,8 @@
 //! 因此竖排的浮动用逻辑坐标登记在独立的 [`ExclusionSpace`]（`vertical_exclusions`）里：
 //! - 块向：距所属竖排 BFC 根内容区块起始边（rl 为右缘、lr 为左缘）的距离；
 //!   `vertical_flow_base` 是当前容器内容区块起始边在这个坐标系里的偏移；
-//! - 行内向：距内容区顶边的距离。`float: left` 是 line-left，竖排里就是上方。
+//! - 行内向：物理 y，与横排的行内坐标一样是绝对坐标，嵌套容器的内边距不会使浮动与行、块
+//!   错位。`float: left` 是 line-left，竖排里就是上方。
 //!
 //! 块级浮动、`clear`、行内浮动与列（竖排的行盒）的逐列可用高度都在这里处理；
 //! 列宽的逐列区间与横排一样经由 `line_width_at` 交给断行。
@@ -17,12 +18,18 @@ use super::floats::{
 };
 use super::{line_indent, rejoin_cluster_fragments, trim_trailing_spaces};
 use super::{
-    ComputedStyle, InlineItem, LayoutContext, LengthOrAuto, LineInfo, VerticalInlineSpace,
+    ComputedStyle, InlineItem, LayoutContext, LengthOrAuto, LineInfo, VerticalBlockResult,
+    VerticalInlineSpace,
 };
-use crate::dom::NodeId;
-use crate::style::{FloatSide, WritingMode};
+use crate::dom::{NodeId, NodeKind};
+use crate::style::{Display, FloatSide, WritingMode};
 
 const EPS: f64 = 1e-9;
+
+/// 避让浮动的重排最多嵌套的层数。每层格式化上下文都重试时，总次数会随嵌套深度指数增长；
+/// 到达上限后不再试排，独立格式化上下文直接放到能容纳整个包含块宽度的位置
+/// （CSS 2.1 §9.5 允许改放到浮动之下），总次数因此是深度的多项式。
+pub(super) const MAX_VERTICAL_RETRIES: usize = 2;
 
 /// 进入竖排块容器前保存的外层排除区与块向基准。
 pub(super) struct SavedVerticalSpace(Option<(ExclusionSpace, f64)>);
@@ -114,9 +121,13 @@ impl LayoutContext<'_> {
         if let Some(c) = self.vertical_exclusions.clearance_offset(s.clear) {
             top = top.max(c);
         }
-        let opp = self
-            .vertical_exclusions
-            .find_opportunity(top, 0., inline_size, outer_inline, 0.);
+        let opp = self.vertical_exclusions.find_opportunity(
+            top,
+            content_y,
+            content_y + inline_size,
+            outer_inline,
+            0.,
+        );
         let inline_start = if s.float == FloatSide::Left {
             opp.left
         } else {
@@ -126,7 +137,7 @@ impl LayoutContext<'_> {
         let res = self.layout_vertical_block(
             id,
             0.,
-            content_y + inline_start + mt,
+            inline_start + mt,
             VerticalInlineSpace::definite(inline_size).with_fixed(height_override),
             true,
             false,
@@ -146,6 +157,160 @@ impl LayoutContext<'_> {
     pub(super) fn vertical_clearance(&self, id: NodeId) -> Option<f64> {
         self.vertical_exclusions
             .clearance_offset(self.style(id).clear)
+    }
+
+    /// CSS 2.1 §9.5：竖排中建立独立格式化上下文的流内块，边框盒不能与本 BFC 中浮动的外边距盒
+    /// 重叠。与横排 `place_beside_floats` 相同，自 `top`（边框盒块起始的假设位置，BFC 逻辑坐标）
+    /// 起逐个机会试排，直到边框盒在整个块向范围内都不碰到浮动。
+    ///
+    /// `cb` 是包含块内容区的（顶边, 行内尺寸）。百分比仍相对包含块，自动尺寸、对齐与自动外边距
+    /// 只用机会内的空间；正的相邻外边距可以与浮动区域重叠。采用的那次试排直接作为最终结果，
+    /// 嵌套的格式化上下文不会逐层重复排版。
+    ///
+    /// 返回排版结果、对齐所用的行内区间（起点, 尺寸）与被浮动推后的边框盒块起始。
+    pub(super) fn layout_beside_vertical_floats(
+        &mut self,
+        child: NodeId,
+        cb: (f64, f64),
+        top: f64,
+        rtl: bool,
+        writing_mode: WritingMode,
+    ) -> (VerticalBlockResult, (f64, f64), Option<f64>) {
+        let (content_y, inline_size) = cb;
+        let style = self.vertical_child_style(child, inline_size);
+        let vp =
+            style.padding[0] + style.padding[2] + style.border_width[0] + style.border_width[2];
+        let fixed = self.resolve_length_raw(style.height, Some(inline_size));
+        let required = Self::to_content_size(fixed.unwrap_or(0.), vp, style.box_sizing);
+        let required = self.clamp_content_height(required, &style, Some(inline_size), vp) + vp;
+        let mut min_size = required.max(1. / 64.);
+        let limit = content_y + inline_size;
+        let (before, after) = (style.margin[0].max(0.), style.margin[2].max(0.));
+        let annotation = (self.vertical_annotation_space, self.vertical_annotation_end);
+        let outer_retries = self.vertical_retries;
+        let (mut rounds, block_size) = if outer_retries < MAX_VERTICAL_RETRIES {
+            (2 * self.vertical_exclusions.len() + 1, 0.)
+        } else {
+            min_size = min_size.max(inline_size);
+            (0, f64::INFINITY)
+        };
+        let mut opp = self
+            .vertical_exclusions
+            .find_opportunity(top, content_y, limit, min_size, block_size);
+        loop {
+            let inset = (opp.left - content_y - before).max(0.);
+            let inset_end = (limit - opp.right - after).max(0.);
+            let band = (content_y + inset, (inline_size - inset - inset_end).max(0.));
+            let checkpoint = self.flow_checkpoint();
+            let space = VerticalInlineSpace {
+                available: band.1,
+                ..VerticalInlineSpace::definite(inline_size)
+            };
+            let res = self.with_resolved_box(child, &style, |ctx| {
+                ctx.layout_vertical_block(child, 0., band.0, space, false, false, writing_mode)
+            });
+            let pushed = (opp.top > top + EPS).then_some(opp.top);
+            let size = self.box_rects.get(&child).map_or(0., |r| r.height);
+            let start = band.0 + Self::flow_inline_offset(&style, [0, 2], band.1, size, rtl);
+            let extent = res.border_width;
+            let (l, r) = self
+                .vertical_exclusions
+                .band(opp.top, opp.top + extent, content_y, limit);
+            // 边框盒按 1/64 px 取整，允许同样大小的误差。
+            let slack = 1. / 64.;
+            if l <= start + slack && start + size <= r + slack || rounds == 0 {
+                self.vertical_retries = outer_retries;
+                return (res, band, pushed);
+            }
+            rounds -= 1;
+            min_size = min_size.max(size.min(inline_size));
+            let next = self
+                .vertical_exclusions
+                .find_opportunity(opp.top, content_y, limit, min_size, extent);
+            if next == opp {
+                // 已没有浮动可以让开：就地放下（溢出）。
+                self.vertical_retries = outer_retries;
+                return (res, band, pushed);
+            }
+            self.vertical_retries = outer_retries + 1;
+            self.restore_flow(checkpoint);
+            (self.vertical_annotation_space, self.vertical_annotation_end) = annotation;
+            opp = next;
+        }
+    }
+
+    /// 竖排流内子盒的样式，四边百分比已按包含块的行内尺寸解析（CSS Writing Modes 4 §7.2）。
+    pub(super) fn vertical_child_style(&self, child: NodeId, inline_size: f64) -> ComputedStyle {
+        let mut style = self.style(child).clone();
+        style.resolve_box_percentages(inline_size);
+        style.padding_pct = Default::default();
+        style.margin_pct = Default::default();
+        style
+    }
+
+    /// 竖排块排版前可知的块起始外边距：没有边框、内边距隔断时，与首个流内块级子盒的外边距折叠
+    /// （CSS 2.1 §8.3.1）。浮动与独立格式化上下文须在最终的块向位置求交，不能等子盒排完再平移。
+    pub(super) fn vertical_start_margin(
+        &self,
+        id: NodeId,
+        inline_size: f64,
+        writing_mode: WritingMode,
+    ) -> f64 {
+        let side = if writing_mode == WritingMode::VerticalLr {
+            3
+        } else {
+            1
+        };
+        let mut chain = vec![self.style(id).resolved_margin(side, inline_size)];
+        let mut current = id;
+        loop {
+            let style = self.style(current);
+            if self.independent_fc_in(current, writing_mode)
+                || style.border_width[side] > 0.
+                || style.resolved_padding(side, inline_size) > 0.
+            {
+                break;
+            }
+            let Some(child) = self.first_vertical_block_child(current) else {
+                break;
+            };
+            // 有清除间隙的子盒不与父盒折叠。
+            if self.vertical_clearance(child).is_some() {
+                break;
+            }
+            chain.push(self.style(child).resolved_margin(side, inline_size));
+            current = child;
+        }
+        // 与排版相同，自内向外逐层折叠。
+        chain
+            .into_iter()
+            .rev()
+            .reduce(|inner, own| super::collapse_margins(own, inner))
+            .unwrap_or(0.)
+    }
+
+    /// 首个流内内容是块级盒时返回它；先遇到行内内容时返回 `None`。
+    fn first_vertical_block_child(&self, id: NodeId) -> Option<NodeId> {
+        let mut stack: Vec<NodeId> = self.dom.node(id).children.iter().rev().copied().collect();
+        while let Some(child) = stack.pop() {
+            match &self.dom.node(child).kind {
+                NodeKind::Text(text) if !text.trim().is_empty() => return None,
+                NodeKind::Element { .. } => {
+                    let style = self.style(child);
+                    match style.display {
+                        Display::None => {}
+                        Display::Contents => {
+                            stack.extend(self.dom.node(child).children.iter().rev().copied());
+                        }
+                        _ if style.position.out_of_flow() || self.is_float_box(child) => {}
+                        Display::Block | Display::ListItem | Display::Flex => return Some(child),
+                        _ => return None,
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// 竖排行内内容在浮动旁断列：与横排 `break_lines_around_floats` 相同的不动点迭代，
@@ -189,7 +354,7 @@ impl LayoutContext<'_> {
             Vec::new(),
             base,
             column,
-            0.0..max_height,
+            content_y..content_y + max_height,
             capacity,
             &rounds,
         );
@@ -235,9 +400,13 @@ impl LayoutContext<'_> {
                 };
                 let used = prefix(self, first_end);
                 let skip = rounds.clearance(i, b, &self.vertical_exclusions);
-                let mut slot =
-                    self.vertical_exclusions
-                        .line_slot(b + skip, width, 0., max_height, Some(used));
+                let mut slot = self.vertical_exclusions.line_slot(
+                    b + skip,
+                    width,
+                    content_y,
+                    content_y + max_height,
+                    Some(used),
+                );
                 slot.skip += skip;
                 let col_b = b + slot.skip;
                 let is_last = i + 1 == lines.len();
@@ -262,9 +431,13 @@ impl LayoutContext<'_> {
                             .is_none_or(|c| c <= col_b + EPS);
                     if fits {
                         place(self, f, col_b, &mut placed);
-                        let narrowed = self
-                            .vertical_exclusions
-                            .line_slot(col_b, width, 0., max_height, None);
+                        let narrowed = self.vertical_exclusions.line_slot(
+                            col_b,
+                            width,
+                            content_y,
+                            content_y + max_height,
+                            None,
+                        );
                         slot = LineSlot {
                             skip: slot.skip,
                             ..narrowed
@@ -286,7 +459,7 @@ impl LayoutContext<'_> {
                 next,
                 b,
                 column,
-                0.0..max_height,
+                content_y..content_y + max_height,
                 capacity,
                 &rounds,
             );
