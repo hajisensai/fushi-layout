@@ -52,20 +52,34 @@ fn overfull_candidates_stop_the_scan_whatever_the_line_contains() {
             Box::new(|n: usize| format!("{} {image} {}", words(20), words(n)))
                 as Box<dyn Fn(usize) -> String>,
         ),
-        ("段末图片", "width:320px", Box::new(|n| format!("{} {image}", words(n)))),
-        ("负字距", "width:320px;letter-spacing:-.2px", Box::new(words)),
+        (
+            "段末图片",
+            "width:320px",
+            Box::new(|n| format!("{} {image}", words(n))),
+        ),
+        (
+            "负字距",
+            "width:320px;letter-spacing:-.2px",
+            Box::new(words),
+        ),
         ("负词距", "width:320px;word-spacing:-1px", Box::new(words)),
         (
             "负边距",
             "width:320px",
             Box::new(|n| {
-                format!("{} <b style='margin-left:-8px'>aaa</b> {}", words(20), words(n))
+                format!(
+                    "{} <b style='margin-left:-8px'>aaa</b> {}",
+                    words(20),
+                    words(n)
+                )
             }),
         ),
         ("软连字符", "width:320px", Box::new(shy)),
-        ("竖排图片", "height:320px;writing-mode:vertical-rl", Box::new(|n| {
-            format!("{} {image} {}", words(20), words(n))
-        })),
+        (
+            "竖排图片",
+            "height:320px;writing-mode:vertical-rl",
+            Box::new(|n| format!("{} {image} {}", words(20), words(n))),
+        ),
     ] {
         for wrap in ["auto", "balance"] {
             let css = format!("{css};text-wrap-style:{wrap}");

@@ -122,3 +122,26 @@ fn assigned_boxes_keep_their_percentage_basis_for_all_four_sides() {
         check(&item.children[0], [x + 16., 32., 116., 5.]);
     }
 }
+
+#[test]
+fn relative_block_axis_percentages_need_a_definite_containing_block() {
+    // CSS 2.2 §9.3.2：包含块高度由内容决定时，top / bottom 的百分比按 auto 处理。
+    // 三个包含块依次为：高度自动、只有最小高度、高度 100px（50% 即 50px）。
+    let item = |side: &str| format!("<div style='position:relative;{side}:50%;height:10px'></div>");
+    let b = body(&format!(
+        "<div>{}<div style='height:90px'></div></div><div style='min-height:100px'>{}</div><div style='height:100px'>{}</div>",
+        item("bottom"),
+        item("top"),
+        item("top"),
+    ));
+    check(&b.children[0].children[0], [0., 0., 400., 10.]);
+    check(&b.children[1].children[0], [0., 100., 400., 10.]);
+    check(&b.children[2].children[0], [0., 250., 400., 10.]);
+    // 竖排的块轴是水平轴：宽度自动时 left 的百分比按 auto，行内轴的 top 仍按高度 60px 求值。
+    let b = body(
+        "<div style='writing-mode:vertical-rl;height:60px'><div style='position:relative;left:50%;top:50%;width:10px'></div><div style='width:90px'></div></div>",
+    );
+    let row = &b.children[0];
+    assert_eq!(row.children[0].rect.x - row.rect.x, 90.);
+    assert_eq!(row.children[0].rect.y, 30.);
+}

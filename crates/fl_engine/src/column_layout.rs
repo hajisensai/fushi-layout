@@ -38,6 +38,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// 空间缺口小于它时视为没有缺口，吸收 1/64 px 网格上的舍入误差。
 const EPSILON: f64 = 1e-6;
 
+/// CSS Fragmentation 3：为保证推进，碎片容器的块向尺寸至少按 1px 计，不论其使用值。
+pub(super) fn fragmentainer_size(used: f64) -> f64 {
+    used.max(1.)
+}
+
 #[path = "column_pages.rs"]
 mod column_pages;
 use column_pages::{Rows, Trials};
@@ -751,6 +756,12 @@ impl Columns<'_> {
         self.top + libm::fmax(height - self.shrink, 0.)
     }
 
+    /// `y` 是否已离开碎片容器的块起点。换栏时平移量由减法得到，加回源位置后可能差最后一位，
+    /// 不能把这点差值当成内容前的空间，否则在栏顶还会再次断开，永远不推进。
+    fn past_start(self, y: f64) -> bool {
+        y > self.top + EPSILON
+    }
+
     /// `box-decoration-break: clone` 的盒在每段重复块轴两端的边框与内边距，
     /// 其内容在每个碎片容器里可用的块向范围相应缩小。
     fn inset(self, start: f64, end: f64) -> Self {
@@ -1091,10 +1102,20 @@ fn line_appeal(before: usize, after: usize, orphans: usize, widows: usize) -> Ap
 
 /// Blink `ContentRuns::DistributeImplicitBreaks`：强制断点切出的内容段之外，剩余的隐式断点
 /// 逐个分给当前单栏最高的段，返回分配后最高的单栏高度。
+///
+/// 逐个分配就是在 Σkᵢ ≤ `count` 下使 max(runsᵢ / kᵢ) 最小。取 kᵢ = ⌈runsᵢ·(count − n) / Σruns⌉
+/// 总放得下，因此最优解里 kᵢ 不小于 runsᵢ·(count − n) / Σruns。从这个下界起步，剩余的分配次数
+/// 只与内容段数有关，不随栏数增长（栏数由容器宽度除以栏宽得出，没有上限）。
 fn distribute_implicit_breaks(runs: &[f64], count: usize) -> f64 {
-    let mut breaks = vec![0usize; runs.len()];
+    let spare = count.saturating_sub(runs.len());
+    let total: f64 = runs.iter().sum();
+    let mut breaks: Vec<usize> = runs
+        .iter()
+        // 多退一格，吸收乘除的舍入误差。
+        .map(|r| ((r / total * spare as f64) as usize).saturating_sub(2))
+        .collect();
     let column = |i: usize, breaks: &[usize]| runs[i] / (breaks[i] + 1) as f64;
-    for _ in runs.len()..count {
+    for _ in breaks.iter().sum::<usize>()..spare {
         let mut tallest: Option<usize> = None;
         for i in 0..runs.len() {
             if tallest.is_none_or(|t| column(i, &breaks[..]) > column(t, &breaks[..])) {
@@ -1102,8 +1123,9 @@ fn distribute_implicit_breaks(runs: &[f64], count: usize) -> f64 {
             }
         }
         match tallest {
-            Some(i) => breaks[i] += 1,
-            None => break,
+            // 各段都没有高度时再分也不变。
+            Some(i) if runs[i] > 0. => breaks[i] += 1,
+            _ => break,
         }
     }
     (0..runs.len())
@@ -1208,7 +1230,7 @@ impl LayoutContext<'_> {
         let flow = Flow::of(wm);
         Columns {
             top,
-            height,
+            height: fragmentainer_size(height),
             shrink: 0.,
             stride: Stride {
                 columns: style.columns.stride(available, style.font_size),
@@ -1292,7 +1314,7 @@ impl LayoutContext<'_> {
         //    （Blink `StretchColumnBlockSize`）。
         // 只有实际栏高严格增加才会再试，且每轮至少越过一个不可分片段的缺口。
         let settled = loop {
-            cols.height = height;
+            cols.height = fragmentainer_size(height);
             let pass = self.settle(root, cols);
             if pass.end.column < count {
                 break pass;
@@ -2109,7 +2131,7 @@ impl LayoutContext<'_> {
                 let text_top = flow.start(r) + self.box_start_inset(flow, id) + dy;
                 let (orphans, widows) = (style.orphans as usize, style.widows as usize);
                 for (k, &(offset, _)) in lines.iter().enumerate().take(count).skip(1) {
-                    if text_top + offset > cols.top {
+                    if cols.past_start(text_top + offset) {
                         let appeal = line_appeal(k, count - k, orphans, widows);
                         pass.offer(BreakAt::Line(id, k), appeal, column);
                     }
@@ -2122,7 +2144,7 @@ impl LayoutContext<'_> {
                     let junction = self
                         .break_after(p, cols)
                         .join(self.break_before(child, cols));
-                    if flow.start(c) + dy > cols.top {
+                    if cols.past_start(flow.start(c) + dy) {
                         let appeal = if cols.avoid_break(junction, column) {
                             Appeal::ViolatingAvoid
                         } else {
@@ -2173,7 +2195,7 @@ impl LayoutContext<'_> {
             } else {
                 Appeal::Perfect
             };
-            if !forced && index > 0 && cols.flow.start(r) + pos.dy > cols.top {
+            if !forced && index > 0 && cols.past_start(cols.flow.start(r) + pos.dy) {
                 pass.offer(BreakAt::Before(child), appeal, pos.column);
             }
             let target = forced.then(|| {
@@ -2205,7 +2227,7 @@ impl LayoutContext<'_> {
                 column,
             ) > 0.;
         }
-        if y > cols.top + EPSILON {
+        if cols.past_start(y) {
             return false;
         }
         let Some(first) = self.column_blocks(id).and_then(|v| v.first().copied()) else {
@@ -2263,7 +2285,7 @@ impl LayoutContext<'_> {
             pass.mark_start(pos.column, Some(ResumeAt::Before(id)));
             cols.claim(pos.column, name.as_deref());
             y = start + pos.dy;
-        } else if y > cols.top {
+        } else if cols.past_start(y) {
             let early = pass.early.contains(&BreakAt::Before(id));
             let fits = y + overflow_size <= cols.end_at(pos.column);
             if early || (!fits && (avoid || atom || self.starts_in_next(id, y, cols, pos.column))) {
@@ -2488,7 +2510,15 @@ impl LayoutContext<'_> {
             let bottom = if index == box_end_pos.column {
                 bottom
             } else {
-                cols.end_at(index)
+                // 接续排版的前导区没有末端，这一段到已放进去的内容为止。盒矩形必须有限，
+                // 否则绘制和按包含块求百分比都会得到无穷坐标。
+                let end = cols.end_at(index);
+                if end.is_finite() {
+                    end
+                } else {
+                    let extent = pass.probe.extents.get(index).copied().unwrap_or(0.);
+                    (pass.origin + extent).max(top)
+                }
             };
             // 一个有高度的空盒也会在中间栏产生片段，不能只看它的最后一栏。
             if bottom > top + EPSILON {
@@ -2701,7 +2731,7 @@ impl LayoutContext<'_> {
                         cols.claim(pos.column, used.as_deref());
                         continue;
                     }
-                    if top + lines[start].0 + pos.dy > cols.top {
+                    if cols.past_start(top + lines[start].0 + pos.dy) {
                         // 一行也放不下且不在碎片容器顶部：等于在本盒之前断开。
                         if pass.natural_break(entry, pos.column, Some(shortage)) {
                             return *pos;
@@ -2861,5 +2891,56 @@ impl LayoutContext<'_> {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 逐个把隐式断点分给当前最高的段，作为对照。
+    fn one_by_one(runs: &[f64], count: usize) -> f64 {
+        let mut parts = vec![1_usize; runs.len()];
+        let height = |i: usize, parts: &[usize]| runs[i] / parts[i] as f64;
+        for _ in runs.len()..count {
+            let tallest = (0..runs.len())
+                .max_by(|&a, &b| height(a, &parts).total_cmp(&height(b, &parts)))
+                .unwrap();
+            parts[tallest] += 1;
+        }
+        (0..runs.len())
+            .map(|i| height(i, &parts))
+            .fold(0., f64::max)
+    }
+
+    #[test]
+    fn implicit_breaks_match_one_by_one_distribution() {
+        let sets: [&[f64]; 5] = [
+            &[100.],
+            &[300., 100.],
+            &[0., 7., 0.],
+            &[10., 10., 10.],
+            &[1., 999., 33.3, 0.4],
+        ];
+        for runs in sets {
+            for count in 1..60 {
+                assert_eq!(
+                    distribute_implicit_breaks(runs, count),
+                    one_by_one(runs, count),
+                    "{runs:?} / {count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn implicit_break_cost_does_not_depend_on_the_column_count() {
+        // 400 / 2^40 整除：两段各得 3/4 与 1/4 的栏。逐个分配需要 2^40 步。
+        let count = 1_usize << 40;
+        assert_eq!(
+            distribute_implicit_breaks(&[300., 100.], count),
+            400. / count as f64
+        );
+        assert_eq!(distribute_implicit_breaks(&[0., 0.], count), 0.);
     }
 }

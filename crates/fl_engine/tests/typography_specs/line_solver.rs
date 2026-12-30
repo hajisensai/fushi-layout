@@ -55,7 +55,10 @@ fn glyphs(node: &BoxNode, vertical: bool, annotation: bool) -> Vec<(i64, i64, St
         .filter_map(|c| {
             let r = c.rects.last()?;
             let (inline, block) = if vertical {
-                (r.y - node.rect.y, node.rect.x + node.rect.width - r.x - r.width / 2.)
+                (
+                    r.y - node.rect.y,
+                    node.rect.x + node.rect.width - r.x - r.width / 2.,
+                )
             } else {
                 (r.x - node.rect.x, r.y + r.height / 2. - node.rect.y)
             };
@@ -95,7 +98,10 @@ fn a_split_ruby_column_keeps_anchors_past_the_dropped_trailing_space() {
         for wrap in ["auto", "pretty", "balance", "stable"] {
             for vertical in [false, true] {
                 for nested in [false, true] {
-                    let css = format!("{};word-break:break-all;text-wrap-style:{wrap}", axis(vertical, 64));
+                    let css = format!(
+                        "{};word-break:break-all;text-wrap-style:{wrap}",
+                        axis(vertical, 64)
+                    );
                     let text = if nested {
                         format!("\n<span>{ruby}{tail}</span>\n")
                     } else {
@@ -114,7 +120,10 @@ fn a_split_ruby_column_keeps_anchors_past_the_dropped_trailing_space() {
         }
     }
     // 空行内元素的矩形落在末行末字之后。
-    let p = paragraph("width:80px;word-break:break-all", &format!("{ruby}c <b></b>"));
+    let p = paragraph(
+        "width:80px;word-break:break-all",
+        &format!("{ruby}c <b></b>"),
+    );
     assert_eq!(rows(&p, false).last().unwrap(), "bbc");
     let b = p.children.iter().find(|n| n.tag == "b").unwrap().rect;
     assert_eq!((b.x, (b.y / 40.).floor(), b.width), (48., 2., 0.));
@@ -124,7 +133,8 @@ fn a_split_ruby_column_keeps_anchors_past_the_dropped_trailing_space() {
 fn split_ruby_columns_continue_across_columns_and_pages() {
     // 每行 4em，每栏或每页两行。第 i 个基文字在第 i/8 栏、第 i/4%2 行，
     // 注音 12px 前后各半，始终与对应基文同栏同行。段尾附带被丢弃的空格与空元素。
-    let text = "<ruby>aaaaaaaaaaaaaaaaaa<rt>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</rt></ruby>bb <b></b>\n";
+    let text =
+        "<ruby>aaaaaaaaaaaaaaaaaa<rt>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</rt></ruby>bb <b></b>\n";
     for vertical in [false, true] {
         for wrap in ["auto", "balance", "stable"] {
             let place = |i: usize, em: f64, per: usize| {
@@ -166,24 +176,43 @@ fn split_ruby_columns_continue_across_columns_and_pages() {
             let label = format!("{vertical} {wrap}");
 
             let (mode, size, step) = if vertical {
-                ("writing-mode:vertical-rl;", "width:80px;height:192px", (0., 64.))
+                (
+                    "writing-mode:vertical-rl;",
+                    "width:80px;height:192px",
+                    (0., 64.),
+                )
             } else {
                 ("", "width:192px;height:80px", (64., 0.))
             };
-            let html = ahem(&format!("word-break:break-all;text-wrap-style:{wrap}"), text).replace(
+            let html = ahem(
+                &format!("word-break:break-all;text-wrap-style:{wrap}"),
+                text,
+            )
+            .replace(
                 "<p>",
                 &format!("<div style='{mode}{size};columns:3;column-gap:0;column-fill:auto'><p>"),
             );
             let out = render_html(&html, root, &options).unwrap();
-            check(&out.layout_dump.root.children[1], step, 80., &format!("分栏 {label}"));
+            check(
+                &out.layout_dump.root.children[1],
+                step,
+                80.,
+                &format!("分栏 {label}"),
+            );
 
             let (page, mode) = if vertical {
                 ("80px 64px", "html{writing-mode:vertical-rl}")
             } else {
                 ("64px 80px", "")
             };
-            let html = ahem(&format!("word-break:break-all;text-wrap-style:{wrap}"), text)
-                .replace("<style>", &format!("<style>@page{{size:{page};margin:0}}{mode}"));
+            let html = ahem(
+                &format!("word-break:break-all;text-wrap-style:{wrap}"),
+                text,
+            )
+            .replace(
+                "<style>",
+                &format!("<style>@page{{size:{page};margin:0}}{mode}"),
+            );
             let out =
                 fl_engine::render_html_paged(&html, root, &options, &PageOptions::new()).unwrap();
             assert_eq!(out.pages.len(), 3, "分页 {label}");
@@ -208,16 +237,40 @@ fn overflow_wrap_applies_at_both_sides_of_a_ruby_column() {
         let ruby = |s: &str| format!("<ruby style='word-break:normal'>{s}<rt>x</rt></ruby>");
         for (text, wrap, expected) in [
             // 都断两次。末行不计时 4|5|3 的余白为 1，balance 计入末行，4|4|4 为 3。
-            (format!("aaaa{}cccc", ruby("bbbb")), "auto", vec!["aaaa", "bbbbc", "ccc"]),
-            (format!("aaaa{}cccc", ruby("bbbb")), "stable", vec!["aaaa", "bbbbc", "ccc"]),
-            (format!("aaaa{}cccc", ruby("bbbb")), "balance", vec!["aaaa", "bbbb", "cccc"]),
-            (format!("aaaaa{}", ruby("bbbb")), "auto", vec!["aaaaa", "bbbb"]),
-            (format!("{}cccc", ruby("bbbbb")), "auto", vec!["bbbbb", "cccc"]),
+            (
+                format!("aaaa{}cccc", ruby("bbbb")),
+                "auto",
+                vec!["aaaa", "bbbbc", "ccc"],
+            ),
+            (
+                format!("aaaa{}cccc", ruby("bbbb")),
+                "stable",
+                vec!["aaaa", "bbbbc", "ccc"],
+            ),
+            (
+                format!("aaaa{}cccc", ruby("bbbb")),
+                "balance",
+                vec!["aaaa", "bbbb", "cccc"],
+            ),
+            (
+                format!("aaaaa{}", ruby("bbbb")),
+                "auto",
+                vec!["aaaaa", "bbbb"],
+            ),
+            (
+                format!("{}cccc", ruby("bbbbb")),
+                "auto",
+                vec!["bbbbb", "cccc"],
+            ),
             // 已有空格断点时不得应急断开。
             (format!("aa {}c", ruby("bbbb")), "auto", vec!["aa", "bbbbc"]),
         ] {
             let css = format!("{axis};overflow-wrap:anywhere;text-wrap-style:{wrap}");
-            assert_eq!(rows(&paragraph(&css, &text), vertical), expected, "{css} {text}");
+            assert_eq!(
+                rows(&paragraph(&css, &text), vertical),
+                expected,
+                "{css} {text}"
+            );
         }
         // 未声明 overflow-wrap 时柱侧没有断点。
         let text = format!("aaaa{}", ruby("bbbb"));
@@ -254,7 +307,10 @@ fn long_bases_break_when_the_annotation_has_nothing_left_to_split() {
     let b = |n: usize| "b".repeat(n);
     for vertical in [false, true] {
         for wrap in ["auto", "pretty", "stable"] {
-            let css = format!("{};word-break:break-all;text-wrap-style:{wrap}", axis(vertical, 160));
+            let css = format!(
+                "{};word-break:break-all;text-wrap-style:{wrap}",
+                axis(vertical, 160)
+            );
             let split = |text: &str| {
                 let p = paragraph(&css, text);
                 (rows(&p, vertical), glyphs(&p, vertical, true))
@@ -290,7 +346,10 @@ fn long_bases_break_when_the_annotation_has_nothing_left_to_split() {
             assert_eq!(lines, ["a".repeat(8), "cccc".into()], "{css}");
         }
         // 前文占去半行，末行计入 balance：a5+b5 | b10 的余白为零。
-        let css = format!("{};word-break:break-all;text-wrap-style:balance", axis(vertical, 160));
+        let css = format!(
+            "{};word-break:break-all;text-wrap-style:balance",
+            axis(vertical, 160)
+        );
         let p = paragraph(&css, &format!("aaaaa<ruby>{}<rt>x</rt></ruby>", b(15)));
         assert_eq!(rows(&p, vertical), [format!("aaaaa{}", b(5)), b(10)]);
     }
@@ -300,7 +359,11 @@ fn long_bases_break_when_the_annotation_has_nothing_left_to_split() {
 fn exhausted_annotations_resume_on_later_pages() {
     // 页宽从 4em 变为 6em，每页一行。续排点之前的注音已经用完，不得重排到后页。
     for (rt, readings) in [("", 0), ("x", 1), ("xy", 2)] {
-        let html = ahem("", &format!("<ruby>{}<rt>{rt}</rt></ruby>c", "b".repeat(15))).replace(
+        let html = ahem(
+            "",
+            &format!("<ruby>{}<rt>{rt}</rt></ruby>c", "b".repeat(15)),
+        )
+        .replace(
             "<style>",
             "<style>@page{size:64px 45px;margin:0}@page:left{size:96px 45px}",
         );
@@ -457,7 +520,10 @@ fn repeated_solving_rounds_do_not_reuse_stale_ruby_slices() {
     for rt in ["", "<rt></rt>", "<rt>xxxxxxxxxxxxxx</rt>"] {
         for vertical in [false, true] {
             for wrap in ["auto", "pretty", "balance"] {
-                let css = format!("{};text-align:justify;text-wrap-style:{wrap}", axis(vertical, 48));
+                let css = format!(
+                    "{};text-align:justify;text-wrap-style:{wrap}",
+                    axis(vertical, 48)
+                );
                 let text = format!(
                     "aa<ruby>{}{rt}<rtc>yyyyyyyyyyyyyy</rtc></ruby>&shy;cccccccccccc",
                     "b".repeat(23)

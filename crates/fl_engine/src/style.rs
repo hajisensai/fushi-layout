@@ -594,7 +594,9 @@ impl LengthPercentage {
     pub fn resolve(&self, percent_base: Option<f64>) -> f64 {
         match self {
             Self::Px(v) => *v,
-            Self::Percent(p) => percent_base.map_or(0.0, |b| b * p / 100.0),
+            Self::Percent(p) => {
+                percent_base.map_or(0.0, |b| crate::css_math::saturate_length(b * p / 100.0))
+            }
             Self::Expr(expr) => {
                 let eval_ctx = LengthContext {
                     percent_base: Some(percent_base.unwrap_or(0.0)),

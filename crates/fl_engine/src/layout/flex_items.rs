@@ -33,6 +33,23 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// CSS Sizing 3 §5.2.1：求容器的内在尺寸时，项目四边的循环百分比按 0 求值。上一次排版
+    /// 留下的项目使用样式已把百分比换成长度，试算期间要移开，否则浮动旁的断行等反复排版会以
+    /// 上次的结果为起点，容器一轮比一轮宽。
+    pub(super) fn with_unresolved_items<R>(
+        &mut self,
+        items: &[NodeId],
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let saved: Vec<_> = items
+            .iter()
+            .filter_map(|&c| Some((c, self.item_styles.remove(&c)?)))
+            .collect();
+        let result = f(self);
+        self.item_styles.extend(saved);
+        result
+    }
+
     /// 未被块化时是行内级的流内元素（行内、行内块、行内弹性、ruby）。
     pub(super) fn is_inline_level_in_flow(&self, id: NodeId) -> bool {
         let s = self.style(id);

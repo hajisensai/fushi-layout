@@ -920,3 +920,28 @@ fn margin_box_content_gradient_uses_the_boxs_own_font_size() {
     };
     assert_eq!([red("1em"), red("32px"), red("16px")], [32, 32, 16]);
 }
+
+#[test]
+fn a_box_resumed_on_a_narrower_page_keeps_finite_geometry() {
+    // 首页比后续页宽，从第 1 页起接续重排：已排过的部分没有末端，盒矩形仍须有限。
+    // 边框 20 + 高 230 - 上边距 7 = 243px，每页 100px，共三页。
+    let out = paged(
+        "@page{size:200px 100px;margin:0} @page:first{size:300px 100px}",
+        "<div style='margin-top:-7px;border:10px solid;height:230px;position:relative;bottom:10%'></div>",
+        &PageOptions::default(),
+    );
+    assert_eq!(out.pages.len(), 3);
+    let boxed = &out.output.layout_dump.root.children[1].children[0];
+    assert!(
+        [
+            boxed.rect.x,
+            boxed.rect.y,
+            boxed.rect.width,
+            boxed.rect.height
+        ]
+        .iter()
+        .all(|v| v.is_finite()),
+        "{:?}",
+        boxed.rect
+    );
+}

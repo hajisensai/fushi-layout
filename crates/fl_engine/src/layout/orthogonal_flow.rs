@@ -206,12 +206,16 @@ impl<'a> LayoutContext<'a> {
                 .1;
             return (h, h);
         }
-        if style.grid.active {
-            return self.vertical_intrinsic_grid(id, style);
-        }
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
-        if matches!(style.display, Display::Flex | Display::InlineFlex) && !style.grid.active {
-            return self.vertical_flex_intrinsic_heights(id, style, &children);
+        if style.grid.active {
+            return self.with_unresolved_items(&children, |ctx| {
+                ctx.vertical_intrinsic_grid(id, style, &children)
+            });
+        }
+        if matches!(style.display, Display::Flex | Display::InlineFlex) {
+            return self.with_unresolved_items(&children, |ctx| {
+                ctx.vertical_flex_intrinsic_heights(id, style, &children)
+            });
         }
         let has_block_child = children.iter().any(|&c| {
             matches!(self.dom.node(c).kind, NodeKind::Element { .. })
