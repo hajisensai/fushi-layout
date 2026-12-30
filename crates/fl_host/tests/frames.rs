@@ -560,6 +560,47 @@ fn a_stable_proxy_rechecks_the_origin_of_the_committed_document() {
     );
 }
 
+/// HTML §7.2.3 WindowProxy：同源的 [[Get]] / [[Set]] 传递 receiver，[[DefineOwnProperty]] 直接作用于当前
+/// 窗口，可以定义不可配置的属性。跨源的定义与写入一律抛 `SecurityError`。
+#[test]
+fn window_proxies_honor_receivers_and_nonconfigurable_definitions() {
+    let mut host = Endpoint::interactive(Arc::new(Package::default()));
+    let body = r#"<div id=log></div><script>
+        const out=[];
+        const tried=f=>{try{return String(f())}catch(e){return e.name}};
+        function probe(){
+          const w=document.getElementById('same').contentWindow;
+          const o=Object.create(w); o.foo=1;
+          out.push([o.foo,Object.hasOwn(o,'foo'),w.foo]);
+          Object.defineProperty(w,'acc',{get(){return this},set(v){this.seen=v},configurable:true});
+          o.acc=7;
+          out.push([o.acc===o,w.acc===w,Object.hasOwn(o,'seen'),w.seen]);
+          w.bar=2; out.push([w.bar,w.eval('bar'),Reflect.set(w,'bar',3,o),o.bar,w.bar]);
+          Object.defineProperty(w,'fixed',{value:4,configurable:false});
+          Object.defineProperties(w,{pair:{value:5,configurable:false}});
+          out.push([w.fixed,w.pair,Reflect.defineProperty(w,'more',{value:6,configurable:false}),w.more]);
+          out.push([Reflect.deleteProperty(w,'fixed'),Reflect.defineProperty(w,'fixed',{value:9}),
+            tried(()=>Object.defineProperty(w,'fixed',{value:9})),w.fixed]);
+          out.push(w.eval("Object.defineProperty(window,'own',{value:8,configurable:false});[own,delete window.own].join()"));
+          const x=document.getElementById('cross').contentWindow;
+          out.push([tried(()=>Object.defineProperty(x,'a',{value:1,configurable:false})),
+            tried(()=>Object.defineProperties(x,{a:{value:1}})),
+            tried(()=>Reflect.defineProperty(x,'a',{value:1})),
+            tried(()=>{x.a=1}),tried(()=>{Object.create(x).a=1}),tried(()=>x.a)]);
+          document.getElementById('log').textContent=out.map(v=>String(v)).join(' ');
+        }</script>
+        <iframe id=same srcdoc="<body>"></iframe>
+        <iframe id=cross sandbox="allow-scripts" srcdoc="<body>"></iframe><script>setTimeout(probe,5)</script>"#;
+    let page = call(&mut host, request(body)).unwrap();
+    let denied = ["SecurityError"; 6].join(",");
+    assert_eq!(
+        page.metadata["semantics"][0]["label"],
+        format!(
+            "1,true, true,true,true, 2,2,true,3,2 4,5,true,6 false,false,TypeError,4 8,false {denied}"
+        )
+    );
+}
+
 /// 祖先框架移除或再次导航后，脚本持有的嵌套窗口仍指向最后一份文档，持有承载文档与否结果相同。
 #[test]
 fn held_nested_windows_survive_an_ancestor_unloading() {
