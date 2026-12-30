@@ -278,12 +278,19 @@ export function buildPrimaryFontErrorsJs(generated, serialized = false) {
     const missing = first.get(list);
     if (missing !== null) bad.add(label + '（' + missing + '）');
   };
-  const visit = (el, path, parent) => {
+  const svgNamespace = 'http://www.w3.org/2000/svg';
+  const svgTextTags = new Set(['text', 'tspan', 'textpath']);
+  const visit = (el, path, parent, inSvgText = false) => {
     if (skip.has(el.tagName)) return;
     const cs = getComputedStyle(el);
     if (cs.display === 'none') return;
     const tag = el.tagName.toLowerCase();
+    // SVG 2 §3.2.3：图形内部的 display:inline 不创建 CSS 行盒。外层 svg 作为
+    // 行内替换元素时仍计入 HTML 宿主；文字子树和 foreignObject 内的 CSS 盒照常检查。
     if (parent && /^inline/.test(cs.display)) parent.present = true;
+    const svg = el.namespaceURI === svgNamespace;
+    const svgText = svg && (svgTextTags.has(tag) || (inSvgText && tag === 'a'));
+    const hasLineLayout = !svg || svgText || tag === 'foreignobject';
     // 无盒容器的文字和行内盒直接参与外层行盒。沿途共用状态，只在有盒宿主处结算一次。
     const line = parent && cs.display === 'contents' ? parent : { present: false, pseudos: [] };
     // 计数器、引号等生成内容不在 childNodes 中。用实际字形判定是否成行，
@@ -302,10 +309,10 @@ export function buildPrimaryFontErrorsJs(generated, serialized = false) {
     let i = 0;
     for (const n of el.childNodes) {
       // JS 的空白集合还包含 NBSP、全角空格等不可折叠字符。保留模式的空格与换行也能成行。
-      if (n.nodeType === 3 && n.data.length && (/[^ \t\n\r]/.test(n.data) ||
+      if (hasLineLayout && n.nodeType === 3 && n.data.length && (/[^ \t\n\r]/.test(n.data) ||
           /^(pre|pre-wrap|break-spaces)$/.test(cs.whiteSpace) ||
           (cs.whiteSpace === 'pre-line' && /[\r\n]/.test(n.data)))) line.present = true;
-      if (n.nodeType === 1) visit(n, path + '/' + i++, line);
+      if (n.nodeType === 1) visit(n, path + '/' + i++, hasLineLayout ? line : null, svgText);
     }
     if (line !== parent && line.present) {
       if (cs.display !== 'contents') check(tag, cs);

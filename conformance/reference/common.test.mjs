@@ -47,6 +47,28 @@ test('行盒主字体：多层无盒容器只遍历一次，文字和生成内�
   }
 });
 
+test('两端主字体守卫区分 SVG 绘图、文字和外层 CSS 行盒，按命名空间判断', () => {
+  const svg = 'http://www.w3.org/2000/svg';
+  const html = 'http://www.w3.org/1999/xhtml';
+  const text = { nodeType: 3, data: 'A' };
+  const node = (tagName, child, display = 'inline', namespaceURI = svg) => ({
+    tagName, nodeType: 1, childNodes: child ? [child] : [], namespaceURI, display, fontFamily: 'serif',
+  });
+  const graphics = node('g', node('path'));
+  const block = (child) => node('svg', child, 'block');
+  for (const script of [PRIMARY_FONT_ERRORS_JS, buildPrimaryFontErrorsJs(new Map())]) {
+    const errors = (child) => [...runInNewContext(script, {
+      document: { documentElement: node('DIV', child, 'block', html), fonts: [] },
+      getComputedStyle: (el) => el,
+    })];
+    assert.deepEqual(errors(block(graphics)), []);
+    assert.deepEqual(errors(node('svg', graphics)), ['div（serif）']);
+    assert.deepEqual(errors(block(node('text', node('textPath', text), 'block'))), ['textpath（serif）', 'text（serif）']);
+    assert.deepEqual(errors(block(node('foreignObject', node('P', text, 'block', html)))), ['p（serif）']);
+    assert.deepEqual(errors(node('g', node('SPAN', text, 'inline', html), 'block', html)), ['g（serif）', 'span（serif）']);
+  }
+});
+
 test('主字体脚本能识别带逗号的引号族名，并按空白模式区分制表符与换行', () => {
   const text = { nodeType: 3, data: '字' };
   const style = { display: 'block', fontFamily: '  "Locked, Regular", serif', whiteSpace: 'normal' };

@@ -82,6 +82,8 @@ test('远端分块内的圆角与小数行距下的下划线避让', {
   const reference = join(work, 'reference');
   mkdirSync(input);
   const fonts = new URL('../../../conformance/fonts/fonts.css', import.meta.url).href;
+  // 临时 HTML 和仓库可能不在同一卷。仅允许加载锁定字体目录下的资源。
+  const fontRoot = dirname(fileURLToPath(fonts));
   const id = 'fragments.html';
   const path = join(input, id);
   const rows = [.125, .28125, .5, .65625, .875].map((offset, i) =>
@@ -100,7 +102,8 @@ test('远端分块内的圆角与小数行距下的下划线避让', {
       const expected = join(reference, 'fragments', variant);
       const actual = join(work, 'actual', 'fragments', variant);
       run(process.execPath, [extractor, '--chrome', chrome, '--case-root', input, '--out', reference, ...args, path]);
-      run(engine, [path, '--case-id', id, '--painter', 'windows-skia', '--glyph-metrics', glyphMetrics, ...args,
+      run(engine, [path, '--case-id', id, '--resource-root', fontRoot,
+        '--painter', 'windows-skia', '--glyph-metrics', glyphMetrics, ...args,
         '--out', actual + '.json', '--png-out', actual + '.png']);
       run(differ, ['diff', expected + '.json', actual + '.json']);
       run(differ, ['pixel-diff', expected + '.png', actual + '.png', '--layout', expected + '.json']);

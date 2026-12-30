@@ -120,7 +120,12 @@ test('Chromium：行盒主字体不是锁定字体时判失败（没有文字的
   }
 });
 
-test('Chromium：检查穿过无盒容器的行内内容、生成内容及宿主的行盒主字体', { skip: !process.env.CHROME }, (t) => {
+/** @param {string} children @returns {string} */
+function svgBlock(children) {
+  return '<svg display="block" width="160" height="60">' + children + '</svg>';
+}
+
+test('Chromium：检查 SVG、穿过无盒容器的行内内容、生成内容及宿主的行盒主字体', { skip: !process.env.CHROME }, (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'fl-generated-font-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const link = '<link rel="stylesheet" href="' + pathToFileURL(join(fonts, 'fonts.css')).href + '">';
@@ -130,8 +135,21 @@ test('Chromium：检查穿过无盒容器的行内内容、生成内容及宿主
   const onlyGenerated = (rules) => link + '<style>li{list-style-position:inside}' + rules +
     '</style><aside>A</aside><div></div><p></p><li></li><section></section><article></article>';
   const contents = link + '<style>div{font:80px serif}span{display:contents;font:24px var(--fl-font-latin)}</style>';
+  const shape = '<g><path d="M0 0L16 0L4 12Z"/></g>';
+  const drawing = '<svg width="20" height="20">' + shape + '</svg>';
   /** @type {Array<[string, string, RegExp | null]>} */
   const cases = [
+    // SVG 图形不是 HTML 行内盒。行内根仍受外层支柱约束，真实文字和嵌入的 HTML 也须检查。
+    ['svg-graphics', svgBlock('<title>说明</title><a>' + shape + '</a>'), null],
+    ['svg-inline', contents + '<div><span>' + drawing + '</span></div>', /行盒主字体不是锁定字体 \[div（serif）\]/],
+    ['svg-text-locked', link + svgBlock('<text y="20">A<tspan>B</tspan></text>'), null],
+    ['svg-text-system', svgBlock('<text y="20" font-family="serif">A</text>'), /回退到系统字体 \[[^\]]+\]/],
+    ['svg-tspan', link + svgBlock('<text y="20">A<tspan style="font-family:Missing,var(--fl-font-latin)">B</tspan></text>'),
+      /行盒主字体不是锁定字体 \[tspan（Missing）\]/],
+    ['svg-text-link', link + svgBlock('<text y="20">A<a style="font-family:Missing,var(--fl-font-latin)">B</a></text>'),
+      /行盒主字体不是锁定字体 \[a（Missing）\]/],
+    ['svg-html', contents + svgBlock('<foreignObject width="160" height="60"><div><span>A</span></div></foreignObject>'),
+      /行盒主字体不是锁定字体 \[div（serif）\]/],
     // 文字和行内块穿过无盒容器，外层 div 仍提供行盒支柱。
     ['contents-text', contents + '<div><span>x</span></div>', /行盒主字体不是锁定字体 \[div（serif）\]/],
     ['contents-nested', contents + '<div><span><span><i style="display:inline-block"></i></span></span></div>',
