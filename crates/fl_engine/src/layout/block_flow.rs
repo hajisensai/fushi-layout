@@ -311,6 +311,10 @@ impl<'a> LayoutContext<'a> {
             }
         }
 
+        // 横排块盒的行内尺寸在排子盒时已经确定，`width: auto` 也不例外。正交竖排子盒的块尺寸
+        // 百分比以它为基准（CSS Writing Modes 4 §7.2、CSS Sizing 3 §5.2.1）。
+        let saved_width = (!style.writing_mode.is_vertical())
+            .then(|| self.width_override.insert(id, content_width));
         let flow = if is_fieldset {
             let frame = fieldset_layout::FieldsetFrame {
                 box_x,
@@ -404,6 +408,15 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         };
+        match saved_width {
+            Some(Some(width)) => {
+                self.width_override.insert(id, width);
+            }
+            Some(None) => {
+                self.width_override.remove(&id);
+            }
+            None => {}
+        }
 
         self.container_inline_width = saved_container_w;
 

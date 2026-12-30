@@ -679,3 +679,32 @@ fn horizontal_floats_in_vertical_flow_occupy_their_laid_out_height() {
     assert_eq!(r[1], [[12., 12., 24., 24.], [0., 48., 24., 30.]]);
     assert_eq!(r[2][0], [0., 72., 32., 48.]);
 }
+
+/// CSS Writing Modes 4 §7.2：竖排盒的宽度是块尺寸，百分比以包含块的宽度为基准。横排包含块的
+/// 宽度即使是 auto 也已确定（CSS 2.1 §10.3.3）。
+#[test]
+fn block_percentages_of_vertical_boxes_use_the_used_width_of_an_auto_container() {
+    let v = "writing-mode:vertical-rl;height:40px;";
+    let (half, min) = (format!("{v}width:50%"), format!("{v}min-width:25%"));
+    let capped = format!("{v}width:200px;max-width:10%");
+    check_sizes(&[
+        ("width:240px", &half, [120., 40.]),
+        ("", &half, [180., 40.]),
+        ("", &min, [90., 40.]),
+        ("", &capped, [36., 40.]),
+        ("padding:0 30px", &half, [150., 40.]),
+        // 分栏的包含块是列盒：(360 − 40) / 2 = 160。
+        ("columns:2;column-gap:40px", &half, [80., 40.]),
+    ]);
+    // 收缩包裹的宽度 48 由实排决定，自动宽度的中间层同样确定。
+    let r = children_of_first(
+        "",
+        "<div style='margin:0 60px'><div style='writing-mode:vertical-rl;height:40px;width:50%'></div></div>",
+    );
+    assert_eq!([r[2], r[3]], [120., 40.]);
+    let r = children_of_first(
+        "",
+        "<div style='float:left;width:fit-content'><div style='writing-mode:vertical-rl;height:40px;width:50%'></div><p style='margin:0;width:48px'></p></div>",
+    );
+    assert_eq!([r[2], r[3]], [24., 40.]);
+}
