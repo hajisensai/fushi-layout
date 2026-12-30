@@ -322,15 +322,32 @@ impl LayoutContext<'_> {
         let (i_pb, b_pb) = if vertical { (vp, hp) } else { (hp, vp) };
         // 绝对定位的可用空间先扣除行内轴两端的偏移，百分比仍以整个包含块为基准。
         let available = i_cb - i0.unwrap_or(0.) - i1.unwrap_or(0.);
-        self.resolve_inline_keywords(id, &mut s, Some(available));
-        let (i_len, b_len) = if vertical {
-            (s.height, s.width)
-        } else {
-            (s.width, s.height)
-        };
-        let both_inline = i0.is_some() && i1.is_some();
+        let b_len = if vertical { s.width } else { s.height };
         // CSS Sizing 3 §3.2：块轴的固有尺寸关键字等于内容块尺寸，只有计算值 auto 才随两侧偏移拉伸。
         let block_auto = b_len == crate::style::LengthOrAuto::Auto && s.block_keyword().is_none();
+        let block = self
+            .resolve_length_raw(b_len, Some(b_cb))
+            .map(|v| Self::to_content_size(v, b_pb, s.box_sizing))
+            .or_else(|| {
+                // 有比例的盒在块尺寸 auto 时由行内尺寸换算，不随块轴两侧偏移拉伸。
+                if replaced || table || !block_auto || self.aspect_applies(id, &s) {
+                    None
+                } else {
+                    Some((b_cb - b_m - b_pb - b0? - b1?).max(0.))
+                }
+            })
+            .map(|v| {
+                if vertical {
+                    self.clamp_content_width(v, &s, cb.width, b_pb)
+                } else {
+                    self.clamp_content_height(v, &s, Some(cb.height), b_pb)
+                }
+            });
+        self.with_block_size(id, vertical, block, |ctx| {
+            ctx.resolve_inline_keywords(id, &mut s, Some(available));
+        });
+        let i_len = if vertical { s.height } else { s.width };
+        let both_inline = i0.is_some() && i1.is_some();
         let inline = self
             .resolve_length_raw(i_len, Some(i_cb))
             .map(|v| Self::to_content_size(v, i_pb, s.box_sizing))
@@ -376,23 +393,14 @@ impl LayoutContext<'_> {
                     return Some(avail);
                 }
                 // 竖排同样在这里求值：竖排排版只知道整个包含块，不知道偏移。
-                let sizes = if vertical {
-                    self.vertical_intrinsic_heights(id)
-                } else {
-                    self.intrinsic_widths(id)
-                };
+                let sizes = self.with_block_size(id, vertical, block, |ctx| {
+                    if vertical {
+                        ctx.vertical_intrinsic_heights(id)
+                    } else {
+                        ctx.intrinsic_widths(id)
+                    }
+                });
                 Some(Self::fit_inline_size(sizes, Some(avail)))
-            });
-        let block = self
-            .resolve_length_raw(b_len, Some(b_cb))
-            .map(|v| Self::to_content_size(v, b_pb, s.box_sizing))
-            .or_else(|| {
-                // 有比例的盒在块尺寸 auto 时由行内尺寸换算，不随块轴两侧偏移拉伸。
-                if replaced || table || !block_auto || self.aspect_applies(id, &s) {
-                    None
-                } else {
-                    Some((b_cb - b_m - b_pb - b0? - b1?).max(0.))
-                }
             });
         let (width, height) = if vertical {
             (block, inline)

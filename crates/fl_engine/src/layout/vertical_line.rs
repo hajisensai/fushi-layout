@@ -23,10 +23,11 @@ impl<'a> LayoutContext<'a> {
         let s = self.style(elem);
         if s.table.inline && s.table.role == crate::style::TableRole::Table {
             if let Some(b) = self.vertical_first_baseline(elem, wm) {
+                let margin = self.resolved_margin(elem);
                 return if wm == WritingMode::VerticalLr {
-                    margin_width - (s.margin[3] + b)
+                    margin_width - (margin[3] + b)
                 } else {
-                    s.margin[1] + b
+                    margin[1] + b
                 };
             }
         }
@@ -181,7 +182,7 @@ impl<'a> LayoutContext<'a> {
                 InlinePayload::Atomic { elem_id } => {
                     let a = self.atomic_boxes[elem_id];
                     let r = self.box_rects[elem_id];
-                    let margin = self.style(*elem_id).margin;
+                    let margin = self.resolved_margin(*elem_id);
                     // central 主基线：原子盒以合成的中央基线（外边距盒中线）对齐，背景覆盖整个行盒。
                     // 行的 central 基线距 over 侧（右）为 over 半行距 + 整数字体高的 central 升部
                     // （`FontMetrics::IntAscentInternal`：`Height() - Height() / 2`），换算到左侧即
@@ -260,7 +261,7 @@ impl<'a> LayoutContext<'a> {
                 let Some(r) = self.box_rects.get(&elem_id).copied() else {
                     continue;
                 };
-                let [mt, _, mb, _] = self.style(elem_id).margin;
+                let [mt, _, mb, _] = self.resolved_margin(elem_id);
                 // 镜像外边距盒所占的槽位，物理外边距保持原侧。
                 let new_y = sum - (r.y - mt) - r.height - mb;
                 self.shift_subtree_y(elem_id, new_y - r.y);

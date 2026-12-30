@@ -938,6 +938,18 @@ impl LayoutContext<'_> {
         Some((asp.block_from_inline(content_inline + asp.ip) - asp.bp).max(0.))
     }
 
+    /// 由确定的内容区块尺寸换算的内容区行内尺寸（盒自身书写模式的逻辑轴）：主轴是项目行内轴的
+    /// 正交列方向弹性项目用它作内容尺寸。不适用时返回 `None`。
+    pub(super) fn aspect_inline_from_block(
+        &self,
+        id: NodeId,
+        style: &ComputedStyle,
+        content_block: f64,
+    ) -> Option<f64> {
+        let asp = self.aspect_for(id, style)?;
+        Some((asp.inline_from_block(content_block + asp.bp) - asp.ip).max(0.))
+    }
+
     /// 列方向弹性项目主轴（块轴）自动最小尺寸的内容尺寸建议（内容区）：Blink
     /// `ConstructAndAppendFlexItems` 中非替换比例盒取 `BlockSizeFunc(kContent)`（由交叉尺寸换算的
     /// 比例高度）与 `BlockSizeFunc(kIntrinsic)`（内容高度）的较大者；无比例时就是内容高度。
