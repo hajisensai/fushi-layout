@@ -131,3 +131,25 @@ fn cancelled_timers_do_not_wake_the_host() {
     assert_eq!(s.advance_frame(5000), Ok(None));
     assert_eq!(s.eval_script("performance.now()").unwrap(), "5000");
 }
+
+#[test]
+fn details_tasks_do_not_exhaust_the_frame_and_chained_ones_resume() {
+    let mut s = live(&format!(
+        "{}<script>let count=0,timer=0;document.addEventListener('toggle',()=>count++,true);\
+         setTimeout(()=>timer++,0)</script>",
+        "<details open></details>".repeat(300)
+    ));
+    assert_eq!(s.advance_frame(0), Ok(None));
+    assert_eq!(s.eval_script("[count,timer].join()").unwrap(), "300,1");
+
+    // 回调里再次切换自身没有终点。每帧投递有界，剩下的留到下一帧，不使会话作废。
+    let mut s = live(
+        "<details open></details><script>let count=0,timer=0;const d=document.querySelector('details');\
+         d.ontoggle=()=>{count++;d.open=!d.open};setTimeout(()=>timer++,0)</script>",
+    );
+    assert_eq!(s.advance_frame(0), Ok(Some(1)));
+    // 1 条原始通知，加上 256 + 1 条后续通知。
+    assert_eq!(s.eval_script("[count,timer].join()").unwrap(), "258,1");
+    assert_eq!(s.advance_frame(1), Ok(Some(2)));
+    assert_eq!(s.eval_script("count").unwrap(), "514");
+}

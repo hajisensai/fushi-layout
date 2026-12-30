@@ -78,7 +78,11 @@ impl<T: Copy> Fragments<T> {
         };
         let owner = source.embedding(first)?;
         reference(source.dom, owner)?;
-        self.elements.get(&owner).ok_or(INVALID)?.ok_or(INVALID)?;
+        self.elements
+            .get(&owner)
+            .ok_or(INVALID)?
+            .mark()
+            .ok_or(INVALID)?;
         let mut found = descend(self.frames.get(&owner).ok_or(INVALID)?, path, rest)?;
         found.order.keys.push(source.key(owner, 0));
         let address = format!("{}!{}", model.paths.get(&owner).ok_or(INVALID)?, found.path);
@@ -151,7 +155,12 @@ fn descend<'a>(first: &'a HitRegion, path: &Path, rest: &[Vec<Step>]) -> Result<
         if let Some(next) = steps.next() {
             let id = source.embedding(next)?;
             reference(dom, id)?;
-            fragments.elements.get(&id).ok_or(INVALID)?.ok_or(INVALID)?;
+            fragments
+                .elements
+                .get(&id)
+                .ok_or(INVALID)?
+                .mark()
+                .ok_or(INVALID)?;
             let path = model.paths.get(&id).ok_or(INVALID)?.clone();
             layers.push(Layer {
                 view,

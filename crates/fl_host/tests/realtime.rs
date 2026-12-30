@@ -123,3 +123,26 @@ fn replacing_the_same_image_slot_does_not_reuse_old_pixels() {
         assert!(&page.png == expected, "资源更新时刻 {ms}");
     }
 }
+
+#[test]
+fn many_open_details_keep_timers_and_the_page_alive() {
+    let page = |count: usize, script: &str| {
+        format!(
+            "<!doctype html><style>body{{margin:0}}details{{display:none}}#box{{height:40px;background:red;width:40px}}\
+             #box.go{{background:green;width:160px}}</style><div id=box></div>{}{script}",
+            "<details open></details>".repeat(count)
+        )
+    };
+    let timer = "<script>setTimeout(()=>document.getElementById('box').className='go',0)</script>";
+    for count in [256, 257, 1000, 10_001] {
+        let mut host = Endpoint::interactive(Arc::new(Empty));
+        let ordinary = load(&mut host, &page(count, timer), "load_interactive");
+        assert!(ordinary.png == reference(160), "{count}");
+        let live = load(&mut host, &page(count, timer), "load_realtime");
+        let next = tick(&mut host, &live, 0).unwrap();
+        assert!(next.png == reference(160), "{count}");
+        // 没有脚本的静态内容同样不能失败。
+        let still = load(&mut host, &page(count, ""), "load_realtime");
+        tick(&mut host, &still, 0).unwrap();
+    }
+}

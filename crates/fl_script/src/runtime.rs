@@ -231,8 +231,10 @@ pub struct ScriptConfig {
     pub max_errors: usize,
     /// 错误列表的 UTF-8 字节总量上限；单条超出剩余额度时截断。读取（take）后额度恢复。
     pub max_error_bytes: usize,
-    /// 待触发任务（定时器、消息、折叠通知）个数上限。脚本创建定时器或发送消息
-    /// 超限时抛 `QuotaExceededError`，折叠通知超限时报告错误，保留同步的互斥状态。
+    /// 待触发任务（定时器、消息）个数上限。脚本创建定时器或发送消息超限时抛 `QuotaExceededError`。
+    /// 折叠通知不占用这个队列，按同一数值另行计数：脚本产生的待投递通知超限时报告错误，保留同步的
+    /// 互斥状态。初始文档每个展开项一条，由 `max_dom_nodes` 约束。单次结算或单帧最多向监听器投递
+    /// 这么多条，剩下的留到下一次。
     pub max_timers: usize,
     /// 整个页面（全部框架）排队待投递的 `postMessage` 消息（结构化克隆的序列化结果与来源串）UTF-8
     /// 字节总量上限：消息投递（或随框架销毁丢弃）后额度归还。超限时 `postMessage` 与 Chrome 的
@@ -250,7 +252,8 @@ pub struct ScriptConfig {
     pub worker_stack_size: usize,
     /// 虚拟时钟单次结算最大推进毫秒数（用于 jQuery 动画等定时器收尾）。
     pub settle_max_ms: u64,
-    /// 虚拟时钟单次结算最大触发回调次数。
+    /// 虚拟时钟单次结算最大触发回调次数（定时器与消息）。折叠通知不占用这个名额。由折叠通知的回调
+    /// 再产生的通知没有天然终点，每次结算或每帧最多投递其余通知数加本值，剩下的留到下一次。
     pub settle_max_steps: usize,
     /// 单次结算（以及 load 前那一轮）最多执行的动态外链脚本数。外链脚本不计入 `settle_max_steps`，
     /// 互相插入的脚本链靠它确定地截停（超出即记一条错误并停止本次结算），不依赖墙钟。
@@ -362,6 +365,8 @@ struct ClockState {
     next_seq: u64,
     /// mulberry32 状态。
     random_state: u32,
+    /// 正在投递折叠通知。同源框架可以互相改动 details，因此按共用的时钟记录。
+    delivering_toggle: bool,
 }
 
 impl SharedClock {
@@ -372,6 +377,7 @@ impl SharedClock {
             next_timer_id: 1,
             next_seq: 1,
             random_state: random_seed,
+            delivering_toggle: false,
         })))
     }
 
@@ -409,6 +415,14 @@ impl SharedClock {
             c.next_seq += 1;
             seq
         })
+    }
+
+    fn delivering_toggle(&self) -> bool {
+        self.with(|c| c.delivering_toggle)
+    }
+
+    fn set_delivering_toggle(&self, on: bool) {
+        self.with(|c| c.delivering_toggle = on);
     }
 
     /// mulberry32（纯 32 位整数运算加一次除以 2³²，各平台逐位相同）。
@@ -463,7 +477,8 @@ pub trait FrameSet {
 /// 在共用 `clock` 的全部框架之间结算一次，语义与单个会话的 `settle_timers` 相同（同一个 [`settle`]，
 /// `docs/interaction-steps.md`「结算」）：先执行各框架排队的动态外链脚本；再按（到期时刻, 全局排队序号）
 /// 逐个触发到期时刻不晚于「本次结算起点 + `settle_max_ms`」的定时器，时钟跳到该时刻；没有这样的定时器、
-/// 或已触发 `settle_max_steps` 个即进入静止阶段。上限对整组框架、整次结算的各轮累计。返回触发的回调数。
+/// 或已触发 `settle_max_steps` 个即进入静止阶段。上限对整组框架、整次结算的各轮累计。返回触发的回调数
+/// （含折叠通知，它们不占用 `settle_max_steps`）。
 pub fn settle_frames(
     frames: &mut dyn FrameSet,
     clock: &SharedClock,
@@ -495,11 +510,11 @@ fn frame_deadline(clock: &SharedClock, elapsed: u64) -> Result<u64, String> {
     Ok(deadline)
 }
 
-fn wakeup(elapsed: u64, active: bool, timer: Option<(u64, u64)>) -> Option<u64> {
+fn wakeup(elapsed: u64, active: bool, timer: Option<DueTask>) -> Option<u64> {
     if active {
         Some(elapsed + 1)
     } else {
-        timer.map(|(at, _)| at.saturating_sub(VIRTUAL_EPOCH_MS).max(elapsed + 1))
+        timer.map(|task| task.at.saturating_sub(VIRTUAL_EPOCH_MS).max(elapsed + 1))
     }
 }
 
@@ -519,7 +534,8 @@ pub fn advance_frames(
         return Err("单帧脚本超过预算".into());
     }
     for i in 0..host.frame_count() {
-        if host.next_timer(i, deadline)?.is_some() {
+        // 名额用完后剩下的折叠通知留到下一帧，其余到期任务必须在本帧完成。
+        if host.next_timer(i, deadline, Allowed::TIMERS)?.is_some() {
             return Err("单帧任务超过预算".into());
         }
     }
@@ -534,8 +550,8 @@ pub fn advance_frames(
     let mut timer = None;
     for i in 0..host.frame_count() {
         active |= host.frames.session(i).frame_flag(Request::PendingFrame)?;
-        if let Some(due) = host.next_timer(i, u64::MAX)? {
-            timer = Some(timer.map_or(due, |prev| due.min(prev)));
+        if let Some(due) = host.next_timer(i, u64::MAX, Allowed::ALL)? {
+            timer = Some(timer.map_or(due, |prev| due.earlier(prev)));
         }
     }
     Ok(wakeup(elapsed, active, timer))
@@ -548,6 +564,8 @@ struct SettleLimits {
     max_steps: usize,
     /// `settle_max_scripts`：动态外链脚本数。
     max_scripts: usize,
+    /// `max_timers`：有监听器的折叠通知数（不含由通知回调产生的）。
+    max_toggles: usize,
 }
 
 impl SettleLimits {
@@ -555,16 +573,104 @@ impl SettleLimits {
         Self {
             max_steps: config.settle_max_steps,
             max_scripts: config.settle_max_scripts,
+            max_toggles: config.max_timers,
         }
     }
 }
 
 /// 一次结算里已触发的定时器回调数与已执行的动态外链脚本数（分别对照 `settle_max_steps` /
-/// `settle_max_scripts`）。
+/// `settle_max_scripts`），以及另行计数的折叠通知。
 #[derive(Debug, Default, Clone, Copy)]
 struct SettleCounts {
     fired: usize,
     scripts: usize,
+    /// 解析器、脚本和用户交互产生的折叠通知。
+    toggles: usize,
+    /// 折叠通知的回调再产生的折叠通知。
+    chained: usize,
+    /// 没有监听器的折叠通知，不执行脚本，只计入返回值。
+    silent: usize,
+}
+
+impl SettleCounts {
+    fn record(&mut self, kind: TaskKind) {
+        match kind {
+            TaskKind::Timer => self.fired += 1,
+            TaskKind::Toggle {
+                observed: false, ..
+            } => self.silent += 1,
+            TaskKind::Toggle { chained: false, .. } => self.toggles += 1,
+            TaskKind::Toggle { chained: true, .. } => self.chained += 1,
+        }
+    }
+
+    /// 名额还没有用完的任务种类。每条原始通知允许引出一条后续通知，另加与定时器同样的固定名额，
+    /// 使互相触发的回调必定停下，又不随页面里的折叠项数量提前截断。
+    fn allowed(&self, limits: SettleLimits) -> Allowed {
+        Allowed {
+            timers: self.fired < limits.max_steps,
+            toggles: self.toggles < limits.max_toggles,
+            chained: self.chained < limits.max_steps.saturating_add(self.toggles),
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.fired + self.toggles + self.chained + self.silent
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskKind {
+    /// 定时器或消息。
+    Timer,
+    /// 折叠通知。`chained` 表示它由另一条折叠通知的回调产生，`observed` 表示有监听器会收到它。
+    Toggle { chained: bool, observed: bool },
+}
+
+/// 排队任务的到期时刻、全局排队序号与种类。
+#[derive(Debug, Clone, Copy)]
+struct DueTask {
+    at: u64,
+    seq: u64,
+    kind: TaskKind,
+}
+
+impl DueTask {
+    fn earlier(self, other: Self) -> Self {
+        if (other.at, other.seq) < (self.at, self.seq) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// 还可以触发哪些任务。
+#[derive(Debug, Clone, Copy)]
+struct Allowed {
+    timers: bool,
+    /// 解析器、脚本和用户交互产生的折叠通知。
+    toggles: bool,
+    /// 折叠通知的回调再产生的折叠通知。
+    chained: bool,
+}
+
+impl Allowed {
+    const ALL: Self = Self {
+        timers: true,
+        toggles: true,
+        chained: true,
+    };
+    const TIMERS: Self = Self {
+        timers: true,
+        toggles: false,
+        chained: false,
+    };
+    const TOGGLES: Self = Self {
+        timers: false,
+        toggles: true,
+        chained: false,
+    };
 }
 
 /// 结算时执行任务的一方：单个会话的工作线程（[`Worker`]，`ScriptSession::settle_timers`）或共用时钟的
@@ -581,8 +687,13 @@ trait TaskHost {
         index: usize,
         allowed: bool,
     ) -> Result<PendingScript, String>;
-    /// 第 `index` 个框架里到期时刻不晚于 `deadline` 的最早定时器（到期时刻, 全局排队序号）。
-    fn next_timer(&mut self, index: usize, deadline: u64) -> Result<Option<(u64, u64)>, String>;
+    /// 第 `index` 个框架里到期时刻不晚于 `deadline` 的最早任务，只看 `allowed` 的种类。
+    fn next_timer(
+        &mut self,
+        index: usize,
+        deadline: u64,
+        allowed: Allowed,
+    ) -> Result<Option<DueTask>, String>;
     /// 把时钟推进到 `at` 并触发第 `index` 个框架的定时器 `id`。
     fn fire_timer(&mut self, index: usize, at: u64, id: u64) -> Result<(), String>;
     /// 第 `index` 个框架执行完一个任务之后（宿主据此加载新插入的子框架）。
@@ -634,8 +745,13 @@ impl TaskHost for FrameTasks<'_> {
         self.frames.session(index).run_pending_external(allowed)
     }
 
-    fn next_timer(&mut self, index: usize, deadline: u64) -> Result<Option<(u64, u64)>, String> {
-        self.frames.session(index).next_timer(deadline)
+    fn next_timer(
+        &mut self,
+        index: usize,
+        deadline: u64,
+        allowed: Allowed,
+    ) -> Result<Option<DueTask>, String> {
+        self.frames.session(index).next_timer(deadline, allowed)
     }
 
     fn fire_timer(&mut self, index: usize, at: u64, id: u64) -> Result<(), String> {
@@ -671,23 +787,45 @@ fn settle(host: &mut dyn TaskHost, deadline: u64, limits: SettleLimits) -> Resul
     let mut counts = SettleCounts::default();
     for _ in 0..crate::anim::REST_MAX_ROUNDS {
         if fire_due_timers(host, deadline, limits, &mut counts)? {
-            return Ok(counts.fired);
+            return Ok(counts.total());
         }
-        let capped = counts.fired >= limits.max_steps;
-        if !rest_phase(host, deadline, capped)? {
-            return Ok(counts.fired);
+        if !rest_phase(host, deadline, counts.allowed(limits))? {
+            if counts.toggles >= limits.max_toggles {
+                report_deferred_toggles(host, deadline, limits)?;
+            }
+            return Ok(counts.total());
         }
     }
     host.report(format!(
         "结算后页面在 {} 轮内仍未静止（动画结束事件等持续改动页面）",
         crate::anim::REST_MAX_ROUNDS
     ))?;
-    Ok(counts.fired)
+    Ok(counts.total())
+}
+
+/// 折叠通知达到单次结算的上限而仍有剩余时记一条错误。剩下的不丢弃，下一次结算继续投递。
+fn report_deferred_toggles(
+    host: &mut dyn TaskHost,
+    deadline: u64,
+    limits: SettleLimits,
+) -> Result<(), String> {
+    for index in 0..host.frame_count() {
+        if host
+            .next_timer(index, deadline, Allowed::TOGGLES)?
+            .is_some()
+        {
+            return host.report(format!(
+                "一次结算的折叠通知超过上限 {}，其余留到下一次结算",
+                limits.max_toggles
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 结算的静止阶段：逐个框架做 [`TaskHost::rest`]（之后照常加载新插入的子框架），再看截止前是否还有到期的
-/// 定时器（`capped` 时不算：已达次数上限，就地取样）。返回页面是否有变化（要不要再来一轮）。
-fn rest_phase(host: &mut dyn TaskHost, deadline: u64, capped: bool) -> Result<bool, String> {
+/// 任务（已达次数上限的种类不算，就地取样）。返回页面是否有变化（要不要再来一轮）。
+fn rest_phase(host: &mut dyn TaskHost, deadline: u64, allowed: Allowed) -> Result<bool, String> {
     let mut changed = false;
     let mut index = 0;
     while index < host.frame_count() {
@@ -695,10 +833,8 @@ fn rest_phase(host: &mut dyn TaskHost, deadline: u64, capped: bool) -> Result<bo
         host.after_task(index)?;
         index += 1;
     }
-    if !capped {
-        for index in 0..host.frame_count() {
-            changed |= host.next_timer(index, deadline)?.is_some();
-        }
+    for index in 0..host.frame_count() {
+        changed |= host.next_timer(index, deadline, allowed)?.is_some();
     }
     Ok(changed)
 }
@@ -707,6 +843,7 @@ fn rest_phase(host: &mut dyn TaskHost, deadline: u64, capped: bool) -> Result<bo
 /// 动态插入的外链脚本按「异步脚本」语义在下一个任务执行，先于推进虚拟时钟；与浏览器一致，脚本加载执行
 /// 不是定时器回调，不计入 `settle_max_steps`，达到上限后也照常执行。互相插入的脚本链由
 /// `settle_max_scripts` 确定地截停：超出即记错误并返回 `true`（本次结算终止）。
+/// 折叠通知按同一顺序交错投递，名额另计（[`SettleCounts::allowed`]），某一种用完后其余的照常触发。
 fn fire_due_timers(
     host: &mut dyn TaskHost,
     deadline: u64,
@@ -727,22 +864,20 @@ fn fire_due_timers(
                 PendingScript::Blocked => return Ok(true),
             }
         }
-        if counts.fired >= limits.max_steps {
-            return Ok(false);
-        }
-        let mut earliest: Option<(u64, u64, usize)> = None;
+        let allowed = counts.allowed(limits);
+        let mut earliest: Option<(DueTask, usize)> = None;
         for index in 0..host.frame_count() {
-            if let Some((at, id)) = host.next_timer(index, deadline)? {
-                if earliest.is_none_or(|(a, i, _)| (at, id) < (a, i)) {
-                    earliest = Some((at, id, index));
+            if let Some(task) = host.next_timer(index, deadline, allowed)? {
+                if earliest.is_none_or(|(e, _)| (task.at, task.seq) < (e.at, e.seq)) {
+                    earliest = Some((task, index));
                 }
             }
         }
-        let Some((at, id, index)) = earliest else {
+        let Some((task, index)) = earliest else {
             return Ok(false);
         };
-        host.fire_timer(index, at, id)?;
-        counts.fired += 1;
+        host.fire_timer(index, task.at, task.seq)?;
+        counts.record(task.kind);
         host.after_task(index)?;
     }
 }
@@ -1171,9 +1306,13 @@ impl ScriptSession {
         }
     }
 
-    /// 到期时刻不晚于 `deadline_ms` 的最早定时器（到期时刻, 全局排队序号）。
-    pub fn next_timer(&mut self, deadline_ms: u64) -> Result<Option<(u64, u64)>, String> {
-        match self.call(Request::NextTimer(deadline_ms))? {
+    /// 到期时刻不晚于 `deadline_ms` 的最早任务，只看 `allowed` 的种类。
+    fn next_timer(
+        &mut self,
+        deadline_ms: u64,
+        allowed: Allowed,
+    ) -> Result<Option<DueTask>, String> {
+        match self.call(Request::NextTimer(deadline_ms, allowed))? {
             Reply::Timer(t) => Ok(t),
             _ => Err("脚本工作线程返回了意外结果".to_owned()),
         }
@@ -1464,7 +1603,7 @@ enum Request {
     DispatchLoad(u64, Option<u64>),
     EmptyFrame(u64),
     CloseRealm,
-    NextTimer(u64),
+    NextTimer(u64, Allowed),
     FireTimer(u64),
     PendingExternal(bool),
     /// 结算的静止阶段（[`ScriptSession::rest`]）。
@@ -1521,7 +1660,7 @@ enum Reply {
     Errors(Vec<String>),
     Console(ConsoleReport),
     Frames(Vec<(FrameElement, u64)>),
-    Timer(Option<(u64, u64)>),
+    Timer(Option<DueTask>),
     Pending(PendingScript),
     Steps(u64),
     /// 新 realm 的编号；内层 `Err` 是普通失败（如文档超出配额），不让线程作废。
@@ -1537,7 +1676,7 @@ struct TimerEntry {
     task: QueuedTask,
 }
 
-/// 消息、折叠通知与页面定时器共用虚拟时钟和配额，但只有页面定时器持有可取消的 id。
+/// 消息、折叠通知与页面定时器共用虚拟时钟，但只有页面定时器持有可取消的 id。折叠通知另行存放和计数。
 #[derive(Debug, Clone)]
 enum QueuedTask {
     Timer {
@@ -1545,11 +1684,7 @@ enum QueuedTask {
         interval_ms: Option<u64>,
     },
     Message(MessageTask),
-    Details {
-        target: NodeHandle,
-        was_open: bool,
-        open: bool,
-    },
+    Details(details::DetailsTask),
 }
 
 /// 一条待投递的 `message` 事件（HTML `window.postMessage` 的「排队一个全局任务」）。
@@ -1938,12 +2073,13 @@ struct HostInner {
     /// 因 `max_errors` / `max_error_bytes` 被丢弃、尚未报告的错误条数。
     errors_dropped: usize,
     clock: SharedClock,
-    /// 待执行任务，按全局排队序号索引。
+    /// 待执行的定时器和消息，按全局排队序号索引。
     timers: BTreeMap<u64, TimerEntry>,
     /// 定时器 id → 排队序号（`clearTimeout` / `clearInterval` 按 id 取消）。
     timer_handles: HashMap<u64, u64>,
-    /// 每个 details 最多有一条待投递的 toggle，键含节点代际。
-    pending_toggles: HashMap<NodeHandle, u64>,
+    toggles: details::ToggleQueue,
+    /// 页面登记过 toggle 监听器（不含尚未派发的内容属性处理器）。
+    toggle_listeners: bool,
     /// 已开始执行（或按规范不应再执行）的 `<script>` 元素。
     started_scripts: HashSet<NodeId>,
     /// 动态插入、待异步执行的外链 `<script src>`。
@@ -1998,7 +2134,9 @@ impl HostInner {
 
     /// 取出将要触发的任务。派发前清掉对应登记，回调中再次切换会另起一轮。
     fn dequeue_task(&mut self, seq: u64) -> Option<QueuedTask> {
-        let entry = self.timers.get_mut(&seq)?;
+        let Some(entry) = self.timers.get_mut(&seq) else {
+            return self.toggles.take(seq).map(QueuedTask::Details);
+        };
         if let QueuedTask::Timer {
             interval_ms: Some(ms),
             ..
@@ -2008,14 +2146,8 @@ impl HostInner {
             return Some(entry.task.clone());
         }
         let task = self.timers.remove(&seq)?.task;
-        match task {
-            QueuedTask::Timer { handle, .. } => {
-                self.timer_handles.remove(&handle);
-            }
-            QueuedTask::Details { target, .. } => {
-                self.pending_toggles.remove(&target);
-            }
-            QueuedTask::Message(_) => {}
+        if let QueuedTask::Timer { handle, .. } = task {
+            self.timer_handles.remove(&handle);
         }
         Some(task)
     }
@@ -2178,6 +2310,8 @@ mod dom_gaps;
 struct Worker {
     gaps: BTreeMap<&'static str, usize>,
     replay_steps: Option<Rc<[Step]>>,
+    /// 折叠通知已投递，合并后的样式变更事件还没有做。
+    styles_pending: bool,
     entry: HostEntry,
     context: Context,
     runtime: Runtime,
@@ -2641,12 +2775,6 @@ impl Worker {
         dom.mark_exposed(document);
         // 解析器插入的脚本由 run_document_scripts 按序执行，先标记为已开始，避免被移动时重复执行。
         let parsed = details::normalize_parsed(&mut dom, document);
-        if config.scripting && parsed.opened.len() > config.max_timers {
-            return Err(format!(
-                "初始折叠通知超过待触发任务上限 {}",
-                config.max_timers
-            ));
-        }
 
         let runtime = match &base {
             Some(base) => base.runtime.clone(),
@@ -2685,7 +2813,8 @@ impl Worker {
                 clock,
                 timers: BTreeMap::new(),
                 timer_handles: HashMap::new(),
-                pending_toggles: HashMap::new(),
+                toggles: Default::default(),
+                toggle_listeners: false,
                 started_scripts: parsed.scripts,
                 pending_external: VecDeque::new(),
                 activation: None,
@@ -2707,7 +2836,7 @@ impl Worker {
                     break;
                 }
                 let open = inner.dom.has_attr(id, "open");
-                inner.queue_details_toggle(id, false, open);
+                inner.queue_parsed_toggle(id, open);
             }
         }
         if base.is_none() {
@@ -2814,6 +2943,7 @@ impl Worker {
         Ok(Self {
             gaps: BTreeMap::new(),
             replay_steps: None,
+            styles_pending: false,
             entry,
             context,
             runtime,
@@ -2941,7 +3071,9 @@ impl Worker {
                 }
                 Ok(Reply::Count(0))
             }
-            Request::NextTimer(deadline) => Ok(Reply::Timer(self.earliest_timer(deadline))),
+            Request::NextTimer(deadline, allowed) => {
+                Ok(Reply::Timer(self.earliest_timer(deadline, allowed)))
+            }
             Request::FireTimer(id) => self.fire_queued_timer(id).map(|()| Reply::Count(0)),
             Request::OpenRealm { .. } | Request::CloseRealm | Request::Shutdown => {
                 Err("脚本工作线程收到了错位的请求".to_owned())
@@ -3152,20 +3284,34 @@ impl Worker {
                 let func = self.entry.deliver_message.clone();
                 self.call_entry_strings(&func, &[task.source as f64], &[&task.data, &task.origin])
             }
-            QueuedTask::Details {
+            QueuedTask::Details(details::DetailsTask {
                 target,
                 was_open,
                 open,
-            } => {
+                ..
+            }) => {
                 // 已交给脚本的节点即使脱离文档仍可收到事件。未暴露节点可能已被替换回收。
-                if self.shared.state.borrow().dom.resolve(target).is_err() {
-                    return Ok(());
+                {
+                    let inner = self.shared.state.borrow();
+                    if inner.dom.resolve(target).is_err() || !inner.toggle_observed(target) {
+                        return Ok(());
+                    }
                 }
                 let func = self.entry.deliver_toggle.clone();
-                self.call_entry(
+                let clock = self.shared.state.borrow().clock.clone();
+                clock.set_delivering_toggle(true);
+                let delivered = self.invoke_entry::<()>(
                     &func,
                     &[target as f64, f64::from(was_open), f64::from(open)],
-                )
+                    &[],
+                );
+                clock.set_delivering_toggle(false);
+                delivered?;
+                // CSS Transitions §3 的样式变更事件在更新渲染时发生，不必每个任务一次。对账要遍历
+                // 全文档，逐条进行会使代价随折叠项数量平方增长，所以连续的通知合并为一次，
+                // 在下一个其他任务、静止阶段或采样之前完成。
+                self.styles_pending = true;
+                self.sync_anchors()
             }
         }
     }
@@ -3177,10 +3323,20 @@ impl Worker {
         args: &[f64],
         strings: &[&str],
     ) -> Result<(), String> {
+        self.flush_styles()?;
         self.invoke_entry::<()>(func, args, strings)?;
-        let sync = self.entry.animations_sync.clone();
-        self.invoke_entry::<()>(&sync, &[], &[])?;
+        self.styles_pending = true;
+        self.flush_styles()?;
         self.sync_anchors()
+    }
+
+    /// 补做连续折叠通知之后推迟的样式变更事件。
+    fn flush_styles(&mut self) -> Result<(), String> {
+        if std::mem::take(&mut self.styles_pending) {
+            let sync = self.entry.animations_sync.clone();
+            self.invoke_entry::<()>(&sync, &[], &[])?;
+        }
+        Ok(())
     }
 
     /// 不强制未滚动的页面布局。原生入口与脚本读取几何共享任务配额和布局代。
@@ -3251,6 +3407,7 @@ impl Worker {
     /// 报告这期间页面是否有变化（DOM 变动、出现新动画、新的外链脚本）。「截止前仍有到期的定时器」
     /// 由 [`rest_phase`] 对整组框架统一判断。
     fn animations_rest(&mut self) -> Result<bool, String> {
+        self.flush_styles()?;
         let before = self.shared.state.borrow().dom.serialize_document();
         let rest = self.entry.animations_rest.clone();
         self.call_entry_text(&rest)?;
@@ -3263,6 +3420,7 @@ impl Worker {
 
     /// 导出 HTML，并把仍有效果的动画写进 `<head>` 末尾的快照标记（见 [`crate::anim::marker_json`]）。
     fn serialize_with_animations(&mut self) -> Result<crate::dom::SerializedDocument, String> {
+        self.flush_styles()?;
         self.sync_anchors()?;
         let func = self.entry.export_animations.clone();
         let exported = self.call_entry_text(&func)?;
@@ -3473,25 +3631,33 @@ impl Worker {
         Ok(PendingScript::Ran)
     }
 
-    /// 本 realm 到期时刻不晚于 `deadline` 的最早定时器（到期时刻, 全局排队序号）。
-    fn earliest_timer(&self, deadline: u64) -> Option<(u64, u64)> {
+    /// 本 realm 到期时刻不晚于 `deadline` 的最早任务，只看 `allowed` 的种类。
+    fn earliest_timer(&self, deadline: u64, allowed: Allowed) -> Option<DueTask> {
         // 不再完全活跃的文档（承载它的 iframe 已移出文档）不再执行任务：定时器与消息都丢弃
         // （HTML 事件循环只执行完全活跃文档的任务；参考端的 `alive()`）。
         if !self.shared.agent.fully_active(self.shared.realm) {
             let mut inner = self.shared.state.borrow_mut();
             inner.timers.clear();
             inner.timer_handles.clear();
-            inner.pending_toggles.clear();
+            inner.toggles.clear();
             return None;
         }
-        self.shared
-            .state
-            .borrow()
+        let inner = self.shared.state.borrow();
+        let toggle = inner.earliest_toggle(deadline, allowed);
+        if !allowed.timers {
+            return toggle;
+        }
+        inner
             .timers
             .iter()
             .filter(|(_, t)| t.fire_at_ms <= deadline)
-            .map(|(&seq, t)| (t.fire_at_ms, seq))
-            .min()
+            .map(|(&seq, t)| DueTask {
+                at: t.fire_at_ms,
+                seq,
+                kind: TaskKind::Timer,
+            })
+            .chain(toggle)
+            .reduce(DueTask::earlier)
     }
 
     /// 触发一个定时器（时钟已推进到它的到期时刻）：一次性的移出队列，周期性的按当前时刻重排。
@@ -3507,6 +3673,7 @@ impl Worker {
     /// 执行一个动态外链脚本，然后与浏览器一样在该元素上派发 `load`（取到源码）或 `error`（取不到）。
     /// 脚本本身抛异常仍算加载成功（浏览器同样派发 load）。
     fn run_external(&mut self, script_id: NodeId) -> Result<(), String> {
+        self.flush_styles()?;
         let (source, handle) = {
             let inner = self.shared.state.borrow();
             (
@@ -3539,7 +3706,7 @@ impl Worker {
         };
         let mut counts = SettleCounts::default();
         if fire_due_timers(self, deadline, limits, &mut counts)?
-            || self.earliest_timer(deadline).is_some()
+            || self.earliest_timer(deadline, Allowed::TIMERS).is_some()
         {
             return Err("单帧任务超过预算".into());
         }
@@ -3549,7 +3716,7 @@ impl Worker {
         Ok(Ok(wakeup(
             elapsed,
             active || pending,
-            self.earliest_timer(u64::MAX),
+            self.earliest_timer(u64::MAX, Allowed::ALL),
         )))
     }
 
@@ -3575,6 +3742,7 @@ impl Worker {
     }
 
     fn sample_frame(&mut self) -> Result<bool, String> {
+        self.flush_styles()?;
         let resized = self.sync_embedded_events()?;
         let sample = self
             .entry
@@ -3638,8 +3806,13 @@ impl TaskHost for Worker {
         self.pending_external_step(allowed)
     }
 
-    fn next_timer(&mut self, _index: usize, deadline: u64) -> Result<Option<(u64, u64)>, String> {
-        Ok(self.earliest_timer(deadline))
+    fn next_timer(
+        &mut self,
+        _index: usize,
+        deadline: u64,
+        allowed: Allowed,
+    ) -> Result<Option<DueTask>, String> {
+        Ok(self.earliest_timer(deadline, allowed))
     }
 
     fn fire_timer(&mut self, _index: usize, at: u64, id: u64) -> Result<(), String> {
@@ -4551,6 +4724,7 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         ("consoleMessage", native_console_message),
         ("scheduleTimer", native_schedule_timer),
         ("cancelTimer", native_cancel_timer),
+        ("observeToggle", native_observe_toggle),
         ("now", native_now),
         ("random", native_random),
         ("arrayLength", native_array_length),
@@ -5035,9 +5209,11 @@ fn native_clone_node<'js>(
 ) -> JsResult<Value<'js>> {
     let h = arg_node(ctx, args, 0)?;
     let deep = arg_bool(ctx, args, 1)?;
+    let import = args.len() > 2 && arg_bool(ctx, args, 2)?;
     let r = with_node(ctx, sh, h, |inner, id| {
-        let dom = &mut inner.dom;
-        dom.clone_node(id, deep).map(|c| dom.handle_of(c))
+        let copy = inner.dom.clone_node(id, deep)?;
+        inner.queue_cloned_toggles(id, copy, import);
+        Ok(inner.dom.handle_of(copy))
     })?;
     match r {
         Ok(handle) => Ok(handle_value(ctx, handle)),
@@ -5397,6 +5573,16 @@ fn native_cancel_timer<'js>(
     if id.is_finite() && id >= 1.0 {
         with_inner(ctx, sh, |inner| inner.cancel_timer(id as u64))?;
     }
+    Ok(Value::new_undefined(ctx.clone()))
+}
+
+/// 登记了 toggle 监听器，此后的折叠通知都要派发事件。
+fn native_observe_toggle<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    _: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    with_inner(ctx, sh, |inner| inner.toggle_listeners = true)?;
     Ok(Value::new_undefined(ctx.clone()))
 }
 

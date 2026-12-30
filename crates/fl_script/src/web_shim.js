@@ -2619,7 +2619,8 @@ function installWebApis(api) {
     if (node.nodeType === 9) {
       throw new DOMException("Failed to execute 'importNode' on 'Document': The node provided is a document, which may not be imported.", 'NotSupportedError');
     }
-    return reflectApply(originalCloneNode, node, [NativeBoolean(deep)]);
+    // 第三个参数表示副本归入当前文档。模板内容的副本由此离开惰性文档，展开项须排队 toggle。
+    return wrapNode(domResult(native.cloneNode(idOf(node, 'node'), NativeBoolean(deep), true)));
   });
   defineMethod(documentProto, 'adoptNode', function adoptNode(node) {
     thisId(this);

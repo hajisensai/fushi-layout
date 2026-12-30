@@ -1047,8 +1047,135 @@ fn details_mutual_exclusion_survives_an_exhausted_task_queue() {
     assert!(errors[0].contains("折叠通知"));
     s.settle_timers().unwrap();
     assert_eq!(eval(&mut s, "log.join()"), "a");
-    assert!(
-        ScriptSession::new("<details open></details><details open></details>", config).is_err()
+    // 初始展开项每个元素一条，由节点配额约束，超过单次投递上限也不使文档加载失败。
+    let mut s =
+        ScriptSession::new("<details open></details><details open></details>", config).unwrap();
+    eval(
+        &mut s,
+        "var log = []; document.addEventListener('toggle', e => log.push(e.newState), true);
+         setTimeout(() => log.push('timer'), 0)",
+    );
+    s.settle_timers().unwrap();
+    assert_eq!(eval(&mut s, "log.join()"), "open,timer");
+    let errors = s.take_script_errors().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("折叠通知"));
+    s.settle_timers().unwrap();
+    assert_eq!(eval(&mut s, "log.join()"), "open,timer,open");
+    assert!(s.take_script_errors().unwrap().is_empty());
+}
+
+#[test]
+fn details_tasks_do_not_consume_the_script_settlement() {
+    const MAX: usize = 10_000;
+    for count in [256, 257, 1000, MAX + 1] {
+        let html = format!(
+            "{}<script>var log = [], toggles = 0;
+             document.addEventListener('toggle', () => toggles++, true);
+             setTimeout(() => log.push('timer', toggles), 0)</script>",
+            "<details open></details>".repeat(count)
+        );
+        let config = ScriptConfig {
+            enforce_call_time_limit: false,
+            ..Default::default()
+        };
+        let mut s = ScriptSession::new(&html, config).unwrap();
+        let errors = s.run_document_scripts().unwrap().errors;
+        assert_eq!(errors.len(), usize::from(count > MAX), "{errors:?}");
+        s.settle_timers().unwrap();
+        assert_eq!(
+            eval(&mut s, "log.concat(toggles).join()"),
+            format!("timer,{},{count}", count.min(MAX))
+        );
+    }
+}
+
+/// 没有监听器的通知不进入脚本。执行步只随文档线性增长，不会耗尽墙钟或执行步预算。
+#[test]
+fn unobserved_details_tasks_stay_cheap_and_attribute_handlers_still_run() {
+    let html = format!(
+        "<div id=o></div>{}<details open id=last ontoggle='window.hit = event.newState'></details>",
+        "<details open></details>".repeat(10_000)
+    );
+    let mut s = session(&html);
+    let before = s.steps_used().unwrap();
+    assert!(s.run_document_scripts().unwrap().errors.is_empty());
+    s.settle_timers().unwrap();
+    // 逐条派发至少每条数百步，即数百万步。
+    let used = s.steps_used().unwrap() - before;
+    assert!(used < 1_000_000, "{used}");
+    assert_eq!(eval(&mut s, "window.hit"), "open");
+}
+
+/// 连续通知的样式变更合并为一次，但在下一个任务之前完成，过渡照常从旧值开始。
+#[test]
+fn style_changes_made_by_a_toggle_handler_settle_before_the_next_task() {
+    let mut s = session(
+        "<style>#o{opacity:0;transition:opacity 100ms linear}#o.on{opacity:1}</style>
+         <div id=o></div><details></details>",
+    );
+    eval(
+        &mut s,
+        "var log = [], o = document.getElementById('o'), d = document.querySelector('details');
+         for (const n of ['transitionrun', 'transitionend']) o.addEventListener(n, () => log.push(n));
+         d.ontoggle = () => { o.className = 'on'; };
+         d.open = true;
+         setTimeout(() => { log.push('running'); o.className = ''; }, 0)",
+    );
+    s.settle_timers().unwrap();
+    assert_eq!(
+        eval(&mut s, "log.filter(n => n !== 'transitionrun').join()"),
+        "running,transitionend"
+    );
+    assert!(eval(&mut s, "log.join()").contains("transitionrun"));
+}
+
+#[test]
+fn details_toggled_by_their_own_handler_are_bounded_and_not_lost() {
+    let mut s = session("<details></details>");
+    eval(
+        &mut s,
+        "var d = document.querySelector('details'), count = 0, timers = 0;
+         d.ontoggle = () => { count++; d.open = !d.open; };
+         d.open = true;
+         setTimeout(() => timers++, 0)",
+    );
+    // 1 条原始通知引出 1 条，另有 settle_max_steps = 256 条的固定名额，再加 1 个定时器。
+    assert_eq!(s.settle_timers().unwrap(), 259);
+    assert_eq!(eval(&mut s, "[count, timers].join()"), "258,1");
+    assert!(s.take_script_errors().unwrap().is_empty());
+    eval(&mut s, "d.ontoggle = () => count++");
+    assert_eq!(s.settle_timers().unwrap(), 1);
+    assert_eq!(eval(&mut s, "count"), "259");
+}
+
+#[test]
+fn cloning_an_open_details_queues_its_toggle_only_in_the_live_document() {
+    let mut s = session(
+        "<div id=a><details open></details><details></details>
+         <template><details open></details></template></div>
+         <template id=t><details open></details></template>",
+    );
+    s.settle_timers().unwrap();
+    eval(
+        &mut s,
+        "var log = [];
+         var watch = (root, tag) => { for (const d of root.querySelectorAll('details'))
+           d.ontoggle = e => log.push(tag + ':' + e.oldState + '>' + e.newState); return root; };
+         var a = document.getElementById('a'), t = document.getElementById('t').content;
+         var parsed = new DOMParser().parseFromString('<details open></details>', 'text/html');
+         var shallow = a.firstElementChild.cloneNode(false);
+         shallow.ontoggle = e => log.push('shallow:' + e.newState);
+         var deep = watch(a.cloneNode(true), 'deep');
+         watch(deep.querySelector('template').content, 'nested');
+         var inert = [watch(t.cloneNode(true), 'inert'), watch(parsed.body.cloneNode(true), 'inert')];
+         var imported = watch(document.importNode(t, true), 'import');
+         log.length",
+    );
+    s.settle_timers().unwrap();
+    assert_eq!(
+        eval(&mut s, "log.join()"),
+        "shallow:open,deep:closed>open,import:closed>open"
     );
 }
 
