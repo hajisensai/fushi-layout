@@ -3,16 +3,18 @@
 //! 因而段落不会因换栏被重新断行，换到另一行宽的页仍由 page_reflow 续排。
 use super::{
     ceil_layout_unit, union_rect, BoxDecorationBreak, BreakAt, BreakBetween, Columns,
-    ComputedStyle, Display, Flow, FragmentationKind, LayoutContext, NodeId, Offset, PageChain,
-    Pass, Rect, ResumeAt, Root, Stride, WritingMode, EPSILON,
+    ComputedStyle, Display, Flow, FragmentationKind, Gaps, LayoutContext, NodeId, Offset,
+    PageChain, Pass, Probe, Rect, ResumeAt, Root, Stride, WritingMode, EPSILON,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "column_trials.rs"]
 mod column_trials;
-use column_trials::Observations;
+#[cfg(test)]
+pub(super) use column_trials::record_pass;
 pub(super) use column_trials::Trials;
+use column_trials::{Observations, Room};
 
 #[derive(Clone, Copy)]
 struct Location {
@@ -101,7 +103,7 @@ impl<'p> Columns<'p> {
             let end = rows.position(last).outer;
             let target = rows.parent.parallel_target(outer, at, end);
             // 此次求解依赖外层已经选定的断点，不能仅按可用高度重放。
-            rows.observations.force(outer - rows.first.column);
+            rows.observations.seal();
             if target > end {
                 // 末排以后的空栏不分配序号。即使 column-count 很大，也只为新排各留一栏。
                 let mut breaks = rows.breaks.borrow_mut();
@@ -167,6 +169,20 @@ impl<'p> Columns<'p> {
         }
     }
 
+    /// 第 `index` 栏缺 `gap` 时外栏值得加高多少。各排共用作者给出的高度上限，加高外栏会让前面
+    /// 各排多占额度，超出这一排能分到的最大空间没有意义。额度已经用尽时没有缺口可报。
+    pub(super) fn stretch(self, index: usize, gap: f64) -> Option<f64> {
+        match self.rows {
+            Some(rows) => rows.stretch(index, gap),
+            None => Some(gap),
+        }
+    }
+
+    /// 栏 `index` 所在的一排，以外栏序号表示。
+    pub(super) fn row_of(self, index: usize) -> usize {
+        self.rows.map_or(index, |rows| rows.position(index).outer)
+    }
+
     fn chain(self) -> Option<&'p PageChain<'p>> {
         self.pages.or_else(|| self.rows?.parent.chain())
     }
@@ -189,17 +205,28 @@ impl Rows<'_> {
                 break;
             }
             let room = self.space(last.outer);
+            // 留白放得下时只与剩余量有关，否则续到后面多少取决于这一栏的高度。
+            let rest = target - self.used_before(last.outer);
+            let end = self.start(last.outer) + rest + self.foot;
+            if self.bounds.definite || self.parent.over(last.outer, end) > 0. {
+                self.parent.end_at(last.outer);
+            }
             if self.bounds.definite {
                 last.used = room;
+                last.reach = room;
                 if self.terminal.get().is_some() {
                     break;
                 }
             } else {
-                let rest = target - self.used_before(last.outer);
                 last.used = last.used.max(room.min(rest));
+                last.reach = last.reach.max(room.min(rest));
                 if last.used + EPSILON >= rest {
                     break;
                 }
+            }
+            if self.parent.open(last.outer) {
+                // 不限高的外栏按实际用量扣减，续出的留白同样消耗总量。
+                self.settle_used(last.outer, last.used);
             }
             let outer = last.outer + 1;
             bands.push(Row {
@@ -207,6 +234,8 @@ impl Rows<'_> {
                 rules: Vec::new(),
                 used: 0.,
                 sum: 0.,
+                reach: 0.,
+                filled: false,
                 solid: 0.,
                 columns: 0,
                 at: None,
@@ -282,7 +311,7 @@ impl Rows<'_> {
 
     fn force_parent(&self, outer: usize, at: BreakBetween) {
         self.parent.force_page(outer, at);
-        self.observations.force(outer - self.first.column);
+        self.observations.force(outer - self.first.column, at);
     }
 
     pub(super) fn in_preamble(&self, index: usize) -> bool {
@@ -302,7 +331,7 @@ impl Rows<'_> {
     }
 
     fn space(&self, outer: usize) -> f64 {
-        let room = self.unconstrained(outer);
+        let room = self.room(outer);
         let Some(limit) = self.bounds.max else {
             return room;
         };
@@ -311,9 +340,33 @@ impl Rows<'_> {
         }
         let remaining = (limit - self.used_before(outer)).max(0.);
         if remaining <= room + EPSILON {
-            self.terminal.set(Some(outer));
+            // 强制断点可以越过它继续往后排，此前的栏仍须按最先用尽的一排定位。
+            let first = self.terminal.get().map_or(outer, |t| t.min(outer));
+            self.terminal.set(Some(first));
         }
         room.min(remaining).max(1.)
+    }
+
+    fn stretch(&self, index: usize, gap: f64) -> Option<f64> {
+        let outer = self.position(index).outer;
+        let Some(limit) = self.bounds.max else {
+            return Some(gap);
+        };
+        if self.parent.in_preamble(outer) {
+            return Some(gap);
+        }
+        let room = self.room(outer);
+        let remaining = (limit - self.used_before(outer)).max(0.);
+        // 本层平衡时自行压低的栏高，缺口只与本层有关。
+        if self
+            .limits
+            .borrow()
+            .get(&outer)
+            .is_some_and(|&test| test + EPSILON < room.min(remaining))
+        {
+            return Some(gap);
+        }
+        (remaining > room + EPSILON).then(|| gap.min(self.widest_space(outer) - room))
     }
 
     fn used_before(&self, outer: usize) -> f64 {
@@ -322,7 +375,7 @@ impl Rows<'_> {
         while cache.len() < outer - self.first.column {
             let current = self.first.column + cache.len();
             if !self.parent.in_preamble(current) {
-                let room = self.unconstrained(current);
+                let room = self.room(current);
                 used += if self.parent.open(current) {
                     self.used.borrow().get(&current).copied().unwrap_or(0.)
                 } else {
@@ -338,12 +391,14 @@ impl Rows<'_> {
         }
     }
 
-    fn unconstrained(&self, outer: usize) -> f64 {
+    /// 外栏里可用的空间，不计本组的高度上限。
+    fn room(&self, outer: usize) -> f64 {
         // CSS Fragmentation 3 §5.1：零高的碎片容器也须保证向前推进。
-        let space = (self.parent.end_at(outer) - self.start(outer) - self.foot).max(1.);
-        self.observations
-            .record_height(outer - self.first.column, space, self.parent.open(outer));
-        space
+        self.raw_room(outer).max(1.)
+    }
+
+    fn raw_room(&self, outer: usize) -> f64 {
+        self.parent.peek_end(outer) - self.start(outer) - self.foot
     }
 
     pub(super) fn height(&self, index: usize) -> f64 {
@@ -355,6 +410,56 @@ impl Rows<'_> {
             .map_or(space, |&test| test.min(space))
     }
 
+    /// 本栏的判断要求栏高不小于 `low` 且小于 `high`。两者相等表示用到了栏高的值。
+    pub(super) fn observe(&self, index: usize, low: f64, high: f64) {
+        self.observe_row(self.position(index).outer, low, high);
+    }
+
+    fn observe_row(&self, outer: usize, low: f64, high: f64) {
+        if self.bounds.max.is_some() {
+            // 高度上限由前面各排共同消耗，各排的空间都参与计算。
+            for n in self.first.column..=outer {
+                self.constrain(n, f64::INFINITY, f64::INFINITY);
+            }
+            return;
+        }
+        let limit = self.limits.borrow().get(&outer).copied();
+        match limit {
+            // 本层自行压低的栏高只要求外栏放得下它。
+            Some(test) if test <= self.room(outer) => self.constrain(outer, test, f64::INFINITY),
+            _ => self.constrain(outer, low, high),
+        }
+    }
+
+    pub(super) fn observe_exact(&self, index: usize) {
+        self.observe(index, f64::INFINITY, f64::INFINITY);
+    }
+
+    fn constrain(&self, outer: usize, low: f64, high: f64) {
+        let n = outer - self.first.column;
+        if self.observations.covers(n, low, high) {
+            return;
+        }
+        let raw = self.raw_room(outer);
+        let room = raw.max(1.);
+        let (low, high) = if low == high {
+            (room, room)
+        } else {
+            (low.min(room), high.max(room))
+        };
+        self.observations
+            .record_height(n, Room::new(room, low, high, self.parent.open(outer)));
+        let Some(rows) = self.parent.rows else {
+            return;
+        };
+        if raw < 1. || low == high {
+            rows.observe_exact(outer);
+        } else {
+            let shift = self.start(outer) + self.foot - self.parent.top + self.parent.shrink;
+            rows.observe(outer, low + shift, high + shift);
+        }
+    }
+
     pub(super) fn origin(&self, index: usize, stride: Stride) -> (f64, f64) {
         let Location { outer, rank } = self.position(index);
         let (x, y) = self.parent.origin(outer);
@@ -364,6 +469,30 @@ impl Rows<'_> {
             .block_delta(self.start(outer) - self.source);
         let (cx, cy) = stride.at(rank);
         (x + bx + cx, y + by + cy)
+    }
+
+    /// 外栏 `outer` 里的一排因放不下而续到下一外栏。
+    fn continues(&self, pass: &Pass, outer: usize) -> bool {
+        let last = pass
+            .end
+            .column
+            .max(pass.probe.extents.len().saturating_sub(1));
+        (1..=last).any(|index| {
+            self.position(index - 1).outer == outer
+                && self.position(index).outer != outer
+                && !self.breaks.borrow().contains_key(&index)
+        })
+    }
+
+    /// 末排与外栏高度未定时的各排按用到的高度上报。嵌套栏组撑满的一排随外栏伸缩，
+    /// 上报的高度不能用于其他栏高。
+    fn observe_used(&self, bands: &[Row], all: bool) {
+        for (i, row) in bands.iter().enumerate() {
+            let reported = all || i + 1 == bands.len() || self.parent.open(row.outer);
+            if reported && row.filled {
+                self.observe_row(row.outer, f64::INFINITY, f64::INFINITY);
+            }
+        }
     }
 
     fn placed(&self, pass: &Pass) -> Vec<Row> {
@@ -381,6 +510,8 @@ impl Rows<'_> {
                     at: pass.starts.get(&index).copied().flatten(),
                     used: 0.,
                     sum: 0.,
+                    reach: 0.,
+                    filled: false,
                     solid: 0.,
                     columns: 0,
                 });
@@ -390,7 +521,9 @@ impl Rows<'_> {
             if rank > 0 && pass.separates(index) {
                 row.rules.push(rank);
             }
-            row.sum += extent;
+            let reach = pass.probe.reach.get(index).copied().unwrap_or_default();
+            row.sum += reach;
+            row.reach = row.reach.max(reach);
             row.columns = rank + 1;
             row.used = row.used.max(extent);
             row.solid = row
@@ -411,6 +544,13 @@ impl Rows<'_> {
     }
 }
 
+/// 本层交给外层的两种缺口，含义见 [`super::Probe`]。
+#[derive(Clone)]
+struct Needs {
+    gaps: Gaps,
+    cuts: Gaps,
+}
+
 #[derive(Clone)]
 struct Row {
     outer: usize,
@@ -418,7 +558,11 @@ struct Row {
     rules: Vec<usize>,
     at: Option<ResumeAt>,
     used: f64,
+    /// 各栏内容高度之和与最大值。不计嵌套栏组续到下一栏时撑满的部分。
     sum: f64,
+    reach: f64,
+    /// 高度随外栏伸缩。
+    filled: bool,
     solid: f64,
     columns: usize,
 }
@@ -560,29 +704,73 @@ impl LayoutContext<'_> {
             if style.display == Display::None || style.position.out_of_flow() || self.is_float(id) {
                 continue;
             }
-            let mut cursor = self.dom.node(id).parent;
-            let Some(wm) = cursor
+            let Some(wm) = self
+                .dom
+                .node(id)
+                .parent
                 .filter(|&n| n != self.dom.document)
                 .map(|n| self.style(n).writing_mode)
             else {
                 continue;
             };
-            let mut inner = None;
-            let mut path = Vec::new();
-            while let Some(parent) = cursor.filter(|&n| n != self.dom.document) {
-                if self.column_box(parent, wm) {
-                    if let Some(nested) = inner.replace(parent) {
-                        self.tracks.through.insert(nested);
-                        self.tracks.split.extend(path.drain(..));
-                    }
-                } else if self.style(parent).display != Display::Contents
-                    && self.is_monolithic(parent, wm)
-                {
-                    break;
-                }
-                path.push(parent);
-                cursor = self.dom.node(parent).parent;
+            let before = (style.columns.before == BreakBetween::All)
+                .then(|| self.break_scope(id, wm, true))
+                .flatten();
+            let after = (style.columns.after == BreakBetween::All)
+                .then(|| self.break_scope(id, wm, false))
+                .flatten();
+            for scope in [before, after].into_iter().flatten() {
+                self.link_scope(scope, wm);
             }
+        }
+    }
+
+    /// `parent` 的两个子盒之间有 `all`，它切开由此向上的各层同轴多栏。
+    fn link_scope(&mut self, parent: NodeId, wm: WritingMode) {
+        let mut cursor = Some(parent);
+        let mut inner = None;
+        let mut path = Vec::new();
+        while let Some(parent) = cursor.filter(|&n| n != self.dom.document) {
+            if self.column_box(parent, wm) {
+                if let Some(nested) = inner.replace(parent) {
+                    self.tracks.through.insert(nested);
+                    self.tracks.split.extend(path.drain(..));
+                }
+            } else if self.style(parent).display != Display::Contents
+                && self.is_monolithic(parent, wm)
+            {
+                break;
+            }
+            path.push(parent);
+            cursor = self.dom.node(parent).parent;
+        }
+    }
+
+    /// CSS Fragmentation 3 §4.1：首个子盒之前与末个子盒之后的断点传播到父盒，直到前后有兄弟才
+    /// 成为兄弟之间的断点。返回断点所在的父盒。传到碎片化根仍没有兄弟的断点不起作用。
+    fn break_scope(&self, id: NodeId, wm: WritingMode, before: bool) -> Option<NodeId> {
+        let mut child = id;
+        loop {
+            let mut parent = self.dom.node(child).parent?;
+            while parent != self.dom.document && self.style(parent).display == Display::Contents {
+                parent = self.dom.node(parent).parent?;
+            }
+            if parent == self.dom.document {
+                return None;
+            }
+            let blocks = self.column_blocks(parent)?;
+            let edge = if before {
+                blocks.first()
+            } else {
+                blocks.last()
+            };
+            if *edge? != child {
+                return blocks.contains(&child).then_some(parent);
+            }
+            if self.is_monolithic(parent, wm) && !self.column_box(parent, wm) {
+                return None;
+            }
+            child = parent;
         }
     }
 
@@ -730,10 +918,8 @@ impl LayoutContext<'_> {
         // 跨栏片的剩余尺寸还取决于前一栏组的实际断点，不能仅凭可用栏高重放。
         let track_parts = style.columns.is_line() && !self.tracks.part_sizes.is_empty();
         if pass.dry && !track_parts {
-            if let Some((bands, shortage)) = rows.replay(&group) {
-                if let Some(s) = shortage {
-                    pass.note_shortage(s);
-                }
+            if let Some((bands, needs)) = rows.replay(&group) {
+                Self::note_needs(&needs, parent, pass);
                 self.place_rows(&group, &rows, bands, pos, pass);
                 return;
             }
@@ -743,10 +929,16 @@ impl LayoutContext<'_> {
         let mut settled = self.settle_from(group.root, cols, group.early.clone());
         // 只有排满外栏而自然断开时，加高外栏才可能少占一栏。强制断点和本层平衡时
         // 自行压低的栏高所产生的缺口与外层无关。
-        let shortage = settled
-            .probe
-            .shortage
-            .filter(|_| rows.placed(&settled).len() > rows.breaks.borrow().len() + 1);
+        let mut gaps = std::mem::take(&mut settled.probe.gaps);
+        gaps.retain(|&outer, _| rows.continues(&settled, outer));
+        let mut cuts = settled.probe.cuts.clone();
+        // 整组要求避免断开时，自然换到另一排就是切开了它。
+        if parent.avoid_inside(style, pos.column) || pass.levels.iter().any(|l| l.avoid) {
+            for (&outer, &s) in &gaps {
+                Probe::note_least(&mut cuts, outer, s);
+            }
+        }
+        let needs = Needs { gaps, cuts };
         let balance = !style.columns.sequential() && rows.count > 1;
         if balance || rows.bounds.max.is_some() {
             settled = self.settle_rows(&group, cols, &rows, settled, balance);
@@ -756,17 +948,31 @@ impl LayoutContext<'_> {
         } else {
             self.run_pass(group.root, cols, false, false, settled.early)
         };
-        // 逐层传递下一处实际可用断点所缺的最小空间。
-        if let Some(s) = shortage {
-            pass.note_shortage(s);
+        let mut bands = rows.placed(&done);
+        for row in &mut bands {
+            row.filled =
+                row.used > row.reach + EPSILON && !rows.limits.borrow().contains_key(&row.outer);
         }
-        let bands = rows.placed(&done);
+        if pass.dry {
+            rows.observe_used(&bands, style.columns.balance_all());
+        }
         if track_parts {
             self.accept_part_progress(&done);
         } else if pass.dry {
-            rows.remember(&group, &bands, shortage);
+            rows.remember(&group, &bands, &needs);
         }
+        Self::note_needs(&needs, parent, pass);
         self.place_rows(&group, &rows, bands, pos, pass);
+    }
+
+    /// 逐层传递下一处实际可用断点所缺的最小空间。
+    fn note_needs(needs: &Needs, parent: Columns<'_>, pass: &mut Pass) {
+        for (&outer, &s) in &needs.gaps {
+            pass.note_gap(s, parent, outer);
+        }
+        for (&outer, &s) in &needs.cuts {
+            pass.note_cut(s, parent, outer);
+        }
     }
 
     /// 平衡嵌套栏时，最低可用栏高由最深处的行或不可分的盒决定。
@@ -802,6 +1008,7 @@ impl LayoutContext<'_> {
     ) -> Pass {
         let all = self.style(g.id).columns.balance_all();
         let mut layout = rows.placed(&initial);
+        let cuts = initial.probe.cuts.clone();
         if balance && layout.len() == 1 {
             let edges = self.line_edge_minimum(g.id, cols.wm, g.content_start);
             layout[0].solid = layout[0]
@@ -815,7 +1022,7 @@ impl LayoutContext<'_> {
             let open = rows.parent.open(layout[n].outer);
             let end = n + 1 == layout.len();
             if balance && (all || end || open) {
-                last = self.balance_row(g, cols, rows, &layout, n, last);
+                last = self.balance_row(g, cols, &layout, &cuts, n, last);
             }
             if open && !end && rows.bounds.max.is_some() {
                 let pass = last
@@ -840,11 +1047,12 @@ impl LayoutContext<'_> {
         &mut self,
         g: &Group,
         cols: Columns<'_>,
-        rows: &Rows<'_>,
         layout: &[Row],
+        cuts: &Gaps,
         n: usize,
         mut last: Option<Pass>,
     ) -> Option<Pass> {
+        let rows = cols.rows?;
         let row = &layout[n];
         if rows.parent.in_preamble(row.outer) {
             return last;
@@ -855,17 +1063,23 @@ impl LayoutContext<'_> {
         if target + EPSILON >= row.used {
             return last;
         }
-        let mut search = HeightSearch::new(target, row.used.min(rows.space(row.outer)));
+        // 栏高降到各处判断的分界仍是同样的断点，撑满外栏的部分随之缩短。
+        let lowest = rows.observations.lowest(row.outer - rows.first.column);
+        let mut search = HeightSearch::new(target, lowest.max(target).min(row.used));
         while let Some(test) = search.next() {
             rows.limits.borrow_mut().insert(row.outer, test);
             let trial = self.settle_from(g.root, cols, g.early.clone());
             let actual = rows.placed(&trial);
             // 高度上限用尽的一排会沿行内轴溢出，不能靠多出溢出栏来压低栏高。
+            // 整排放得下时没有切开的盒，也不能为压低栏高去切。
+            let cut = trial.probe.cuts.get(&row.outer).copied();
             let fits = actual.len() == layout.len()
+                && (cut.is_none() || cuts.contains_key(&row.outer))
                 && actual[n].columns <= row.columns.max(rows.count)
                 && actual[n].used <= test + EPSILON
                 && actual.iter().zip(layout).all(|(a, b)| a.at == b.at);
-            search.observe(fits, trial.probe.shortage);
+            let gap = trial.probe.gaps.get(&row.outer).copied();
+            search.observe(fits, [gap, cut].into_iter().flatten().reduce(libm::fmin));
             last = fits.then_some(trial);
         }
         let mut limits = rows.limits.borrow_mut();
@@ -936,10 +1150,15 @@ impl LayoutContext<'_> {
                 parent.top
             };
             let end = if last {
-                rows.start(row.outer) + row.used + g.after
+                let end = rows.start(row.outer) + row.used + g.after;
+                // 结束侧的边框与内边距不能伸出外栏。
+                if pass.dry {
+                    pass.note_cut(parent.over(row.outer, end), parent, row.outer);
+                }
+                end
             } else {
                 // 平衡外层栏高的首次试排不限高，强制断点前的一段只占实际用到的高度。
-                let end = parent.end_at(row.outer);
+                let end = parent.peek_end(row.outer);
                 if end.is_infinite() || parent.open(row.outer) {
                     rows.start(row.outer) + row.used + rows.foot
                 } else {
@@ -958,7 +1177,13 @@ impl LayoutContext<'_> {
             if i > 0 {
                 pass.mark_start(row.outer, row.at);
             }
-            pass.note_extent(row.outer, end);
+            if last {
+                pass.note_extent(row.outer, end);
+                pass.filled = row.filled.then_some(row.outer);
+            } else {
+                let reach = rows.start(row.outer) + row.reach + rows.foot;
+                pass.note_filled(row.outer, end, reach.min(end));
+            }
             if !pass.dry {
                 let r = flow.with_range(rect, top, end.max(top));
                 let (x, y) = parent.origin(row.outer);

@@ -925,3 +925,226 @@ fn forced_segments_beyond_the_column_count_do_not_stretch_the_columns() {
         assert!(leaf.children.iter().all(|c| c.fragments.is_empty()));
     }
 }
+
+/// 排版不终止时按失败处理，不让测试一直挂着。
+fn finishes(body: String) -> BoxNode {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(Box::new(layout_body(&body))));
+    *rx.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("连续排版没有终止")
+}
+
+/// body 的首个元素。视口 360×360，字号 10px，行高 20px。
+fn layout_body(body: &str) -> BoxNode {
+    let opts = RenderOptions {
+        case_id: "unit/multicol-body.html".into(),
+        viewport_width: 360.,
+        viewport_height: 360.,
+        device_pixel_ratio: 1.,
+        font_size_px: 16.,
+        line_height: "normal".into(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+        resource_root: None,
+    };
+    let html = format!(
+        "<!doctype html><style>body{{margin:0}}p{{margin:0;font-size:10px;line-height:20px}}\
+         section{{column-gap:20px}}</style><body>{body}"
+    );
+    let root = render_html(&html, Path::new("."), &opts)
+        .unwrap()
+        .layout_dump
+        .root;
+    root.children[1].children[0].clone()
+}
+
+/// 同一份内容的横排与 `vertical-lr`。`{b}` 是块向尺寸属性，`{pad}` 是块轴两端的内边距。
+/// 竖排结果换回横排坐标，两者应相同。
+fn both_axes(columns: &str, body: &str) -> [(BoxNode, &'static str); 2] {
+    let text = |b: &str, i: &str, pad: &str, wm: &str| {
+        format!(
+            "<section style='{wm};{i}:340px;{columns}'>{body}</section>",
+            body = body.replace("{b}", b).replace("{pad}", pad)
+        )
+    };
+    let across = finishes(text(
+        "height",
+        "width",
+        "padding-top:20px;padding-bottom",
+        "",
+    ));
+    let mut down = finishes(text(
+        "width",
+        "height",
+        "padding-left:20px;padding-right",
+        "writing-mode:vertical-lr",
+    ));
+    fn transpose(node: &mut BoxNode) {
+        for r in std::iter::once(&mut node.rect).chain(&mut node.fragments) {
+            (r.x, r.y, r.width, r.height) = (r.y, r.x, r.height, r.width);
+        }
+        node.children.iter_mut().for_each(transpose);
+    }
+    transpose(&mut down);
+    [(across, "横排"), (down, "竖排")]
+}
+
+#[test]
+fn a_block_size_used_up_by_earlier_rows_stops_stretching_the_outer_columns() {
+    // 三段由强制断点分开，内层共 50px。首片用 h，第二片得 50 - h，h = 25 时最大，
+    // 每栏一行，第三行沿行内轴溢出。再加高只会让第二片更矮。
+    for limit in ["{b}:50px", "max-{b}:50px"] {
+        let body = format!(
+            "<section style='columns:2;{limit}'><p>x</p>\
+             <p style='break-before:all'>x<br>x<br>x</p><p style='break-before:all'>x</p></section>"
+        );
+        for (outer, axis) in both_axes("columns:2", &body) {
+            assert_eq!(outer.rect.height, 25., "{limit} {axis}");
+            let inner = &outer.children[0];
+            assert_eq!(
+                pieces(inner)[..2],
+                [(0., 0., 160., 25.), (180., 0., 160., 25.)],
+                "{limit} {axis}"
+            );
+            assert_eq!(inner.fragments.len(), 3, "{limit} {axis}");
+            assert_eq!(
+                pieces(&inner.children[1])
+                    .iter()
+                    .map(|p| (p.0, p.1))
+                    .collect::<Vec<_>>(),
+                [(180., 0.), (270., 0.), (360., 0.)],
+                "{limit} {axis}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_minimum_block_size_inside_a_used_up_limit_terminates() {
+    // 留白续到后面的外栏时同样消耗最小高度的余量。
+    for size in ["min-{b}:170px", "{b}:170px"] {
+        let body = format!(
+            "<section style='columns:2;max-{{b}}:50px'><section style='columns:2;{size}'>\
+             <p>x</p><p style='break-before:all'>x</p></section></section>"
+        );
+        for (outer, axis) in both_axes("columns:2", &body) {
+            assert!(
+                (20. ..=50.).contains(&outer.rect.height),
+                "{size} {axis} {}",
+                outer.rect.height
+            );
+        }
+    }
+}
+
+#[test]
+fn an_all_break_without_a_sibling_beyond_it_changes_nothing() {
+    // CSS Fragmentation 3 §4.1：首尾子盒的断点传播到父盒，到碎片化根仍没有兄弟就不起作用。
+    for depth in 1..=3 {
+        let nest = |inner: &str| {
+            format!(
+                "{}{inner}{}",
+                "<section style='columns:2'>".repeat(depth),
+                "</section>".repeat(depth)
+            )
+        };
+        for at in ["break-before:all", "break-after:all"] {
+            let marked = nest(&format!("<div style='{{b}}:60px;{at}'></div>"));
+            let plain = nest("<div style='{b}:60px'></div>");
+            let marked = both_axes("columns:2", &marked);
+            let plain = both_axes("columns:2", &plain);
+            for ((a, axis), (b, _)) in marked.iter().zip(&plain) {
+                // 最内层两栏均分 60px，外面各层只有这一个不可分的盒。
+                assert_eq!(a.rect.height, 30., "{at} {depth} 层 {axis}");
+                assert_eq!(a, b, "{at} {depth} 层 {axis}");
+            }
+        }
+    }
+    // 断点传到有兄弟的一层时照常生效，只切开这一层以外的栏。
+    let body = "<section style='columns:2'><section style='columns:2'>\
+                <div style='{b}:20px;break-after:all'></div></section>\
+                <div style='{b}:20px'></div></section>";
+    for (outer, axis) in both_axes("columns:2", body) {
+        assert_eq!(
+            pieces(&outer.children[0]).len(),
+            2,
+            "断点在最外层换栏 {axis}"
+        );
+        assert_eq!(outer.children[0].children[1].rect.x, 180., "{axis}");
+    }
+}
+
+fn no_avoided_box_is_split(node: &BoxNode) -> bool {
+    (node.tag != "i" || node.fragments.is_empty())
+        && node.children.iter().all(no_avoided_box_is_split)
+}
+
+#[test]
+fn outer_columns_leave_room_for_the_edges_around_avoided_boxes() {
+    let i = |h: u32, css: &str| {
+        format!("<i style='display:block;{{b}}:{h}px;break-inside:avoid;{css}'></i>")
+    };
+    let all = "break-before:all";
+    let padded =
+        |items: String| format!("<section style='columns:2;{{pad}}:20px'>{items}</section>");
+    let bordered = |items: String| {
+        format!(
+            "<section style='columns:3;border:2px solid'><section style='columns:3'>\
+             {items}</section></section>"
+        )
+    };
+    let wrapped = |after: &str| {
+        format!(
+            "<div style='padding:8px'>{}</div>{}",
+            i(45, ""),
+            i(35, after)
+        )
+    };
+    for (columns, body, height) in [
+        // 末尾的断点不起作用：整组不分片，20 + 60 + 20。
+        (
+            "columns:2",
+            padded(i(10, "") + &i(60, "break-after:all")),
+            100.,
+        ),
+        // 同上，内层单独平衡：45px 的盒独占一栏，加上下边框。
+        ("columns:2", bordered(wrapped("break-after:all")), 49.),
+        // 首片 20 + 60，末片 10 + 20。
+        (
+            "columns:2",
+            padded(i(10, "") + &i(60, "") + &i(10, all)),
+            80.,
+        ),
+        // 末片 60 + 20 更高。
+        (
+            "columns:2",
+            padded(i(10, "") + &i(10, all) + &i(60, "")),
+            80.,
+        ),
+        // 首片 2 + 61，末片 10 + 2。
+        ("columns:2", bordered(wrapped("") + &i(10, all)), 63.),
+        // 三个外栏够用时，60px 的盒单独占第二栏，不必为首片的内边距再加高。
+        (
+            "columns:3",
+            padded(i(35, "") + &i(35, "") + &i(60, "") + &i(10, all)),
+            60.,
+        ),
+    ] {
+        for (outer, axis) in both_axes(columns, &body) {
+            assert_eq!(outer.rect.height, height, "{axis} {body}");
+            assert!(no_avoided_box_is_split(&outer), "{axis} {body}");
+        }
+    }
+}
+
+#[test]
+fn balancing_an_earlier_row_does_not_split_avoided_boxes() {
+    // `balance-all` 逐排压低栏高，47px 的盒与外面 2px 的边框都要留在首排。
+    let body = "<section style='columns:3;column-fill:balance-all'>\
+                <section style='columns:3;border:2px solid'>\
+                <i style='display:block;{b}:47px;break-inside:avoid;break-after:all'></i>\
+                <div style='{b}:41px'></div><p>x<br>x</p></section><p>x<br>x<br>x</p></section>";
+    for (outer, axis) in both_axes("columns:2", body) {
+        assert!(no_avoided_box_is_split(&outer), "{axis}");
+    }
+}
