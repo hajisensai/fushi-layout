@@ -1030,6 +1030,11 @@ pub(crate) fn render(
                 ..
             } = map(folded)
             {
+                let (r, xf) = if radii == [[0.; 2]; 4] {
+                    space.local_box(r, dpr).unwrap_or((r, xf))
+                } else {
+                    (r, xf)
+                };
                 let opts = layers::BoxPaint {
                     grid: target.grid,
                     fold_alpha: Some(opacity as f32),
@@ -1392,14 +1397,19 @@ pub(crate) fn render(
                     }
                     _ => {}
                 }
+                let (rect, xf) = if bleed.is_none() && *radii == [[0.; 2]; 4] {
+                    space.local_box(*r, dpr).unwrap_or((*r, xf))
+                } else {
+                    (*r, xf)
+                };
                 layers::round_rect_with(
                     &mut surface,
                     dpr,
-                    bounds(r),
+                    bounds(&rect),
                     *radii,
                     *widths,
                     *color,
-                    opts,
+                    layers::BoxPaint { xf, ..opts },
                 );
             }
             Command::Image { rect: r, resource } => {
@@ -2681,6 +2691,21 @@ mod tests {
                 },
                 radii: [[4., 4.]; 4],
                 widths: None,
+                color: [255, 0, 0, 140],
+                bleed: None,
+                transformed: false,
+                source: Some(source),
+            },
+            // 8. 直角盒在旋转后用局部原点绘制，非零原点的覆盖率补片应和整帧同相位。
+            Command::Box {
+                rect: Bounds {
+                    x: 41.25,
+                    y: 29.125,
+                    width: 17.,
+                    height: 11.,
+                },
+                radii: [[0.; 2]; 4],
+                widths: Some([0., 2., 2., 0.]),
                 color: [255, 0, 0, 140],
                 bleed: None,
                 transformed: false,
