@@ -205,8 +205,9 @@ impl LayoutContext<'_> {
         let mut sides = offsets(style, cb);
         // 弹性与网格项目拉伸后的尺寸也算确定，但排版结束后只留在盒矩形里。
         let item = |n: NodeId| {
-            self.box_parent(n).is_some_and(|p| {
-                let s = self.style(p);
+            // 根元素的上级是文档，没有样式。
+            let parent = self.box_parent(n).and_then(|p| self.styles.get(&p));
+            parent.is_some_and(|s| {
                 s.grid.active || matches!(s.display, Display::Flex | Display::InlineFlex)
             })
         };

@@ -137,6 +137,23 @@ fn relative_block_axis_percentages_need_a_definite_containing_block() {
     check(&b.children[0].children[0], [0., 0., 400., 10.]);
     check(&b.children[1].children[0], [0., 100., 400., 10.]);
     check(&b.children[2].children[0], [0., 250., 400., 10.]);
+    // `body` 的包含块是根元素，根元素的高度或宽度由内容决定。
+    for (axis, side, moved) in [
+        ("horizontal-tb", "top", false),
+        ("horizontal-tb", "left", true),
+        ("vertical-rl", "left", false),
+        ("vertical-rl", "top", true),
+    ] {
+        let at = |inset: &str| {
+            body(&format!(
+                "<style>html,body{{writing-mode:{axis}}}body{{position:relative;{side}:{inset}}}</style><p>x</p>"
+            ))
+            .rect
+        };
+        let (still, shifted) = (at("0"), at("50%"));
+        let same = (still.x, still.y) == (shifted.x, shifted.y);
+        assert_eq!(same, !moved, "{axis} {side}");
+    }
     // 竖排的块轴是水平轴：宽度自动时 left 的百分比按 auto，行内轴的 top 仍按高度 60px 求值。
     let b = body(
         "<div style='writing-mode:vertical-rl;height:60px'><div style='position:relative;left:50%;top:50%;width:10px'></div><div style='width:90px'></div></div>",
