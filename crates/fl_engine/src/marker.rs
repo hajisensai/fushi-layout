@@ -12,6 +12,7 @@ use super::{
 };
 use super::{vertical_line_box::ColumnExtent, InlineItem, InlinePayload};
 use crate::text::ShapedRun;
+use crate::writing_modes::reorder_visual;
 
 use crate::{
     style::{generated::Piece, image_style::ImageValue, TextTransform},
@@ -906,34 +907,6 @@ fn split_by_level(range: Range<usize>, levels: &[u8]) -> Vec<(Range<usize>, u8)>
         }
     }
     out
-}
-
-/// UAX #9 L2：从最高层级到最低奇数层级，依次把层级不低于它的连续段整体反转。
-fn reorder_visual<T>(mut runs: Vec<(u8, T)>) -> Vec<T> {
-    let max = runs.iter().map(|(l, _)| *l).max().unwrap_or(0);
-    let min_odd = runs
-        .iter()
-        .map(|(l, _)| *l)
-        .filter(|l| l % 2 == 1)
-        .min()
-        .unwrap_or(max + 1);
-    let mut level = max;
-    while level >= min_odd && level > 0 {
-        let mut i = 0;
-        while i < runs.len() {
-            if runs[i].0 >= level {
-                let start = i;
-                while i < runs.len() && runs[i].0 >= level {
-                    i += 1;
-                }
-                runs[start..i].reverse();
-            } else {
-                i += 1;
-            }
-        }
-        level -= 1;
-    }
-    runs.into_iter().map(|(_, t)| t).collect()
 }
 
 #[cfg(test)]

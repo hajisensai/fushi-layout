@@ -253,6 +253,7 @@ impl<'a> LayoutContext<'a> {
         let mut track = Vec::new();
         let mut track_starts = Vec::new();
         let mut line_edges: Vec<(f64, f64)> = Vec::with_capacity(line_count);
+        let levels = self.bidi_levels(&items, container_id, &container_style);
         // `unicode-bidi: plaintext` 各段的基础方向：同一段的各行共用（见 plaintext_line_direction）。
         let mut plaintext_paragraph = None;
         for (line_idx, line) in lines.iter().enumerate() {
@@ -352,7 +353,8 @@ impl<'a> LayoutContext<'a> {
                 let edges = self.place_single_line_with_ruby(
                     line_items,
                     ParagraphContext::around(&items, line.range.start, trim_end)
-                        .with_tab_origin(tab_origin),
+                        .with_tab_origin(tab_origin)
+                        .with_bidi(&levels),
                     container_id,
                     container_style,
                     origin_x,
@@ -371,7 +373,8 @@ impl<'a> LayoutContext<'a> {
                 let edges = self.place_single_line(
                     line_items,
                     ParagraphContext::around(&items, line.range.start, trim_end)
-                        .with_tab_origin(tab_origin),
+                        .with_tab_origin(tab_origin)
+                        .with_bidi(&levels),
                     items.get(line.range.end),
                     container_id,
                     container_style,
@@ -479,6 +482,8 @@ impl<'a> LayoutContext<'a> {
             &lines,
             &line_edges,
             &geoms,
+            &levels,
+            container_id,
             &container_style,
             origin_x,
             max_width,
@@ -514,8 +519,23 @@ impl<'a> LayoutContext<'a> {
                 self.split_lines.insert(first, split_anchors);
             }
         }
-        self.emit_collapsed_marks(&items, &collapsed, &lines, container_style.direction);
-        self.place_inline_oof_marks(&items, &collapsed, &lines, &geoms, &container_style);
+        self.emit_collapsed_marks(
+            &items,
+            &collapsed,
+            &lines,
+            &levels,
+            container_id,
+            &container_style,
+        );
+        self.place_inline_oof_marks(
+            &items,
+            &collapsed,
+            &lines,
+            &geoms,
+            &levels,
+            container_id,
+            &container_style,
+        );
         self.active_hang_clearance = saved_hang_clearance;
         if let Some(saved) = letter_overlay {
             self.lines.overlay = saved;
@@ -1066,36 +1086,15 @@ impl<'a> LayoutContext<'a> {
         })
     }
 
-    /// 行内项 `idx` 在所在行中按 UAX #9 解析出的双向段方向（找不到所在行时取段落方向）。
-    pub(super) fn item_run_rtl(
-        items: &[InlineItem],
-        lines: &[LineInfo],
-        idx: usize,
-        base: Direction,
-    ) -> bool {
-        let Some(line) = lines.iter().find(|l| l.range.contains(&idx)) else {
-            return base == Direction::Rtl;
-        };
-        let mut text = String::new();
-        let mut pos = 0;
-        for (i, it) in items[line.range.clone()].iter().enumerate() {
-            if line.range.start + i == idx {
-                pos = text.len();
-            }
-            text.push_str(&it.shaped_text);
-        }
-        bidi_visual_runs(&text, base)
-            .iter()
-            .find(|r| r.byte_start <= pos && pos < r.byte_end)
-            .map_or(base == Direction::Rtl, |r| r.rtl)
-    }
-
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn place_inline_oof_marks(
         &mut self,
         items: &[InlineItem],
         marks: &[CollapsedMark],
         lines: &[LineInfo],
         geoms: &[LineGeom],
+        levels: &paragraph_bidi::BidiLevels,
+        container_id: NodeId,
         container_style: &ComputedStyle,
     ) {
         for mark in marks {
@@ -1117,7 +1116,14 @@ impl<'a> LayoutContext<'a> {
             } else {
                 after_item.unwrap_or(line.range.start)
             };
-            let rtl = Self::item_run_rtl(items, lines, probe, container_style.direction);
+            let rtl = self.item_run_rtl(
+                items,
+                line.range.clone(),
+                probe,
+                levels,
+                container_id,
+                container_style,
+            );
             let prev = after_item.filter(|&a| line.range.contains(&a));
             let Some(x) = self.oof_inline_position(items, line, prev, rtl) else {
                 continue;
@@ -1235,13 +1241,17 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 为 [`CollapsedMark`] 产出零宽矩形（Blink：折叠空白映射到相邻光标位置；整个文本节点都被折叠时没有矩形）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_collapsed_marks(
         &mut self,
         items: &[InlineItem],
         marks: &[CollapsedMark],
         lines: &[LineInfo],
-        direction: Direction,
+        levels: &paragraph_bidi::BidiLevels,
+        container_id: NodeId,
+        container_style: &ComputedStyle,
     ) {
+        let direction = container_style.direction;
         let visible_nodes: BTreeSet<NodeId> = items
             .iter()
             .filter_map(|it| match it.payload {
@@ -1293,7 +1303,19 @@ impl<'a> LayoutContext<'a> {
                         if text_node_id!=text_node || first<=cluster_idx{return None;}
                         let r=self.text_clusters.get(&text_node)?.rects.get(first)?.first()?;
                         // 光标的行内起点随该簇所在双向段的方向（RTL 段在右缘）。
-                        let rtl = Self::item_run_rtl(items, lines, next, direction);
+                        let rtl = lines.iter().find(|l| l.range.contains(&next)).map_or(
+                            direction == Direction::Rtl,
+                            |line| {
+                                self.item_run_rtl(
+                                    items,
+                                    line.range.clone(),
+                                    next,
+                                    levels,
+                                    container_id,
+                                    container_style,
+                                )
+                            },
+                        );
                         Some((if rtl {r.x+r.width}else{r.x},r.y))
                     });
                     let Some((x, y)) = leading

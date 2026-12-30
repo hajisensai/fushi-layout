@@ -570,6 +570,7 @@ impl<'a> LayoutContext<'a> {
                                             before: &items[..line_start],
                                             after: &items[last_safe..],
                                             tab_origin,
+                                            ..ParagraphContext::default()
                                         },
                                         trim_start,
                                     );
@@ -577,8 +578,7 @@ impl<'a> LayoutContext<'a> {
                                         &items[last_safe..fit_end],
                                         ParagraphContext {
                                             before: &items[..last_safe],
-                                            after: &[],
-                                            tab_origin: 0.0,
+                                            ..ParagraphContext::default()
                                         },
                                         false,
                                     );
@@ -1131,6 +1131,7 @@ impl<'a> LayoutContext<'a> {
                     &items[first],
                     (&before, &after),
                     first == 0 && self.line_start_trim(items, 0),
+                    &[],
                 );
                 let is_rtl = !vertical && self.style(sub.owner_elem).direction == Direction::Rtl;
                 has_rtl_or_complex |= is_rtl;
@@ -2087,6 +2088,7 @@ impl<'a> LayoutContext<'a> {
                 &items[first_idx],
                 (before.as_str(), after.as_str()),
                 false,
+                &[],
             );
             let starts: Vec<usize> = sub.text.char_indices().map(|(at, _)| at).collect();
             let mut xs = vec![0.0_f64; starts.len()];
@@ -2404,7 +2406,7 @@ impl<'a> LayoutContext<'a> {
 
     /// 行尾连字符的行进宽度。
     pub(super) fn hyphen_advance(&self, owner: NodeId) -> f64 {
-        self.shaped_hyphen(owner)
+        self.shaped_hyphen(owner, false)
             .iter()
             .map(|run| run.total_advance)
             .sum()
@@ -2413,14 +2415,15 @@ impl<'a> LayoutContext<'a> {
     /// Blink `HyphenResult::Shape`：按元素字体整形连字符串。相邻字素簇命中同一字体时合并
     /// （默认的 U+2010 / U+002D 走这条）；否则按字素簇沿 font-family 回退栈分段整形，
     /// 对应 HarfBuzzShaper 的逐段字体回退。空串（`hyphenate-character: ""`）返回空。
-    pub(super) fn shaped_hyphen(&self, owner: NodeId) -> Vec<crate::text::ShapedRun> {
+    /// 连字符延续断开的词，`rtl` 取该词的嵌入方向。各段按从左到右的顺序返回。
+    pub(super) fn shaped_hyphen(&self, owner: NodeId, rtl: bool) -> Vec<crate::text::ShapedRun> {
         let style = self.style(owner);
         let (text, primary) = self.hyphen_text(style);
         let lang = self.dom.effective_lang(owner);
         let opts = ShapeOptions {
             font_size: style.font_size,
             font_weight: style.font_weight,
-            rtl: false,
+            rtl,
             vertical: false,
             lang: lang.as_deref(),
             letter_spacing: 0.0,
@@ -2432,14 +2435,18 @@ impl<'a> LayoutContext<'a> {
             font: crate::font_features::FontContext::new(style, self.fonts),
         };
         let segments = style.cluster_fonts(self.fonts, text, Some(&self.face_pool), primary);
-        segments
+        let mut runs: Vec<_> = segments
             .into_iter()
             .map(|(range, font)| {
                 style
                     .font_emoji
                     .shape_pooled(&text[range], font, opts, &self.face_pool)
             })
-            .collect()
+            .collect();
+        if rtl {
+            runs.reverse();
+        }
+        runs
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_wrapped_space_rects(
@@ -2448,6 +2455,8 @@ impl<'a> LayoutContext<'a> {
         lines: &[LineInfo],
         line_edges: &[(f64, f64)],
         geoms: &[LineGeom],
+        levels: &paragraph_bidi::BidiLevels,
+        container_id: NodeId,
         container_style: &ComputedStyle,
         origin_x: f64,
         max_width: f64,
@@ -2480,13 +2489,14 @@ impl<'a> LayoutContext<'a> {
                     };
                     let tc = self.text_clusters.get(&text_node_id)?;
                     let r = tc.rects.get(cluster_idx)?.last()?;
-                    let content: String = items[range.start..trim_end]
-                        .iter()
-                        .map(|it| it.shaped_text.as_str())
-                        .collect();
-                    let rtl = bidi_visual_runs(&content, container_style.direction)
-                        .iter()
-                        .any(|run| run.rtl && run.byte_end == content.len());
+                    let rtl = self.item_run_rtl(
+                        items,
+                        range.start..trim_end,
+                        i,
+                        levels,
+                        container_id,
+                        container_style,
+                    );
                     Some(if rtl {
                         r.x
                     } else {
@@ -2504,7 +2514,9 @@ impl<'a> LayoutContext<'a> {
                 &lines[line_idx + 1].range,
                 origin_x,
                 max_width,
-                container_style.direction,
+                levels,
+                container_id,
+                container_style,
             );
 
             // Range 只会与本 DOM 文本节点的片段相交。空格在节点边界时，不能
@@ -2603,15 +2615,18 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 计算下一行首个逻辑非空字素簇的逻辑起点 x（LTR 取左边界，RTL 取右边界）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn next_line_logical_caret_x(
         &self,
         items: &[InlineItem],
         next_range: &std::ops::Range<usize>,
         origin_x: f64,
         max_width: f64,
-        base_direction: Direction,
+        levels: &paragraph_bidi::BidiLevels,
+        container_id: NodeId,
+        container_style: &ComputedStyle,
     ) -> f64 {
-        let fallback = match base_direction {
+        let fallback = match container_style.direction {
             Direction::Ltr => snap_layout_unit(origin_x),
             Direction::Rtl => snap_layout_unit(origin_x + max_width),
         };
@@ -2637,16 +2652,14 @@ impl<'a> LayoutContext<'a> {
         else {
             return fallback;
         };
-        // 按下一行文本运行 UAX #9 判断首个字符的解析方向。
+        // 首个字符的方向取段落层级。
         let trim_end = trim_trailing_spaces(items, next_range.start, next_range.end);
-        let next_str: String = items[next_range.start..trim_end]
+        let line = next_range.start..trim_end;
+        let head = items[line.clone()]
             .iter()
-            .map(|it| it.shaped_text.as_str())
-            .collect();
-        let first_rtl = bidi_visual_runs(&next_str, base_direction)
-            .into_iter()
-            .find(|r| r.byte_start == 0)
-            .map_or(base_direction == Direction::Rtl, |r| r.rtl);
+            .position(|it| !it.shaped_text.is_empty())
+            .map_or(line.start, |i| line.start + i);
+        let first_rtl = self.item_run_rtl(items, line, head, levels, container_id, container_style);
         if first_rtl {
             floor_layout_unit(
                 self.cluster_caret_end

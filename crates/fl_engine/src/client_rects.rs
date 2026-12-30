@@ -94,6 +94,19 @@ impl LineFragments {
         self.open.insert(elem);
     }
 
+    /// 盒边在内容摆放之后才补记，并入与它相接的那一段。
+    pub(super) fn widen_box(&mut self, elem: NodeId, rect: Rect) {
+        let touches = |p: &&mut Rect| p.x <= rect.x + rect.width && rect.x <= p.x + p.width;
+        let part = self
+            .boxes
+            .get_mut(&elem)
+            .and_then(|parts| parts.iter_mut().rev().find(touches));
+        match part {
+            Some(part) => *part = union_rect(*part, rect),
+            None => self.record_box(elem, rect),
+        }
+    }
+
     /// 记录文本节点在当前槽写入的一个字素簇矩形。同一文本节点、同一双向段、
     /// 相邻槽（字体回退切开的整形段）属于同一个文本片段项。
     pub(super) fn record_text(&mut self, node: NodeId, cluster: usize, rect_idx: usize) {

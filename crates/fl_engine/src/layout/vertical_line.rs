@@ -312,87 +312,24 @@ impl<'a> LayoutContext<'a> {
 
         for sub in subruns {
             let style = self.style(sub.owner_elem);
-            let Some(font) = self.fonts.get(&sub.font_family) else {
-                continue;
-            };
             // 字号不同的行内盒：文字矩形按自身字体度量落在列主基线上。
             let (text_x, box_w) = self.vertical_text_box(style, root_style, col_text_x, col_box_w);
-            let lang = self.dom.effective_lang(sub.owner_elem);
-            let effective_font_size = self.subrun_effective_font_size(style, &sub.font_family);
             let first_li = sub.item_indices[0];
             let last_li = *sub.item_indices.last().expect("非空");
             // 视觉上先摆的项：跨元素取整与 `prev_owner` 按摆放顺序判断。
             let lead_li = if rtl { last_li } else { first_li };
             let shape_vert = sub.upright;
-            let mut start_feature: Vec<rustybuzz::Feature> = Vec::new();
-            if trim_line_start && first_li == 0 {
-                start_feature.extend(cjk_spacing_layout::line_start_trim_feature(
-                    &sub.text, shape_vert,
-                ));
-            }
-            if compress_line_end && last_li + 1 == col_items.len() {
-                start_feature.push(rustybuzz::Feature::new(
-                    rustybuzz::ttf_parser::Tag::from_bytes(if shape_vert {
-                        b"vhal"
-                    } else {
-                        b"halt"
-                    }),
-                    1,
-                    sub.local_ranges.last().expect("非空").0..,
-                ));
-            }
-            cjk_spacing_layout::push_kaiming_features(
-                style,
-                &sub.text,
-                shape_vert,
-                &mut start_feature,
-            );
-            let kern = sub.upright && cjk_spacing_layout::should_trim_adjacent_for_style(style);
-            let outer = (
-                prev_line_char(col_items, first_li),
-                next_line_char(col_items, last_li + 1),
-            );
-            self.push_word_break_kerning(&sub, font, shape_vert, kern, outer, &mut start_feature);
-            // 子段只是整形单位；不能合并的边界两侧和行首尾仍靠段外前后文维持连写。
-            let (before, after) = line_shape_context(col_items, first_li, last_li + 1, para);
-            let mut shaped = style.font_emoji.shape_context(
-                &sub.text,
-                font,
-                ShapeOptions {
-                    font_size: effective_font_size,
-                    font_weight: style.font_weight,
-                    // 侧转文字按横排整形，RTL 段由 HarfBuzz 输出视觉顺序（Blink 按双向层级
-                    // 决定整形方向）；直立文字恒自上而下整形，下面再倒成视觉顺序。
-                    rtl: rtl && !shape_vert,
-                    vertical: shape_vert,
-                    lang: lang.as_deref(),
-                    letter_spacing: style.letter_spacing,
-                    word_spacing: style.word_spacing,
-                    han_kerning: kern,
-                    prev_char: outer.0,
-                    next_char: outer.1,
-                    extra_features: start_feature.as_slice(),
-                    font: self.font_context_for_style(style),
-                },
-                (None, &before, &after),
-                Some(&self.face_pool),
-            );
-            cjk_spacing_layout::apply_kaiming_punctuation(
-                style,
-                &sub.text,
-                font,
-                effective_font_size,
-                shape_vert,
-                &mut shaped,
-            );
-            self.apply_text_autospace(
-                &mut shaped,
-                &sub,
+            let Some(mut shaped) = self.shape_line_subrun(
                 col_items,
-                last_li + 1,
-                shape_vert,
-                rtl && !shape_vert,
-            );
+                &sub,
+                para,
+                rtl,
+                true,
+                trim_line_start,
+                compress_line_end,
+            ) else {
+                continue;
+            };
             if rtl && shape_vert {
                 shaped.glyphs.reverse();
             }

@@ -37,6 +37,8 @@ mod invisible_neighbors;
 mod justification_ancestry;
 #[path = "typography_specs/kerning.rs"]
 mod kerning;
+#[path = "typography_specs/paragraph_bidi.rs"]
+mod paragraph_bidi;
 #[path = "typography_specs/sea_phrase.rs"]
 mod sea_phrase;
 #[path = "typography_specs/trailing_spaces.rs"]

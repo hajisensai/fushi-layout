@@ -978,9 +978,8 @@ impl<'a> LayoutContext<'a> {
                 // `min-content` 每行独立折断，行尾 `<ruby>` 不得向下一行文本探出而低估最小宽度。
                 let para = if use_min {
                     ParagraphContext {
-                        before: &[],
-                        after: &[],
                         tab_origin: indent,
+                        ..ParagraphContext::default()
                     }
                 } else {
                     ParagraphContext::around(&items, line.range.start, end).with_tab_origin(indent)

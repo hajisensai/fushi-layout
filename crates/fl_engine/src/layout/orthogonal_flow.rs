@@ -345,9 +345,8 @@ impl<'a> LayoutContext<'a> {
                 let indent = line_indent(&container_style, limit, line.range.start == 0) + opening;
                 let para = if use_min {
                     ParagraphContext {
-                        before: &[],
-                        after: &[],
                         tab_origin: opening,
+                        ..ParagraphContext::default()
                     }
                 } else {
                     ParagraphContext::around(&items, line.range.start, end).with_tab_origin(opening)
