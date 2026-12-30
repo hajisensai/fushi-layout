@@ -329,6 +329,56 @@ fn shared_device_edges_match_one_solid_box_for_even_and_odd_lengths() {
 }
 
 #[test]
+fn fractional_svg_uses_the_image_viewport_even_without_a_transform_group() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+
+    with_backend(GlyphMetricsBackend::Exact, || {
+        for dpr in [1.25, 1.5, 2.75] {
+            let opts = RenderOptions {
+                viewport_width: 64.,
+                viewport_height: 64.,
+                device_pixel_ratio: dpr,
+                ..options()
+            };
+            let paint = |transform: &str| {
+                let html = format!(
+                    "<!doctype html><style>body{{margin:0}}img{{position:absolute;left:37px;top:35px;width:12px;height:12px;transform:{transform}}}</style>\
+                     <img src='data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2012%2012%22%3E%3Cpath%20d=%22M2%201H9V11H2Z%22%20fill=%22%232769a4%22/%3E%3C/svg%3E'>"
+                );
+                let (_, fonts, frame) = render_frame(
+                    DomTree::parse(&html),
+                    Path::new("."),
+                    &opts,
+                    &Axes::default(),
+                )
+                .unwrap();
+                let image = fl_engine::rasterize(&frame, &fonts).unwrap();
+                (frame, image)
+            };
+            let (frame, plain) = paint("none");
+            let (clip,image) = frame.commands.windows(3).find_map(|cmd|match cmd {
+                [Command::Push{clip:Some(c),..},Command::Image{rect,..},Command::Pop]=>Some((c.rect,*rect)),
+                _=>None,
+            }).expect("小数设备边界必须有同框的内部裁剪");
+            assert_eq!(clip, image);
+            assert_eq!(
+                (image.x, image.y, image.width, image.height),
+                (37., 35., 12., 12.)
+            );
+            assert!(plain
+                .pixels()
+                .iter()
+                .any(|p| p.blue() == 0xa4 && p.red() == 0x27));
+            let (_, group) = paint("matrix(1,0,0,1,0,0)");
+            assert!(
+                plain.data() == group.data(),
+                "恒等变换改变了 SVG 像素，DPR {dpr}"
+            );
+        }
+    });
+}
+
+#[test]
 fn axes_are_applied_before_author_css() {
     let axes = Axes {
         writing_mode: "vertical-rl",

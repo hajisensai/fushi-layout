@@ -998,6 +998,23 @@ pub(crate) fn render(
             Mode::General(xf) => xf,
             _ => Transform::identity(),
         };
+        if matches!(raw, Command::Push { clip: Some(_), .. }) {
+            if let Some(group) = crate::frame::border_bands::Group::read(&commands[index..])
+                .filter(|g| g.radii != [[0.; 2]; 4])
+            {
+                crate::border_sides::check_layer_budget(&group.colors, pixels, stack.len())?;
+                // 裁剪带必须在变换前严格相符。对整圈施加同一矩阵，斜接线才不会被分别裁断。
+                let opts = layers::BoxPaint {
+                    grid: target.grid,
+                    xf: space.device(dpr),
+                    origin,
+                    ..Default::default()
+                };
+                layers::rounded_border_group(&mut surface, dpr, &group, opts);
+                skip_to = index + group.command_count;
+                continue;
+            }
+        }
         if let Some((opacity, folded)) = folded_box(commands, index) {
             skip_to = index + 3;
             // PaintLayerPainter::PaintedOutputInvisible：透明度低于 0.0004 时整棵子树不画。
@@ -1302,6 +1319,7 @@ pub(crate) fn render(
                         let Command::Box {
                             rect: raw_rect,
                             radii: raw_radii,
+                            transformed: raw_mapped,
                             ..
                         } = raw
                         else {
@@ -1309,6 +1327,37 @@ pub(crate) fn render(
                         };
                         // 帧入口已校验 n 不越过整帧命令表；分组内的子切片再截到切片末尾。
                         let end = (index + 1 + n).min(commands.len());
+                        if let Some(group) =
+                            crate::frame::border_bands::Group::read(&commands[index + 1..end])
+                                .filter(|g| {
+                                    g.command_count == *n
+                                        && g.rect == *raw_rect
+                                        && g.radii == *raw_radii
+                                        && g.radii != [[0.; 2]; 4]
+                                })
+                        {
+                            crate::border_sides::check_layer_budget(
+                                &group.colors,
+                                pixels,
+                                stack.len() + 1,
+                            )?;
+                            let local = layers::BoxPaint {
+                                xf: space.device(dpr),
+                                transformed: *raw_mapped,
+                                ..opts
+                            };
+                            layers::box_decoration_clip_layer(
+                                &mut surface,
+                                dpr,
+                                bounds(raw_rect),
+                                *raw_radii,
+                                *color,
+                                layers::LayerBorders::Ring(&group),
+                                local,
+                            );
+                            skip_to = end;
+                            continue;
+                        }
                         if let Some(draws) =
                             clip_layer_borders(&commands[index + 1..end], raw_rect, raw_radii)
                         {
@@ -1334,7 +1383,7 @@ pub(crate) fn render(
                                 bounds(r),
                                 *radii,
                                 *color,
-                                &draws,
+                                layers::LayerBorders::Pieces(&draws),
                                 opts,
                             );
                             skip_to = end;

@@ -40,6 +40,8 @@ pub use subframe_paint::affine;
 #[path = "border_line.rs"]
 pub(crate) mod border_line;
 pub use border_line::{BorderEdge, BorderLine};
+#[path = "border_bands.rs"]
+pub(crate) mod border_bands;
 #[path = "border_complex.rs"]
 mod border_complex;
 #[path = "border_measure.rs"]
@@ -473,12 +475,27 @@ fn uses_device_grid(dpr: f64) -> bool {
 
 /// 仅对引擎生成的直角盒和矩形裁剪使用设备网格。布局、字形和装饰线保留各自的精度。
 /// 已映射的几何不再按 CSS 像素取整。一般变换组仍处在局部坐标系内，整组跳过。
-fn align_publication_boxes(commands: &mut [Command], dpr: f64) -> Result<(), String> {
+fn align_publication_boxes(
+    commands: &mut [Command],
+    dpr: f64,
+    native_joins: bool,
+) -> Result<(), String> {
     if !uses_device_grid(dpr) {
         return Ok(());
     }
     let mut i = 0;
     while i < commands.len() {
+        if matches!(&commands[i], Command::Push { clip: Some(_), .. }) {
+            if let Some(group) = border_bands::Group::read(&commands[i..]) {
+                // 圆角的四边由两端共同还原，剪带不能独立吸附而偏离圆弧。
+                if native_joins || group.radii != [[0.; 2]; 4] {
+                    let count = group.command_count;
+                    group.align(&mut commands[i..i + count], dpr);
+                    i += count;
+                    continue;
+                }
+            }
+        }
         match &mut commands[i] {
             Command::PushTransform { .. } => i = crate::transform_raster::group_end(commands, i)?,
             Command::Box {
@@ -777,23 +794,13 @@ impl Scene {
         // 与 skia_border::Ring::from_commands 的识别条件一致；不满足时仍走下面的分色带。
         let native = self.native_border_joins() && w > l + r && h > t + b;
         if radii != [[0.; 2]; 4] || native {
-            let bands = [
-                [x, y, w, t],
-                [x + w - r, y + t, r, h - t - b],
-                [x, y + h - b, w, b],
-                [x, y + t, l, h - t - b],
-            ];
-            for (i, [x, y, width, height]) in bands.into_iter().enumerate() {
+            for (i, band) in border_bands::rects(rect, widths).into_iter().enumerate() {
                 // 直角原生路径要四条带齐全，skia_border 才能识别整圈边框并按边画斜接。
-                if (width <= 0. || height <= 0. || colors[i][3] == 0) && radii != [[0.; 2]; 4] {
+                if (band.width <= 0. || band.height <= 0. || colors[i][3] == 0)
+                    && radii != [[0.; 2]; 4]
+                {
                     continue;
                 }
-                let band = Rect {
-                    x,
-                    y,
-                    width,
-                    height,
-                };
                 self.commands.push(Command::Push {
                     opacity: 1.,
                     clip: Some(Clip {
@@ -1070,7 +1077,8 @@ impl Scene {
                     transform: None,
                 }),
                 fold: false,
-                transformed: false,
+                // 内层视口必须和紧随的矢量图使用同一矩形。单独吸附会切掉边缘采样。
+                transformed: uses_device_grid(self.dpr),
             });
         }
         self.image(src, rect);
@@ -1367,7 +1375,8 @@ impl Scene {
             windows_marks::align(&mut self, registry)?;
         }
         self.materialize(dpr, viewport, mode)?;
-        align_publication_boxes(&mut self.commands, dpr)?;
+        let native_joins = self.native_border_joins();
+        align_publication_boxes(&mut self.commands, dpr, native_joins)?;
         // 单独合成的滚动内容没有可靠的 RGB 底色。用现有透明组明确表达隔离，
         // 即使组的不透明度为 1，也不能在其内部预混 LCD 子像素颜色。
         #[cfg(all(windows, feature = "windows-skia"))]

@@ -1116,8 +1116,20 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
         };
         match command {
             Command::Push { opacity, clip, .. } => {
-                if skia_border::draw(canvas, dpr, &commands[index..])? {
-                    next_index = index + 12;
+                // 合并不得越过背景图层的结束位置，也不能在外框已经裁剪后再裁一次。
+                let end = clip_layer.map_or(commands.len(), |(end, ..)| end);
+                let outer = clip_layer.map(|(_, _, rect, radii)| (rect, radii));
+                if let Some(group) = crate::frame::border_bands::Group::read(&commands[index..end])
+                {
+                    if group.radii != [[0.; 2]; 4] {
+                        crate::border_sides::check_layer_budget(
+                            &group.colors,
+                            pixels,
+                            saves.len() + usize::from(outer.is_some()),
+                        )?;
+                    }
+                    skia_border::draw(canvas, dpr, &group, outer)?;
+                    next_index = index + group.command_count;
                     continue;
                 }
                 if pixels * (saves.len() as u64 + 2) > 128 * 1024 * 1024 {
