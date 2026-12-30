@@ -434,6 +434,41 @@ fn letter_spacing_from_justification_splits_optional_ligatures_only() {
     assert!(plain.glyphs().len() < 10);
 }
 
+/// 拆开连字前的那趟整形已记下跨节点合字，重排后不得留下这些标记，范围标注会据此切分字形。
+#[test]
+fn splitting_a_ligature_across_nodes_drops_its_recorded_parts() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let parts = |css: &str, body: &str| {
+        let dom = DomTree::parse_document(&format!(
+            r#"<!doctype html><link rel="stylesheet" href="fonts.css"><body>
+            <p style="font:40px 'FL Noto Serif';width:300px;{css}">{body}</p></body>"#
+        ));
+        let mut options = base_options("spec/split-ligature-marks.html");
+        options.resource_root = Some(fonts.clone());
+        let (out, _) = glyph_metrics::with_backend(GlyphMetricsBackend::Exact, || {
+            render_parsed_dom(dom, &fonts, &options, &Axes::default())
+        })
+        .unwrap();
+        // 文档只有十来个节点。
+        (0..32)
+            .filter_map(|node| out.hit_map.ligature_part(node, 0))
+            .collect::<Vec<_>>()
+    };
+    let spread = "text-align-last:justify;text-justify:inter-character";
+    for body in [
+        "f<span>i</span>",
+        "f<span>i</span> <ruby>x<rt>r</rt></ruby>",
+    ] {
+        assert_eq!(parts("", body), [(0, 2), (1, 2)], "{body}");
+        assert_eq!(parts(spread, body), [], "{body}");
+        // 作者强制的连字没有拆开，标记照旧。
+        let forced = format!("{spread};font-feature-settings:'liga' 1");
+        assert_eq!(parts(&forced, body), [(0, 2), (1, 2)], "{body}");
+    }
+}
+
 #[test]
 fn slanted_nastaliq_joins_are_not_stretched() {
     let Some(_) = conformance_fonts_dir() else {

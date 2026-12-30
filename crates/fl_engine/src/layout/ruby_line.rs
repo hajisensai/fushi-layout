@@ -214,6 +214,10 @@ impl<'a> LayoutContext<'a> {
             first
         };
 
+        // 先记方向再摆放：记录会清除旧的合字标记，摆放时重新记下。
+        if let Some(order) = &order {
+            self.record_caret_runs(line_items, order);
+        }
         let mut cursor_x = start_x;
         for unit in units {
             let RubyLineUnit {
@@ -401,9 +405,6 @@ impl<'a> LayoutContext<'a> {
                 | InlinePayload::WordBreakOpportunity { .. }
                 | InlinePayload::TextCombine { .. } => {}
             }
-        }
-        if let Some(order) = &order {
-            self.record_caret_runs(line_items, order);
         }
         if let Some(frags) = fragments {
             self.ruby_fragments
