@@ -4,14 +4,50 @@ use super::*;
 impl<'a> LayoutContext<'a> {
     /// 收集弹性项目：先展平 `display: contents`，每个流内子元素一项（块化），
     /// 连续的非空白文本合成匿名项目，最后按 CSS Flexbox §5.4 `order` 稳定排序。
-    pub(super) fn flex_items(&mut self, children: &[NodeId]) -> Vec<FlexItem> {
+    pub(super) fn flex_items(
+        &mut self,
+        children: &[NodeId],
+        flex_inline: Option<f64>,
+    ) -> Vec<FlexItem> {
         let flat = self.flatten_display_contents(children);
         for &c in &flat {
+            // 网格的内在轨道贡献须在给定新区域宽度之前试算，不能读取上次试排的边距。
+            self.item_styles.remove(&c);
             if self.dom.tag_name(c).is_some() && self.style(c).display == Display::None {
                 self.box_rects.insert(c, zero_rect());
             }
         }
-        self.flex_items_from_flat(&flat)
+        let items = self.flex_items_from_flat(&flat);
+        if let Some(inline) = flex_inline {
+            for item in &items {
+                self.resolve_item_insets(item, inline);
+            }
+        }
+        items
+    }
+
+    /// Flexbox 1 §4.2 取容器内容盒，Grid 1 §6.4 取项目实际跨越的网格区域。
+    pub(super) fn resolve_item_insets(&mut self, item: &FlexItem, inline: f64) {
+        if let FlexItemKind::Element(id) = item.kind {
+            self.resolve_item_box(id, inline);
+        }
+    }
+
+    /// CSS Sizing 3 §5.2.1：求容器的内在尺寸时，项目四边的循环百分比按 0 求值。上一次排版
+    /// 留下的项目使用样式已把百分比换成长度，试算期间要移开，否则浮动旁的断行等反复排版会以
+    /// 上次的结果为起点，容器一轮比一轮宽。
+    pub(super) fn with_unresolved_items<R>(
+        &mut self,
+        items: &[NodeId],
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let saved: Vec<_> = items
+            .iter()
+            .filter_map(|&c| Some((c, self.item_styles.remove(&c)?)))
+            .collect();
+        let result = f(self);
+        self.item_styles.extend(saved);
+        result
     }
 
     /// 未被块化时是行内级的流内元素（行内、行内块、行内弹性、ruby）。
@@ -32,7 +68,7 @@ impl<'a> LayoutContext<'a> {
         // flex / grid 等标准显示类型），行内级子元素与相邻文本一起进入匿名块项目。
         let legacy = flat
             .first()
-            .and_then(|&c| self.dom.node(c).parent)
+            .and_then(|&c| self.box_parent(c))
             .is_some_and(|p| self.style(p).overflow_ext.legacy_flex);
         let flush = |run: &mut Vec<NodeId>, out: &mut Vec<FlexItem>, dom: &DomTree| {
             let has_text = run.iter().any(|&n| match &dom.node(n).kind {
@@ -84,20 +120,22 @@ impl<'a> LayoutContext<'a> {
         is_bfc_root: bool,
     ) -> BlockResult {
         let mut style = self.style(id).clone();
+        style.resolve_box_percentages(containing_width);
+        self.resolve_inline_keywords(id, &mut style, Some(containing_width));
         self.aspect_resolve_block_width(id, &mut style, containing_width);
         let [mt, _, mb, _] = style.margin;
         let [pt, pr, pb, pl] = style.padding;
         let [bt, br, bb, bl] = style.border_width;
         let vp = pt + pb + bt + bb;
-        let (content_width, eff_ml, _) =
-            self.resolve_block_width_and_margins(id, &style, containing_width);
+        let (content_width, offset) =
+            self.block_width_and_offset(id, &style, containing_width, is_bfc_root);
         // Blink `BorderScrollbarPadding`：滚动条与 `scrollbar-gutter` 位于边框与内边距之间，
         // 弹性 / 网格容器同块容器一样从内容盒中扣除（物理上、右、下、左）。
         let scrollbar = self.scrollbar_strut(id, &style);
         let scrollbar_inline = scrollbar[1] + scrollbar[3];
         let scrollbar_block = scrollbar[0] + scrollbar[2];
         let content_width = (content_width - scrollbar_inline).max(0.);
-        let box_x = avail_x + eff_ml;
+        let box_x = avail_x + offset;
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
         let content_x = box_x + bl + pl + scrollbar[3];
         let content_y = box_y + bt + pt + scrollbar[0];
@@ -126,7 +164,7 @@ impl<'a> LayoutContext<'a> {
         }
 
         let children = self.dom.node(id).children.clone();
-        let mut items = self.flex_items(&children);
+        let mut items = self.flex_items(&children, (!style.grid.active).then_some(content_width));
 
         let is_row = matches!(
             style.flex_direction,
@@ -383,6 +421,12 @@ impl<'a> LayoutContext<'a> {
         if self.style(parent).grid.active && !self.is_out_of_flow(id) {
             return None;
         }
+        // 跨栏片段的剩余尺寸仅决定自身占位，百分比后代仍参照原盒的完整内容尺寸。
+        if let Some(size) = self.tracks.part_sizes.get(&parent) {
+            if !self.style(parent).writing_mode.is_vertical() {
+                return size.fixed;
+            }
+        }
         if let Some(&h) = self.height_override.get(&parent) {
             return Some(h);
         }
@@ -402,7 +446,16 @@ impl<'a> LayoutContext<'a> {
             LengthOrAuto::Auto => return self.quirky_auto_height_percentage_base(parent),
             length => self.resolve_length_raw(length, None),
         };
-        specified.map(|h| Self::to_content_size(h, pt + pb + bt + bb, ps.box_sizing))
+        let vp = pt + pb + bt + bb;
+        specified.map(|h| {
+            let h = Self::to_content_size(h, vp, ps.box_sizing);
+            let percent = matches!(ps.min_height, MinSize::Percent(_))
+                || matches!(ps.max_height, MaxSize::Percent(_));
+            let base = percent
+                .then(|| self.containing_block_definite_height(parent))
+                .flatten();
+            self.clamp_content_height(h, ps, base, vp)
+        })
     }
 
     /// 单行文本框（text / number / password）影子里的内部编辑区（`TextControlInnerEditorElement`，
@@ -427,6 +480,14 @@ impl<'a> LayoutContext<'a> {
         if self.dom.tag_name(parent).is_none() {
             return Some(self.viewport_width);
         }
+        if let Some(&w) = self.grid_area_widths.get(&id) {
+            return Some(w);
+        }
+        if let Some(size) = self.tracks.part_sizes.get(&parent) {
+            if self.style(parent).writing_mode.is_vertical() {
+                return size.fixed;
+            }
+        }
         if let Some(&w) = self.width_override.get(&parent) {
             return Some(w);
         }
@@ -446,6 +507,85 @@ impl<'a> LayoutContext<'a> {
                 .map(|pw| (pw * percent / 100.0 + px).max(0.0)),
             length => self.resolve_length_raw(length, None),
         };
-        specified.map(|w| Self::to_content_size(w, pl + pr + bl + br, ps.box_sizing))
+        let hp = pl + pr + bl + br;
+        specified.map(|w| {
+            let w = Self::to_content_size(w, hp, ps.box_sizing);
+            let percent = matches!(ps.min_width, MinSize::Percent(_))
+                || matches!(ps.max_width, MaxSize::Percent(_));
+            let base = percent
+                .then(|| self.containing_block_definite_width(parent))
+                .flatten();
+            let max = self.resolve_max_size_content(ps.max_width, base, hp, ps.box_sizing, None);
+            let min = self.resolve_min_size_content(ps.min_width, base, hp, ps.box_sizing, None);
+            w.min(max.unwrap_or(f64::INFINITY)).max(min.unwrap_or(0.))
+        })
+    }
+
+    /// 正交盒行内轴百分比的基准（CSS Writing Modes 4 §7.3.1）：需要确定可用尺寸的计算在包含块
+    /// 该轴不确定时改用后备约束，百分比也在其中；§7.3 规定定尺寸阶段按盒自身的行内轴计算，
+    /// 所以这里不适用 CSS 2.1 §10.5「包含块高度为 auto 时百分比按 auto」。网格区域尚未定下时
+    /// 百分比是循环的，求轨道贡献时按 auto（CSS Sizing 3 §5.2.1），不取后备约束。
+    pub(super) fn orthogonal_percent_base(&self, id: NodeId, vertical: bool) -> Option<f64> {
+        let in_grid = self.dom.node(id).parent.is_some_and(|p| {
+            self.dom.tag_name(p).is_some() && self.style(p).grid.active && !self.is_out_of_flow(id)
+        });
+        if !in_grid {
+            return Some(self.orthogonal_available_inline(id, vertical));
+        }
+        if vertical {
+            self.containing_block_definite_height(id)
+        } else {
+            self.containing_block_definite_width(id)
+        }
+    }
+
+    /// 弹性项目在容器块轴上的百分比基准：容器该轴的确定尺寸 `explicit`；不确定时只有正交项目
+    /// 另有后备约束。`vertical` 是该轴为物理竖轴。
+    pub(super) fn flex_item_block_base(
+        &self,
+        id: NodeId,
+        explicit: Option<f64>,
+        vertical: bool,
+    ) -> Option<f64> {
+        explicit.or_else(|| {
+            (self.style(id).writing_mode.is_vertical() == vertical)
+                .then(|| self.orthogonal_available_inline(id, vertical))
+        })
+    }
+
+    /// 正交盒的可用行内尺寸：包含块该轴确定时取其尺寸，否则取包含块的 max 尺寸（以其 min 尺寸为
+    /// 下限）与初始包含块尺寸中的较小者。
+    pub(super) fn orthogonal_available_inline(&self, id: NodeId, vertical: bool) -> f64 {
+        let (definite, initial) = if vertical {
+            (
+                self.containing_block_definite_height(id),
+                self.viewport_height,
+            )
+        } else {
+            (
+                self.containing_block_definite_width(id),
+                self.viewport_width,
+            )
+        };
+        if let Some(size) = definite {
+            return size;
+        }
+        let Some(parent) = self.dom.node(id).parent else {
+            return initial;
+        };
+        let ps = self.style(parent);
+        let (min, max, pb) = if vertical {
+            let vp = ps.padding[0] + ps.padding[2] + ps.border_width[0] + ps.border_width[2];
+            (ps.min_height, ps.max_height, vp)
+        } else {
+            let hp = ps.padding[1] + ps.padding[3] + ps.border_width[1] + ps.border_width[3];
+            (ps.min_width, ps.max_width, hp)
+        };
+        // §7.3.1 只取固定的 min/max 尺寸，百分比不参与。
+        let max = self.resolve_max_size_content(max, None, pb, ps.box_sizing, None);
+        let min = self.resolve_min_size_content(min, None, pb, ps.box_sizing, None);
+        let max = max.unwrap_or(f64::INFINITY);
+        let min = min.unwrap_or(0.);
+        initial.min(max.max(min))
     }
 }

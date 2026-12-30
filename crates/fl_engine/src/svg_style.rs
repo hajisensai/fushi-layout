@@ -186,7 +186,7 @@ fn prop(name: &str) -> Option<&'static Prop> {
 
 /// 一个元素的 SVG 绘制属性。`computed` 含继承来的值；`declared` 记录本元素自己的
 /// 级联结果（包括呈现属性），序列化内层元素时只写这些，继承交给 SVG 树本身。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct SvgStyle {
     computed: BTreeMap<&'static str, String>,
     declared: BTreeSet<&'static str>,
@@ -539,6 +539,7 @@ pub(crate) fn presentation(dom: &DomTree, id: NodeId) -> Vec<(&'static str, Stri
             "color" => Some("color"),
             "display" => Some("display"),
             "opacity" => Some("opacity"),
+            "pointer-events" => Some("pointer-events"),
             _ => None,
         } {
             out.push((key, value.trim().to_owned()));

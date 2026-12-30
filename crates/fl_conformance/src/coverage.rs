@@ -31,7 +31,7 @@ pub struct ScriptsFile {
 #[derive(Debug, Deserialize)]
 pub struct Script {
     pub name: String,
-    /// 0 = Fushi 界面语言用到的文字，切换前必须 100%；1 = 其余主要文字。
+    /// 0 = Fushi 界面语言用到的文字，切换条件见 GOVERNANCE.md「切换门槛」；1 = 其余主要文字。
     pub tier: u8,
     pub features: Vec<String>,
     /// GitHub 账号；空表示还没人认领，欢迎认领。

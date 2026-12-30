@@ -23,6 +23,8 @@ use tiny_skia::{Pixmap, Transform};
 
 /// 一次绘制共享的资源与画布参数。
 pub(crate) struct Target<'a> {
+    /// 可拼接视口的完整帧和补片使用同一种路径坐标系。
+    pub grid: Option<crate::layers::ScrollGrid>,
     pub cache: Option<&'a crate::RasterCache>,
     pub images: &'a [String],
     pub faces: &'a [&'a LoadedFont],
@@ -198,6 +200,32 @@ impl Space {
             (m[0] * x + m[1] * y + m[2]) * dpr,
             (m[3] * x + m[4] * y + m[5]) * dpr,
         ]
+    }
+
+    /// 旋转和斜切中，绝对位置的两个乘积可能与矩阵平移相消。若先把三者各自
+    /// 缩成 f32，等价画法下同一条斜边会落在光栅器定点格线的两侧。
+    /// 对直角盒把整数部分的位移先以 f64 并入矩阵，局部小数、尺寸与线性部分
+    /// 保持不变。只在光栅化时使用，命令坐标、裁剪链与命中平面仍用原矩阵。
+    pub(crate) fn local_box(&self, rect: Bounds, dpr: f64) -> Option<(Bounds, Transform)> {
+        if self.0[1] == 0. && self.0[3] == 0. {
+            return None;
+        }
+        let (x, y) = (rect.x.floor(), rect.y.floor());
+        let [tx, ty] = self.device_point(dpr, x, y);
+        let mut xf = self.device(dpr);
+        xf.tx = tx as f32;
+        xf.ty = ty as f32;
+        if !xf.is_finite() {
+            return None;
+        }
+        Some((
+            Bounds {
+                x: rect.x - x,
+                y: rect.y - y,
+                ..rect
+            },
+            xf,
+        ))
     }
 }
 

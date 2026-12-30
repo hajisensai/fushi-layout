@@ -1,4 +1,4 @@
-//! 同色实线边框的 Blink 复杂路径：`BoxBorderPainter::Paint` 在快速路径不适用时（圆角且缺边、
+//! 实线边框的 Blink 复杂路径：`BoxBorderPainter::Paint` 在快速路径不适用时（圆角且缺边、
 //! 内框圆角互相重叠即 `!inner_.IsRenderable()`）逐边裁剪再绘制。
 //!
 //! 对照 Chromium `refs/branch-heads/8127`：
@@ -8,7 +8,7 @@
 //!   `PaintOpacityGroup`（半透明且含相邻边时 `BeginLayer`，成员改用不透明色）、`PaintSide`
 //!   （`is_curved`：外框圆角且该边两端的内框圆角任一非零）、`PaintOneBorderSide`（曲线边按
 //!   `ColorsMatchAtCorner` 取硬 / 软斜接，`ClipBorderSidePolygon` 后内框不可渲染时再裁掉
-//!   `CalculateAdjustedInnerBorder`，`DrawCurvedBoxSide` 实线为 `FillRect(ToRoundedRect(outer))`；
+//!   `CalculateAdjustedInnerBorder`，`DrawCurvedBoxSide` 实线填充局部外框；
 //!   直边按 `ComputeMiter` / `MitersRequireClipping`，`DrawLineForBoxSide` → `DrawSolidBoxSide`
 //!   的 `FillRect` 或 `FillQuad`）、`ClipBorderSidePolygon`（圆角为超椭圆曲率 2 时走四边形 /
 //!   五边形算法：`edge_quad`、内角圆弧弦交点 `FindIntersection`、`bound_quad`、两端斜接不同时
@@ -21,12 +21,11 @@
 //!   `ClipPath`、`FillRect`、`BeginLayer` → `saveLayerAlphaf`；`ui/gfx/geometry/line_f.h` 的
 //!   `IntersectionWith`（叉积用 double、分母与参数落回 float）。
 //!
-//! 坐标：Blink 在 zoom-for-DSF 下按设备像素布局与绘制，`ToRoundedRect`、整数边宽、`DrawSolidBoxSide`
-//! 的整数端点都在设备像素上取整，因此本模块把 CSS px 的输入乘 DPR 后在设备像素里构造全部几何，
-//! CTM 为单位矩阵。边宽按 `StyleBuilderConverter::ConvertBorderWidth` 的设备像素吸附：
-//! (0, 1) 取 1，其余向下取整。
+//! 两条光栅路径共用轮廓、边宽、斜接和逐边裁剪。按 CSS px 构造几何时传入比例 1，
+//! 由绘制变换施加真实 DPR。折叠到盒位置的亚像素平移也在区分整数边宽后再施加。
 use crate::layers;
-use crate::{paint_hints, pixel_snap};
+use crate::paint_hints;
+use crate::paint_hints::clamp_size;
 use fl_aaa::{
     draw::{self, ClipOp, Paint, RasterClip},
     FillType, Path, RRect,
@@ -46,6 +45,63 @@ enum Side {
 }
 
 const ALL_EDGES: u8 = 0b1111;
+const ORDER: [Side; 4] = [Side::Top, Side::Bottom, Side::Right, Side::Left];
+
+struct OpacityGroup {
+    alpha: u8,
+    group: u8,
+    lower: u8,
+    layered: bool,
+}
+
+fn next_opacity_group(colors: &[[u8; 4]; 4], pending: u8) -> Option<OpacityGroup> {
+    let mut group = 0;
+    let mut alpha = 0;
+    for side in ORDER {
+        if pending & flag(side) == 0 {
+            continue;
+        }
+        let a = colors[side as usize][3];
+        if a > alpha {
+            group = 0;
+            alpha = a;
+        }
+        if a == alpha {
+            group |= flag(side);
+        }
+    }
+    if alpha == 0 {
+        return None;
+    }
+    let lower = pending & !group;
+    let layered = alpha < 255 && (includes_adjacent_edges(group) || lower != 0);
+
+    Some(OpacityGroup {
+        alpha,
+        group,
+        lower,
+        layered,
+    })
+}
+
+/// 多色边框原本走普通的 push/pop 预算检查。合并后也必须计入所有同时存活的
+/// 透明层。零宽边的颜色由读取器置空，不会增加峰值。
+pub(crate) fn check_layer_budget(
+    colors: &[[u8; 4]; 4],
+    pixels: u64,
+    saved: usize,
+) -> Result<(), String> {
+    let mut count = saved as u64 + 1;
+    let mut pending = ALL_EDGES;
+    while let Some(group) = next_opacity_group(colors, pending) {
+        count += u64::from(group.layered);
+        pending = group.lower;
+    }
+    if pixels.saturating_mul(count) > 128 * 1024 * 1024 {
+        return Err("图层内存预算不足".into());
+    }
+    Ok(())
+}
 
 fn flag(side: Side) -> u8 {
     1 << side as u8
@@ -65,21 +121,11 @@ enum Miter {
     Hard,
 }
 
-/// `gfx::SizeF` 的维度钳制：不大于 `8 · FLT_EPSILON` 的值记为 0。
-fn clamp_size(v: f32) -> f32 {
-    const TRIVIAL: f32 = 8. * f32::EPSILON;
-    if v > TRIVIAL {
-        v
-    } else {
-        0.
-    }
-}
-
 /// `gfx::PointF`。
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct P {
-    x: f32,
-    y: f32,
+pub(crate) struct P {
+    pub x: f32,
+    pub y: f32,
 }
 
 fn p(x: f32, y: f32) -> P {
@@ -144,69 +190,9 @@ impl RectF {
     }
 }
 
-/// `gfx::Rect`（整数；宽高不小于 0）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct IRect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
-
-impl IRect {
-    fn right(&self) -> i32 {
-        self.x.wrapping_add(self.w)
-    }
-    fn bottom(&self) -> i32 {
-        self.y.wrapping_add(self.h)
-    }
-    /// `SetToRightSideRect`。
-    fn set_to_right_side(&mut self, width: i32) {
-        self.x = self.right().wrapping_sub(width);
-        self.w = width.max(0);
-    }
-    /// `SetToBottomSideRect`。
-    fn set_to_bottom_side(&mut self, width: i32) {
-        self.y = self.bottom().wrapping_sub(width);
-        self.h = width.max(0);
-    }
-    fn as_f32(&self) -> [f32; 4] {
-        [
-            self.x as f32,
-            self.y as f32,
-            self.right() as f32,
-            self.bottom() as f32,
-        ]
-    }
-}
-
-/// `base::ClampRound`：四舍五入（远离零）后饱和。
-fn clamp_round(v: f32) -> i32 {
-    let r = v.round();
-    if r.is_nan() {
-        0
-    } else {
-        r.clamp(i32::MIN as f32, i32::MAX as f32) as i32
-    }
-}
-
-/// `gfx::ToRoundedRect(RectF)`：四边各自取整后 `SetByBounds`。
-fn to_rounded_rect(r: &RectF) -> IRect {
-    let l = clamp_round(r.x);
-    let t = clamp_round(r.y);
-    let rr = clamp_round(r.right());
-    let b = clamp_round(r.bottom());
-    IRect {
-        x: l,
-        y: t,
-        w: rr.wrapping_sub(l).max(0),
-        h: b.wrapping_sub(t).max(0),
-    }
-}
-
-/// `FloatRoundedRect`：四角半径按左上、右上、右下、左下存放（与 `SkRRect` 同序）。
-#[derive(Clone, Copy, PartialEq, Debug)]
-struct RoundedRect {
+/// 圆角与矩形始终使用同一坐标空间。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RoundedRect {
     rect: RectF,
     radii: [[f32; 2]; 4],
 }
@@ -221,6 +207,15 @@ fn corner_is_zero(c: [f32; 2]) -> bool {
 }
 
 impl RoundedRect {
+    #[cfg(all(windows, feature = "windows-skia"))]
+    pub(crate) fn geometry(&self) -> (Bounds, Radii) {
+        let RectF { x, y, w, h } = self.rect;
+        (
+            [x, y, w, h].map(f64::from),
+            self.radii.map(|pair| pair.map(f64::from)),
+        )
+    }
+
     fn is_rounded(&self) -> bool {
         !self.radii.iter().all(|&c| corner_is_zero(c))
     }
@@ -235,11 +230,48 @@ impl RoundedRect {
 /// 「设备像素几何 → 设备像素」的矩阵 `ts`（变换分组的 `xf`；没有分组时为单位矩阵）。
 struct Ctx<'a> {
     target: &'a mut Pixmap,
+    /// 子图层复用设备原点和滚动补片的网格，不继承父层的抗锯齿覆盖率。
+    device: &'a RasterClip,
     clip: RasterClip,
     ts: Transform,
 }
 
-impl Ctx<'_> {
+/// 边框算法只负责生成几何。保存裁剪、恢复裁剪及最终落笔交给具体光栅端。
+pub(crate) trait SideCanvas {
+    type Saved;
+    fn save(&mut self) -> Self::Saved;
+    fn restore(&mut self, saved: Self::Saved);
+    fn layer(&mut self, opacity: f32, paint: impl FnOnce(&mut Self));
+    fn clip_contoured(&mut self, r: &RoundedRect, op: ClipOp);
+    fn clip_polygon(&mut self, pts: &[P], aa: bool);
+    fn fill_rect(&mut self, r: [f32; 4], color: [u8; 4]);
+    fn fill_quad(&mut self, q: [P; 4], color: [u8; 4]);
+}
+
+impl SideCanvas for Ctx<'_> {
+    type Saved = RasterClip;
+
+    fn save(&mut self) -> RasterClip {
+        self.clip.clone()
+    }
+
+    fn restore(&mut self, saved: RasterClip) {
+        self.clip = saved;
+    }
+
+    fn layer(&mut self, opacity: f32, paint: impl FnOnce(&mut Self)) {
+        let Some(mut layer) = Pixmap::new(self.target.width(), self.target.height()) else {
+            return;
+        };
+        // 父裁剪只在合成时使用一次。否则半覆盖的边缘会再次乘以 1/2。
+        let parent = std::mem::replace(&mut self.clip, self.device.clone());
+        std::mem::swap(self.target, &mut layer);
+        paint(self);
+        std::mem::swap(self.target, &mut layer);
+        self.clip = parent;
+        layers::restore_layer(self.target, &layer, f64::from(opacity), &self.clip);
+    }
+
     /// `GraphicsContext::ClipContouredRect(rect, op, kAntiAliased)`。
     fn clip_contoured(&mut self, r: &RoundedRect, op: ClipOp) {
         if !r.is_rounded() {
@@ -260,16 +292,10 @@ impl Ctx<'_> {
     }
 
     /// `GraphicsContext::FillRect(gfx::Rect, color)`。
-    fn fill_rect(&mut self, r: IRect, color: [u8; 4]) {
+    fn fill_rect(&mut self, r: [f32; 4], color: [u8; 4]) {
         let paint = Paint::solid(color, None);
         // 裁剪按同一 surface 的尺寸构造，fl_aaa 的缓冲长度检查恒通过。
-        let _ = draw::draw_rect(
-            self.target.data_mut(),
-            &self.clip,
-            r.as_f32(),
-            &paint,
-            self.ts,
-        );
+        let _ = draw::draw_rect(self.target.data_mut(), &self.clip, r, &paint, self.ts);
     }
 
     /// `FillQuad`：四点 `moveTo` / `lineTo` 的路径，抗锯齿填充。
@@ -292,18 +318,18 @@ impl Ctx<'_> {
     }
 }
 
-/// 同色、同为实线的一组边框（一条 `box` 命令）。
+/// 一组实线边框。同一透明度组按上、下、右、左顺序绘制。
 struct Painter {
     outer: RoundedRect,
     inner: RoundedRect,
-    /// `inner_.IsRenderable()`，由 `paint_hints::inner_is_renderable` 判断（与 frame 端的单次
+    /// `inner_.IsRenderable()`，由 `paint_hints::inner_radii_fit` 判断（与 frame 端的单次
     /// 绘制 op、非实线边框共用一份）。
     inner_renderable: bool,
     /// 上、右、下、左的边宽（`BorderEdge::Width()`，经 `ClampWidth`）。
-    widths: [i32; 4],
+    widths: [f32; 4],
     visible: u8,
     is_rounded: bool,
-    color: [u8; 4],
+    colors: [[u8; 4]; 4],
 }
 
 impl Painter {
@@ -322,37 +348,24 @@ impl Painter {
             rect: outer_rect,
             radii: radii_dev,
         };
-        // `StyleBuilderConverter::ConvertBorderWidth` 的设备像素吸附。
-        let style_widths = css_widths.map(|v| pixel_snap::device_border_width(v, dpr));
-        // PixelSnappedContouredInnerBorder：整数边宽内缩外框矩形（gfx::Rect::Inset 宽高不小于 0）。
+        // 帧生成时已经吸附 CSS 边宽，scale() 或镜像随后会把它映射为分数长度。
+        // 再次取整数会让内轮廓、斜接线和背景按不同的边宽绘制。
+        let style_widths = css_widths.map(|v| clamp_size((v * dpr) as f32));
         let [t, r, b, l] = style_widths;
         let inner_rect = RectF::new(
-            outer_rect.x + l as f32,
-            outer_rect.y + t as f32,
-            (outer_rect.w - l as f32 - r as f32).max(0.),
-            (outer_rect.h - t as f32 - b as f32).max(0.),
+            outer_rect.x + l,
+            outer_rect.y + t,
+            (outer_rect.w - l - r).max(0.),
+            (outer_rect.h - t - b).max(0.),
         );
-        // Radii::Outset(−widths)：每个维度大于 0 才减，结果经 gfx::SizeF 钳制。
-        let mut inner_radii = radii_dev;
-        if outer.is_rounded() {
-            let dims = [[l, t], [r, t], [r, b], [l, b]];
-            for (c, d) in inner_radii.iter_mut().zip(dims) {
-                for (v, w) in c.iter_mut().zip(d) {
-                    if *v > 0. {
-                        *v = clamp_size(*v + -(w as f32));
-                    }
-                }
-            }
-        } else {
-            inner_radii = [[0.; 2]; 4];
-        }
+        let inner_radii = paint_hints::inner_radii(radii_dev, style_widths);
         let inner = RoundedRect {
             rect: inner_rect,
             radii: inner_radii,
         };
         // ClampWidth：边宽不超过外框的高（上、下）或宽（左、右）。
-        let max_w = outer_rect.w as i32;
-        let max_h = outer_rect.h as i32;
+        let max_w = outer_rect.w;
+        let max_h = outer_rect.h;
         let widths = [
             style_widths[0].min(max_h),
             style_widths[1].min(max_w),
@@ -361,22 +374,22 @@ impl Painter {
         ];
         let mut visible = 0;
         for (i, &v) in style_widths.iter().enumerate() {
-            if v > 0 {
+            if v > 0. {
                 visible |= 1 << i;
             }
         }
         Painter {
-            inner_renderable: paint_hints::inner_is_renderable(dpr, bounds, radii, css_widths),
+            inner_renderable: paint_hints::inner_radii_fit(inner_rect.w, inner_rect.h, inner_radii),
             is_rounded: outer.is_rounded(),
             outer,
             inner,
             widths,
             visible,
-            color,
+            colors: [color; 4],
         }
     }
 
-    fn width(&self, side: Side) -> i32 {
+    fn width(&self, side: Side) -> f32 {
         self.widths[side as usize]
     }
 
@@ -384,21 +397,21 @@ impl Painter {
         self.visible & flag(side) != 0
     }
 
-    /// `ColorsMatchAtCorner`：同色实线时只看相邻边是否渲染。
-    fn colors_match_at_corner(&self, adjacent: Side) -> bool {
-        self.renders(adjacent)
+    /// `ColorsMatchAtCorner`：两侧都有笔画且颜色相同时才共享硬边。
+    fn colors_match_at_corner(&self, side: Side, adjacent: Side) -> bool {
+        self.renders(adjacent) && self.colors[side as usize] == self.colors[adjacent as usize]
     }
 
-    /// `ComputeMiter`（实线、同色）。
-    fn compute_miter(&self, adjacent: Side, completed: u8) -> Miter {
-        if self.width(adjacent) == 0 {
+    /// `ComputeMiter`（实线）。
+    fn compute_miter(&self, side: Side, adjacent: Side, completed: u8) -> Miter {
+        if self.width(adjacent) == 0. {
             return Miter::No;
         }
         // WillOverdraw：相邻边尚未画且为填满边框区域的线型。
         if completed & flag(adjacent) == 0 {
             return Miter::No;
         }
-        if !self.colors_match_at_corner(adjacent) {
+        if !self.colors_match_at_corner(side, adjacent) {
             return Miter::Soft;
         }
         // BorderStylesRequireMiter(实线, 实线) 为假。
@@ -414,9 +427,15 @@ impl Painter {
         }
         let mut ctx = Ctx {
             clip: base.clone(),
+            device: base,
             target: surface,
             ts,
         };
+        self.clip(&mut ctx, bleed_clipping);
+        self.paint_group(&mut ctx, self.visible, 255);
+    }
+
+    fn clip(&self, ctx: &mut impl SideCanvas, bleed_clipping: bool) {
         if self.is_rounded {
             if !bleed_clipping {
                 ctx.clip_contoured(&self.outer, ClipOp::Intersect);
@@ -425,45 +444,50 @@ impl Painter {
                 ctx.clip_contoured(&self.inner, ClipOp::Difference);
             }
         }
-        // ComplexBorderInfo：同色只有一个透明度组，组内按 kSidePriority（上、下、右、左）。
-        let sides: Vec<Side> = [Side::Top, Side::Bottom, Side::Right, Side::Left]
-            .into_iter()
-            .filter(|&s| self.renders(s))
-            .collect();
-        let group_flags = sides.iter().fold(0, |f, &s| f | flag(s));
-        // PaintOpacityGroup(index 0)：之后没有别的组，completed 从「缺失的边」开始。
-        let mut completed = !self.visible & ALL_EDGES;
-        let alpha = self.color[3];
-        let needs_layer = alpha != 255 && includes_adjacent_edges(group_flags);
-        if needs_layer {
-            // BeginLayer(alpha)：成员用不透明色画进新图层，EndLayer 时按当前裁剪以图层透明度回写。
-            let Some(mut layer) = Pixmap::new(ctx.target.width(), ctx.target.height()) else {
-                return;
-            };
-            let opaque = [self.color[0], self.color[1], self.color[2], 255];
-            {
-                let mut lctx = Ctx {
-                    target: &mut layer,
-                    clip: ctx.clip.clone(),
-                    ts,
-                };
-                for &s in &sides {
-                    self.paint_side(&mut lctx, s, opaque, completed);
-                    completed |= flag(s);
+    }
+
+    /// 不透明度大的边在外层，先绘制不透明度更低的内层。相邻边在一层内按不透明色
+    /// 斜接，防止交点二次着色。每次至少消费一条边，递归深度不超过四层。
+    fn paint_group<C: SideCanvas>(&self, ctx: &mut C, pending: u8, parent: u8) {
+        let Some(OpacityGroup {
+            alpha,
+            group,
+            lower,
+            layered,
+        }) = next_opacity_group(&self.colors, pending)
+        else {
+            return;
+        };
+        let ratio = f32::from(alpha) / f32::from(parent);
+        let draw = |target: &mut C| {
+            if lower != 0 {
+                self.paint_group(target, lower, alpha);
+            }
+            let mut completed = (!self.visible | lower) & ALL_EDGES;
+            for side in ORDER {
+                if group & flag(side) == 0 {
+                    continue;
                 }
+                let mut color = self.colors[side as usize];
+                color[3] = if layered {
+                    255
+                } else {
+                    (ratio * 255.).round() as u8
+                };
+                self.paint_side(target, side, color, completed);
+                completed |= flag(side);
             }
-            layers::restore_layer(ctx.target, &layer, f64::from(alpha) / 255., &ctx.clip);
+        };
+        if layered {
+            ctx.layer(ratio, draw);
         } else {
-            for &s in &sides {
-                self.paint_side(&mut ctx, s, self.color, completed);
-                completed |= flag(s);
-            }
+            draw(ctx);
         }
     }
 
     /// `PaintSide`。
-    fn paint_side(&self, ctx: &mut Ctx, side: Side, color: [u8; 4], completed: u8) {
-        let mut side_rect = to_rounded_rect(&self.outer.rect);
+    fn paint_side(&self, ctx: &mut impl SideCanvas, side: Side, color: [u8; 4], completed: u8) {
+        let [x1, y1, x2, y2] = self.outer.rect.ltrb();
         let ir = &self.inner.radii;
         let arcs = |a: usize, b: usize| !corner_is_zero(ir[a]) || !corner_is_zero(ir[b]);
         let (adj1, adj2, curved) = match side {
@@ -472,15 +496,13 @@ impl Painter {
             Side::Left => (Side::Top, Side::Bottom, self.is_rounded && arcs(BL, TL)),
             Side::Right => (Side::Top, Side::Bottom, self.is_rounded && arcs(BR, TR)),
         };
-        if !curved {
-            let w = self.width(side);
-            match side {
-                Side::Top => side_rect.h = w.max(0),
-                Side::Bottom => side_rect.set_to_bottom_side(w),
-                Side::Left => side_rect.w = w.max(0),
-                Side::Right => side_rect.set_to_right_side(w),
-            }
-        }
+        let w = self.width(side);
+        let side_rect = match side {
+            Side::Top => [x1, y1, x2, y1 + w],
+            Side::Bottom => [x1, y2 - w, x2, y2],
+            Side::Left => [x1, y1, x1 + w, y2],
+            Side::Right => [x2 - w, y1, x2, y2],
+        };
         self.paint_one_side(ctx, side_rect, side, adj1, adj2, curved, color, completed);
     }
 
@@ -488,8 +510,8 @@ impl Painter {
     #[allow(clippy::too_many_arguments)]
     fn paint_one_side(
         &self,
-        ctx: &mut Ctx,
-        side_rect: IRect,
+        ctx: &mut impl SideCanvas,
+        side_rect: [f32; 4],
         side: Side,
         adj1: Side,
         adj2: Side,
@@ -498,17 +520,17 @@ impl Painter {
         completed: u8,
     ) {
         if curved {
-            let m1 = if self.colors_match_at_corner(adj1) {
+            let m1 = if self.colors_match_at_corner(side, adj1) {
                 Miter::Hard
             } else {
                 Miter::Soft
             };
-            let m2 = if self.colors_match_at_corner(adj2) {
+            let m2 = if self.colors_match_at_corner(side, adj2) {
                 Miter::Hard
             } else {
                 Miter::Soft
             };
-            let saved = ctx.clip.clone();
+            let saved = ctx.save();
             self.clip_side_polygon(ctx, side, m1, m2);
             if !self.inner_renderable {
                 let adjusted = adjusted_inner_border(&self.inner, side);
@@ -516,33 +538,47 @@ impl Painter {
                     ctx.clip_contoured(&adjusted, ClipOp::Difference);
                 }
             }
-            // DrawCurvedBoxSide（实线）：边宽为正时 FillRect(ToRoundedRect(outer))。
-            if self.width(side) > 0 {
-                ctx.fill_rect(to_rounded_rect(&self.outer.rect), color);
+            // DrawCurvedBoxSide（实线）：边宽为正时填满已映射的外框。
+            if self.width(side) > 0. {
+                ctx.fill_rect(self.outer.rect.ltrb(), color);
             }
-            ctx.clip = saved;
+            ctx.restore(saved);
             return;
         }
-        let mut m1 = self.compute_miter(adj1, completed);
-        let mut m2 = self.compute_miter(adj2, completed);
+        let mut m1 = self.compute_miter(side, adj1, completed);
+        let mut m2 = self.compute_miter(side, adj2, completed);
         // MitersRequireClipping：有硬斜接才裁剪（实线不要求多边形裁剪）。
         let should_clip = m1 == Miter::Hard || m2 == Miter::Hard;
-        let saved = should_clip.then(|| ctx.clip.clone());
+        let saved = should_clip.then(|| ctx.save());
         if should_clip {
             self.clip_side_polygon(ctx, side, m1, m2);
             m1 = Miter::No;
             m2 = Miter::No;
         }
-        let a1 = if m1 != Miter::No { self.width(adj1) } else { 0 };
-        let a2 = if m2 != Miter::No { self.width(adj2) } else { 0 };
+        let a1 = if m1 != Miter::No {
+            self.width(adj1)
+        } else {
+            0.
+        };
+        let a2 = if m2 != Miter::No {
+            self.width(adj2)
+        } else {
+            0.
+        };
         draw_line_for_box_side(ctx, side_rect, side, color, a1, a2);
         if let Some(s) = saved {
-            ctx.clip = s;
+            ctx.restore(s);
         }
     }
 
     /// `ClipBorderSidePolygon`（圆角曲率为 2，即超椭圆分支之外的四边形 / 五边形算法）。
-    fn clip_side_polygon(&self, ctx: &mut Ctx, side: Side, first: Miter, second: Miter) {
+    fn clip_side_polygon(
+        &self,
+        ctx: &mut impl SideCanvas,
+        side: Side,
+        first: Miter,
+        second: Miter,
+    ) {
         let (mut first, mut second) = (first, second);
         let ir = &self.inner.rect;
         let or = &self.outer.rect;
@@ -909,55 +945,82 @@ fn adjusted_inner_border(inner: &RoundedRect, side: Side) -> RoundedRect {
 }
 
 /// `DrawLineForBoxSide`（实线）→ `DrawSolidBoxSide`。
-fn draw_line_for_box_side(ctx: &mut Ctx, r: IRect, side: Side, color: [u8; 4], a1: i32, a2: i32) {
-    let (x1, y1, x2, y2) = (r.x, r.y, r.right(), r.bottom());
-    let (thickness, length) = match side {
-        Side::Top | Side::Bottom => (y2.wrapping_sub(y1), x2.wrapping_sub(x1)),
-        Side::Left | Side::Right => (x2.wrapping_sub(x1), y2.wrapping_sub(y1)),
-    };
-    if length <= 0 || thickness <= 0 {
+fn draw_line_for_box_side(
+    ctx: &mut impl SideCanvas,
+    r: [f32; 4],
+    side: Side,
+    color: [u8; 4],
+    a1: f32,
+    a2: f32,
+) {
+    let [x1, y1, x2, y2] = r;
+    if x1 >= x2 || y1 >= y2 {
         return;
     }
-    if a1 == 0 && a2 == 0 {
-        ctx.fill_rect(
-            IRect {
-                x: x1,
-                y: y1,
-                w: x2.wrapping_sub(x1),
-                h: y2.wrapping_sub(y1),
-            },
-            color,
-        );
+    if a1 == 0. && a2 == 0. {
+        ctx.fill_rect(r, color);
         return;
     }
-    let f = |v: i32| v as f32;
+    // 实线的斜接偏量就是相邻边厚度，均已钳制为非负值。
     let quad = match side {
-        Side::Top => [
-            p(f(x1.wrapping_add((-a1).max(0))), f(y1)),
-            p(f(x1.wrapping_add(a1.max(0))), f(y2)),
-            p(f(x2.wrapping_sub(a2.max(0))), f(y2)),
-            p(f(x2.wrapping_sub((-a2).max(0))), f(y1)),
-        ],
-        Side::Bottom => [
-            p(f(x1.wrapping_add(a1.max(0))), f(y1)),
-            p(f(x1.wrapping_add((-a1).max(0))), f(y2)),
-            p(f(x2.wrapping_sub((-a2).max(0))), f(y2)),
-            p(f(x2.wrapping_sub(a2.max(0))), f(y1)),
-        ],
-        Side::Left => [
-            p(f(x1), f(y1.wrapping_add((-a1).max(0)))),
-            p(f(x1), f(y2.wrapping_sub((-a2).max(0)))),
-            p(f(x2), f(y2.wrapping_sub(a2.max(0)))),
-            p(f(x2), f(y1.wrapping_add(a1.max(0)))),
-        ],
-        Side::Right => [
-            p(f(x1), f(y1.wrapping_add(a1.max(0)))),
-            p(f(x1), f(y2.wrapping_sub(a2.max(0)))),
-            p(f(x2), f(y2.wrapping_sub((-a2).max(0)))),
-            p(f(x2), f(y1.wrapping_add((-a1).max(0)))),
-        ],
+        Side::Top => [p(x1, y1), p(x1 + a1, y2), p(x2 - a2, y2), p(x2, y1)],
+        Side::Bottom => [p(x1 + a1, y1), p(x1, y2), p(x2, y2), p(x2 - a2, y1)],
+        Side::Left => [p(x1, y1), p(x1, y2), p(x2, y2 - a2), p(x2, y1 + a1)],
+        Side::Right => [p(x1, y1 + a1), p(x1, y2 - a2), p(x2, y2), p(x2, y1)],
     };
     ctx.fill_quad(quad, color);
+}
+
+/// 平移已折叠到外框时，保留相对于局部整数原点的偏移。否则扩成整数边矩形时
+/// 会再次吸附整体平移，切掉分数坐标处的上边或左边。
+pub(crate) fn local_origin([x, y, w, h]: Bounds) -> (Bounds, [f32; 2]) {
+    (
+        [x.trunc(), y.trunc(), w, h],
+        [x.fract() as f32, y.fract() as f32],
+    )
+}
+
+/// 圆角分色的内外轮廓、透明分组与斜接只计算一次。
+pub(crate) fn paint_colored(
+    ctx: &mut impl SideCanvas,
+    bounds: Bounds,
+    radii: Radii,
+    widths: [f64; 4],
+    colors: [[u8; 4]; 4],
+    outer_clipped: bool,
+) {
+    let mut painter = Painter::new(1., bounds, radii, widths, colors[0]);
+    painter.colors = colors;
+    if painter.visible != 0 && !painter.outer.rect.is_empty() {
+        painter.clip(ctx, outer_clipped);
+        painter.paint_group(ctx, painter.visible, 255);
+    }
+}
+
+/// 画布原点与滚动补片的设备裁剪由上层提供。整圈边框只分解一次。
+pub(crate) fn paint_ring(
+    target: &mut Pixmap,
+    clip: RasterClip,
+    xf: Transform,
+    bounds: Bounds,
+    group: &crate::frame::border_bands::Group,
+    outer_clipped: bool,
+) {
+    let (bounds, [dx, dy]) = local_origin(bounds);
+    let mut ctx = Ctx {
+        target,
+        device: &clip,
+        clip: clip.clone(),
+        ts: xf.pre_translate(dx, dy),
+    };
+    paint_colored(
+        &mut ctx,
+        bounds,
+        group.radii,
+        group.widths,
+        group.colors,
+        outer_clipped,
+    );
 }
 
 /// 走 `BoxBorderPainter` 复杂路径画一组同色实线边框。输入为 CSS px（或已吸附的设备像素，
@@ -979,6 +1042,8 @@ pub(crate) fn paint_complex(
     if color[3] == 0 {
         return;
     }
+    let (bounds, [dx, dy]) = local_origin(bounds);
+    let xf = xf.pre_translate(dx * dpr as f32, dy * dpr as f32);
     Painter::new(dpr, bounds, radii, widths, color).paint(surface, clip, xf, bleed_clipping);
 }
 
@@ -988,6 +1053,109 @@ mod tests {
 
     fn alpha(p: &Pixmap, x: u32, y: u32) -> u8 {
         p.pixel(x, y).unwrap().alpha()
+    }
+
+    #[test]
+    fn merged_layers_use_the_same_budget_as_the_group_they_replace() {
+        let page = 32 * 1024 * 1024;
+        let colors = [8, 32, 64, 128].map(|a| [7, 8, 9, a]);
+        // 最底层仅一条边，可原地画，另三层与目标页一起达到上限。
+        assert!(check_layer_budget(&colors, page, 0).is_ok());
+        assert!(check_layer_budget(&colors, page, 1).is_err());
+        assert!(check_layer_budget(&colors, page + 1, 0).is_err());
+        assert!(check_layer_budget(&[[0, 0, 0, 255]; 4], page, 3).is_ok());
+        assert!(check_layer_budget(&[[0, 0, 0, 128]; 4], page, 3).is_err());
+    }
+
+    #[test]
+    fn scaled_side_widths_are_not_snapped_twice() {
+        // 外框和缩放后的边宽同时进入帧。3 × 1.25 的边必须保留 3.75，
+        // 否则内框、斜接和每条边填充会在不同的像素位置结束。
+        let border = Painter::new(
+            1.,
+            [0., 0., 100., 50.],
+            [[12.5, 5.]; 4],
+            [0., 3.75, 8.75, 3.75],
+            [1, 2, 3, 255],
+        );
+        assert_eq!(border.inner.rect, RectF::new(3.75, 0., 92.5, 41.25));
+        assert_eq!(border.inner.radii[BL], [8.75, 0.]);
+        assert_eq!(border.inner.radii[TR], [8.75, 5.]);
+        assert_eq!(border.width(Side::Right), 3.75);
+    }
+
+    #[test]
+    fn nested_layer_applies_parent_coverage_only_on_restore() {
+        // 非零原点的补片中，首列只有一半落在父裁剪内。子层自身的裁剪仍应生效。
+        let device = RasterClip::device_at(12, 8, 4, 3).crop_coverage([24, 18]);
+        let mut parent = device.clone();
+        parent.clip_rect(
+            [12.5, 8., 16., 11.],
+            Transform::identity(),
+            ClipOp::Intersect,
+            true,
+        );
+        let mut surface = Pixmap::new(4, 3).unwrap();
+        let mut ctx = Ctx {
+            target: &mut surface,
+            device: &device,
+            clip: parent.clone(),
+            ts: Transform::identity(),
+        };
+        ctx.layer(0.5, |inside| {
+            inside.clip.clip_rect(
+                [12., 8., 15., 11.],
+                Transform::identity(),
+                ClipOp::Intersect,
+                true,
+            );
+            inside.fill_rect([12., 8., 16., 11.], [255, 0, 0, 255]);
+        });
+        assert_eq!(ctx.clip.coverage(), parent.coverage());
+        let mut expected = Pixmap::new(4, 3).unwrap();
+        let mut child = Pixmap::new(4, 3).unwrap();
+        for row in child.data_mut().chunks_exact_mut(16) {
+            for px in row[..12].chunks_exact_mut(4) {
+                px.copy_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+        layers::restore_layer(&mut expected, &child, 0.5, &parent);
+        assert!(alpha(&expected, 0, 1) > 0 && alpha(&expected, 0, 1) < alpha(&expected, 1, 1));
+        assert_eq!(surface.data(), expected.data());
+    }
+
+    #[test]
+    fn translucent_sides_keep_their_relative_opacity_and_do_not_double_tint() {
+        // 同一组有两条相邻的半透明边，另两条边分别更透明和完全不透明。
+        let mut s = Pixmap::new(64, 64).unwrap();
+        let device = RasterClip::device(64, 64);
+        let mut ctx = Ctx {
+            target: &mut s,
+            device: &device,
+            clip: device.clone(),
+            ts: Transform::identity(),
+        };
+        paint_colored(
+            &mut ctx,
+            [4., 4., 56., 56.],
+            [[12., 12.]; 4],
+            [6.; 4],
+            [
+                [220, 0, 0, 128],
+                [220, 0, 0, 128],
+                [0, 200, 0, 64],
+                [0, 0, 200, 255],
+            ],
+            false,
+        );
+        assert_eq!(alpha(&s, 32, 7), 128);
+        assert_eq!(alpha(&s, 57, 32), 128);
+        assert_eq!(alpha(&s, 32, 57), 64);
+        assert_eq!(alpha(&s, 7, 32), 255);
+        assert_eq!(alpha(&s, 32, 32), 0);
+        // 右上角为同色同透明度的两条边，内部不允许产生半透明叠色深缝。
+        assert!((4..16).all(|y| (48..60).all(|x| alpha(&s, x, y) <= 128)));
+        assert_eq!(alpha(&s, 53, 10), 128);
     }
 
     #[test]
@@ -1002,6 +1170,40 @@ mod tests {
         );
         assert_eq!(pt.inner.radii[TL], [8., 0.]);
         assert_eq!(pt.inner.rect, RectF::new(2., 6., 36., 28.));
+    }
+
+    #[test]
+    fn fractional_origin_moves_the_entire_border_including_side_clips() {
+        let clip = RasterClip::device(96, 96);
+        let color = [12, 93, 175, 255];
+        for widths in [[1., 0., 0., 0.], [6., 2., 0., 2.]] {
+            for (dx, dy) in [(0.25, 0.25), (0.5, 0.5), (-0.25, 0.75)] {
+                // 等价的平移写入坐标或矩阵时，外框、内框和斜接线都只能移动一次。
+                let paint = |x: f64, y: f64, ts: Transform| {
+                    let mut s = Pixmap::new(96, 96).unwrap();
+                    paint_complex(
+                        &mut s,
+                        &clip,
+                        1.,
+                        ts,
+                        [x, y, 40., 40.],
+                        [[10., 4.]; 4],
+                        widths,
+                        color,
+                        false,
+                    );
+                    s
+                };
+                let scale = Transform::from_scale(1.5, 1.5);
+                let moved = paint(8. + dx, 8. + dy, scale);
+                let transformed = paint(8., 8., scale.pre_translate(dx as f32, dy as f32));
+                assert_ne!(alpha(&moved, 40, 13), 0);
+                assert!(
+                    moved.data() == transformed.data(),
+                    "偏移 {dx} {dy}，边宽 {widths:?}"
+                );
+            }
+        }
     }
 
     #[test]

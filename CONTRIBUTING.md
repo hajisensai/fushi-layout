@@ -25,6 +25,8 @@ node tools/preverify.mjs
 
 它按 CI 的口径一次跑完 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`（Windows 上再加 `windows-skia` feature 跑一遍）、`cargo test --locked`、覆盖与 ratchet 守卫、内置第三方 crate 守卫、第三方许可声明，以及全部 `.mjs` 语法检查和 Node 单测（真浏览器测试除外）。互不依赖的步骤并行跑，任何一步失败就停下，最后打印汇总；各步日志写在 `target/preverify/logs/`。
 
+- Node 检查以已跟踪且工作区中仍存在的普通脚本文件为准。在 `tools/`、`bindings/flutter/native/`、`crates/fl_engine/scripts/`、`conformance/reference/` 和 `conformance/hosts/{reader,corpus,srs}/` 下，也会检查直接新增且未忽略的非隐藏 `.mjs` 文件并运行其中的 `*.test.mjs`。真浏览器测试只检查语法。对 `conformance/hosts/fushi/` 下同类未跟踪文件只检查语法。
+- 并行中止时，汇总会区分已确认失败与被中止的步骤。网络重试只读取当次尝试的日志。基线摘要比较时，只有本轮生成的差异清单与退出码一致才记录结果，真实差异默认提示，使用 `--strict-baseline` 时判为失败。工具错误、日志写入失败和断管都计为失败。
 - 改了 `crates/`、`third_party/`、`Cargo.*` 或 `conformance/{corpus,fonts,matrix.toml}` 时，还会做一次跨平台确定性转储，保证同一输入在各平台逐字节一致。
 - 在 Windows 上，如果装了带 cargo 和 node 的 WSL 发行版，会把同一份工作区放进 WSL，跑一遍 Linux 版 `cargo test` 和确定性转储，再和 Windows 的转储逐字节比对，不一致判红。`--wsl never` 可以关掉。
 - `fl_script` 的墙钟上限测试在 debug 构建下会随机器负载抖动，所以 preverify 用 `--release` 跑这个 crate，其余 crate 和 CI 一样用 debug。

@@ -1,10 +1,11 @@
 // 按文档汇总。只读操作者选定目录的 HTML。脚本默认不执行，正文不进入参数、日志或报告。
+import { isEntryPoint } from './entry_point.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const features = ['MathJax', 'canvas', 'localStorage', 'audio', 'pycmd', 'selection'];
@@ -123,7 +124,7 @@ function runCorpus(engine, path) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta.url)) {
   try {
     const args = process.argv.slice(2);
     check(args.every(v => ['--mdx', '--runtime', '--srs'].includes(v)));

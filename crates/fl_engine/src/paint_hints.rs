@@ -110,7 +110,7 @@ pub fn bleed_avoidance(input: &BleedInput) -> BleedAvoidance {
 }
 
 /// `gfx::SizeF` 的钳制：不大于 `8·ε` 记 0。
-fn clamp_size(v: f32) -> f32 {
+pub(crate) fn clamp_size(v: f32) -> f32 {
     if v > 8. * f32::EPSILON {
         v
     } else {
@@ -138,6 +138,19 @@ pub fn snapped_geometry(
     }
 }
 
+/// 内框的轮廓几何要保留还没有塌缩的那一维，供斜接、相邻半径与描边判断使用。
+/// 转为实际圆弧时才按光栅库的规则丢弃退化的角。
+pub(crate) fn inner_radii(mut outer: [[f32; 2]; 4], [t, r, b, l]: [f32; 4]) -> [[f32; 2]; 4] {
+    for (corner, inset) in outer.iter_mut().zip([[l, t], [r, t], [r, b], [l, b]]) {
+        for (v, w) in corner.iter_mut().zip(inset) {
+            if *v > 0. {
+                *v = clamp_size(*v - w);
+            }
+        }
+    }
+    outer
+}
+
 /// `BoxBorderPainter` 的内框（`PixelSnappedContouredInnerBorder`）是否 `IsRenderable`：外框乘
 /// `dpr`、边宽按 `ClampLineWidth` 取整，内框矩形 `gfx::Rect::Inset`（宽高不小于 0），内框半径
 /// `Radii::Outset(−边宽)`（每维大于 0 才减，经 `gfx::SizeF` 钳制；外框无圆角时内框也无圆角），
@@ -150,19 +163,12 @@ pub fn inner_is_renderable(dpr: f64, bounds: Bounds, radii: Radii, widths: [f64;
     let [t, r, b, l] = widths.map(|v| pixel_snap::device_border_width(v, dpr));
     let iw = clamp_size((ow - l as f32 - r as f32).max(0.));
     let ih = clamp_size((oh - t as f32 - b as f32).max(0.));
-    let rounded = radii_dev.iter().any(|c| c[0] != 0. || c[1] != 0.);
-    let mut inner = [[0.; 2]; 4];
-    if rounded {
-        inner = radii_dev;
-        let dims = [[l, t], [r, t], [r, b], [l, b]];
-        for (c, d) in inner.iter_mut().zip(dims) {
-            for (v, w) in c.iter_mut().zip(d) {
-                if *v > 0. {
-                    *v = clamp_size(*v + -(w as f32));
-                }
-            }
-        }
-    }
+    let inner = inner_radii(radii_dev, [t, r, b, l].map(|v| v as f32));
+    inner_radii_fit(iw, ih, inner)
+}
+
+/// 两端使用同一个可渲染性判据。绘制帧中的边宽可能已经过变换，不应再次截断。
+pub(crate) fn inner_radii_fit(iw: f32, ih: f32, inner: [[f32; 2]; 4]) -> bool {
     const TOL: f32 = 1.0001;
     inner[0][0] + inner[1][0] <= iw * TOL
         && inner[3][0] + inner[2][0] <= iw * TOL

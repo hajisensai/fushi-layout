@@ -5,8 +5,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 
-import { findFontProblems, loadLockedCoverage, parseCmap, parseLockedFaces, parseUnicodeRange, splitFontFamilies } from './font_coverage.mjs';
+import { PAGE_FONT_REPORT_JS, findFontProblems, loadLockedCoverage, parseCmap, parseLockedFaces, parseUnicodeRange, splitFontFamilies } from './font_coverage.mjs';
 
 /**
  * 只含 cmap 表的最小 sfnt。
@@ -73,6 +74,15 @@ test('parseCmap：format 4 与 format 12，映射到 glyph 0 的不算覆盖', (
   assert.deepEqual([...f12].sort((a, b) => a - b), [0x4e00, 0x4e01, 0x4e02]);
 });
 
+test('锁定字体 URL 按语法处理嵌套标点与转义，拒绝空值或截断的长参数', () => {
+  const face = src => parseLockedFaces('@font-face{font-family:"Demo";src:' + src + '}', tmpdir());
+  assert.equal(face('URL( "files/a)b.ttf" ) format("truetype")')[0].file, join(tmpdir(), 'files/a)b.ttf'));
+  assert.equal(face(String.raw`url(files/a\29 b.ttf)`)[0].file, join(tmpdir(), 'files/a)b.ttf'));
+  const padding = ' '.repeat(100_000);
+  assert.throws(() => face('url(' + padding + ')'), /缺少/);
+  assert.throws(() => face('url(' + padding + 'files/a.ttf'), /缺少/);
+});
+
 test('parseUnicodeRange / parseLockedFaces / splitFontFamilies', () => {
   assert.deepEqual(parseUnicodeRange('U+0000-00FF, U+4??, u+20AC'), [
     [0, 0xff],
@@ -103,6 +113,30 @@ const loaded = [
   { family: 'FL Latin', status: 'loaded' },
   { family: '"FL CJK"', status: 'loaded' },
 ];
+
+test('CSS 族名中的转义逗号、分号、引号和空白不改变列表或声明边界', () => {
+  const font = '" A,\\22 B\\22 ;} /*C*/ "';
+  const [face] = parseLockedFaces('@font-face {font-family:' + font + ';src:url(files/t.woff)}', '/base');
+  assert.equal(face.family, ' A,"B";} /*C*/ ');
+  assert.deepEqual(splitFontFamilies(font + ', X\\,Y, Book\\20  Family, End\\ , \u00a0A\u00a0, A\\1 B'),
+    [face.family, 'X,Y', 'Book  Family', 'End ', '\u00a0A\u00a0', 'A\u0001B']);
+  assert.throws(() => parseLockedFaces('@font-face{font-family:"A","B";src:url(a.ttf)}', '/base'));
+});
+
+test('覆盖、已加载分段和具体族名共用完整折叠，泛型、引号或空格不同不能借用覆盖', () => {
+  const faces = [{ family: '"Straße"', status: 'loaded' }, { family: '"serif"', status: 'loaded' }];
+  const coverage = new Map([['strasse', cov.get('fl latin')], ['serif', cov.get('fl latin')]]);
+  const problems = families => findFontProblems({ usages: [{ families, text: 'X', where: 'p' }],
+    faces, unknown: [] }, coverage);
+  for (const name of ['STRASSE', '"Stra\\df e"', 'ſerif', '"serif"']) assert.deepEqual(problems(name), []);
+  for (const name of ['" STRASSE "', '"\\22 STRASSE\\22 "', 'serif', 'S\\45 RIF']) {
+    assert.match(problems(name + ', STRASSE').join(), /先遇到非锁定字体/);
+  }
+  faces[0].family = '"\\22 Straße\\22 "';
+  assert.match(problems('STRASSE').join(), /没有以 @font-face 加载/);
+  faces[0].family = ' Straße ';
+  assert.match(problems('STRASSE').join(), /没有以 @font-face 加载/);
+});
 
 test('findFontProblems：按 font-family 顺序找首个覆盖族', () => {
   const ok = findFontProblems(
@@ -145,6 +179,70 @@ test('findFontProblems：系统回退、非锁定族在前、簇内字符不全�
   assert.match(all, /无法判定的生成内容：li::marker/);
 });
 
+test('静态守卫按实际用到的 unicode-range 核对同族字体的加载状态', () => {
+  const coverage = new Map([['split', [
+    { ranges: [[0x41, 0x41]], cmap: new Set([0x41, 0x42]) },
+    { ranges: [[0x42, 0x42], [0x301, 0x301]], cmap: new Set([0x42, 0x301]) },
+  ]]]);
+  const fonts = [
+    { family: '"Split"', status: 'loaded', unicodeRange: 'U+0041' },
+    { family: 'Split', status: 'unloaded', unicodeRange: 'U+301, U+42' },
+  ];
+  /** @param {string} text @returns {string[]} */
+  function check(text) {
+    const document = { documentElement: { tagName: 'HEAD' }, fonts };
+    const report = runInNewContext(PAGE_FONT_REPORT_JS, { document });
+    report.usages.push({ families: 'Split', text, where: 'p' });
+    return findFontProblems(report, coverage);
+  }
+  assert.deepEqual(check('A'), []);
+  assert.match(check('AB').join(), /split.*U\+0042.*未加载/);
+  assert.match(check('A\u0301').join(), /split.*U\+0301.*未加载/);
+  fonts[1].status = 'loaded';
+  assert.deepEqual(check('ABA\u0301'), []);
+  fonts[1].unicodeRange = 'U+41';
+  assert.match(check('B').join(), /split.*U\+0042.*未加载/);
+});
+
+test('相交的分段不能借用未加载字体的 cmap 或 VS16 映射', () => {
+  const coverage = new Map([['split', [
+    { ranges: [[0x2763, 0x2763], [0x2764, 0x2764]], cmap: new Set([0x2764]) },
+    { ranges: [[0x2763, 0x2765]], cmap: new Set([0x2763, 0x2764]), emojiVariants: new Set([0x2764]) },
+  ]]]);
+  const report = {
+    usages: [{ families: 'Split', text: '❤', where: 'p' }],
+    faces: [
+      { family: 'Split', unicodeRange: 'U+2763-2764', status: 'loaded' },
+      { family: 'Split', unicodeRange: 'U+2763-2765', status: 'unloaded' },
+    ],
+    unknown: [],
+  };
+  assert.deepEqual(findFontProblems(report, coverage), []);
+  report.usages[0].text = '❣❤️❤';
+  const issues = findFontProblems(report, coverage).join();
+  assert.match(issues, /U\+2763/);
+  assert.match(issues, /U\+2764/);
+  report.faces[1].status = 'loaded';
+  assert.deepEqual(findFontProblems(report, coverage), []);
+});
+
+test('同范围锁定字体无法区分时，部分加载不能证明覆盖并集', () => {
+  const coverage = new Map([['split', [
+    { ranges: null, cmap: new Set([0x41]) },
+    { ranges: [[0, 0x10ffff]], cmap: new Set([0x42]) },
+  ]]]);
+  const report = {
+    usages: [{ families: 'Split', text: 'B', where: 'p' }],
+    faces: [
+      { family: 'Split', unicodeRange: 'U+0-10FFFF', status: 'loaded' },
+      { family: 'Split', unicodeRange: 'U+0-10FFFF', status: 'unloaded' },
+    ],
+    unknown: [],
+  };
+  assert.match(findFontProblems(report, coverage).join(), /U\+0042.*未加载/);
+  report.faces[1].status = 'loaded';
+  assert.deepEqual(findFontProblems(report, coverage), []);
+});
 
 test('附加字体守卫拒绝非法范围、未登记字族、样式表错位或文件哈希不匹配', (t) => {
   for (const invalid of ['U+1234567', 'U+110000', 'U+2?????', 'U+00-?F', 'U+20-10', 'U+1?2', 'U+41,']) {

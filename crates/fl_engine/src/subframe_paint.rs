@@ -435,7 +435,7 @@ impl Scene {
         }) {
             return key.clone();
         }
-        let key = format!("\u{1}frame-font-{}", self.foreign_fonts.len());
+        let key = format!("\0frame-font-{}", self.foreign_fonts.len());
         self.foreign_fonts.push((key.clone(), font.clone()));
         key
     }
@@ -501,6 +501,15 @@ impl Scene {
         let m = compose(outer, placement);
         if !m.iter().chain(outer.iter()).all(|v| v.is_finite()) {
             return;
+        }
+        if child.input.is_some() {
+            child
+                .placement
+                .set(Some(crate::transform3d::FramePlacement::new(
+                    m,
+                    child.frame.viewport,
+                    radii,
+                )));
         }
         let fonts: Vec<usize> = child
             .fonts

@@ -7,6 +7,9 @@
 function installDom(global, native, options) {
   'use strict';
 
+  // 脚本看到的 window：主框架是全局对象，子框架在垫片装完后换成窗口代理（bindWindow）。
+  let selfWindow = global;
+
   // ---------- 初始化时捕获的内建 ----------
   // 词典脚本可以改写全局绑定（`JSON = …`）与内建对象 / 原型上的方法（`JSON.parse`、
   // `Array.prototype.map`、`Map.prototype.get`、`Array.prototype[Symbol.iterator]`、
@@ -378,6 +381,7 @@ function installDom(global, native, options) {
 
   // 监听器表：target → (type → 内部列表 [{fn, capture, once}])。列表与记录都不带原型。
   function addListener(target, type, fn, capture, once, passive) {
+    if (type === 'toggle') native.observeToggle();
     let map = mapGet(listenerMap, target);
     if (!map) {
       map = new NativeMap();
@@ -421,7 +425,7 @@ function installDom(global, native, options) {
     if (!entries || entries.length === 0) return;
 
     // window 的监听器登记在内部的 windowEvents 上，脚本看到的 currentTarget / this 是 window。
-    const current = target === windowEvents ? global : target;
+    const current = target === windowEvents ? selfWindow : target;
     event.currentTarget = current;
     // 先复制：监听器里增删监听器不影响本轮派发。
     const snapshot = newList();
@@ -515,11 +519,11 @@ function installDom(global, native, options) {
           'InvalidStateError');
       }
       event._dispatching = true;
-      event.target = this === windowEvents ? global : this;
+      event.target = this === windowEvents ? selfWindow : this;
       const path = buildEventPath(this);
       event._path = newList();
       for (let i = 0; i < path.length; i++) {
-        listPush(event._path, path[i] === windowEvents ? global : path[i]);
+        listPush(event._path, path[i] === windowEvents ? selfWindow : path[i]);
       }
       // click 的激活行为（复选框切换、<summary>、<label>）：派发前 legacy-pre-activation。
       const activation = webHooks !== null ? webHooks.preActivation(this, event) : null;
@@ -558,9 +562,10 @@ function installDom(global, native, options) {
   // 本来就交给脚本，按下标赋值即可。
   function wrapIdList(json) {
     const ids = jsonParse(json);
-    const out = new intrinsicArray(ids.length);
-    for (let i = 0; i < ids.length; i++) out[i] = wrapNode(ids[i]);
-    return out;
+    // JSON 数组的每个下标都是自有数据属性。直接替换，避免写入空槽时
+    // 意外执行页面安装在 Array.prototype 上的 setter 并改变原生命中结果。
+    for (let i = 0; i < ids.length; i++) ids[i] = wrapNode(ids[i]);
+    return ids;
   }
 
   function wrapNullable(id) {
@@ -856,8 +861,8 @@ function installDom(global, native, options) {
       if (rec !== null) clearHandler(rec);
     }
     // HTML §4.8.5：iframe 的 contentWindow / contentDocument。子框架由宿主在当前任务结束后加载，
-    // 加载前为 null（非 iframe 元素为 undefined）；跨源时 contentWindow 是跨源窗口代理、
-    // contentDocument 为 null。
+    // 首次加载前为 null（非 iframe 元素为 undefined）；再次导航提交前仍是旧文档，代理对象前后不变。
+    // 跨源时 contentWindow 只暴露跨源属性、contentDocument 为 null。
     get contentWindow() {
       const id = thisId(this);
       if (!isIframe(id)) return undefined;
@@ -943,28 +948,33 @@ function installDom(global, native, options) {
     if (target === activeElement || (target && target.disabled)) return;
     const previous = activeElement;
     activeElement = null;
+    /* HOST_ANCHOR_FOCUS */
     if (previous) {
       emit(previous, 'blur', false);
       emit(previous, 'focusout', true);
     }
     if (target) {
       activeElement = target;
+      /* HOST_ANCHOR_FOCUS */
       emit(target, 'focus', false);
       emit(target, 'focusin', true);
     }
   }
   function setOpen(id, flag) {
-    if (native.hasAttr(id, 'open') === flag) return;
+    const changed = native.hasAttr(id, 'open') !== flag;
     if (flag) native.setAttr(id, 'open', '');
-    else native.removeAttr(id, 'open');
-    scheduleCallback(() => emit(wrapNode(id), 'toggle', false), 0, false, []);
+    else if (changed) native.removeAttr(id, 'open');
+    // details 的通知由原生属性入口排队，避免 clearTimeout 取消折叠通知。
+    if (changed && jsonParse(native.getNodeInfoJson(id)).tag !== 'details') {
+      scheduleCallback(() => emit(wrapNode(id), 'toggle', false), 0, false, []);
+    }
   }
 
   class HTMLElement extends Element {
     focus() { focusElement(this); }
     blur() { if (activeElement === this) focusElement(null); }
-    get open() { return native.hasAttr(this._id, 'open'); }
-    set open(flag) { setOpen(this._id, Boolean(flag)); }
+    get open() { return native.hasAttr(thisId(this), 'open'); }
+    set open(flag) { setOpen(thisId(this), intrinsicBoolean(flag)); }
   }
 
   /* HOST_CARD_COMMAND */
@@ -973,7 +983,7 @@ function installDom(global, native, options) {
     constructor(id) {
       super(id, 9, '#document');
       defineData(this, 'compatMode', native.getCompatMode(id));
-      defineData(this, 'defaultView', global);
+      defineData(this, 'defaultView', selfWindow);
       defineData(this, 'location', global.location);
       defineData(this, 'implementation', {
         createHTMLDocument() {
@@ -1074,14 +1084,21 @@ function installDom(global, native, options) {
 
   // ---------- 嵌套浏览上下文：窗口之间的访问（HTML §7.2） ----------
   //
-  // 同一页面的框架是同一 QuickJS 运行时里的不同 realm。同源时直接拿到对方的全局对象；跨源时只拿到
-  // realm 编号，在本 realm 里造一个跨源窗口代理（HTML §7.2.3.3 CrossOriginProperties），读写其它属性
-  // 抛 SecurityError。
+  // 同一页面的框架是同一 QuickJS 运行时里的不同 realm。子框架一律经窗口代理（HTML §7.2.3 WindowProxy）
+  // 访问：代理按可导航对象与访问方的源各建一个，导航提交时由 Rust 更换它指向的文档。当前文档同源时转发到
+  // 它的全局对象，跨源时只暴露 CrossOriginProperties（§7.2.3.3），读写其它属性抛 SecurityError。
 
   const selfRealm = native.selfRealm();
   // 按下标取子框架（`window[i]`）的访问器个数。
   const MAX_INDEXED_FRAMES = 64;
-  const crossOriginWindows = new NativeMap();
+  // 整页共用的登记表：窗口代理 → 它的 `view`。别的 realm 建的、只从属性上拿到的代理也要认得。
+  const windowProxies = options.windowProxies || new NativeWeakMap();
+
+  // `value` 是同源的窗口代理时为它当前的全局对象，否则为 null。
+  function proxiedWindow(value) {
+    const view = weakMapGet(windowProxies, value);
+    return view === undefined ? null : view.win;
+  }
 
   function securityError(what) {
     let detail = '.';
@@ -1112,14 +1129,25 @@ function installDom(global, native, options) {
   // realm 编号 → 本 realm 看到的 WindowProxy（-1 为 null）。
   function windowFor(realm) {
     if (realm < 0) return null;
-    if (realm === selfRealm) return global;
-    const same = native.realmWindow(realm);
-    return same !== null ? same : crossOriginWindow(realm);
+    if (realm === selfRealm) return selfWindow;
+    return native.windowOf(realm);
   }
 
-  function crossOriginWindow(realm) {
-    const cached = mapGet(crossOriginWindows, realm);
-    if (cached !== undefined) return cached;
+  // 子框架文档的 window 是自己的窗口代理，与父文档看到的 contentWindow 是同一个对象。
+  // 顶层与非严格函数里的 `this` 由引擎固定为全局对象本身，与代理共用全部属性。
+  function bindWindow(proxy) {
+    selfWindow = proxy;
+    defineData(global, 'window', proxy);
+    defineData(global, 'self', proxy);
+    objectDefineProperty(global, 'globalThis', {
+      __proto__: null, value: proxy, writable: true, enumerable: false, configurable: true,
+    });
+    defineData(documentNode, 'defaultView', proxy);
+  }
+
+  function makeWindow(realm, win) {
+    // view.win 为 null 表示当前文档跨源。只由 Rust 在导航提交时更换。
+    const view = { __proto__: null, win };
     let proxy = null;
     const noop = function () {};
     const post = function postMessage(message, targetOrigin, transfer) {
@@ -1164,35 +1192,48 @@ function installDom(global, native, options) {
       }
       return { __proto__: null, found: false };
     };
+    // 目标是空对象，不可配置的属性只能报告为可配置，也不能经陷阱定义（Proxy 不变式）。后者由
+    // Object / Reflect 的定义入口直接作用于当前窗口（installWindowDefiners）。
     proxy = new NativeProxy({ __proto__: null }, {
       __proto__: null,
-      get(_target, key) {
+      get(_target, key, receiver) {
+        if (view.win !== null) return reflectGet(view.win, key, receiver);
         const r = lookup(key);
         if (!r.found) throw securityError(key);
         return r.value;
       },
-      set(_target, key) {
+      set(_target, key, value, receiver) {
+        if (view.win !== null) return reflectSet(view.win, key, value, receiver);
         // 跨源只能写 location（导航），引擎不导航子框架：静默忽略。
         if (key === 'location') return true;
         throw securityError(key);
       },
       has(_target, key) {
+        if (view.win !== null) return reflectHas(view.win, key);
         const r = lookup(key);
         if (!r.found) throw securityError(key);
         return true;
       },
       getOwnPropertyDescriptor(_target, key) {
+        if (view.win !== null) {
+          const desc = objectGetOwnPropertyDescriptor(view.win, key);
+          if (desc !== undefined) desc.configurable = true;
+          return desc;
+        }
         const r = lookup(key);
         if (!r.found || r.fallback) throw securityError(key);
         return { __proto__: null, value: r.value, writable: false, enumerable: false, configurable: true };
       },
-      defineProperty(_target, key) {
+      defineProperty(_target, key, desc) {
+        if (view.win !== null) return desc.configurable !== false && reflectDefineProperty(view.win, key, desc);
         throw securityError(key);
       },
       deleteProperty(_target, key) {
+        if (view.win !== null) return reflectDeleteProperty(view.win, key);
         throw securityError(key);
       },
       ownKeys() {
+        if (view.win !== null) return reflectOwnKeys(view.win);
         const keys = [];
         const kids = childRealms(realm);
         for (let i = 0; i < kids.length; i++) keys[keys.length] = intrinsicString(i);
@@ -1201,17 +1242,24 @@ function installDom(global, native, options) {
         return keys;
       },
       getPrototypeOf() {
-        return null;
+        return view.win !== null ? objectGetPrototypeOf(view.win) : null;
       },
       setPrototypeOf(_target, proto) {
-        return proto === null;
+        return proto === (view.win !== null ? objectGetPrototypeOf(view.win) : null);
       },
       preventExtensions() {
         return false;
       },
     });
-    mapSet(crossOriginWindows, realm, proxy);
-    return proxy;
+    weakMapSet(windowProxies, proxy, view);
+    return {
+      __proto__: null,
+      proxy,
+      update(nextRealm, nextWindow) {
+        realm = nextRealm;
+        view.win = nextWindow;
+      },
+    };
   }
 
   // window.parent / top / frames / length / frameElement / opener / closed / name 与 window[i]。
@@ -1232,7 +1280,7 @@ function installDom(global, native, options) {
     };
     accessor('parent', () => windowFor(native.parentRealm(selfRealm)), true);
     accessor('top', () => windowFor(native.topRealm(selfRealm)), false);
-    accessor('frames', () => global, true);
+    accessor('frames', () => selfWindow, true);
     accessor('length', () => childRealms(selfRealm).length, true);
     accessor('frameElement', () => native.frameElement(selfRealm), false);
     accessor('opener', () => null, true);
@@ -1349,11 +1397,7 @@ function installDom(global, native, options) {
   // 其它 realm 的全局对象满足 `window === 自身`。
   function isPlatformObject(value) {
     if (value === global || weakMapGet(wrapperIds, value) !== undefined) return true;
-    let isProxyWindow = false;
-    mapForEach(crossOriginWindows, (w) => {
-      if (w === value) isProxyWindow = true;
-    });
-    if (isProxyWindow) return true;
+    if (weakMapGet(windowProxies, value) !== undefined) return true;
     const id = objectGetOwnPropertyDescriptor(value, '_id');
     if (id !== undefined && typeof id.value === 'number' && !id.writable && !id.enumerable && !id.configurable) {
       return true;
@@ -1681,6 +1725,7 @@ function installDom(global, native, options) {
       capture: false,
       once: false,
     };
+    if (type === 'toggle') native.observeToggle();
     let map = mapGet(listenerMap, target);
     if (!map) {
       map = new NativeMap();
@@ -1773,7 +1818,7 @@ function installDom(global, native, options) {
   function runHandler(rec, event) {
     const fn = currentHandler(rec);
     if (fn === null) return;
-    const self = rec.target === windowEvents ? global : rec.target;
+    const self = rec.target === windowEvents ? selfWindow : rec.target;
     if (typeof fn !== 'function') {
       throw new intrinsicTypeError('The provided event handler is not callable.');
     }
@@ -3073,12 +3118,13 @@ function installDom(global, native, options) {
     EventTarget, Node, Element, HTMLElement, Document, DocumentFragment, Text, Comment,
     DOMTokenList, documentNode, windowEvents, reportError, scheduleCallback, setOpen,
     nowMs: () => native.now(),
+    currentWindow: () => selfWindow,
     devicePixelRatio,
     pastNamesDetaching,
     pastNamesDetachingChildren,
     pastNamesRecheck,
     controlCollection,
-    radioGroupOf,
+    radioGroupOf, treeRoot, treeQuery,
   });
 
   // ---------- 调用栈不暴露垫片函数 ----------
@@ -3166,6 +3212,32 @@ function installDom(global, native, options) {
       configurable: true,
     });
     defineHidden(target, name, wrapped);
+  }
+
+  // HTML §7.2.3 WindowProxy [[DefineOwnProperty]]：同源时等同于在当前窗口上定义，允许不可配置的属性。
+  function installWindowDefiners() {
+    const nativeDefineProperties = intrinsicObject.defineProperties;
+    const onObject = {
+      defineProperty(target, key, desc) {
+        const win = proxiedWindow(target);
+        objectDefineProperty(win === null ? target : win, key, desc);
+        return target;
+      },
+      defineProperties(target, props) {
+        const win = proxiedWindow(target);
+        nativeDefineProperties(win === null ? target : win, props);
+        return target;
+      },
+    };
+    const onReflect = {
+      defineProperty(target, key, desc) {
+        const win = proxiedWindow(target);
+        return reflectDefineProperty(win === null ? target : win, key, desc);
+      },
+    };
+    installWrapper(intrinsicObject, 'defineProperty', objectDefineProperty, onObject.defineProperty);
+    installWrapper(intrinsicObject, 'defineProperties', nativeDefineProperties, onObject.defineProperties);
+    installWrapper(intrinsicReflect, 'defineProperty', reflectDefineProperty, onReflect.defineProperty);
   }
 
   function isSmallArray(value) {
@@ -3730,11 +3802,14 @@ function installDom(global, native, options) {
   }
   if (typeof intrinsicArrayBuffer.prototype.slice === 'function') checkpointed(intrinsicArrayBuffer.prototype, 'slice');
 
+  installWindowDefiners();
+
   // 宿主入口：作为返回值交给 Rust 持有，不挂到全局。函数体只用初始化时捕获的原始实现，
   // 词典脚本改写 EventTarget.prototype 等只会影响它自己的监听器，不影响宿主点击的匹配结果
   // （选择器匹配在 Rust 侧完成）。
   const originalDispatch = EventTarget.prototype.dispatchEvent;
   return {
+    /* HOST_ANCHOR_ENTRY */
     /* HOST_VIEWPORT_ENTRY */
     fireDomContentLoaded() {
       readyStateValue = 'interactive';
@@ -3761,6 +3836,7 @@ function installDom(global, native, options) {
     dispatchDetails(id) {
       setOpen(id, !native.hasAttr(id, 'open'));
     },
+    deliverToggle: webHooks.deliverToggle,
     dispatchValue(id, value) {
       const target = wrapNode(id);
       webHooks.setControlValue(target, intrinsicString(value));
@@ -3776,7 +3852,7 @@ function installDom(global, native, options) {
       // HTML「更新渲染」：本帧的 scroll 事件先于 requestAnimationFrame 回调派发（web_shim.js）。
       if (entry.frame && webHooks !== null) webHooks.runScrollSteps();
       try {
-        reflectApply(entry.fn, global, args);
+        reflectApply(entry.fn, selfWindow, args);
       } catch (err) {
         reportError(err);
       }
@@ -3800,6 +3876,9 @@ function installDom(global, native, options) {
     wrapNode(id) {
       return wrapNode(id);
     },
+    makeWindow,
+    bindWindow,
+    windowProxies,
     // anim_shim.js（Web Animations / CSS 动画与过渡）用的内部构件，只交给 Rust 转手，不挂到全局。
     animationHooks: {
       __proto__: null,

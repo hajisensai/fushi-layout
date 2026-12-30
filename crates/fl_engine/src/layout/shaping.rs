@@ -1,6 +1,13 @@
 //! 行宽、整形上下文、注音度量与双向重排。
 use super::*;
 
+pub(super) struct RubyReading<'a> {
+    pub items: &'a [InlineItem],
+    pub owner: Option<NodeId>,
+    pub primary: bool,
+    pub natural: f64,
+}
+
 impl<'a> LayoutContext<'a> {
     /// 计算文本子段的有效整形与绘制字号（`-fl-font-harmonize: auto` 跨脚本回退字体视觉协调）。
     ///
@@ -148,10 +155,10 @@ impl<'a> LayoutContext<'a> {
                 continue;
             }
             match &line_items[i].payload {
-                InlinePayload::Text { .. } => {
+                InlinePayload::Text { .. } | InlinePayload::WordBreakOpportunity { .. } => {
                     let start = i;
                     while i < line_items.len()
-                        && line_items[i].is_plain_text()
+                        && line_items[i].is_shape_text()
                         && (vertical || !tab_stops::is_preserved_tab(&line_items[i]))
                     {
                         i += 1;
@@ -178,7 +185,7 @@ impl<'a> LayoutContext<'a> {
                             next_line_char(line_items, end),
                             &line_items[sub.item_indices[0]],
                             (before.as_str(), after.as_str()),
-                            trim_start && first == 0,
+                            trim_start && cjk_spacing_layout::is_line_head(line_items, first),
                         );
                         let sub_style = self.style(sub.owner_elem);
                         self.apply_text_autospace(
@@ -232,7 +239,7 @@ impl<'a> LayoutContext<'a> {
                 }
                 InlinePayload::ForcedBreak { .. } => i += 1,
                 InlinePayload::Atomic { elem_id } => {
-                    total += self.atomic_boxes.get(elem_id).map_or(0.0, |a| {
+                    total += self.line_atomic(elem_id).map_or(0.0, |a| {
                         if vertical {
                             a.margin_height
                         } else {
@@ -279,48 +286,18 @@ impl<'a> LayoutContext<'a> {
         raw[..offset].chars().rev().find(|&ch| strong(ch))
     }
 
-    /// CSS Text 的行末标点压缩。对齐 Blink `ShapingLineBreaker::ShapeLine`：
-    /// 用前缀到 `last_safe` 的 `LayoutUnit` 上取整宽度加上行末重整形（施加 `halt` / `vhal`）
-    /// 的未取整单精度宽度，与可用空间（含 1/64 px 容差）比较，不在普通全宽标点放得下时触发。
-    /// 竖排时直立的收尾标点改用 `vhal`（Blink `HanKerning` 按缓冲区方向选特性）。
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn end_trim(
-        &self,
-        items: &[InlineItem],
-        para: ParagraphContext<'_>,
-        measured: Option<f64>,
-        available: f64,
-        vertical: bool,
-        trim_start: bool,
-    ) -> bool {
-        let Some(last) = items.last() else {
-            return false;
-        };
+    /// 断行与后缀下界共用行末压缩后字形，不能假定标点恒为半字宽。
+    pub(super) fn trimmed_end_advance(&self, last: &InlineItem, vertical: bool) -> Option<f32> {
         let style = self.style(last.owner_elem);
+        let ch = last.shaped_text.chars().next()?;
         if !last.is_plain_text()
             || !should_trim_end(style.text_spacing_trim)
             || style.direction == Direction::Rtl
+            || ch.is_ascii()
         {
-            return false;
+            return None;
         }
-        let Some(ch) = last.shaped_text.chars().next() else {
-            return false;
-        };
-        if ch.is_ascii()
-            || measured.is_some_and(|width| {
-                width <= available + 1. / 64. || width > available + style.font_size
-            })
-        {
-            return false;
-        }
-        let Some(font) = crate::text::pick_font_for_cluster_with_pool(
-            self.fonts,
-            &style.font_family,
-            &last.shaped_text,
-            Some(&self.face_pool),
-        ) else {
-            return false;
-        };
+        let font = style.pick_cluster(self.fonts, &last.shaped_text, Some(&self.face_pool))?;
         let lang = self.dom.effective_lang(last.owner_elem);
         let axis_vertical = vertical && is_vertical_upright(ch);
         let effective_font_size = self.subrun_effective_font_size(style, &font.family);
@@ -339,41 +316,72 @@ impl<'a> LayoutContext<'a> {
             font: self.font_context_for_style(style),
         };
         if !crate::text::allows_end_trim(ch, font, opts) {
-            return false;
-        }
-        let width = measured
-            .unwrap_or_else(|| self.measure_line_inline_size_at(items, vertical, para, trim_start));
-        if width <= available + 1. / 64. || width > available + style.font_size {
-            return false;
+            return None;
         }
         let features = [rustybuzz::Feature::new(
             rustybuzz::ttf_parser::Tag::from_bytes(if axis_vertical { b"vhal" } else { b"halt" }),
             1,
             ..,
         )];
-        let compressed = crate::text::shape_run_with_pool(
-            &last.shaped_text,
-            font,
-            ShapeOptions {
-                extra_features: &features,
-                ..opts
-            },
-            &self.face_pool,
-        )
-        .total_advance as f32;
-        let last_edges: f64 = last.edges.iter().map(|e| e.advance).sum();
-        let prefix_width = if items.len() > 1 {
+        let compressed = style
+            .font_emoji
+            .shape_pooled(
+                &last.shaped_text,
+                font,
+                ShapeOptions {
+                    extra_features: &features,
+                    ..opts
+                },
+                &self.face_pool,
+            )
+            .total_advance as f32;
+        Some(compressed)
+    }
+
+    /// CSS Text 的行末标点压缩。对齐 Blink `ShapingLineBreaker::ShapeLine`：
+    /// 用前缀到 `last_safe` 的 `LayoutUnit` 上取整宽度加上行末重整形（施加 `halt` / `vhal`）
+    /// 的未取整单精度宽度，与可用空间（含 1/64 px 容差）比较，不在普通全宽标点放得下时触发。
+    /// 竖排时直立的收尾标点改用 `vhal`（Blink `HanKerning` 按缓冲区方向选特性）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn end_trim(
+        &self,
+        items: &[InlineItem],
+        para: ParagraphContext<'_>,
+        measured: Option<f64>,
+        available: f64,
+        vertical: bool,
+        trim_start: bool,
+    ) -> bool {
+        let Some(tail) = cjk_spacing_layout::line_tail(items) else {
+            return false;
+        };
+        let last = &items[tail];
+        let style = self.style(last.owner_elem);
+        if measured.is_some_and(|width| {
+            width <= available + 1. / 64. || width > available + style.font_size
+        }) {
+            return false;
+        }
+        let Some(compressed) = self.trimmed_end_advance(last, vertical) else {
+            return false;
+        };
+        let width = measured
+            .unwrap_or_else(|| self.measure_line_inline_size_at(items, vertical, para, trim_start));
+        if width <= available + 1. / 64. || width > available + style.font_size {
+            return false;
+        }
+        let last_edges: f64 = items[tail..]
+            .iter()
+            .flat_map(|it| &it.edges)
+            .map(|e| e.advance)
+            .sum();
+        let prefix_width = if tail > 0 {
             let prefix_para = ParagraphContext {
-                before: para.before,
-                after: &items[items.len() - 1..],
-                tab_origin: para.tab_origin,
+                after: &items[tail..],
+                ..para
             };
-            let w = self.measure_line_inline_size_at(
-                &items[..items.len() - 1],
-                vertical,
-                prefix_para,
-                trim_start,
-            );
+            let w =
+                self.measure_line_inline_size_at(&items[..tail], vertical, prefix_para, trim_start);
             if vertical {
                 ceil_layout_unit(w)
             } else {
@@ -409,7 +417,7 @@ impl<'a> LayoutContext<'a> {
                 next_line_char(slice, end),
                 &slice[first],
                 (&before, &after),
-                trim_start && first == 0,
+                trim_start && cjk_spacing_layout::is_line_head(slice, first),
             );
             self.apply_text_autospace(
                 &mut shaped,
@@ -435,12 +443,16 @@ impl<'a> LayoutContext<'a> {
         context: (&str, &str),
         trim_line_start: bool,
     ) -> crate::text::ShapedRun {
+        #[cfg(test)]
+        super::optimal::width_tests::count(0, sub.text.chars().count());
         let style = self.style(sub.owner_elem);
-        let start_feature = trim_line_start
+        let mut extra: Vec<rustybuzz::Feature> = trim_line_start
             .then(|| {
                 cjk_spacing_layout::line_start_trim_feature(&sub.text, vertical && sub.upright)
             })
-            .flatten();
+            .flatten()
+            .into_iter()
+            .collect();
         let Some(font) = self.fonts.get(&sub.font_family) else {
             return crate::text::ShapedRun {
                 font_family: sub.font_family.clone(),
@@ -451,6 +463,10 @@ impl<'a> LayoutContext<'a> {
         let lang = self.dom.effective_lang(sub.owner_elem);
         let shape_vert = vertical && sub.upright;
         let effective_font_size = self.subrun_effective_font_size(style, &sub.font_family);
+        let kern =
+            (!vertical || sub.upright) && cjk_spacing_layout::should_trim_adjacent_for_style(style);
+        let outer = (prev_char, next_char);
+        self.push_word_break_kerning(sub, font, shape_vert, kern, outer, &mut extra);
         let script = if vertical {
             None
         } else {
@@ -471,7 +487,7 @@ impl<'a> LayoutContext<'a> {
             } else {
                 base_features
             };
-            let mut shaped = crate::text::shape_context_run_within_with_pool(
+            let mut shaped = style.font_emoji.shape_context(
                 text,
                 font,
                 ShapeOptions {
@@ -482,16 +498,13 @@ impl<'a> LayoutContext<'a> {
                     lang: lang.as_deref(),
                     letter_spacing: style.letter_spacing,
                     word_spacing: style.word_spacing,
-                    han_kerning: (!vertical || sub.upright)
-                        && cjk_spacing_layout::should_trim_adjacent_for_style(style),
+                    han_kerning: kern,
                     prev_char,
                     next_char,
                     extra_features: features,
                     font: self.font_context_for_style(style),
                 },
-                script,
-                before,
-                after,
+                (script, before, after),
                 Some(&self.face_pool),
             );
             cjk_spacing_layout::apply_kaiming_punctuation(
@@ -515,7 +528,7 @@ impl<'a> LayoutContext<'a> {
                 next_char,
                 context.0,
                 context.1,
-                start_feature.as_slice(),
+                extra.as_slice(),
             );
         }
         // 横排纯 LTR 文本免去 `bidi_visual_runs` 分配与 UAX #9 扫描。
@@ -527,7 +540,7 @@ impl<'a> LayoutContext<'a> {
                 next_char,
                 context.0,
                 context.1,
-                start_feature.as_slice(),
+                extra.as_slice(),
             );
         }
         // 横排按 UAX #9 解析出的方向逐段整形（Blink `InlineItemsBuilder` 在双向层级边界切分
@@ -543,7 +556,7 @@ impl<'a> LayoutContext<'a> {
                 next_char,
                 context.0,
                 context.1,
-                start_feature.as_slice(),
+                extra.as_slice(),
             );
         }
         runs.sort_by_key(|r| r.byte_start);
@@ -571,12 +584,16 @@ impl<'a> LayoutContext<'a> {
             } else {
                 &sub.text[b..]
             };
-            let features: &[rustybuzz::Feature] = if a == 0 {
-                start_feature.as_slice()
-            } else {
-                &[]
-            };
-            let mut part = shape(text, run.rtl, prev, next, before, after, features);
+            let features: Vec<_> = extra
+                .iter()
+                .filter(|f| f.start as usize >= a && f.end as usize <= b)
+                .map(|f| rustybuzz::Feature {
+                    start: f.start - a as u32,
+                    end: f.end - a as u32,
+                    ..*f
+                })
+                .collect();
+            let mut part = shape(text, run.rtl, prev, next, before, after, &features);
             for g in &mut part.glyphs {
                 g.cluster_byte += a;
             }
@@ -584,6 +601,90 @@ impl<'a> LayoutContext<'a> {
             out.glyphs.extend(part.glyphs);
         }
         out
+    }
+
+    /// 一行（一列）中同一双向段、同一字体的子段。横排、竖排与含注音的行共用，
+    /// 行内测量和各处绘制因此得到相同的字形。字体缺失时为 `None`。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn shape_line_subrun(
+        &self,
+        items: &[InlineItem],
+        sub: &StyledFontSubrun,
+        para: ParagraphContext<'_>,
+        rtl: bool,
+        vertical: bool,
+        trim_start: bool,
+        compress_end: bool,
+    ) -> Option<crate::text::ShapedRun> {
+        let style = self.style(sub.owner_elem);
+        let font = self.fonts.get(&sub.font_family)?;
+        let lang = self.dom.effective_lang(sub.owner_elem);
+        let size = self.subrun_effective_font_size(style, &sub.font_family);
+        let first = sub.item_indices[0];
+        let last = *sub.item_indices.last().expect("非空");
+        // 侧转文字按横排整形，直立文字恒自上而下整形。
+        let upright = vertical && sub.upright;
+        let rtl = rtl && !upright;
+        let mut features: Vec<rustybuzz::Feature> = Vec::new();
+        if trim_start && cjk_spacing_layout::is_line_head(items, first) {
+            features.extend(cjk_spacing_layout::line_start_trim_feature(
+                &sub.text, upright,
+            ));
+        }
+        if let Some((from, to)) =
+            cjk_spacing_layout::tail_range(items, sub).filter(|_| compress_end)
+        {
+            features.push(rustybuzz::Feature::new(
+                rustybuzz::ttf_parser::Tag::from_bytes(if upright { b"vhal" } else { b"halt" }),
+                1,
+                from..to,
+            ));
+        }
+        cjk_spacing_layout::push_kaiming_features(style, &sub.text, upright, &mut features);
+        let kern =
+            (!vertical || upright) && cjk_spacing_layout::should_trim_adjacent_for_style(style);
+        let outer = (
+            prev_line_char(items, first),
+            next_line_char(items, last + 1),
+        );
+        self.push_word_break_kerning(sub, font, upright, kern, outer, &mut features);
+        // 子段只是整形单位；不能合并的边界两侧和行首尾仍靠段外前后文维持连写。
+        let (before, after) = line_shape_context(items, first, last + 1, para);
+        let script = if vertical {
+            None
+        } else {
+            self.script_context(&items[first])
+        };
+        let mut shaped = style.font_emoji.shape_context(
+            &sub.text,
+            font,
+            ShapeOptions {
+                font_size: size,
+                font_weight: style.font_weight,
+                rtl,
+                vertical: upright,
+                lang: lang.as_deref(),
+                letter_spacing: style.letter_spacing,
+                word_spacing: style.word_spacing,
+                han_kerning: kern,
+                prev_char: outer.0,
+                next_char: outer.1,
+                extra_features: features.as_slice(),
+                font: self.font_context_for_style(style),
+            },
+            (script, &before, &after),
+            Some(&self.face_pool),
+        );
+        cjk_spacing_layout::apply_kaiming_punctuation(
+            style,
+            &sub.text,
+            font,
+            size,
+            upright,
+            &mut shaped,
+        );
+        self.apply_text_autospace(&mut shaped, sub, items, last + 1, upright, rtl);
+        Some(shaped)
     }
 
     /// 基文、注音与同行普通文本复用整形结果，布局与绘制使用同一批字形。
@@ -599,15 +700,12 @@ impl<'a> LayoutContext<'a> {
         let mut indices: Vec<usize> = Vec::with_capacity(items.len());
         for (i, it) in items.iter().enumerate() {
             if let InlinePayload::Atomic { elem_id } = it.payload {
-                out.advances[i] = self
-                    .atomic_boxes
-                    .get(&elem_id)
-                    .map_or(0.0, |a| a.margin_width);
+                out.advances[i] = self.line_atomic(&elem_id).map_or(0.0, |a| a.margin_width);
             } else {
                 indices.push(i);
             }
         }
-        let subruns = self.split_indexed_style_font_runs(items, &indices, vertical);
+        let subruns = self.ruby_font_runs(items, &indices, vertical, &mut out);
         self.shape_ruby_subruns(items, subruns, vertical, false, out)
     }
 
@@ -627,27 +725,24 @@ impl<'a> LayoutContext<'a> {
         let mut indices: Vec<usize> = Vec::with_capacity(items.len());
         for (i, it) in items.iter().enumerate() {
             if let InlinePayload::Atomic { elem_id } = it.payload {
-                out.advances[i] = self
-                    .atomic_boxes
-                    .get(&elem_id)
-                    .map_or(0.0, |a| a.margin_width);
+                out.advances[i] = self.line_atomic(&elem_id).map_or(0.0, |a| a.margin_width);
             } else {
                 indices.push(i);
             }
         }
-        let subruns = self.split_indexed_style_font_runs(items, &indices, vertical);
+        let subruns = self.ruby_font_runs(items, &indices, vertical, &mut out);
         self.shape_ruby_subruns(items, subruns, vertical, trim_start, out)
     }
 
     fn shape_ruby_subruns(
         &self,
         items: &[InlineItem],
-        subruns: Vec<StyledFontSubrun>,
+        subruns: Vec<(StyledFontSubrun, bool)>,
         vertical: bool,
         trim_start: bool,
         mut out: RubyRun,
     ) -> RubyRun {
-        for sub in subruns {
+        for (sub, rtl) in subruns {
             let style = self.style(sub.owner_elem);
             let Some(font) = self.fonts.get(&sub.font_family) else {
                 continue;
@@ -658,37 +753,34 @@ impl<'a> LayoutContext<'a> {
             let first_li = sub.item_indices[0];
             let last_li = *sub.item_indices.last().unwrap_or(&first_li);
             let mut features: Vec<rustybuzz::Feature> = Vec::new();
-            if trim_start && first_li == 0 {
+            if trim_start && cjk_spacing_layout::is_line_head(items, first_li) {
                 features.extend(cjk_spacing_layout::line_start_trim_feature(
                     &sub.text, shape_vert,
                 ));
             }
             cjk_spacing_layout::push_kaiming_features(style, &sub.text, shape_vert, &mut features);
-            let has_rtl_script = !shape_vert
-                && (style.direction == Direction::Rtl
-                    || sub.text.chars().any(|ch| {
-                        matches!(
-                            ch,
-                            '\u{0590}'..='\u{08FF}'
-                                | '\u{FB1D}'..='\u{FDFF}'
-                                | '\u{FE70}'..='\u{FEFF}'
-                        )
-                    }));
-            let mut shaped = crate::text::shape_run_with_pool(
+            let kern = (!vertical || sub.upright)
+                && cjk_spacing_layout::should_trim_adjacent_for_style(style);
+            let outer = (
+                super::prev_line_char(items, first_li),
+                super::next_line_char(items, last_li + 1),
+            );
+            self.push_word_break_kerning(&sub, font, shape_vert, kern, outer, &mut features);
+            let shape_rtl = rtl && !shape_vert;
+            let mut shaped = style.font_emoji.shape_pooled(
                 &sub.text,
                 font,
                 ShapeOptions {
                     font_size: effective_font_size,
                     font_weight: style.font_weight,
-                    rtl: has_rtl_script,
+                    rtl: shape_rtl,
                     vertical: shape_vert,
                     lang: lang.as_deref(),
                     letter_spacing: style.letter_spacing,
                     word_spacing: style.word_spacing,
-                    han_kerning: (!vertical || sub.upright)
-                        && cjk_spacing_layout::should_trim_adjacent_for_style(style),
-                    prev_char: super::prev_line_char(items, first_li),
-                    next_char: super::next_line_char(items, last_li + 1),
+                    han_kerning: kern,
+                    prev_char: outer.0,
+                    next_char: outer.1,
                     extra_features: features.as_slice(),
                     font: self.font_context_for_style(style),
                 },
@@ -702,13 +794,18 @@ impl<'a> LayoutContext<'a> {
                 shape_vert,
                 &mut shaped,
             );
-            self.apply_text_autospace(&mut shaped, &sub, items, last_li + 1, shape_vert, false);
-            let advs = distribute_glyph_advances(
+            self.apply_text_autospace(&mut shaped, &sub, items, last_li + 1, shape_vert, shape_rtl);
+            let advs = distribute_and_record_advances(
                 |pos| items[sub.item_indices[pos]].paint_owner(),
                 &shaped.glyphs,
                 &sub.local_ranges,
-                has_rtl_script,
+                shape_rtl,
                 shape_vert,
+                |group| {
+                    if !vertical && !shape_rtl {
+                        out.ligatures.push((out.shaped.len(), group));
+                    }
+                },
             );
             for (&li, adv) in sub.item_indices.iter().zip(advs) {
                 out.advances[li] = adv;
@@ -716,6 +813,120 @@ impl<'a> LayoutContext<'a> {
             out.shaped.push((sub, shaped));
         }
         out
+    }
+
+    /// 台湾横排注音也可采用直立字间专列，显式 over/under 保持普通上下轨道。
+    pub(super) fn inter_character_enabled(&self, id: NodeId) -> bool {
+        let st = self.style(id);
+        !st.writing_mode.is_vertical()
+            && st.ruby_inter_character.unwrap_or_else(|| {
+                self.dom.effective_lang(id).is_some_and(|lang| {
+                    let lang = lang.to_ascii_lowercase();
+                    lang == "zh-tw" || lang.starts_with("zh-tw-") || lang.starts_with("zh-hant")
+                })
+            })
+    }
+
+    pub(super) fn inter_character_width(
+        &self,
+        base: &[InlineItem],
+        ann_id: Option<NodeId>,
+        ann: &[InlineItem],
+    ) -> Option<f64> {
+        let id = ann_id?;
+        let st = self.style(id);
+        if !self.inter_character_enabled(id) {
+            return None;
+        }
+        let syl = parse_vertical_bopomofo(base, visible_ruby_text(ann))?;
+        let width = self.resolve_font_metrics(st).line_height_normal;
+        Some(
+            crate::ruby::layout_bopomofo_vertical(
+                &syl,
+                self.style(base[0].owner_elem).font_size,
+                st.font_size,
+                width,
+            )
+            .total_width,
+        )
+    }
+
+    /// 柱内候选和正式排版都按实际音节决定是否改用注音专列。
+    /// 返回行内占位、横排专列额外宽度、是否使用竖排注音布局。
+    pub(super) fn ruby_reading_size(
+        &self,
+        base: &[InlineItem],
+        base_width: f64,
+        reading: RubyReading<'_>,
+        vertical: bool,
+    ) -> (f64, Option<f64>, bool) {
+        let RubyReading {
+            items: ann,
+            owner,
+            primary,
+            natural,
+        } = reading;
+        if !vertical && primary {
+            if let Some(side) = self.inter_character_width(base, owner, ann) {
+                return (0., Some(side), false);
+            }
+        }
+        if vertical {
+            if let (Some(syl), Some(id)) = (parse_vertical_bopomofo(base, ann), owner) {
+                let style = self.style(id);
+                let track = self.resolve_font_metrics(style).line_height_normal;
+                let h = if base_width > 0. {
+                    base_width
+                } else {
+                    self.style(base[0].owner_elem).font_size
+                };
+                let size = crate::ruby::layout_bopomofo_vertical(&syl, h, style.font_size, track);
+                return (size.total_height, None, true);
+            }
+        }
+        (natural, None, false)
+    }
+
+    // 显式块尺寸也参与列宽。嵌套块内部按自己的 text-align 排列文字。
+    fn ruby_block_width(&self, id: NodeId, vertical: bool) -> Option<f64> {
+        if self.dom.tag_name(id).is_none() || !self.is_block_level(id) {
+            return None;
+        }
+        let style = self.style(id);
+        self.resolve_length_raw(if vertical { style.height } else { style.width }, None)
+    }
+    pub(super) fn ruby_block_extents(
+        &self,
+        ruby_elem: NodeId,
+        rt_elem: Option<NodeId>,
+        rtc_elem: Option<NodeId>,
+        vertical: bool,
+    ) -> (f64, f64, f64) {
+        let block_width = |id| self.ruby_block_width(id, vertical);
+        let base_extent = self
+            .dom
+            .node(ruby_elem)
+            .children
+            .iter()
+            .copied()
+            .filter(|&id| self.dom.tag_name(id) == Some("rb"))
+            .flat_map(|id| self.dom.node(id).children.iter().copied())
+            .filter_map(block_width)
+            .fold(0.0, f64::max);
+        let child_extent = |elem: Option<NodeId>| {
+            elem.map_or(0.0, |id| {
+                self.dom
+                    .node(id)
+                    .children
+                    .iter()
+                    .copied()
+                    .filter_map(block_width)
+                    .fold(0.0, f64::max)
+            })
+        };
+        let rt_extent = child_extent(rt_elem);
+        let rtc_extent = child_extent(rtc_elem);
+        (base_extent, rt_extent, rtc_extent)
     }
 
     /// 测量 `line_items[idx]` 对应的 `RubyColumn` 的基文/注音宽度、space-around 分配与探出量。
@@ -775,60 +986,24 @@ impl<'a> LayoutContext<'a> {
 
         // CLREQ §3.4.2 台湾直排注音符号（Bopomofo）：竖排单字注音自动按基文高度缩放排布在 1em 内，
         // 纵向占用不超过单字基文高，绝不撑开单个汉字的字距。
-        let bopomofo_base_h = if base_nat > 0.0 { base_nat } else { base_fs };
-        let bopomofo_rt = vertical
-            .then(|| parse_vertical_bopomofo(base_items, rt_items))
-            .flatten();
-        let bopomofo_rtc = vertical
-            .then(|| parse_vertical_bopomofo(base_items, rtc_items))
-            .flatten();
-        let rt_nat = if let Some(syl) = &bopomofo_rt {
-            let rt_w = rt_elem
-                .map(|id| self.resolve_font_metrics(self.style(id)).line_height_normal)
-                .unwrap_or(rt_fs);
-            crate::ruby::layout_bopomofo_vertical(syl, bopomofo_base_h, rt_fs, rt_w).total_height
-        } else {
-            rt.advances.iter().sum::<f64>()
+        let reading = |ann: &[InlineItem], id, primary, run: &RubyRun| {
+            self.ruby_reading_size(
+                base_items,
+                base_nat,
+                RubyReading {
+                    items: ann,
+                    owner: id,
+                    primary,
+                    natural: run.advances.iter().sum(),
+                },
+                vertical,
+            )
         };
-        let rtc_nat = if let Some(syl) = &bopomofo_rtc {
-            let rtc_w = rtc_elem
-                .map(|id| self.resolve_font_metrics(self.style(id)).line_height_normal)
-                .unwrap_or(rtc_fs);
-            crate::ruby::layout_bopomofo_vertical(syl, bopomofo_base_h, rtc_fs, rtc_w).total_height
-        } else {
-            rtc.advances.iter().sum::<f64>()
-        };
-        // 显式块尺寸也参与列宽。嵌套块内部按自己的 text-align 排列文字。
-        let block_width = |id: NodeId| -> Option<f64> {
-            if self.dom.tag_name(id).is_none() || !self.is_block_level(id) {
-                return None;
-            }
-            let style = self.style(id);
-            self.resolve_length_raw(if vertical { style.height } else { style.width }, None)
-        };
-        let base_extent = self
-            .dom
-            .node(*ruby_elem)
-            .children
-            .iter()
-            .copied()
-            .filter(|&id| self.dom.tag_name(id) == Some("rb"))
-            .flat_map(|id| self.dom.node(id).children.iter().copied())
-            .filter_map(block_width)
-            .fold(0.0, f64::max);
-        let child_extent = |elem: Option<NodeId>| {
-            elem.map_or(0.0, |id| {
-                self.dom
-                    .node(id)
-                    .children
-                    .iter()
-                    .copied()
-                    .filter_map(block_width)
-                    .fold(0.0, f64::max)
-            })
-        };
-        let rt_extent = child_extent(*rt_elem);
-        let rtc_extent = child_extent(*rtc_elem);
+        let (rt_nat, side_width, bopomofo_rt) = reading(rt_items, *rt_elem, true, &rt);
+        let (rtc_nat, _, bopomofo_rtc) = reading(rtc_items, *rtc_elem, false, &rtc);
+        let block_width = |id| self.ruby_block_width(id, vertical);
+        let (base_extent, rt_extent, rtc_extent) =
+            self.ruby_block_extents(*ruby_elem, *rt_elem, *rtc_elem, vertical);
         let col_size = ceil_layout_unit(
             base_nat
                 .max(rt_nat)
@@ -905,7 +1080,11 @@ impl<'a> LayoutContext<'a> {
             (0.0, 0.0)
         };
 
-        let base_width = if base_items.is_empty()
+        // 精确模式的基文和注音均按三轨外包尺寸占位。
+        let exact =
+            crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
+        let base_width = if exact
+            || base_items.is_empty()
             || rt_extent > 0.0
             || rtc_extent > 0.0
             || base_extent > 0.0
@@ -915,11 +1094,13 @@ impl<'a> LayoutContext<'a> {
         } else {
             ceil_layout_unit(base.advances.iter().sum()).min(col_size)
         };
-        let measured_col_size = if (rt_items.is_empty() && rtc_items.is_empty())
+        let measured_col_size = if exact
+            || side_width.is_some()
+            || (rt_items.is_empty() && rtc_items.is_empty())
             || rt_extent > 0.0
             || rtc_extent > 0.0
-            || bopomofo_rt.is_some()
-            || bopomofo_rtc.is_some()
+            || bopomofo_rt
+            || bopomofo_rtc
         {
             col_size
         } else if rtc_items.is_empty() {
@@ -933,153 +1114,12 @@ impl<'a> LayoutContext<'a> {
             col_size: measured_col_size,
             start_overhang,
             end_overhang,
-            advance: (base_width - start_overhang - end_overhang).max(0.0),
+            advance: (base_width - start_overhang - end_overhang).max(0.0)
+                + side_width.unwrap_or_default(),
             base,
             rt,
             rtc,
         }
-    }
-
-    /// 按 Blink `InlineItemsBuilder::EnterBlock` / `EnterInline` 把块容器与行内祖先的
-    /// `direction` / `unicode-bidi` 注入为双向控制符后运行 UAX #9。没有任何上下文时与直接对
-    /// 行文本运行等价，走原来的快速路径。
-    pub(super) fn line_bidi_runs(
-        &self,
-        line_items: &[InlineItem],
-        item_byte_ranges: &[(usize, usize)],
-        line_str: &str,
-        container_id: NodeId,
-        container_style: &ComputedStyle,
-    ) -> Vec<crate::text::VisualBidiRun> {
-        use crate::writing_modes::{block_contexts, inline_contexts, BidiContext};
-        let block = block_contexts(container_id, container_style);
-        let mut any = !block.is_empty();
-        let mut chains: Vec<Vec<BidiContext>> = Vec::with_capacity(line_items.len());
-        for it in line_items {
-            let mut ancestors: Vec<NodeId> = Vec::new();
-            let mut cur = Some(it.owner_elem);
-            while let Some(id) = cur {
-                if id == container_id {
-                    break;
-                }
-                // 只有行内盒（Blink `LayoutInline`）注入控制符；原子盒与块盒不参与。
-                if self
-                    .styles
-                    .get(&id)
-                    .is_some_and(|s| s.display == Display::Inline)
-                {
-                    ancestors.push(id);
-                }
-                cur = self.dom.node(id).parent;
-            }
-            let mut chain = block.clone();
-            for &id in ancestors.iter().rev() {
-                inline_contexts(id, &self.styles[&id], &mut chain);
-            }
-            any |= chain.len() > block.len();
-            chains.push(chain);
-        }
-        if !any {
-            return bidi_visual_runs(line_str, container_style.direction);
-        }
-        let pieces: Vec<((usize, usize), &[BidiContext])> = item_byte_ranges
-            .iter()
-            .copied()
-            .zip(chains.iter().map(Vec::as_slice))
-            .collect();
-        crate::writing_modes::bidi_runs_with_contexts(line_str, &pieces, container_style.direction)
-    }
-
-    /// 一行（竖排为一列）按 UAX #9 重排后的视觉顺序（Blink `LogicalLineBuilder::BidiReorder`）：
-    /// 视觉段从行左到行右排列，各段内的行内项保持逻辑顺序，`rtl` 段由调用方倒序摆放。
-    /// 横排的行左是左边；竖排的行左是排版时的上边（Blink 行内排版恒以 LTR 的书写方向换算物理
-    /// 坐标，`sideways-lr` 先自上而下排再镜像）。
-    pub(super) fn line_visual_runs(
-        &self,
-        line_items: &[InlineItem],
-        container_id: NodeId,
-        container_style: &ComputedStyle,
-    ) -> LineVisualOrder {
-        // 1. 拼出单行逻辑字符串，并建立字符字节偏移 → line_items 下标映射。
-        let mut line_str = String::new();
-        let mut item_byte_ranges: Vec<(usize, usize)> = Vec::with_capacity(line_items.len());
-        for it in line_items {
-            let s = line_str.len();
-            line_str.push_str(&it.shaped_text);
-            let e = line_str.len();
-            item_byte_ranges.push((s, e));
-        }
-
-        // 2. UAX #9 双向视觉重排（只有零长度项，如单独的 `<br>`，时按基础方向成一段）。
-        let mut bidi_runs = self.line_bidi_runs(
-            line_items,
-            &item_byte_ranges,
-            &line_str,
-            container_id,
-            container_style,
-        );
-        let has_rtl = bidi_runs.iter().any(|run| run.rtl);
-        if bidi_runs.is_empty() {
-            bidi_runs.push(crate::text::VisualBidiRun {
-                byte_start: 0,
-                byte_end: 0,
-                rtl: container_style.direction == Direction::Rtl,
-            });
-        }
-        let line_str_len = line_str.len();
-        // UAX #9 L1：行尾的 `<br>`（Blink 文本内容里的换行符，段落分隔符）重置为段落嵌入层级，
-        // 自成一段落在基础方向的视觉行尾；不能并入行尾那个逻辑段（例如 RTL 段落末尾的拉丁文）。
-        let trailing_break = (line_str_len > 0)
-            .then(|| line_items.len().checked_sub(1))
-            .flatten()
-            .filter(|&last| {
-                line_items[last].is_forced_break() && item_byte_ranges[last].0 == line_str_len
-            });
-        let break_run = trailing_break.map(|_| {
-            let rtl = container_style.direction == Direction::Rtl;
-            let run = crate::text::VisualBidiRun {
-                byte_start: line_str_len,
-                byte_end: line_str_len,
-                rtl,
-            };
-            if rtl {
-                bidi_runs.insert(0, run);
-                0
-            } else {
-                bidi_runs.push(run);
-                bidi_runs.len() - 1
-            }
-        });
-
-        let mut runs: Vec<LineVisualRun> = Vec::with_capacity(bidi_runs.len());
-        for (run_idx, bidi_run) in bidi_runs.into_iter().enumerate() {
-            let mut items: Vec<usize> = Vec::new();
-            for (idx, &(bs, be)) in item_byte_ranges.iter().enumerate() {
-                let in_range = if trailing_break == Some(idx) {
-                    Some(run_idx) == break_run
-                } else if Some(run_idx) == break_run {
-                    false
-                } else if bs < be {
-                    // 项按首字节归段：跨段的项（例如层级不同的字符合成的 ruby 柱）不会被丢掉。
-                    bs >= bidi_run.byte_start && bs < bidi_run.byte_end
-                } else {
-                    // 零长度项（`<br>` 等）归入其逻辑位置所在的段；位于行尾时归入以行尾结束的段。
-                    bs >= bidi_run.byte_start
-                        && (bs < bidi_run.byte_end
-                            || (bs == line_str_len && bidi_run.byte_end == line_str_len))
-                };
-                if in_range {
-                    items.push(idx);
-                }
-            }
-            if !items.is_empty() {
-                runs.push(LineVisualRun {
-                    rtl: bidi_run.rtl,
-                    items,
-                });
-            }
-        }
-        LineVisualOrder { runs, has_rtl }
     }
 
     /// `unicode-bidi: plaintext` 块容器中一行的基础方向（Blink `LineBreaker::ComputeBaseDirection`）：

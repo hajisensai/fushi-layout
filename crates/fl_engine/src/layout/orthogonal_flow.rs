@@ -24,21 +24,25 @@ impl<'a> LayoutContext<'a> {
 
     /// 按 CSS Writing Modes 3 §7.3.1 与 CSS Sizing 3 §5 解析竖排父盒中正交横排子盒的内容宽度。
     ///
-    /// 子盒的行内轴（物理宽度）对应竖排包含块的块轴。包含块宽度确定时直接用它；不确定时按
-    /// §7.3.1 以初始包含块（视口）宽度作为可用空间：百分比宽度相对它解析（Chromium 实测
-    /// `width: 50%` 在 360px 视口下得 180px），`auto` 时扣除自身水平 margin / border / padding
-    /// 后按 `fit-content` 收缩包裹。
+    /// 子盒的行内轴（物理宽度）对应竖排包含块的块轴；可用空间与百分比基准见
+    /// `orthogonal_available_inline`。`auto` 扣除自身水平 margin / border / padding 后按
+    /// `fit-content` 收缩包裹。
     pub(super) fn resolve_orthogonal_horizontal_content_width(
         &mut self,
         id: NodeId,
         style: &ComputedStyle,
     ) -> f64 {
-        let avail_space = self
-            .containing_block_definite_width(id)
-            .unwrap_or(self.viewport_width);
+        let avail_space = self.orthogonal_available_inline(id, false);
+        let percent_base = self.orthogonal_percent_base(id, false);
         let hp =
             style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
-        let preferred = match self.resolve_length_raw(style.width, Some(avail_space)) {
+        let resolved = style.has_inline_keywords().then(|| {
+            let mut copy = style.clone();
+            self.resolve_inline_keywords(id, &mut copy, Some(avail_space));
+            copy
+        });
+        let style = resolved.as_ref().unwrap_or(style);
+        let preferred = match self.resolve_length_raw(style.width, percent_base) {
             Some(w) => Self::to_content_size(w, hp, style.box_sizing),
             // aspect-ratio：正交盒的行内轴（宽度）auto 按 fit-content；块尺寸（高度）确定时取比例
             // 换算值（同竖排正交盒 `layout_orthogonal_vertical_block`）。
@@ -56,7 +60,23 @@ impl<'a> LayoutContext<'a> {
             }
         };
         // 实排通过 width_override 传入内容宽度，逻辑 min/max 必须在这里先约束。
-        self.clamp_content_width(preferred, style, avail_space, hp)
+        let max = self.resolve_max_size_content(
+            style.max_width,
+            percent_base,
+            hp,
+            style.box_sizing,
+            None,
+        );
+        let min = self.resolve_min_size_content(
+            style.min_width,
+            percent_base,
+            hp,
+            style.box_sizing,
+            None,
+        );
+        preferred
+            .min(max.unwrap_or(f64::INFINITY))
+            .max(min.unwrap_or(0.0))
     }
 
     /// 复用实际排版路径测量正交子盒的边框盒。试排时只写临时几何表，
@@ -102,7 +122,20 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 竖排容器内的 `writing-mode: horizontal-tb` 正交块盒（建立独立横排 BFC）。
+    /// `style` 的四边百分比须已按包含块行内尺寸解析。
     pub(super) fn layout_orthogonal_horizontal_block(
+        &mut self,
+        id: NodeId,
+        origin_x: f64,
+        avail_y: f64,
+        style: &ComputedStyle,
+    ) -> VerticalBlockResult {
+        self.with_resolved_box(id, style, |ctx| {
+            ctx.layout_orthogonal_horizontal_resolved(id, origin_x, avail_y, style)
+        })
+    }
+
+    fn layout_orthogonal_horizontal_resolved(
         &mut self,
         id: NodeId,
         origin_x: f64,
@@ -173,23 +206,32 @@ impl<'a> LayoutContext<'a> {
                 .1;
             return (h, h);
         }
-        if style.grid.active {
-            return self.vertical_intrinsic_grid(id, style);
-        }
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
-        if matches!(style.display, Display::Flex | Display::InlineFlex) && !style.grid.active {
-            return self.vertical_flex_intrinsic_heights(id, style, &children);
+        if style.grid.active {
+            return self.with_unresolved_items(&children, |ctx| {
+                ctx.vertical_intrinsic_grid(id, style, &children)
+            });
+        }
+        if matches!(style.display, Display::Flex | Display::InlineFlex) {
+            return self.with_unresolved_items(&children, |ctx| {
+                ctx.vertical_flex_intrinsic_heights(id, style, &children)
+            });
         }
         let has_block_child = children.iter().any(|&c| {
             matches!(self.dom.node(c).kind, NodeKind::Element { .. })
-                && matches!(self.style(c).display, Display::Block | Display::Flex)
+                && !self.is_float_box(c)
+                && matches!(
+                    self.style(c).display,
+                    Display::Block | Display::ListItem | Display::Flex
+                )
         });
         if !has_block_child {
             return self.vertical_inline_intrinsic(id, &children);
         }
         let mut min_h: f64 = 0.0;
         let mut max_h: f64 = 0.0;
-        for entry in self.flow_entries(&children) {
+        let (entries, _) = self.flow_with_marker(id, &children);
+        for entry in entries {
             let (mn, mx) = match entry {
                 FlowEntry::Block(c) => self.vertical_outer_intrinsic_contribution(c),
                 FlowEntry::Anonymous(nodes) => self.vertical_inline_intrinsic(id, &nodes),
@@ -213,6 +255,10 @@ impl<'a> LayoutContext<'a> {
         }
         let vp = cs.padding[0] + cs.padding[2] + cs.border_width[0] + cs.border_width[2];
         let outer = cs.margin[0] + cs.margin[2] + vp;
+        if cs.writing_mode.is_vertical() && cs.has_inline_keywords() {
+            let (min, max) = self.keyword_contribution(c, &cs, vp);
+            return (min + outer, max + outer);
+        }
         let (mn, mx) = match self.resolve_length_raw(cs.height, None) {
             Some(h) => {
                 let h = Self::to_content_size(h, vp, cs.box_sizing);
@@ -283,6 +329,7 @@ impl<'a> LayoutContext<'a> {
                 _ => {}
             }
         }
+        let clones = self.clone_widths(container_id, &items, true);
         let mut tallest = |use_min: bool| -> f64 {
             for &(id, (mn, mx)) in &contributions {
                 self.atomic_boxes.insert(
@@ -306,16 +353,21 @@ impl<'a> LayoutContext<'a> {
             );
             let mut h: f64 = 0.0;
             for line in &lines {
-                let end = trim_trailing_spaces(&items, line.range.start, line.range.end);
-                let indent = line_indent(&container_style, limit, line.range.start == 0);
+                let (end, opening, edges) = self.intrinsic_space_end(
+                    &items,
+                    line.range.start,
+                    line.range.end,
+                    use_min,
+                    &clones,
+                );
+                let indent = line_indent(&container_style, limit, line.range.start == 0) + opening;
                 let para = if use_min {
                     ParagraphContext {
-                        before: &[],
-                        after: &[],
-                        tab_origin: 0.0,
+                        tab_origin: opening,
+                        ..ParagraphContext::default()
                     }
                 } else {
-                    ParagraphContext::around(&items, line.range.start, end)
+                    ParagraphContext::around(&items, line.range.start, end).with_tab_origin(opening)
                 };
                 let mut lh = self.measure_line_inline_size_at(
                     &items[line.range.start..end],
@@ -323,7 +375,7 @@ impl<'a> LayoutContext<'a> {
                     para,
                     line.trim_start,
                 );
-                lh += indent;
+                lh += indent + edges;
                 if let Some(o) = line.hyphen_owner {
                     lh += self.hyphen_advance(o);
                 }
@@ -342,7 +394,21 @@ impl<'a> LayoutContext<'a> {
     /// （行内尺寸）为 `auto` 时，先求内容区 `(min-content, max-content)`，再以包含块确定高度
     /// （未定时回退到视口高度）减去自身行内方向 margin / border / padding 得到可用空间，
     /// 取 `min(max-content, max(min-content, 可用空间))` 作为确定的内容区高度排版子元素。
+    /// `style` 的四边百分比须已按包含块行内尺寸解析。
     pub(super) fn layout_orthogonal_vertical_block(
+        &mut self,
+        id: NodeId,
+        avail_x: f64,
+        avail_y: f64,
+        style: &ComputedStyle,
+        is_bfc_root: bool,
+    ) -> BlockResult {
+        self.with_resolved_box(id, style, |ctx| {
+            ctx.layout_orthogonal_vertical_resolved(id, avail_x, avail_y, style, is_bfc_root)
+        })
+    }
+
+    fn layout_orthogonal_vertical_resolved(
         &mut self,
         id: NodeId,
         avail_x: f64,
@@ -353,32 +419,13 @@ impl<'a> LayoutContext<'a> {
         let mt = style.margin[0];
         let mb = style.margin[2];
         let ml = style.margin[3];
-        let pt = style.padding[0];
-        let pb = style.padding[2];
-        let bt = style.border_width[0];
-        let bb = style.border_width[2];
         let box_x = avail_x + ml;
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
-        let definite_cb_h = self.containing_block_definite_height(id);
-        // 正交盒可用空间受父盒的 min/max 约束。父盒高度不确定时，max-height 只约束
-        // fit-content 的可用空间，不能用作百分比高度的基准。确定时
-        // containing_block_definite_height 已给出父盒内容盒高度（border-box 已扣边框与内边距）。
-        let mut avail_space = definite_cb_h.unwrap_or(self.viewport_height);
-        if let Some(parent) = self.dom.node(id).parent {
-            if !self.height_override.contains_key(&parent) {
-                let parent_style = self.style(parent);
-                let vp = parent_style.padding[0]
-                    + parent_style.padding[2]
-                    + parent_style.border_width[0]
-                    + parent_style.border_width[2];
-                avail_space = self.clamp_content_height(
-                    avail_space,
-                    parent_style,
-                    self.containing_block_definite_height(parent),
-                    vp,
-                );
-            }
-        }
+        let space = VerticalInlineSpace {
+            available: self.orthogonal_available_inline(id, true),
+            percent_base: self.orthogonal_percent_base(id, true),
+            fixed: None,
+        };
         // 替换元素按自身逻辑轴求替换尺寸，行内轴的可用尺寸即上面的可用空间。
         if crate::images::is_replaced(self.dom.tag_name(id)) {
             let fixed = self.height_override.get(&id).copied();
@@ -386,10 +433,9 @@ impl<'a> LayoutContext<'a> {
                 id,
                 box_x,
                 box_y,
-                avail_space,
+                space.with_fixed(fixed),
                 true,
                 false,
-                fixed,
                 style.writing_mode,
             );
             let rect = self.box_rects[&id];
@@ -402,35 +448,19 @@ impl<'a> LayoutContext<'a> {
                 last_baseline: None,
             };
         }
-        let resolved_content_h = match self.resolve_length_raw(style.height, definite_cb_h) {
-            Some(h) => Self::to_content_size(h, bt + bb + pt + pb, style.box_sizing),
-            // aspect-ratio：正交盒的行内轴（高度）auto 按 fit-content；块尺寸（宽度）确定时
-            // 取比例换算值（Blink `ComputeInlineSizeForFragmentInternal`）。
-            None => {
-                match self.aspect_auto_inline_size(id, style, InlineSpace::fit_content(avail_space))
-                {
-                    Some(h) => h,
-                    None => {
-                        let avail_content_h = (avail_space - mt - mb - bt - bb - pt - pb).max(0.0);
-                        let (min_c, max_c) = self.vertical_intrinsic_heights(id);
-                        max_c.min(min_c.max(avail_content_h))
-                    }
-                }
-            }
-        };
-        let resolved_content_h = self
-            .height_override
-            .get(&id)
-            .copied()
-            .unwrap_or(resolved_content_h);
+        let fixed = self.height_override.get(&id).copied();
+        // 表格按列约束求自己的行内尺寸，只需要可用空间与百分比基准（table_layout.rs）。
+        let table = style.table.role == crate::style::TableRole::Table;
+        let fixed = fixed.or_else(|| {
+            (!table).then(|| self.orthogonal_vertical_content_height(id, style, space))
+        });
         let _ = self.layout_vertical_block(
             id,
             box_x,
             box_y,
-            resolved_content_h,
+            space.with_fixed(fixed),
             true,
             false,
-            Some(resolved_content_h),
             style.writing_mode,
         );
         let rect = self.box_rects[&id];
@@ -444,23 +474,50 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
+    /// 正交竖排盒的内容区高度：`fit-content` 与百分比都以可用行内尺寸为基准。
+    fn orthogonal_vertical_content_height(
+        &mut self,
+        id: NodeId,
+        style: &ComputedStyle,
+        space: VerticalInlineSpace,
+    ) -> f64 {
+        let vp =
+            style.padding[0] + style.padding[2] + style.border_width[0] + style.border_width[2];
+        let mut style = style.clone();
+        self.resolve_inline_keywords(id, &mut style, Some(space.available));
+        let preferred = match self.resolve_length_raw(style.height, space.percent_base) {
+            Some(h) => Self::to_content_size(h, vp, style.box_sizing),
+            // aspect-ratio：正交盒的行内轴（高度）auto 按 fit-content；块尺寸（宽度）确定时
+            // 取比例换算值（Blink `ComputeInlineSizeForFragmentInternal`）。
+            None => {
+                let fit = InlineSpace::fit_content(space.available);
+                self.aspect_auto_inline_size(id, &style, fit)
+                    .unwrap_or_else(|| {
+                        let sizes = self.vertical_intrinsic_heights(id);
+                        let margins = style.margin[0] + style.margin[2];
+                        Self::fit_inline_size(sizes, Some(space.available - margins - vp))
+                    })
+            }
+        };
+        self.clamp_content_height(preferred, &style, space.percent_base, vp)
+    }
+
     /// 竖排替换元素的边框盒（Blink `ComputeReplacedSize` 在子盒书写模式下求解）。
-    /// `containing_height` 是行内轴的可用尺寸与百分比基准；`fixed_inline` 是父级给定的内容区
-    /// 行内尺寸（弹性主尺寸、网格拉伸等），与 `width_override` 给定的块尺寸一样按固定尺寸处理。
+    /// 父级给定的行内尺寸（弹性主尺寸、网格拉伸等）与 `width_override` 给定的块尺寸一样
+    /// 按固定尺寸处理。
     pub(super) fn layout_vertical_replaced(
         &mut self,
         id: NodeId,
         origin_x: f64,
         avail_y: f64,
-        containing_height: f64,
+        space: VerticalInlineSpace,
         is_bfc_root: bool,
-        fixed_inline: Option<f64>,
     ) -> VerticalBlockResult {
         let mut style = self.style(id).clone();
-        style.resolve_box_percentages(containing_height);
+        style.resolve_box_percentages(space.available);
         self.record_resolved_insets(id, &style);
-        let saved = fixed_inline.map(|h| self.height_override.insert(id, h));
-        let (content_w, content_h) = self.replaced_content_size(id, &style, containing_height);
+        let saved = space.fixed.map(|h| self.height_override.insert(id, h));
+        let (content_w, content_h) = self.replaced_content_size(id, &style, space.available);
         match saved {
             Some(Some(prev)) => {
                 self.height_override.insert(id, prev);
@@ -506,12 +563,12 @@ impl<'a> LayoutContext<'a> {
         id: NodeId,
         origin_x: f64,
         avail_y: f64,
-        containing_height: f64,
+        space: VerticalInlineSpace,
         is_bfc_root: bool,
         is_root_html: bool,
-        content_height_override: Option<f64>,
         parent_wm: WritingMode,
     ) -> VerticalBlockResult {
+        let containing_height = space.available;
         let mut style = self.style(id).clone();
         style.resolve_box_percentages(containing_height);
         self.record_resolved_insets(id, &style);
@@ -538,14 +595,7 @@ impl<'a> LayoutContext<'a> {
         }
         // 竖排替换元素：按自身书写模式的逻辑轴求替换尺寸（行内轴为物理高度），不做块流排版。
         if crate::images::is_replaced(self.dom.tag_name(id)) {
-            return self.layout_vertical_replaced(
-                id,
-                origin_x,
-                avail_y,
-                containing_height,
-                is_bfc_root,
-                content_height_override,
-            );
+            return self.layout_vertical_replaced(id, origin_x, avail_y, space, is_bfc_root);
         }
 
         let effective_wm = if is_root_html {
@@ -576,12 +626,11 @@ impl<'a> LayoutContext<'a> {
         // 竖排行内轴对应物理高度。先按盒模型解析首选尺寸，再应用逻辑 min/max，
         // 使断行、后代百分比、最终边框盒三者使用相同的内容高度。
         let vp = bt + bb + pt + pb;
-        let height_base = if content_height_override.is_some() {
-            self.containing_block_definite_height(id)
-        } else {
-            Some(containing_height)
-        };
-        let preferred_h = content_height_override
+        let height_base = space.percent_base;
+        self.resolve_inline_keywords(id, &mut style, Some(containing_height));
+        self.size_column_part(id, &mut style, containing_height);
+        let preferred_h = space
+            .fixed
             .or_else(|| {
                 self.resolve_length_raw(style.height, height_base)
                     .map(|h| Self::to_content_size(h, vp, style.box_sizing))
@@ -591,7 +640,6 @@ impl<'a> LayoutContext<'a> {
                 self.aspect_vertical_auto_height(id, &style, height_base, containing_height)
             })
             .unwrap_or(containing_height - mt - mb - vp);
-        self.prepare_size_keywords(id);
         let intrinsic_h = self.size_intrinsic.get(&id).copied();
         // Blink `BorderScrollbarPadding`：滚动条与 `scrollbar-gutter` 位于边框与内边距之间（物理
         // 上、右、下、左）。竖排的行内轴是物理竖直方向，稳定槽落在上下两侧
@@ -600,19 +648,21 @@ impl<'a> LayoutContext<'a> {
         let scrollbar = self.scrollbar_strut(id, &style);
         let scrollbar_inline = scrollbar[0] + scrollbar[2];
         let scrollbar_block = scrollbar[1] + scrollbar[3];
-        let avail_content_h =
-            (self.clamp_content_height_with(preferred_h, &style, height_base, vp, intrinsic_h)
-                - scrollbar_inline)
-                .max(0.0);
+        // 定位和弹性布局交付的是已经施加过 min/max 的内容高度。再次按整个包含块
+        // 求约束会丢掉定位偏移等缩小可用空间的因素，同横排的 width_override。
+        let content_h = self.height_override.get(&id).copied().unwrap_or_else(|| {
+            self.clamp_content_height_with(preferred_h, &style, height_base, vp, intrinsic_h)
+        });
+        let avail_content_h = (content_h - scrollbar_inline).max(0.0);
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
         let content_y = box_y + bt + pt + scrollbar[0];
 
         // CSS Multi-column Layout 1 §2：流内内容以列盒为包含块。竖排的列盒行内尺寸是物理高度，
-        // 各栏沿行内方向排开（向下；`direction: rtl` 时首栏贴内容区底边）。外边距不穿过列盒折叠。
+        // 首栏位于物理行内起点，sideways-lr 的行内方向反转。外边距不穿过列盒折叠。
         let multicol = style.columns.active();
         let (flow_y, flow_h) = if multicol {
             let column = style.columns.inline_size(avail_content_h, style.font_size);
-            let offset = if style.direction == Direction::Rtl {
+            let offset = if crate::writing_modes::inline_axis_direction(&style) == Direction::Rtl {
                 avail_content_h - column
             } else {
                 0.
@@ -622,8 +672,9 @@ impl<'a> LayoutContext<'a> {
             (content_y, avail_content_h)
         };
 
-        let has_right_barrier = is_bfc_root || multicol || pr > 0.0 || br > 0.0;
-        let has_left_barrier = is_bfc_root || multicol || pl > 0.0 || bl > 0.0;
+        let owns_vertical_space = is_bfc_root || self.independent_fc_in(id, parent_wm);
+        let has_right_barrier = owns_vertical_space || pr > 0.0 || br > 0.0;
+        let has_left_barrier = owns_vertical_space || pl > 0.0 || bl > 0.0;
 
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
         // 浮动不算块级子盒：只有浮动与行内内容时仍按行内列排版，浮动由断列逐列放置。
@@ -636,7 +687,6 @@ impl<'a> LayoutContext<'a> {
                 )
         });
         // 建立独立格式化上下文的竖排盒子使用自己的浮动排除区（vertical_floats.rs）。
-        let owns_vertical_space = is_bfc_root || self.establishes_independent_fc(id);
         let saved_vertical_space = self.enter_vertical_bfc(owns_vertical_space);
 
         let hp = bl + br + pl + pr;
@@ -691,6 +741,7 @@ impl<'a> LayoutContext<'a> {
         let content_x = origin_x + bl + pl + scrollbar[3];
 
         // 本盒自身的竖排基线由行内排版或竖排弹性布局写入；块级子盒分支在查询时递归求取。
+        self.marker_edges.remove(&id);
         self.vertical_baselines.remove(&id);
         let is_vertical_flex =
             matches!(style.display, Display::Flex | Display::InlineFlex) && !style.grid.active;
@@ -755,6 +806,11 @@ impl<'a> LayoutContext<'a> {
                         self.shift_subtree_x(id, grow);
                     }
                 }
+            }
+        }
+        if style.columns.part.is_some() {
+            if let Some(part) = self.tracks.part_sizes.get_mut(&id) {
+                part.natural = natural_content_w;
             }
         }
         // aspect-ratio：块轴（宽度）auto 时由边框盒高度按比例换算，自动最小尺寸为内容宽度；
@@ -909,23 +965,27 @@ impl<'a> LayoutContext<'a> {
         // 本容器内容区块起始边在竖排 BFC 中的偏移，以及这里放下的浮动（平行流，不推进 cursor）。
         let base = self.vertical_flow_base;
         let mut floats_placed: Vec<(NodeId, f64, f64)> = Vec::new();
+        // 避让浮动的独立格式化上下文在各自的行内区间内对齐。
+        let mut bands: BTreeMap<NodeId, (f64, f64)> = BTreeMap::new();
 
         // 与横排 `layout_block_children` 及 `vertical_intrinsic_content_heights` 一致：
         // 将混合块级容器内的连续直接文本 / 行内子节点编组为匿名竖排行内流，绝不静默丢弃裸文本。
-        for entry in self.flow_entries(children) {
+        let (entries, mut marker) = self.flow_with_marker(parent, children);
+        for entry in entries {
             let child = match entry {
                 FlowEntry::Block(c) => c,
                 FlowEntry::Anonymous(nodes) => {
-                    let has_visible = nodes.iter().any(|&n| match &self.dom.node(n).kind {
-                        NodeKind::Text(t) => !t.trim().is_empty(),
-                        NodeKind::Element { .. } => {
-                            let s = self.style(n);
-                            s.display != Display::None
-                                && !s.position.out_of_flow()
-                                && !self.is_float_box(n)
-                        }
-                        _ => false,
-                    });
+                    let has_visible = marker.take().is_some()
+                        || nodes.iter().any(|&n| match &self.dom.node(n).kind {
+                            NodeKind::Text(t) => !t.trim().is_empty(),
+                            NodeKind::Element { .. } => {
+                                let s = self.style(n);
+                                s.display != Display::None
+                                    && !s.position.out_of_flow()
+                                    && !self.is_float_box(n)
+                            }
+                            _ => false,
+                        });
                     if !has_visible {
                         for &n in &nodes {
                             if matches!(self.dom.node(n).kind, NodeKind::Element { .. })
@@ -1005,15 +1065,11 @@ impl<'a> LayoutContext<'a> {
             }
             let is_none = self.style(child).display == Display::None;
             // 子盒的预期块向位置（排版前）：供其内部浮动与列在 BFC 坐标中求交，并处理 clear。
-            let (expected, cleared) = if is_none {
+            let (mut expected, mut fixed_start) = if is_none {
                 (cursor_b, false)
             } else {
+                let child_start = self.vertical_start_margin(child, content_height, writing_mode);
                 let cs = self.style(child);
-                let (child_start, _) = order_vertical_sides(
-                    is_lr,
-                    cs.resolved_margin(1, content_height),
-                    cs.resolved_margin(3, content_height),
-                );
                 let start_bp = if is_lr {
                     cs.border_width[3] + cs.resolved_padding(3, content_height)
                 } else {
@@ -1033,7 +1089,15 @@ impl<'a> LayoutContext<'a> {
                     .vertical_clearance(child)
                     .map(|c| c - base)
                     .filter(|&c| c > offset + 1e-9);
-                let offset = clearance.unwrap_or(offset);
+                // 清除间隙隔开本盒与首个子盒的外边距，子盒自身的外边距留在间隙之内：
+                // 取它原本使子盒移动的距离与被清除浮动的结束边中较远者。
+                let offset = clearance.map_or(offset, |c| {
+                    if placed.is_empty() && placed_anon.is_empty() && !has_start_barrier {
+                        c.max(collapse_margins(self_start, child_start) - self_start)
+                    } else {
+                        c
+                    }
+                });
                 self.vertical_flow_base = base + offset + start_bp;
                 (offset, clearance.is_some())
             };
@@ -1049,7 +1113,7 @@ impl<'a> LayoutContext<'a> {
                 );
                 // 独立格式化上下文同样不借用外部空白（同横排 `layout_block_children`）。
                 self.vertical_annotation_space =
-                    if balance || self.establishes_independent_fc(child) {
+                    if balance || self.independent_fc_in(child, writing_mode) {
                         AnnotationSpace::default()
                     } else if placed.is_empty() && placed_anon.is_empty() {
                         inherited_space
@@ -1061,42 +1125,107 @@ impl<'a> LayoutContext<'a> {
                     };
                 self.vertical_annotation_end = 0.0;
             }
-            let res = self.layout_vertical_block(
-                child,
-                0.0,
-                content_y,
-                content_height,
-                false,
-                false,
-                None,
-                writing_mode,
+            if self.style(child).columns.last_line() {
+                if let Some(size) = explicit_w {
+                    self.width_override
+                        .insert(child, (size - cursor_b - prev_end).max(0.));
+                }
+            }
+            // CSS 2.1 §9.5：独立格式化上下文的边框盒避开浮动，其余块由各列自行避让。
+            let independent = self.independent_fc_in(child, writing_mode);
+            let retry = (
+                self.flow_checkpoint(),
+                self.vertical_exclusions.len(),
+                self.vertical_annotation_space,
+                self.vertical_flow_base - expected,
             );
+            let beside_floats = !is_none && !self.vertical_exclusions.is_empty() && independent;
+            let mut res = if beside_floats {
+                let (res, band, pushed) = self.layout_beside_vertical_floats(
+                    child,
+                    (content_y, content_height),
+                    base + expected,
+                    rtl,
+                    writing_mode,
+                );
+                bands.insert(child, band);
+                if let Some(start) = pushed {
+                    expected = start - base;
+                    fixed_start = true;
+                }
+                res
+            } else {
+                self.layout_vertical_block(
+                    child,
+                    0.0,
+                    content_y,
+                    VerticalInlineSpace::definite(content_height),
+                    false,
+                    false,
+                    writing_mode,
+                )
+            };
             if is_none {
                 self.vertical_annotation_end = saved_end;
                 continue;
             }
-            if self.establishes_independent_fc(child) {
+            let first = placed.is_empty() && placed_anon.is_empty();
+            // 由排版结果的折叠外边距定边框盒块起始；有清除间隙或被浮动推后时固定在浮动之后。
+            let settle = |res: &VerticalBlockResult| {
+                let (child_start, _) =
+                    order_vertical_sides(is_lr, res.margin_right, res.margin_left);
+                let offset = if !first {
+                    cursor_b + collapse_margins(prev_end, child_start)
+                } else if has_start_barrier {
+                    child_start
+                } else {
+                    0.0
+                };
+                if fixed_start {
+                    offset.max(expected)
+                } else {
+                    offset
+                }
+            };
+            let mut offset = settle(&res);
+            // 子盒的首个内容被清除或推后时，外边距不再与它折叠，实际位置与排版前的预期不同。
+            // 行与独立格式化上下文须在最终位置与此前的浮动求交，因此重排一次（同横排）。
+            let (checkpoint, floats_before, annotation, content_start) = retry;
+            if !independent
+                && (offset - expected).abs() > 1e-6
+                && self.vertical_retries < vertical_floats::MAX_VERTICAL_RETRIES
+                && self
+                    .vertical_exclusions
+                    .reaches_below(floats_before, base + offset.min(expected))
+            {
+                self.restore_flow(checkpoint);
+                self.vertical_exclusions.truncate(floats_before);
+                self.vertical_annotation_space = annotation;
+                self.vertical_annotation_end = 0.0;
+                self.vertical_flow_base = content_start + offset;
+                self.vertical_retries += 1;
+                res = self.layout_vertical_block(
+                    child,
+                    0.0,
+                    content_y,
+                    VerticalInlineSpace::definite(content_height),
+                    false,
+                    false,
+                    writing_mode,
+                );
+                self.vertical_retries -= 1;
+                offset = settle(&res);
+            }
+            if independent {
                 self.vertical_annotation_end = 0.0;
             }
             self.vertical_flow_base = base;
             let (child_start, child_end) =
                 order_vertical_sides(is_lr, res.margin_right, res.margin_left);
-            let offset = if placed.is_empty() && placed_anon.is_empty() {
-                first_child_start = Some(child_start);
-                if has_start_barrier {
-                    child_start
-                } else {
-                    0.0
-                }
-            } else {
-                cursor_b + collapse_margins(prev_end, child_start)
-            };
-            // 有清除间隙时边框盒块起始固定在被清除浮动之后。
-            let offset = if cleared {
-                offset.max(expected)
-            } else {
-                offset
-            };
+            if first {
+                // 清除间隙或浮动避让把子盒与本盒的外边距隔开（CSS 2.1 §8.3.1）。
+                first_child_start = Some(if fixed_start { 0. } else { child_start });
+            }
             cursor_b = offset + res.border_width;
             prev_end = child_end;
             placed.push((child, offset, res.border_width));
@@ -1121,17 +1250,22 @@ impl<'a> LayoutContext<'a> {
             self_end,
         );
         let resolved_w = explicit_w.unwrap_or(natural_w);
-        if rtl {
-            // 竖排 RTL 的行内起点在下方：子块贴住内容区底边。
-            for &(child, _, _) in &placed {
-                let rect = self.box_rects[&child];
-                let dy = content_y + content_height
-                    - rect.height
-                    - self.style(child).resolved_margin(2, content_height)
-                    - rect.y;
-                if dy.abs() > 1e-6 {
-                    self.shift_subtree_y(child, dy);
-                }
+        // 正常流子盒已完成尺寸计算。按父级的行内轴结算外边距，浮动和绝对定位另行定位。
+        for &(child, _, _) in &placed {
+            let style = self.style(child);
+            if !rtl && !style.margin_auto[0] && !style.margin_auto[2] {
+                continue;
+            }
+            let style = self.vertical_child_style(child, content_height);
+            let (start, size) = bands
+                .get(&child)
+                .copied()
+                .unwrap_or((content_y, content_height));
+            let rect = self.box_rects[&child];
+            let offset = Self::flow_inline_offset(&style, [0, 2], size, rect.height, rtl);
+            let dy = start + offset - rect.y;
+            if dy.abs() > 1e-6 {
+                self.shift_subtree_y(child, dy);
             }
         }
         self.align_vertical_block_children(&placed, content_x, resolved_w, is_lr);

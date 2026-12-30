@@ -39,7 +39,8 @@ export function byCodeUnit(a, b) {
 }
 
 /**
- * 列出 root 下全部 .html，返回相对 root 的 POSIX 路径，按字典序。
+ * 列出必跑语料组 root 下全部 .html，返回相对 root 的 POSIX 路径，按字典序。
+ * 必须逐组判空，否则各平台漏掉同一组时，剩下的产物仍会得到一致的摘要。
  * @param {string} root
  * @returns {string[]}
  */
@@ -55,6 +56,7 @@ export function listHtml(root) {
     }
   };
   if (existsSync(root)) walk(root);
+  if (!out.length) throw new Error(`${root} 没有用例（.html）`);
   return out;
 }
 
@@ -99,6 +101,26 @@ export function listFiles(dir) {
   };
   walk(dir);
   return out.sort(byCodeUnit);
+}
+
+/**
+ * 成功的渲染必须交付每条请求的所有文件。不能只比较两端恰好都写出的同一份子集。
+ * @param {string} dir @param {string[]} stems @returns {void}
+ */
+export function assertRenderOutputs(dir, stems) {
+  if (!Array.isArray(stems) || !stems.length) throw new Error('确定性转储缺少渲染计划');
+  const remaining = new Set(listFiles(dir));
+  remaining.delete('render-plan.json');
+  for (const stem of stems) {
+    if (typeof stem !== 'string' || !stem.length) throw new Error('确定性转储的渲染路径无效');
+    for (const { ext } of ARTIFACTS) {
+      const file = stem + ext;
+      if (!remaining.delete(file)) throw new Error('缺失或重复的确定性产物：' + file);
+      const info = statSync(join(dir, file));
+      if (!info.isFile() || !info.size) throw new Error('确定性产物为空或不是普通文件：' + file);
+    }
+  }
+  if (remaining.size) throw new Error('多出的确定性产物：' + remaining.values().next().value);
 }
 
 /**

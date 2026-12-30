@@ -626,7 +626,7 @@ impl LayoutContext<'_> {
             let (min_c, max_c) = self.flex_item_intrinsic(id, it);
             match it.kind {
                 FlexItemKind::Element(c) => {
-                    let s = self.style(c).clone();
+                    let s = self.item_sizing_style(c, Some(inner_main), explicit_height);
                     let specified = self
                         .resolve_length_raw(s.width, Some(inner_main))
                         .map(|v| Self::to_content_size(v, hp, s.box_sizing));
@@ -783,7 +783,9 @@ impl LayoutContext<'_> {
                 let stretch_elem = match items[idx].kind {
                     FlexItemKind::Element(c)
                         if align == CrossAlign::Stretch
-                            && matches!(self.style(c).height, LengthOrAuto::Auto) =>
+                            && matches!(self.style(c).height, LengthOrAuto::Auto)
+                            && (!self.style(c).writing_mode.is_vertical()
+                                || self.style(c).height_keyword.is_none()) =>
                     {
                         Some(c)
                     }
@@ -792,17 +794,22 @@ impl LayoutContext<'_> {
                 if let Some(c) = stretch_elem {
                     // CSS Flexbox 1 §9.4 第 11 步：拉伸后的交叉尺寸是行交叉尺寸减外边距（受 min/max 约束），
                     // 单行且容器交叉尺寸确定时行可以比项目矮，项目随之变矮、内容溢出。
-                    let cs = self.style(c).clone();
+                    let cs = self.item_sizing_style(c, Some(inner_main), Some(cross));
                     let target_border_h = snap_layout_unit((cross - m[0] - m[2]).max(0.));
-                    let target_content_h =
-                        self.clamp_content_height((target_border_h - vp).max(0.0), &cs, None, vp);
+                    let target_content_h = self.clamp_content_height(
+                        (target_border_h - vp).max(0.0),
+                        &cs,
+                        self.flex_item_block_base(c, explicit_height, true),
+                        vp,
+                    );
                     let final_h = snap_layout_unit(target_content_h + vp);
                     let space = cross - final_h - m[0] - m[2];
                     border_y =
                         line_y + cross_offset(align, space, safe, wrap_reverse, (true, 0.0)) + m[0];
                     // 拉伸改变 `<button>` 或嵌套 flex 容器高度时，以新高度重排以保持内部居中 / 对齐。
                     if (final_h - h).abs() > 1e-6
-                        && (self.dom.tag_name(c) == Some("button")
+                        && (cs.writing_mode.is_vertical()
+                            || self.dom.tag_name(c) == Some("button")
                             || matches!(cs.display, Display::Flex | Display::InlineFlex))
                     {
                         self.display_items.discard(items[idx].paint_range.clone());
@@ -929,7 +936,7 @@ impl LayoutContext<'_> {
             let fills = !multi && align == CrossAlign::Stretch;
             let content_w = match it.kind {
                 FlexItemKind::Element(c) => {
-                    let s = self.style(c).clone();
+                    let s = self.item_sizing_style(c, Some(inner_cross), explicit_height);
                     let raw = match self.resolve_length_raw(s.width, Some(inner_cross)) {
                         Some(v) => Self::to_content_size(v, hp, s.box_sizing),
                         None if fills => avail,
@@ -975,7 +982,8 @@ impl LayoutContext<'_> {
             let natural = (h - vp).max(0.0);
             match it.kind {
                 FlexItemKind::Element(c) => {
-                    let s = self.style(c).clone();
+                    let s = self.item_sizing_style(c, Some(inner_cross), explicit_height);
+                    let main_base = self.flex_item_block_base(c, explicit_height, true);
                     // 内容尺寸取内在块尺寸（Blink `IntrinsicBlockSize`：不受项目自身
                     // `height` / min / max 影响），供 `flex-basis: content` 与内容尺寸建议使用。
                     // 列主轴与竖排子项的行内轴平行。试排高度是 fit-content，
@@ -991,16 +999,10 @@ impl LayoutContext<'_> {
                         (h, h)
                     };
                     let specified = self
-                        .resolve_length_raw(s.height, explicit_height)
+                        .resolve_length_raw(s.height, main_base)
                         .map(|v| Self::to_content_size(v, vp, s.box_sizing));
                     let max_h = self
-                        .resolve_max_size_content(
-                            s.max_height,
-                            explicit_height,
-                            vp,
-                            s.box_sizing,
-                            None,
-                        )
+                        .resolve_max_size_content(s.max_height, main_base, vp, s.box_sizing, None)
                         .unwrap_or(f64::INFINITY);
                     let min_h = match s.min_height {
                         MinSize::Auto => {
@@ -1020,20 +1022,14 @@ impl LayoutContext<'_> {
                             }
                         }
                         other => self
-                            .resolve_min_size_content(
-                                other,
-                                explicit_height,
-                                vp,
-                                s.box_sizing,
-                                None,
-                            )
+                            .resolve_min_size_content(other, main_base, vp, s.box_sizing, None)
                             .unwrap_or(0.0),
                     };
                     // 比例盒的内容基准尺寸是由交叉尺寸换算的高度，不含内容撑高。
                     let content_based = self
                         .aspect_height_from_width(c, &s, content_w)
                         .unwrap_or(max_content);
-                    it.base = self.flex_base_size(&s, s.height, explicit_height, vp, content_based);
+                    it.base = self.flex_base_size(&s, s.height, main_base, vp, content_based);
                     it.min_main = min_h.max(0.0);
                     it.max_main = max_h;
                     it.hypothetical = it.base.clamp(it.min_main, it.max_main.max(it.min_main));
@@ -1139,7 +1135,7 @@ impl LayoutContext<'_> {
                 let border_y = content_y + offs[k];
                 // 多行容器中的拉伸项目：以行交叉尺寸重新排版（主尺寸已定）。
                 if let FlexItemKind::Element(c) = items[idx].kind {
-                    let s = self.style(c).clone();
+                    let s = self.item_sizing_style(c, Some(inner_cross), Some(inner_main));
                     let final_w =
                         if align == CrossAlign::Stretch && matches!(s.width, LengthOrAuto::Auto) {
                             self.clamp_content_width(
@@ -1649,7 +1645,7 @@ impl LayoutContext<'_> {
         wm: WritingMode,
     ) -> (f64, f64) {
         let children = self.dom.node(id).children.clone();
-        let mut items = self.flex_items(&children);
+        let mut items = self.flex_items(&children, Some(inline_size));
         let is_column = matches!(
             style.flex_direction,
             FlexDirection::Column | FlexDirection::ColumnReverse
@@ -1679,7 +1675,11 @@ impl LayoutContext<'_> {
         // 每个项目的物理 (宽, 高) 边框盒与首末基线。
         let mut sizes: Vec<(f64, f64)> = Vec::with_capacity(items.len());
         let mut vbase: Vec<(Option<f64>, Option<f64>)> = Vec::with_capacity(items.len());
-        for it in items.iter_mut() {
+        // 正交项目尚未求出的自动最小主尺寸：（项目, 上限）。基准尺寸已不小于它时只影响收缩。
+        let mut pending_min: Vec<Option<(NodeId, f64)>> = vec![None; items.len()];
+        // 固有尺寸测量会重建文字簇；试排之后又测量过的项目必须重排，即使主尺寸没有变化。
+        let mut remeasured = vec![false; items.len()];
+        for (index, it) in items.iter_mut().enumerate() {
             let (m, ma, hp, vp) = self.flex_item_mbp(it);
             let lm = vertical_logical(m, ltr, lr);
             let la = vertical_logical(ma, ltr, lr);
@@ -1693,18 +1693,31 @@ impl LayoutContext<'_> {
                 _ => None,
             };
             let s = match it.kind {
-                FlexItemKind::Element(c) => Some(self.style(c).clone()),
+                FlexItemKind::Element(c) => {
+                    Some(self.item_sizing_style(c, explicit_block, Some(inline_size)))
+                }
                 FlexItemKind::Anonymous(_) => None,
             };
             let specified_h = s.as_ref().and_then(|s| {
                 self.resolve_length_raw(s.height, Some(inline_size))
                     .map(|v| Self::to_content_size(v, vp, s.box_sizing))
             });
+            let block_base = match it.kind {
+                FlexItemKind::Element(c) => self.flex_item_block_base(c, explicit_block, false),
+                FlexItemKind::Anonymous(_) => explicit_block,
+            };
             let specified_w = s.as_ref().and_then(|s| {
-                self.resolve_length_raw(s.width, explicit_block)
+                self.resolve_length_raw(s.width, block_base)
                     .map(|v| Self::to_content_size(v, hp, s.box_sizing))
             });
             if is_column {
+                // 正交横排项目：主轴（物理宽度）是项目自身的行内轴，交叉轴是它的块轴。
+                let orthogonal = match it.kind {
+                    FlexItemKind::Element(c) if !self.style(c).writing_mode.is_vertical() => {
+                        Some(c)
+                    }
+                    _ => None,
+                };
                 // 交叉轴是行内轴（物理高度）。
                 let avail = (inline_size - lm[0] - lm[1] - vp).max(0.0);
                 let raw = match specified_h {
@@ -1712,11 +1725,8 @@ impl LayoutContext<'_> {
                     None if !multi && align == CrossAlign::Stretch => avail,
                     // aspect-ratio：不拉伸时由确定宽度反推高度，并受转移的 min/max 约束。
                     None => match (&it.kind, &s) {
-                        (FlexItemKind::Element(c), Some(st)) => self.aspect_auto_inline_size(
-                            *c,
-                            st,
-                            InlineSpace::fit_content(inline_size),
-                        ),
+                        (FlexItemKind::Element(c), Some(st)) if orthogonal.is_none() => self
+                            .aspect_auto_inline_size(*c, st, InlineSpace::fit_content(inline_size)),
                         _ => None,
                     }
                     .unwrap_or_else(|| max_i.min(avail.max(min_i))),
@@ -1724,8 +1734,15 @@ impl LayoutContext<'_> {
                 let h = s.as_ref().map_or(raw, |s| {
                     self.clamp_content_height(raw, s, Some(inline_size), vp)
                 });
+                // 有比例的正交项目在交叉尺寸确定时，内容尺寸是由它换算的行内尺寸。
+                let cross_definite =
+                    specified_h.is_some() || (!multi && align == CrossAlign::Stretch);
+                let ratio_w = match (orthogonal, &s) {
+                    (Some(c), Some(s)) if cross_definite => self.aspect_inline_from_block(c, s, h),
+                    _ => None,
+                };
                 let paint_start = self.display_items.len();
-                let r = self.vflex_layout_item(id, it, specified_w, h, inline_size, wm);
+                let r = self.vflex_layout_item(id, it, specified_w.or(ratio_w), h, inline_size, wm);
                 it.paint_range = paint_start..self.display_items.len();
                 sizes.push((r.w, r.h));
                 vbase.push((r.first, r.last));
@@ -1737,7 +1754,7 @@ impl LayoutContext<'_> {
                         let max_w = self
                             .resolve_max_size_content(
                                 s.max_width,
-                                explicit_block,
+                                block_base,
                                 hp,
                                 s.box_sizing,
                                 None,
@@ -1745,30 +1762,47 @@ impl LayoutContext<'_> {
                             .unwrap_or(f64::INFINITY);
                         let min_w = match s.min_width {
                             MinSize::Auto if s.overflow_scroll_or_clip => 0.0,
+                            // CSS Flexbox 1 §4.5：内容尺寸建议是主轴的 min-content。竖排项目的
+                            // 块轴由排版得出；正交项目另求，见下。
                             MinSize::Auto => {
-                                specified_w.map_or(natural, |w| w.min(natural)).min(max_w)
+                                let content = if orthogonal.is_some() {
+                                    ratio_w.unwrap_or(0.0)
+                                } else {
+                                    natural
+                                };
+                                specified_w.map_or(content, |w| w.min(content)).min(max_w)
                             }
                             other => self
-                                .resolve_min_size_content(
-                                    other,
-                                    explicit_block,
-                                    hp,
-                                    s.box_sizing,
-                                    None,
-                                )
+                                .resolve_min_size_content(other, block_base, hp, s.box_sizing, None)
                                 .unwrap_or(0.0),
                         };
                         // 比例盒的内容基准尺寸是由交叉尺寸（高度）换算的宽度，不含内容撑宽。
-                        let c = match it.kind {
-                            FlexItemKind::Element(c) => Some(c),
-                            FlexItemKind::Anonymous(_) => None,
-                        };
-                        let content_based = c
-                            .and_then(|c| self.aspect_block_from_inline(c, s, h))
-                            .unwrap_or(natural);
-                        it.base =
-                            self.flex_base_size(s, s.width, explicit_block, hp, content_based);
+                        let content_based = match it.kind {
+                            FlexItemKind::Element(c) if orthogonal.is_none() => {
+                                self.aspect_block_from_inline(c, s, h)
+                            }
+                            _ => ratio_w,
+                        }
+                        .unwrap_or(natural);
+                        it.base = self.flex_base_size(s, s.width, block_base, hp, content_based);
                         it.min_main = min_w.max(0.0);
+                        if let (Some(c), MinSize::Auto, false) =
+                            (orthogonal, s.min_width, s.overflow_scroll_or_clip)
+                        {
+                            let limit = specified_w.unwrap_or(f64::INFINITY).min(max_w);
+                            // 适应内容的宽度不小于 min-content，与指定宽度一样是它的上界。
+                            let bound = if ratio_w.is_none() {
+                                limit.min(natural)
+                            } else {
+                                limit
+                            };
+                            if it.base >= bound {
+                                pending_min[index] = Some((c, limit));
+                            } else {
+                                it.min_main = self.orthogonal_auto_min(c, h, limit, it.min_main);
+                                remeasured[index] = true;
+                            }
+                        }
                         it.max_main = max_w;
                         it.grow = s.flex_grow;
                         it.shrink = s.flex_shrink;
@@ -1853,6 +1887,16 @@ impl LayoutContext<'_> {
         };
         for (range, sum) in &lines {
             let line_items = &mut items[range.clone()];
+            // 只有收缩才用得到推迟的自动最小尺寸；基准被 max 压低的项目在恰好占满时也从基准收缩。
+            if *sum > inner_main || line_items.iter().any(|it| it.base > it.hypothetical) {
+                for (it, index) in line_items.iter_mut().zip(range.clone()) {
+                    if let (Some((c, limit)), true) = (pending_min[index], it.shrink > 0.0) {
+                        it.min_main =
+                            self.orthogonal_auto_min(c, it.cross_content, limit, it.min_main);
+                        remeasured[index] = true;
+                    }
+                }
+            }
             if !is_column || explicit_block.is_some() || (inner_main - sum).abs() > 1e-9 {
                 let gaps = main_gap * line_items.len().saturating_sub(1) as f64;
                 Self::resolve_flexible_lengths(line_items, inner_main, gaps);
@@ -1869,7 +1913,7 @@ impl LayoutContext<'_> {
             let (_, _, hp, _) = self.flex_item_mbp(&items[idx]);
             let it = items[idx].clone();
             if is_column {
-                if (sizes[idx].0 - hp - it.target).abs() > 1e-6 {
+                if remeasured[idx] || (sizes[idx].0 - hp - it.target).abs() > 1e-6 {
                     self.display_items.discard(it.paint_range.clone());
                     let paint_start = self.display_items.len();
                     let r = self.vflex_layout_item(
@@ -1885,13 +1929,15 @@ impl LayoutContext<'_> {
                     items[idx].paint_range = paint_start..self.display_items.len();
                 }
             } else {
+                // 正交横排项目的宽度是它自己的行内尺寸，交给正交流统一做首选值与
+                // min/max 计算。把未经约束的 width 直接设为覆盖值会跳过这一步。
                 let specified_w = match it.kind {
-                    FlexItemKind::Element(c) => {
+                    FlexItemKind::Element(c) if self.style(c).writing_mode.is_vertical() => {
                         let s = self.style(c);
                         self.resolve_length_raw(s.width, explicit_block)
                             .map(|v| Self::to_content_size(v, hp, s.box_sizing))
                     }
-                    FlexItemKind::Anonymous(_) => None,
+                    _ => None,
                 };
                 let paint_start = self.display_items.len();
                 let r = self.vflex_layout_item(id, &it, specified_w, it.target, inline_size, wm);
@@ -1985,7 +2031,8 @@ impl LayoutContext<'_> {
                 if align == CrossAlign::Stretch {
                     let (auto_cross, s) = match items[idx].kind {
                         FlexItemKind::Element(c) => {
-                            let s = self.style(c).clone();
+                            let s =
+                                self.item_sizing_style(c, Some(content_cross), Some(inline_size));
                             let auto = if is_column {
                                 matches!(s.height, LengthOrAuto::Auto)
                             } else {
@@ -2202,6 +2249,15 @@ impl LayoutContext<'_> {
         )
     }
 
+    /// 竖排列方向容器中正交横排项目的自动最小主尺寸：以交叉尺寸为确定块尺寸求 min-content，
+    /// 不小于 `floor`（比例换算值），不超过 `limit`（指定尺寸与 max 尺寸）。
+    fn orthogonal_auto_min(&mut self, c: NodeId, cross: f64, limit: f64, floor: f64) -> f64 {
+        #[cfg(test)]
+        tests::AUTO_MIN_RUNS.set(tests::AUTO_MIN_RUNS.get() + 1);
+        let min = self.with_block_size(c, false, Some(cross), |ctx| ctx.intrinsic_widths(c).0);
+        min.min(limit).max(floor)
+    }
+
     /// 竖排弹性项目内容区的行内（物理高度）(min-content, max-content)。
     fn vflex_inline_intrinsic(&mut self, container: NodeId, it: &FlexItem) -> (f64, f64) {
         match &it.kind {
@@ -2259,10 +2315,9 @@ impl LayoutContext<'_> {
                         c,
                         0.0,
                         0.0,
-                        inline_size,
+                        VerticalInlineSpace::definite(inline_size).with_fixed(Some(phys_h)),
                         true,
                         false,
-                        Some(phys_h),
                         cs.writing_mode,
                     );
                     if phys_w.is_some() {
@@ -2367,5 +2422,65 @@ impl LayoutContext<'_> {
         };
         let max = (max_sum + gaps).max(min);
         (min.max(0.0), max.max(0.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::path::Path;
+
+    thread_local! {
+        /// 正交项目自动最小主尺寸的求值次数。
+        pub(super) static AUTO_MIN_RUNS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    fn auto_min_runs(html: &str) -> u32 {
+        let options = crate::RenderOptions {
+            case_id: "unit/flex-auto-min.html".into(),
+            viewport_width: 360.,
+            viewport_height: 640.,
+            device_pixel_ratio: 1.,
+            font_size_px: 16.,
+            line_height: "normal".into(),
+            matrix_injection: crate::style::MatrixInjection::Layer,
+            hyphen_data_dir: None,
+            resource_root: None,
+        };
+        AUTO_MIN_RUNS.set(0);
+        crate::render_html(html, Path::new("."), &options).unwrap();
+        AUTO_MIN_RUNS.get()
+    }
+
+    /// 每次求值都要遍历项目子树，嵌套时逐层相乘，所以只在结果会用到时求。
+    #[test]
+    fn orthogonal_auto_min_is_measured_only_when_it_can_matter() {
+        let nested = |depth: usize| {
+            (0..depth).fold(
+                String::from("<b style='display:block;width:9px'></b>"),
+                |inner, _| {
+                    format!(
+                        "<div style='writing-mode:vertical-rl;display:flex;flex-direction:column'>\
+                     <div style='writing-mode:horizontal-tb;width:max-content'>{inner}</div></div>"
+                    )
+                },
+            )
+        };
+        assert_eq!(auto_min_runs(&nested(5)), 0);
+        let item = |container: &str, item: &str| {
+            auto_min_runs(&format!(
+                "<!doctype html><div style='writing-mode:vertical-rl;display:flex;\
+                 flex-direction:column;height:90px;{container}'>\
+                 <div style='writing-mode:horizontal-tb;width:80px;{item}'></div></div>"
+            ))
+        };
+        assert_eq!(item("width:90px", ""), 0);
+        assert_eq!(item("width:90px", "flex-grow:1"), 0);
+        for rule in ["flex-shrink:0", "min-width:9px", "overflow:hidden"] {
+            assert_eq!(item("width:30px", rule), 0, "{rule}");
+        }
+        // 收缩，或基准尺寸小于指定尺寸时才需要。
+        assert!(item("width:30px", "") > 0);
+        assert!(item("width:90px", "flex-basis:0") > 0);
     }
 }

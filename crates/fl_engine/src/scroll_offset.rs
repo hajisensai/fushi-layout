@@ -36,7 +36,7 @@
 //!
 //! **视口**（Blink 的 `LayoutView` 滚动区域）：滚动视口是 `(0, 0, 视口宽, 视口高)`，可滚动溢出是
 //! 根元素（带末端外边距）及其所有非 `fixed` 后代的并集；根元素与 `<body>` 的 `overflow` 传播给
-//! 视口，所以它们自身不作为滚动容器（[`propagates_to_viewport`]）。原点由视口的书写模式决定：
+//! 视口，所以它们自身不作为滚动容器（见 `ViewportBoxes`）。原点由视口的书写模式决定：
 //! 书写模式与排版一致（根元素，根元素为横排时取 `<body>` 的），方向按 CSS Writing Modes §8 取
 //! `<body>` 的（没有 `<body>` 时取根元素的）。视口滚动时除 `fixed` 子树外的所有内容（含根元素
 //! 自身的盒）一起平移，绝对定位元素的初始包含块随文档滚动。视口先于元素滚动容器处理。
@@ -56,7 +56,7 @@ use std::collections::BTreeMap;
 use super::LayoutContext;
 use crate::dom::{NodeId, NodeKind};
 use crate::fragments::Rect;
-use crate::style::{ComputedStyle, Direction, Display, Overflow, Position, WritingMode};
+use crate::style::{ComputedStyle, Direction, Display, Position, WritingMode};
 use crate::text::snap_layout_unit;
 
 /// 排版快照里携带元素滚动偏移的保留属性的基础名。须与 `fl_script::SCROLL_OFFSET_ATTR` 一致；实际属性名
@@ -194,23 +194,69 @@ fn clamp_into(requested: [f64; 2], range: ScrollRange) -> [f64; 2] {
     [c(requested[0], range[0]), c(requested[1], range[1])]
 }
 
-/// 后代是否随容器滚动：`fixed` 不随；绝对定位只在容器内已有包含块（`positioned`）时随。
-fn scrolls_with(s: &ComputedStyle, positioned: bool) -> bool {
-    match s.position {
-        Position::Fixed => false,
-        Position::Absolute => positioned,
-        _ => true,
+/// CSS 2 §11.1.1。绝对定位后代不受它与包含块之间的 overflow 约束。
+/// 对每类定位分别保存「最近包含块是否随本滚动口移动」和该包含块处的裁剪窗口。
+/// 计算移动范围用窗口作负载，应用位移只需记录包含块是否在滚动口内。
+#[derive(Clone, Copy)]
+struct Scope<T> {
+    absolute: Option<T>,
+    fixed: Option<T>,
+}
+
+impl<T: Copy> Scope<T> {
+    fn viewport(value: T) -> Self {
+        Self {
+            absolute: Some(value),
+            fixed: None,
+        }
+    }
+
+    fn container(s: &ComputedStyle, value: T) -> Self {
+        Self {
+            absolute: s.contains_absolute().then_some(value),
+            fixed: s.contains_fixed().then_some(value),
+        }
+    }
+
+    fn select(self, s: &ComputedStyle, flow: T) -> Option<T> {
+        match s.display {
+            Display::None => None,
+            Display::Contents => Some(flow),
+            _ => match s.position {
+                Position::Fixed => self.fixed,
+                Position::Absolute => self.absolute,
+                _ => Some(flow),
+            },
+        }
+    }
+
+    fn descend(mut self, s: &ComputedStyle, value: T, root: bool) -> Self {
+        if s.display != Display::Contents {
+            if s.contains_absolute() {
+                self.absolute = Some(value);
+            }
+            if s.contains_fixed_at(root) {
+                self.fixed = Some(value);
+            }
+        }
+        self
     }
 }
 
-/// 是否为绝对定位后代建立包含块（已定位或有变换）。
-fn establishes_containing_block(s: &ComputedStyle) -> bool {
-    s.position != Position::Static || !s.transforms.is_empty()
+type ClipWindow = [Option<[f64; 2]>; 2];
+const UNCLIPPED: ClipWindow = [None, None];
+impl Scope<ClipWindow> {
+    /// 双轴裁剪只在所有可能的包含块链都已被截断后才允许停止下探。
+    fn closed(self, flow: ClipWindow) -> bool {
+        let both = |c: ClipWindow| c[0].is_some() && c[1].is_some();
+        both(flow) && self.absolute.is_none_or(both) && self.fixed.is_none_or(both)
+    }
 }
 
 /// 一次布局里滚动相关的结果（键为节点，含生成内容；导出时只保留源 DOM 节点）。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ScrollOutcome {
+    pub ports: crate::scroll_context::Ports,
     /// 各滚动容器实际采用的偏移（夹取后，含 0）。列出排版快照里带了偏移的容器，以及初始偏移 0
     /// 落在区间外、被夹成非零值的容器（稳定槽让原点在右 / 下侧的轴最大值为负）。
     pub offsets: BTreeMap<NodeId, [f64; 2]>,
@@ -228,8 +274,8 @@ pub(crate) struct ScrollOutcome {
     pub viewport_range: ScrollRange,
 }
 
-/// 在可滚动溢出计算里，一个起点节点：(节点, 容器内是否已有包含块, 是否为流内直接子盒)。
-type ExtentSeed = (NodeId, bool, bool);
+/// 在可滚动溢出计算里，一个起点节点：(节点, 容器内的包含块状态, 是否为流内直接子盒)。
+type ExtentSeed = (NodeId, Scope<ClipWindow>, bool);
 
 impl LayoutContext<'_> {
     /// 先视口、再按文档先序（外层容器先）应用所有滚动偏移。外层先平移时内层容器与其内容一起
@@ -243,10 +289,12 @@ impl LayoutContext<'_> {
     ) -> ScrollOutcome {
         let mut out = ScrollOutcome::default();
         self.apply_viewport_scroll(root, root_wm, viewport, &mut out);
-        for id in self.collect_scroll_containers(root) {
+        out.ports.viewport(self.boxes.viewport, self.styles);
+        for id in self.collect_scroll_containers(root, &mut out.ports) {
             let Some(ScrollExtent { range, size }) = self.scroll_range(id) else {
                 continue;
             };
+            out.ports.add(id, self.style(id));
             out.ranges.insert(id, range);
             out.sizes.insert(id, size);
             let strut = self.scrollbar_strut(id, self.style(id));
@@ -264,8 +312,14 @@ impl LayoutContext<'_> {
                 continue;
             }
             if offset != [0.0, 0.0] {
+                // 规则线在容器上绘制，却和其流内内容一起滚动。
+                if let Some(marks) = self.tracks.rules.get_mut(&id) {
+                    for mark in marks {
+                        mark.scroll(offset);
+                    }
+                }
                 self.restick(Some(id), offset);
-                let positioned = establishes_containing_block(self.style(id));
+                let positioned = Scope::container(self.style(id), ());
                 let seeds = self.child_seeds(id, positioned);
                 self.shift_scrolled_nodes(seeds, -offset[0], -offset[1]);
             }
@@ -288,7 +342,9 @@ impl LayoutContext<'_> {
             return;
         }
         let direction = self
-            .body_of(root)
+            .boxes
+            .viewport
+            .body
             .and_then(|b| self.styles.get(&b))
             .unwrap_or_else(|| self.style(root))
             .direction;
@@ -305,7 +361,11 @@ impl LayoutContext<'_> {
             client.x + client.width,
             client.y + client.height,
         ];
-        if let Some(content) = self.content_extent(vec![(root, true, true)], origin, Some(root)) {
+        if let Some(content) = self.content_extent(
+            vec![(root, Scope::viewport(UNCLIPPED), true)],
+            origin,
+            Some(root),
+        ) {
             extent = union(extent, content);
         }
         // 视口自身不预留滚动条与稳定槽（传播来的 scrollbar-gutter 未建模），可见尺寸即视口尺寸。
@@ -325,7 +385,7 @@ impl LayoutContext<'_> {
         let offset = clamp_into(requested, range);
         if offset != [0.0, 0.0] {
             self.restick(None, offset);
-            self.shift_scrolled_nodes(vec![(root, true)], -offset[0], -offset[1]);
+            self.shift_scrolled_nodes(vec![(root, Scope::viewport(()))], -offset[0], -offset[1]);
         }
         out.viewport_offset = offset;
     }
@@ -358,35 +418,17 @@ impl LayoutContext<'_> {
         }
     }
 
-    /// 根元素的 `<body>` 子元素。
-    fn body_of(&self, root: NodeId) -> Option<NodeId> {
-        self.dom
-            .node(root)
-            .children
-            .iter()
-            .copied()
-            .find(|&c| self.dom.tag_name(c) == Some("body"))
-    }
-
-    /// `overflow` 传播给视口的元素（CSS Overflow 3 §3.3）：根元素总是；根元素 `overflow` 为
-    /// `visible` 时还有 `<body>`。它们自身不是滚动容器。
-    fn propagates_to_viewport(&self, id: NodeId, root: NodeId) -> bool {
-        if id == root {
-            return true;
-        }
-        let root_visible = self.styles.get(&root).is_some_and(|s| {
-            s.overflow_x == Overflow::Visible && s.overflow_y == Overflow::Visible
-        });
-        root_visible && self.body_of(root) == Some(id)
-    }
-
     /// 文档先序的滚动容器（跳过 `display: none` 子树；不含把 overflow 传给视口的元素）。
-    fn collect_scroll_containers(&self, root: NodeId) -> Vec<NodeId> {
+    fn collect_scroll_containers(
+        &self,
+        root: NodeId,
+        ports: &mut crate::scroll_context::Ports,
+    ) -> Vec<NodeId> {
         let dom = self.dom;
         let styles = self.styles;
         let mut out = Vec::new();
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
+        let mut stack = vec![(root, Scope::viewport(root))];
+        while let Some((id, scope)) = stack.pop() {
             if !matches!(dom.node(id).kind, NodeKind::Element { .. }) {
                 continue;
             }
@@ -396,12 +438,24 @@ impl LayoutContext<'_> {
             if s.display == Display::None {
                 continue;
             }
-            if (s.overflow_x.scrollable() || s.overflow_y.scrollable())
-                && !self.propagates_to_viewport(id, root)
-            {
+            if self.local_scroll_container(id, s) {
                 out.push(id);
             }
-            stack.extend(dom.node(id).children.iter().rev().copied());
+            // 沿用滚动位移和裁剪选包含块的规则。普通流无须为每个节点存一份父指针。
+            if id != root
+                && s.display != Display::Contents
+                && matches!(s.position, Position::Fixed | Position::Absolute)
+            {
+                ports.jump(id, scope.select(s, root));
+            }
+            let next = scope.descend(s, id, id == root);
+            stack.extend(
+                dom.node(id)
+                    .children
+                    .iter()
+                    .rev()
+                    .map(|&child| (child, next)),
+            );
         }
         out
     }
@@ -445,7 +499,7 @@ impl LayoutContext<'_> {
             client.x + client.width,
             client.y + client.height,
         ];
-        let positioned = establishes_containing_block(style);
+        let positioned = Scope::container(style, UNCLIPPED);
         let seeds: Vec<ExtentSeed> = self
             .dom
             .node(id)
@@ -508,8 +562,7 @@ impl LayoutContext<'_> {
                 None => [lo, hi.max(lo)],
             }
         };
-        type ClipWindow = [Option<[f64; 2]>; 2];
-        let mut stack: Vec<(NodeId, bool, bool, ClipWindow)> = seeds
+        let mut stack: Vec<(NodeId, Scope<ClipWindow>, bool, ClipWindow)> = seeds
             .into_iter()
             .rev()
             .map(|(n, p, d)| (n, p, d, [None, None]))
@@ -527,12 +580,12 @@ impl LayoutContext<'_> {
                     let Some(s) = styles.get(&n) else {
                         continue;
                     };
-                    if s.display == Display::None || !scrolls_with(s, positioned) {
+                    let Some(clip) = positioned.select(s, clip) else {
                         continue;
-                    }
+                    };
                     let mut next_clip = clip;
                     let is_vp_propagated =
-                        viewport_root.is_some_and(|vr| self.propagates_to_viewport(n, vr));
+                        viewport_root.is_some() && self.boxes.viewport.propagates(n, s);
                     if s.display != Display::Contents {
                         if let Some(r) = self.box_rects.get(&n) {
                             let mut b = [r.x, r.y, r.x + r.width, r.y + r.height];
@@ -551,27 +604,23 @@ impl LayoutContext<'_> {
                                 }
                             }
                             add(b, clip);
-                            // 非视口传播容器的裁剪按轴生效：双轴均裁剪时不再下探，
-                            // 单轴裁剪（如 `overflow-x: hidden; overflow-y: visible`）允许未裁剪轴继续贡献。
+                            // 非传播容器按轴裁剪，未被裁剪的轴仍允许后代扩大可滚动范围。
                             if !is_vp_propagated {
-                                if s.overflow_x.clips() {
+                                if s.overflow_x.clips() || s.contains_paint() {
                                     next_clip[0] =
                                         Some(intersect_axis(next_clip[0], r.x, r.x + r.width));
                                 }
-                                if s.overflow_y.clips() {
+                                if s.overflow_y.clips() || s.contains_paint() {
                                     next_clip[1] =
                                         Some(intersect_axis(next_clip[1], r.y, r.y + r.height));
                                 }
-                                if next_clip[0].is_some() && next_clip[1].is_some() {
-                                    continue;
-                                }
                             }
-                        } else if !is_vp_propagated && s.overflow_x.clips() && s.overflow_y.clips()
-                        {
-                            continue;
                         }
                     }
-                    let p = positioned || establishes_containing_block(s);
+                    let p = positioned.descend(s, next_clip, viewport_root == Some(n));
+                    if p.closed(next_clip) {
+                        continue;
+                    }
                     let next_direct =
                         (direct && s.display == Display::Contents) || viewport_root == Some(n);
                     stack.extend(
@@ -589,7 +638,7 @@ impl LayoutContext<'_> {
     }
 
     /// 容器子节点作为平移起点。
-    fn child_seeds(&self, id: NodeId, positioned: bool) -> Vec<(NodeId, bool)> {
+    fn child_seeds(&self, id: NodeId, positioned: Scope<()>) -> Vec<(NodeId, Scope<()>)> {
         self.dom
             .node(id)
             .children
@@ -598,12 +647,32 @@ impl LayoutContext<'_> {
             .collect()
     }
 
+    /// 盒片段及绘制矩形以同一布局单位移位。旋转面保留自己的变换坐标。
+    fn shift_scrolled_box(&mut self, n: NodeId, dx: f64, dy: f64) {
+        let shift = |r: &mut Rect| {
+            r.x = snap_layout_unit(r.x + dx);
+            r.y = snap_layout_unit(r.y + dy);
+        };
+        if let Some(parts) = self.tracks.fragments.get_mut(&n) {
+            parts.iter_mut().for_each(shift);
+        }
+        if let Some(r) = self.box_rects.get_mut(&n) {
+            shift(r);
+        }
+        if let Some(r) = self.paint_boxes.get_mut(&n) {
+            shift(r);
+        }
+        if let Some(surface) = self.rotated.get_mut(&n) {
+            surface.transform(1., 1., dx, dy);
+        }
+    }
+
     /// 把起点节点及其随之滚动的后代平移 `(dx, dy)`。元素滚动容器以子节点为起点（容器自身的
     /// 盒、背景与边框不动）；视口以根元素为起点（根元素的盒一起移动）。
-    fn shift_scrolled_nodes(&mut self, seeds: Vec<(NodeId, bool)>, dx: f64, dy: f64) {
+    fn shift_scrolled_nodes(&mut self, seeds: Vec<(NodeId, Scope<()>)>, dx: f64, dy: f64) {
         let dom = self.dom;
         let styles = self.styles;
-        let mut stack: Vec<(NodeId, bool)> = seeds.into_iter().rev().collect();
+        let mut stack: Vec<(NodeId, Scope<()>)> = seeds.into_iter().rev().collect();
         while let Some((n, positioned)) = stack.pop() {
             match &dom.node(n).kind {
                 NodeKind::Text(_) => {
@@ -619,29 +688,18 @@ impl LayoutContext<'_> {
                     let Some(s) = styles.get(&n) else {
                         continue;
                     };
-                    if s.display == Display::None || !scrolls_with(s, positioned) {
+                    if positioned.select(s, ()).is_none() {
                         continue;
                     }
                     self.display_items.transform(n, 1., 1., dx, dy);
                     if s.display != Display::Contents {
-                        let shift = |r: &mut Rect| {
-                            r.x = snap_layout_unit(r.x + dx);
-                            r.y = snap_layout_unit(r.y + dy);
-                        };
-                        if let Some(parts) = self.tracks.fragments.get_mut(&n) {
-                            parts.iter_mut().for_each(shift);
-                        }
-                        if let Some(r) = self.box_rects.get_mut(&n) {
-                            shift(r);
-                        }
-                        if let Some(r) = self.paint_boxes.get_mut(&n) {
-                            shift(r);
-                        }
-                        if let Some(surface) = self.rotated.get_mut(&n) {
-                            surface.transform(1., 1., dx, dy);
-                        }
+                        self.shift_scrolled_box(n, dx, dy);
                     }
-                    let p = positioned || establishes_containing_block(s);
+                    let p = positioned.descend(
+                        s,
+                        (),
+                        s.contains_fixed() && dom.document_element() == Some(n),
+                    );
                     stack.extend(dom.node(n).children.iter().rev().map(|&c| (c, p)));
                 }
                 _ => {}

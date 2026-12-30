@@ -104,7 +104,7 @@ impl Edges {
                 }
             };
             if rect.width > 0. && rect.height > 0. && e.color[3] > 0 {
-                scene.background_item(rect, [[0.; 2]; 4], e.color, false);
+                scene.grid_segment(rect, e.color);
             }
         }
     }

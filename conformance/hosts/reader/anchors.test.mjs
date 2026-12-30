@@ -1,7 +1,7 @@
 // 位置对照按 DOM 路径、文本节点和 UTF-16 字素起点判断，不能搜索同字代替。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { anchorExpression, compareStudy, validBookmarks, validWindows, resumeBoot, restoredFromDisk } from './anchors.mjs';
+import { anchorExpression, compareStudy, validImageChapter, validBookmarks, validWindows, resumeBoot, restoredFromDisk } from './anchors.mjs';
 
 test('冷启动只接受有效正文偏移，保留原脚本的章节设置', () => {
   const config = { viewMode: 'continuous', initialCharOffset: -1, initialCharOffsetEnd: -1,
@@ -48,7 +48,10 @@ function fixture() {
   const root = { tag: 'p', path: '1/0', texts: [{ node_index: 0, clusters }] };
   const live = {
     total: 3, mismatch: false, bounds: true, visits: [true, true, true, true],
-    points: anchors.map(([index, cp], i) => ({ index, cp, offset: offsets[i], path: '1/0', node: 0, drawn: true })),
+    points: anchors.map(([index, cp], i) => ({
+      index, cp, offset: offsets[i], extent: clusters[i].text.length, grapheme: clusters[i].text,
+      path: '1/0', node: 0, drawn: true,
+    })),
   };
   return { study: { total: 3, anchors }, root, live };
 }
@@ -65,10 +68,11 @@ test('原生、阅读器与绘制三端均命中才通过，结果不携带原�
   assert.equal(compareStudy(study, live, root).engine, 2);
 });
 
-test('注音、无可见几何、错节点及越界不能伪造正文命中', () => {
-  for (const tag of ['rt', 'rp', 'rtc', 'style', 'script']) {
+test('非正文子树、无可见几何、错节点及越界不能伪造正文命中', () => {
+  for (const tag of ['rt', 'rp', 'rtc', 'style', 'script', 'template', 'noscript', 'title',
+    'noembed', 'noframes', 'datalist', 'head']) {
     const { study, live, root } = fixture();
-    assert.equal(compareStudy(study, live, { tag, children: [root] }).engine, 0);
+    assert.equal(compareStudy(study, live, { tag, children: [root] }).engine, 0, tag);
   }
   const { study, live, root } = fixture();
   live.points[0].node++;
@@ -88,6 +92,18 @@ test('不完整样本、总数漂移、错误恢复或空章不得算通过', ()
   assert.throws(() => compareStudy({ ...study, anchors: study.anchors.slice(1) }, live, root));
   assert.throws(() => compareStudy(study, live, root, 0));
   assert.throws(() => compareStudy(study, live, root, 65));
+});
+
+test('重复字素偏移或无效矩形不能用另一个同坐标字素补齐', () => {
+  for (const change of [
+    (clusters) => clusters.push({ ...clusters[0] }),
+    (clusters) => { clusters[0].rects[0].width = '12'; },
+    (clusters) => { clusters[0].rects[0].height = Infinity; },
+  ]) {
+    const { study, live, root } = fixture();
+    change(root.texts[0].clusters);
+    assert.equal(compareStudy(study, live, root).pass, false);
+  }
 });
 
 test('旧进度参考要求四个有序样本，无目标必须原位，分页组不得混入', () => {
@@ -112,4 +128,17 @@ test('注入只接受单调递增的非负整数学习位置', () => {
     assert.throws(() => anchorExpression(input));
   }
   assert.match(anchorExpression([0, 2]), /restoreToCharOffset/);
+});
+
+test('插图独立验收，拒绝未解码、空白、重复图片盒和冒充插图的章节', () => {
+  const chapter = { imageOnly: true, study: { total: 0, anchors: [] } };
+  const img = { tag: 'img', path: '1/0', rect: { width: 48, height: 32 } };
+  assert.equal(validImageChapter(chapter, 1, { children: [img] }), true);
+  assert.equal(validImageChapter(chapter, 2, { children: [img, { ...img, path: '1/1' }] }), true);
+  assert.equal(validImageChapter(chapter, 2, { children: [img, img] }), false);
+  assert.equal(validImageChapter(chapter, 1, { children: [] }), false);
+  assert.equal(validImageChapter(chapter, 0, img), false);
+  assert.equal(validImageChapter(chapter, 1, { ...img, rect: { width: 0, height: 10 } }), false);
+  assert.equal(validImageChapter({ ...chapter, imageOnly: false }, 1, img), false);
+  assert.equal(validImageChapter({ ...chapter, study: { total: 1, anchors: [] } }, 1, img), false);
 });

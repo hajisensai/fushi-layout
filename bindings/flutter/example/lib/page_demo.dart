@@ -9,6 +9,110 @@ import 'package:fushi_layout/spread.dart';
 
 typedef FontConnection = Future<FlTransport> Function(List<FlDeviceFont> fonts);
 
+/// 主题同时控制宿主配置、页面本身的样式与 Flutter 阅读区。
+enum ReaderPaper {
+  light('明亮', '#fffdf5', '#25302c', '#276650', Color(0xffe2e7e2)),
+  dark('深色', '#121212', '#eaeaea', '#99d6be', Color(0xff202620)),
+  sepia('纸色', '#f4ecd8', '#3b2f1e', '#795222', Color(0xffe4d8bc));
+
+  const ReaderPaper(
+      this.label, this.background, this.text, this.heading, this.canvas);
+  final String label, background, text, heading;
+  final Color canvas;
+}
+
+final _themes = {
+  for (final paper in ReaderPaper.values)
+    paper: ThemeData(
+      colorScheme: ColorScheme.fromSeed(
+        seedColor: const Color(0xff276650),
+        brightness:
+            paper == ReaderPaper.dark ? Brightness.dark : Brightness.light,
+      ),
+      scaffoldBackgroundColor: paper.canvas,
+    ),
+};
+
+Widget _paperMenu(
+        ReaderPaper paper, bool locked, ValueChanged<ReaderPaper> change) =>
+    PopupMenuButton<ReaderPaper>(
+      tooltip: '阅读主题',
+      icon: const Icon(Icons.contrast),
+      enabled: !locked,
+      initialValue: paper,
+      onSelected: (next) {
+        if (next != paper) change(next);
+      },
+      itemBuilder: (_) => [
+        for (final item in ReaderPaper.values)
+          CheckedPopupMenuItem(
+              value: item, checked: paper == item, child: Text(item.label)),
+      ],
+    );
+
+Widget _screen(ReaderPaper paper,
+        {required AppBar appBar, required Widget body}) =>
+    Theme(data: _themes[paper]!, child: Scaffold(appBar: appBar, body: body));
+
+// 选句、触发书签和进入相邻章节时只更新提示文字。按实际字号预留两行，
+// 避免提示换行改变正文的缩放和手指下方的命中位置。
+class _ReadingStatus extends StatefulWidget {
+  const _ReadingStatus(this.message);
+  final String message;
+
+  @override
+  State<_ReadingStatus> createState() => _ReadingStatusState();
+}
+
+class _ReadingStatusState extends State<_ReadingStatus> {
+  late double height;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final sample = TextPainter(
+      text: TextSpan(text: '正文\n选句', style: DefaultTextStyle.of(context).style),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout();
+    height = sample.height.ceilToDouble();
+    sample.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: SizedBox(
+          height: height,
+          child: Center(
+              child: Text(widget.message,
+                  textAlign: TextAlign.center,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis))));
+}
+
+// 低密度窗口保留原有采样精度。跨屏切换时等当前操作完成，只重排到最新密度。
+mixin _ReaderDensity<T extends StatefulWidget> on State<T> {
+  double? _requested, _applied;
+  double get renderDpr => _applied ?? 1.5;
+  bool get changingView;
+  Future<void> reloadDensity();
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _requested =
+        MediaQuery.devicePixelRatioOf(context).clamp(1.5, 8.0).toDouble();
+    applyDensity();
+  }
+
+  void applyDensity() {
+    if (!mounted || changingView || _applied == _requested) return;
+    _applied = _requested;
+    unawaited(reloadDensity());
+  }
+}
+
 // 试读文字仅含汉字与下列标点。真实 EPUB 的单位数由宿主提供。
 const _titles = ['河岸小站', '旧线笔记', '沿河的钟声'];
 const _texts = [
@@ -53,6 +157,7 @@ final _spine = FlSpine(const [
 Future<FlChapterSource> _source(FlSpineItem item, FlSettings settings,
     {bool continuous = false, bool device = false}) async {
   final sheet = device ? '' : '<link rel="stylesheet" href="fonts.css">';
+  final paper = ReaderPaper.values.byName(settings.theme);
   final family = device ? '' : 'font-family:var(--fl-font-han-simplified);';
   final i = _spine.section(item.key);
   final title = _titles[i];
@@ -65,10 +170,23 @@ Future<FlChapterSource> _source(FlSpineItem item, FlSettings settings,
   final html =
       '''<!doctype html><html lang="zh-CN" data-fl-flow="neutral"><meta charset="utf-8">
 $sheet<style>
-@page{margin:28px}body{margin:0;${continuous ? 'box-sizing:border-box;padding:18px;' : ''}color:#25302c;background:#fffdf5;${family}line-height:1.8}
-h1{font-size:1.4em;color:#276650}a{color:inherit}p{margin:0 0 .75em;text-indent:2em}
+@page{margin:28px}html,body{color:${paper.text};background:${paper.background}}
+body{margin:0;${continuous ? 'box-sizing:border-box;padding:18px;' : ''}${family}line-height:1.8}
+h1{font-size:1.4em;color:${paper.heading}}a{color:inherit}p{margin:0 0 .75em;text-indent:2em}
 </style><body><h1 id="history">$heading</h1>${paragraphs.map((p) => '<p>$p</p>').join()}</body></html>''';
   return (html: html, units: units, entry: null);
+}
+
+/// 两种移动端入口共用单页起始布局，包内可用的能力由连接函数决定。
+void runPageDemo(Future<FlTransport> Function() connect,
+    {FontConnection? connectDevice}) {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(MaterialApp(
+      debugShowCheckedModeBanner: false,
+      home: PageDemo(
+          connect: connect,
+          connectDevice: connectDevice,
+          initialPaired: false)));
 }
 
 class PageDemo extends StatefulWidget {
@@ -86,7 +204,7 @@ class PageDemo extends StatefulWidget {
 
 typedef _Drag = ({FlPageLocation start, FlPageLocation? end});
 
-class _PageDemoState extends State<PageDemo> {
+class _PageDemoState extends State<PageDemo> with _ReaderDensity<PageDemo> {
   late final FlSpineReader reader;
   List<FlDeviceFont> fonts = const [];
 
@@ -108,10 +226,20 @@ class _PageDemoState extends State<PageDemo> {
   FlChapterAnchor? get current =>
       (picks.isEmpty ? null : picks.first.anchor) ?? reader.current?.anchor;
 
-  FlSettings settings(bool v) => FlSettings(
+  ReaderPaper get paper =>
+      ReaderPaper.values.byName(reader.current?.settings.theme ?? 'light');
+
+  @override
+  bool get changingView => busy;
+  @override
+  Future<void> reloadDensity() =>
+      showPage(0, direction: vertical, anchor: current);
+
+  FlSettings settings(bool v, ReaderPaper color) => FlSettings(
       size: const Size(342, 476),
       fontSize: 18,
-      dpr: 1.5,
+      dpr: renderDpr,
+      theme: color.name,
       mode: v ? 'vertical-rl' : 'horizontal-tb');
 
   @override
@@ -122,9 +250,8 @@ class _PageDemoState extends State<PageDemo> {
         spine: _spine,
         connect: (_) => widget.connect(),
         load: _source,
-        settings: settings(false),
+        settings: settings(false, ReaderPaper.light),
         paired: paired);
-    unawaited(showPage(0));
   }
 
   @override
@@ -137,6 +264,7 @@ class _PageDemoState extends State<PageDemo> {
 
   Future<void> showPage(int index,
       {bool? direction,
+      ReaderPaper? color,
       bool? pair,
       FlChapterAnchor? anchor,
       int? section,
@@ -170,7 +298,9 @@ class _PageDemoState extends State<PageDemo> {
         await reader.show(
             section: section,
             page: index,
-            settings: direction == null ? null : settings(direction),
+            settings: direction == null && color == null
+                ? null
+                : settings(direction ?? vertical, color ?? paper),
             paired: pair,
             anchor: anchor);
       }
@@ -196,6 +326,7 @@ class _PageDemoState extends State<PageDemo> {
         setState(() {
           busy = false;
         });
+      applyDensity();
     }
   }
 
@@ -285,11 +416,12 @@ class _PageDemoState extends State<PageDemo> {
     final book = spread;
     final locked = busy || book == null;
     final section = reader.current?.section;
-    return Scaffold(
-        backgroundColor: const Color(0xffe2e7e2),
+    return _screen(paper,
         appBar: AppBar(
             title: Text(section == null ? '原生分页' : _titles[section]),
             actions: [
+              _paperMenu(paper, locked,
+                  (next) => showPage(0, color: next, anchor: current)),
               IconButton(
                   tooltip: '连续阅读',
                   icon: const Icon(Icons.unfold_more),
@@ -300,6 +432,7 @@ class _PageDemoState extends State<PageDemo> {
                               builder: (_) => FlowDemo(
                                   connect: widget.connect,
                                   connectDevice: widget.connectDevice,
+                                  initialPaper: paper,
                                   initialFonts: fonts)))),
               if (reader.canGoBack)
                 TextButton(
@@ -358,7 +491,7 @@ class _PageDemoState extends State<PageDemo> {
                           child: busy
                               ? const CircularProgressIndicator()
                               : TextButton(
-                                  onPressed: () => showPage(0),
+                                  onPressed: reloadDensity,
                                   child: const Text('重新加载')))
                       : IgnorePointer(
                           ignoring: busy,
@@ -373,12 +506,8 @@ class _PageDemoState extends State<PageDemo> {
                                 if (reader.canTurn(forward))
                                   showPage(0, turn: forward);
                               })))),
-          Padding(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-              child: Text(
-                  message.isEmpty ? '点按选句 · 长按拖选 · 滑动翻页 · 点击首章标题读注记' : message,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis)),
+          _ReadingStatus(
+              message.isEmpty ? '点按选句 · 长按拖选 · 滑动翻页 · 点击首章标题读注记' : message),
           Row(mainAxisAlignment: MainAxisAlignment.center, children: [
             TextButton(
                 onPressed: busy || !reader.canTurn(false)
@@ -404,7 +533,9 @@ class FlowDemo extends StatefulWidget {
       {super.key,
       required this.connect,
       this.connectDevice,
+      this.initialPaper = ReaderPaper.light,
       this.initialFonts = const []});
+  final ReaderPaper initialPaper;
   final List<FlDeviceFont> initialFonts;
   final Future<FlTransport> Function() connect;
   final FontConnection? connectDevice;
@@ -412,7 +543,7 @@ class FlowDemo extends StatefulWidget {
   State<FlowDemo> createState() => _FlowDemoState();
 }
 
-class _FlowDemoState extends State<FlowDemo> {
+class _FlowDemoState extends State<FlowDemo> with _ReaderDensity<FlowDemo> {
   FlFlowReader? reader;
   late List<FlDeviceFont> fonts = widget.initialFonts;
   Future<void> choose() async {
@@ -472,11 +603,13 @@ class _FlowDemoState extends State<FlowDemo> {
   double pending = 0;
   String status = '';
 
+  ReaderPaper get paper => ReaderPaper.values
+      .byName(reader?.settings.theme ?? widget.initialPaper.name);
+
   @override
-  void initState() {
-    super.initState();
-    unawaited(open(false));
-  }
+  bool get changingView => busy || moving;
+  @override
+  Future<void> reloadDensity() => open(reader?.vertical ?? false);
 
   @override
   void dispose() {
@@ -485,7 +618,8 @@ class _FlowDemoState extends State<FlowDemo> {
     super.dispose();
   }
 
-  Future<void> open(bool vertical, {List<FlDeviceFont>? change}) async {
+  Future<void> open(bool vertical,
+      {List<FlDeviceFont>? change, ReaderPaper? color}) async {
     final chain = change ?? fonts;
     if (busy) return;
     setState(() {
@@ -499,7 +633,8 @@ class _FlowDemoState extends State<FlowDemo> {
         spine: _spine,
         settings: FlSettings(
             size: const Size(390, 510),
-            dpr: 1.5,
+            dpr: renderDpr,
+            theme: (color ?? paper).name,
             fontSize: 18,
             mode: vertical ? 'vertical-rl' : 'horizontal-tb'),
         connect: (_) =>
@@ -537,6 +672,7 @@ class _FlowDemoState extends State<FlowDemo> {
         setState(() {
           busy = false;
         });
+      applyDensity();
     }
   }
 
@@ -582,6 +718,7 @@ class _FlowDemoState extends State<FlowDemo> {
         setState(() {
           moving = false;
         });
+      applyDensity();
     }
   }
 
@@ -628,6 +765,7 @@ class _FlowDemoState extends State<FlowDemo> {
         setState(() {
           busy = false;
         });
+      applyDensity();
     }
   }
 
@@ -636,9 +774,14 @@ class _FlowDemoState extends State<FlowDemo> {
     final r = reader;
     final v = view;
     final locked = busy || moving || r == null || v == null;
-    return Scaffold(
-        backgroundColor: const Color(0xffe2e7e2),
-        appBar: AppBar(title: Text(v == null ? '连续阅读' : _titles[v.section])),
+    return _screen(paper,
+        appBar: AppBar(
+          title: Text(v == null ? '连续阅读' : _titles[v.section]),
+          actions: [
+            _paperMenu(paper, locked,
+                (next) => open(r?.vertical ?? false, color: next)),
+          ],
+        ),
         body: SafeArea(
             child: Column(children: [
           Wrap(alignment: WrapAlignment.center, children: [
@@ -678,22 +821,11 @@ class _FlowDemoState extends State<FlowDemo> {
                           selection: selection,
                           onSelect: select,
                           hit: hit))),
-          SizedBox(
-              height: 28,
-              child: Center(
-                  child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
-                      child: Text(
-                          status.isEmpty
-                              ? (v?.slices.length == 2
-                                  ? '两章同屏 · 长按跨章拖选'
-                                  : '拖动或滚轮阅读 · 点按选句')
-                              : selection != null &&
-                                      identical(selection!.view, v)
-                                  ? '$status · ${selection!.text.replaceAll("\n", " / ")}'
-                                  : status,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis)))),
+          _ReadingStatus(status.isEmpty
+              ? (v?.slices.length == 2 ? '两章同屏 · 长按跨章拖选' : '拖动或滚轮阅读 · 点按选句')
+              : selection != null && identical(selection!.view, v)
+                  ? '$status · ${selection!.text.replaceAll("\n", " / ")}'
+                  : status),
           Row(mainAxisAlignment: MainAxisAlignment.center, children: [
             TextButton(
                 onPressed:

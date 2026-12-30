@@ -8,34 +8,38 @@ It takes controlled HTML and CSS (reader pages, dictionary entries, lyrics, SRS 
 
 **需求重定（2026-12-19）**：替换 WebView 的核心目标升级为**参照各语言 W3C 排版规范做出超越通用浏览器的显示效果**（详见[多语种排版规范设计](docs/typography-specs.md)、[路线图](docs/roadmap.md)与[治理规则](GOVERNANCE.md)）。文字排版与度量优先遵循语言规范（默认启用 `Exact` 双精度精确字形度量与规范排版增强，导入的 MDX 词典与 Anki 模板同样默认开启）；旧版为迁就 Blink `1/64 px` 对照而复刻的浏览器文字怪癖已归档。下方保留历史浏览器对照快照与语料诊断表备查。
 
-**总体交付进度　0/6 类内容通过切换验收**　·　2026-12-19 快照
+**生产切换验收　0/6 类**　·　[2026-12-29 联测记录与剩余条件](docs/integration-acceptance.md)
 
-2026-12-19 已批准[路线图](docs/roadmap.md)与[D1–D7 治理裁定](docs/roadmap-governance.md)，[切换门槛](GOVERNANCE.md#切换门槛)按六类内容分别以 **Q0 = 100%、Q1 ≥ 95%、Q2 保留逐格只升不降、Q3 真机 Flutter 最终帧无阻断缺陷** 及交互/无障碍/沙箱/同设备性能验收。下表由 [`tools/scoreboard.mjs`](tools/scoreboard.mjs) 维护（破折号表示未验证），另见[旧宿主测试记录](docs/host-inventory/baseline.md)、[Windows 核心矩阵对比](docs/roadmap-validation.md)和[性能与设备验收缺口](docs/performance.md)。
+桌面端可以分别试用查词和 EPUB 阅读。新版宿主的嵌套高亮需要 [Fushi 客户端兼容改动](https://github.com/hajisensai/Fushi/pull/5986)。[Windows 和 Android 独立试读](bindings/flutter/README.md)已有进程内绘制入口。30 组矩阵的 990 项自绘 WPT 已在 Windows 通过。联测记录列出五类公开应用模板、阅读器样书和[同机离屏复测方法](docs/windows-device.md)。
+
+[切换门槛](GOVERNANCE.md#切换门槛)按六类内容分别验收：规范不变量（V1）、排版量化指标（V2）、容器与自绘 Reftest（V3）、跨平台确定性（V4）全部通过，**可见正文不丢失**，并通过真机画面、交互、无障碍、沙箱与性能验收。替换顺序为查词弹窗 → 歌词 / 有声书 → 阅读器 → Anki 卡面 → 漫画叠加层 → 小工具。2026-12-25 的七项裁定见[裁定记录](GOVERNANCE.md#裁定记录)，抽样与回退细则见[治理变更裁定](docs/roadmap-governance.md)。
+
+下表由 [`tools/scoreboard.mjs`](tools/scoreboard.mjs) 维护。与 Chromium 的几何对照（Q0–Q2）只作诊断，不计入切换，破折号表示没有数据。查词一行沿用此前 3 份静态文档的诊断结果，没有重新测量。公开原创样例另列，避免与真实词典混算。另见[旧宿主测试记录](docs/host-inventory/baseline.md)、[路线图验证记录](docs/roadmap-validation.md)和[性能与设备验收缺口](docs/performance.md)。
 
 <!-- fl-corpus:start -->
-| 内容 | 文档 | 可见文本一致 | Q1 几何候选 | Q1 含断点 | Q2 | 证据缺口 |
-|---|---:|---:|---:|---:|---:|---|
-| 查词与混排弹窗 | 3 | 3/3 | 3/3 | — | 3/3 | 运行时、Q3、交互、性能待测，3 份 Q1 未验证 |
-| 歌词与有声书 | — | — | — | — | — | 未验证 |
-| 阅读器 | — | — | — | — | — | 未验证 |
-| Anki / SRS | — | — | — | — | — | 未验证 |
-| 漫画叠加层 | — | — | — | — | — | 未验证 |
-| 小工具 | — | — | — | — | — | 未验证 |
+| 内容 | V1–V4 | 真机与宿主验收 | 诊断文档 | Q0 文本 | Q1 几何候选 | Q1 含断点 | Q2 | 说明 |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| 查词与混排弹窗 | 未验证 | 未验证 | 3 | 3/3 | 3/3 | — | 3/3 | 仅诊断，不计入切换，3 份 Q1 缺断点证据 |
+| 歌词与有声书 | 未验证 | 未验证 | — | — | — | — | — | 无诊断样本 |
+| 阅读器 | 未验证 | 未验证 | — | — | — | — | — | 无诊断样本 |
+| Anki / SRS | 未验证 | 未验证 | — | — | — | — | — | 无诊断样本 |
+| 漫画叠加层 | 未验证 | 未验证 | — | — | — | — | — | 无诊断样本 |
+| 小工具 | 未验证 | 未验证 | — | — | — | — | — | 无诊断样本 |
 <!-- fl-corpus:end -->
 
 ### 工程对照与历史矩阵快照
 
-**Q2（严格 L1 1/64 px）逐格基线已全部达标**：截至主线 [`b4cf7a7`](https://github.com/hajisensai/fushi-layout/tree/b4cf7a7dbca6cc71c6bc7c8756aef42729d2d705)（2026-12-17，PR #222/#223 合入后），[`conformance/ratchet.json`](conformance/ratchet.json) 全部 **170/170 格（1407/1407 项 L1 检查）** 已 100% 通过，Linux 核心矩阵四个 L1 跟踪工单已清零。
+[`conformance/ratchet.json`](conformance/ratchet.json) 是归档浏览器度量的历史基线，自 2026-12-25 起冻结，**不代表项目进度**。它记录 [`b4cf7a7`](https://github.com/hajisensai/fushi-layout/tree/b4cf7a7dbca6cc71c6bc7c8756aef42729d2d705)（2026-12-17）时与 Linux Chrome 对照的严格 L1（1/64 px）结果。当前默认的 `Exact` 度量按语种规范排版，逐格实测与差异归因见[实现审计](docs/typography-audit.md#格子与平台度量)。守卫的实际行为见[对照标准](docs/conformance.md#ratchetjson-的地位)。
 
-| 主线 L1（Q2）基线（`b4cf7a7`） | L1 全过格子 | 进度 | 距目标还差 |
-|---|---:|---|---|
-| [T0 · 8 种界面文字](docs/scripts.md) | 83/83 | `██████████` 100% | 0 格 |
-| ↳ 其中东亚排版（日、中、韩） | 49/49 | `██████████` 100% | 0 格 |
-| [T1 · 18 种扩展文字](https://github.com/hajisensai/fushi-layout/issues/99) | 40/40 | `██████████` 100% | 0 格 |
-| [词典 · 4 种格式](docs/dictionaries.md) | 47/47 | `██████████` 100% | 0 格 |
-| **合计** | **170/170** | `██████████` **100%** | **0 格（1407/1407 项通过）** |
+| 历史 L1 基线（`b4cf7a7`） | L1 全过格子 |
+|---|---:|
+| [T0 · 8 种界面文字](docs/scripts.md) | 83/83 |
+| ↳ 其中东亚排版（日、中、韩） | 49/49 |
+| [T1 · 18 种扩展文字](https://github.com/hajisensai/fushi-layout/issues/99) | 40/40 |
+| [词典 · 4 种格式](docs/dictionaries.md) | 47/47 |
+| **合计** | **170/170（1407/1407 项）** |
 
-下表保留既有全量 L1 / L2 / L3 历史快照（2026-12-15 `abb9f71` / 2026-12-12 30 组 Windows 矩阵），供诊断对照；L2 CPU 绘制不能代替 Q3 真机 Flutter 最终画面验收。
+下表保留既有全量 L1 / L2 / L3 历史快照（2026-12-15 `abb9f71` / 2026-12-12 30 组 Windows 矩阵），供诊断对照；L2 CPU 绘制不能代替真机 Flutter 最终画面验收。
 
 | 验证层级（历史快照） | 主线 [`abb9f71`](https://github.com/hajisensai/fushi-layout/tree/abb9f71815f6d3f20e5aa44eb95b16fc7d4a097f) · 核心 3 组 | Windows Skia · 30 组 | tiny-skia · 30 组 |
 |---|---|---:|---:|
@@ -101,7 +105,7 @@ Fonts are pinned and hash-checked for reproducible tests. Historical browser com
 
 ## Status
 
-HTML parsing, style, shaping, layout and CPU painting run end to end. The [versioned display frame](docs/display.md) and the `fl-tree/2` conformance export share a layout pass. The offline dictionary harness can run scripts in [fl_script](crates/fl_script/README.md). See [engine verification](crates/fl_engine/README.md) for the full matrix, optional Windows renderer and remaining limitations. [WPT diagnostic runs](conformance/corpus/wpt/isolate_reftests.md) are reported separately. See [project progress](#项目进度-progress) for the current L1 baseline and separate L2 and L3 results.
+HTML parsing, style, shaping, layout and CPU painting run end to end. The [versioned display frame](docs/display.md) and the `fl-tree/2` conformance export share a layout pass. The offline dictionary harness can run scripts in [fl_script](crates/fl_script/README.md). See [engine verification](crates/fl_engine/README.md) for the full matrix, optional Windows renderer and remaining limitations. [WPT diagnostic runs](conformance/corpus/wpt/isolate_reftests.md) are reported separately. See [project progress](#项目进度-progress) for the switch-over status and the archived L1, L2 and L3 snapshots.
 
 ## Quick start
 
@@ -124,6 +128,7 @@ cargo run -p fl_conformance -- diff reference.json actual.json
 - [docs/architecture.md](docs/architecture.md): engine design and crate layout
 - [docs/conformance.md](docs/conformance.md): verification layers, cross-platform determinism, and diagnostic harnesses
 - [docs/scripts.md](docs/scripts.md): script tiers and per-language typographic targets
+- [docs/typography-specs.md#13-字体要求](docs/typography-specs.md#13-字体要求): font requirements for regional punctuation and seamless dashes
 - [docs/dictionaries.md](docs/dictionaries.md): dictionary formats and capabilities
 - [docs/matrix-injection.md](docs/matrix-injection.md), [docs/interaction-steps.md](docs/interaction-steps.md): how test variants and scripted interactions are defined
 

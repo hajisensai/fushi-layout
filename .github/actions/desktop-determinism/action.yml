@@ -1,0 +1,104 @@
+name: 桌面跨平台确定性
+description: 运行脚本、链接检查、完整转储，上传各平台的文件摘要并暂存全量产物
+inputs:
+  platform:
+    description: 产物名和缓存名中的平台标识
+    required: true
+  target:
+    description: 非原生编译时的 Rust 目标
+    required: false
+    default: ''
+  features:
+    description: 构建特性
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      with:
+        toolchain: stable
+        targets: ${{ inputs.target }}
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        key: ${{ inputs.platform }}
+    - name: 32 位 Linux 的 C 工具链
+      if: inputs.target == 'i686-unknown-linux-gnu'
+      shell: bash
+      run: |
+        if dpkg -s gcc-multilib >/dev/null 2>&1; then echo "gcc-multilib 已安装"; else sudo apt-get update && sudo apt-get install -y gcc-multilib; fi
+    # 32 位两路跑 fl_script 的全部脚本测试（含 P12 的 NaN 载荷、确定性数学），其余平台只跑数学测试；
+    # 两种情况都核对实际执行数，过滤后 0 个也不会显示绿。
+    - name: QuickJS 脚本测试（32 位全量，其余平台确定性数学；核对执行数）
+      env:
+        RUST_TARGET: ${{ inputs.target }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [[ "$RUST_TARGET" == i686-* ]]; then
+          cargo test --locked --release $TARGET_ARGS -p fl_script --test script_tests 2>&1 | tee "$RUNNER_TEMP/script.log"
+          grep -q 'test nan_payload_survives_float64array_roundtrip ... ok' "$RUNNER_TEMP/script.log"
+          grep -q 'test math_functions_use_deterministic_libm ... ok' "$RUNNER_TEMP/script.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]+ passed; 0 failed' "$RUNNER_TEMP/script.log"
+        else
+          cargo test --locked --release $TARGET_ARGS -p fl_script --test script_tests math_functions_use_deterministic_libm \
+            -- --exact 2>&1 | tee "$RUNNER_TEMP/script.log"
+          grep -Eq 'test result: ok\. 1 passed' "$RUNNER_TEMP/script.log"
+        fi
+    - name: 构建引擎与对照工具
+      shell: bash
+      run: cargo build --locked --release $TARGET_ARGS $FEATURE_ARGS -p fl_engine -p fl_conformance
+    # 下面的守卫和转储脚本都靠 tools/entry_point.mjs 判断是否执行 main；误判时会不检查就以 0 退出，先在本平台验证。
+    - name: 命令行入口判断
+      shell: bash
+      run: node --test tools/entry_point.test.mjs
+    # 链接结果层面的守卫：引擎二进制不得从平台 C 库导入超越函数与 fma（scripts/check_imports.mjs）。
+    # windows-skia 构建另给出 Skia 静态库：Skia 自身对 CRT 数学函数的引用归属原生绘制端（只在
+    # --painter windows-skia 下执行，比较的产物不经过它），其余禁用导入照样判红（check_imports.mjs 头注释）。
+    - name: 引擎导入表不含平台数学函数
+      env:
+        SKIA: ${{ contains(inputs.features, 'windows-skia') }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        engine="$BIN_DIR/fl-engine"
+        [ -f "$engine.exe" ] && engine="$engine.exe"
+        native=()
+        if [ "$SKIA" = true ]; then
+          shopt -s nullglob
+          # cargo 1.100 起 build 目录改为 build/<包名>/<哈希>/，旧版是 build/<包名>-<哈希>/，两种都认。
+          for lib in "$BIN_DIR"/build/skia-bindings-*/out/skia/*.lib "$BIN_DIR"/build/skia-bindings/*/out/skia/*.lib; do native+=(--native-lib "$lib"); done
+          [ ${#native[@]} -gt 0 ] || { echo "找不到 skia-bindings 的静态库" >&2; exit 2; }
+        fi
+        # macOS 自带 bash 3.2 在 set -u 下展开空数组会报 unbound variable，用 ${a[@]+...} 写法。
+        node crates/fl_engine/scripts/check_imports.mjs "$engine" ${native[@]+"${native[@]}"}
+    - name: 引擎批量输出全部语料 × 核心矩阵（默认后端与 directwrite）
+      shell: bash
+      run: >-
+        node crates/fl_engine/scripts/determinism_dump.mjs dump --out determinism-out
+        --engine "$BIN_DIR/fl-engine" --differ "$BIN_DIR/fl-conformance" ${FL_JOBS:+--jobs "$FL_JOBS"}
+    # 先只上传摘要；全量产物暂存进本次运行专用的缓存，只有摘要不一致时 determinism-compare 才取回。
+    # 缓存键带上摘要的哈希（不用 run_attempt）：只重跑某一路时，内容不变就是同一个键，内容变了就是新键；
+    # determinism-compare 由摘要算出同样的键取回。
+    - name: 输出摘要与全量暂存
+      id: stash
+      env:
+        PLATFORM: ${{ inputs.platform }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        node crates/fl_engine/scripts/determinism_dump.mjs manifest determinism-out "determinism-hash/$PLATFORM.json"
+        mkdir -p determinism-full
+        mv determinism-out "determinism-full/$PLATFORM"
+        echo "digest=$(node crates/fl_engine/scripts/determinism_dump.mjs digest "determinism-hash/$PLATFORM.json")" >> "$GITHUB_OUTPUT"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: determinism-hash-${{ inputs.platform }}
+        path: determinism-hash
+        if-no-files-found: error
+        retention-days: 7
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: determinism-full/${{ inputs.platform }}
+        key: determinism-full-${{ github.run_id }}-${{ inputs.platform }}-${{ steps.stash.outputs.digest }}
+        enableCrossOsArchive: true

@@ -29,9 +29,7 @@ pub(super) fn pop_clip(scene: &mut Scene) {
 impl LayoutContext<'_> {
     /// 父元素是否为弹性或网格容器。其子项即使不定位，z-index 也生效。
     fn in_flex_or_grid(&self, id: NodeId) -> bool {
-        self.dom
-            .node(id)
-            .parent
+        self.box_parent(id)
             .and_then(|n| self.styles.get(&n))
             .is_some_and(|parent| {
                 matches!(parent.display, Display::Flex | Display::InlineFlex) || parent.grid.active
@@ -104,7 +102,7 @@ impl LayoutContext<'_> {
         let closed =
             self.dom.tag_name(id) == Some("details") && self.dom.attr(id, "open").is_none();
         let mut out = Vec::new();
-        for &child in &self.dom.node(id).children {
+        for &child in self.box_children(id) {
             // 因排版而隐藏的盒（`visibility: collapse` 的行等，见 table_collapse.rs）整棵子树不绘制。
             if !matches!(self.dom.node(child).kind, NodeKind::Element { .. })
                 || self.hidden_by_layout.contains(&child)
@@ -138,7 +136,7 @@ impl LayoutContext<'_> {
     pub(super) fn overflow_clip(&self, id: NodeId, scale: BoxScale) -> Option<Clip> {
         let style = self.style(id);
         // paint 包含两轴都裁剪（见 `overflow_layout::clip_axes`）。
-        let (cx, cy) = self.clip_axes(style);
+        let (cx, cy) = self.clip_axes(id, style);
         if !cx && !cy {
             return None;
         }
@@ -222,11 +220,13 @@ impl LayoutContext<'_> {
             let contains = s.display != Display::Contents
                 && match escaping {
                     Position::Absolute => s.contains_absolute(),
-                    Position::Fixed => s.contains_fixed(),
+                    Position::Fixed => {
+                        s.contains_fixed_at(self.dom.document_element() == Some(ancestor))
+                    }
                     _ => true,
                 };
             if contains {
-                let (cx, cy) = self.clip_axes(s);
+                let (cx, cy) = self.clip_axes(ancestor, s);
                 if cx || cy {
                     clippers.push(ancestor);
                 }

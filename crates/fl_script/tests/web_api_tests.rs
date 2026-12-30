@@ -926,3 +926,441 @@ fn device_pixel_ratio_comes_from_the_host() {
         assert_eq!(read(bad), "1,number");
     }
 }
+
+#[test]
+fn scroll_writes_cannot_reuse_a_previous_layout_after_the_sync_limit() {
+    let config = ScriptConfig {
+        max_sync_layouts: 1,
+        ..Default::default()
+    };
+    let (mut s, calls) = layout_session_with(GEOMETRY_DOC, config);
+    eval(
+        &mut s,
+        r#"
+        var box=document.getElementById('bar'), item=document.getElementById('s');
+        box.getBoundingClientRect();
+        box.setAttribute('data-wide','1');
+        item.scrollIntoView();
+        window.scrollTo(0,75);
+        box.scrollTop=20;
+        'finished'
+    "#,
+    );
+    let html = s.serialize_html().unwrap();
+    assert!(!html.contains(viewport_attr()), "{html}");
+    assert!(!html.contains(scroll_attr()), "{html}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // 下一次宿主调用重新获得布局预算，外部几何提供者仍可按旧接口实现。
+    eval(&mut s, "item.scrollIntoView();'ok'");
+    assert!(s
+        .serialize_html()
+        .unwrap()
+        .contains(&format!("{}=\"0 52\"", viewport_attr())));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn parsed_details_notify_after_scripts_and_keep_independent_trees_exclusive() {
+    let html = r#"<details id=a name=g open></details><details id=b name=g open></details>
+        <template><details name=g open></details><details name=g open></details></template>
+        <div id=results></div>
+        <script>
+        var changes = [];
+        document.addEventListener('toggle', e => {
+            changes.push(e.target.id + ':' + e.oldState + '>' + e.newState);
+        }, true);
+        var count = root => root.querySelectorAll('details[open]').length;
+        var parsed = new DOMParser().parseFromString(
+          '<details name=g open></details><details name=g open></details>', 'text/html');
+        var start = [changes.length, count(document), count(parsed),
+                     count(document.querySelector('template').content)].join();
+        </script>"#;
+    let mut s = session(html);
+    assert!(s.run_document_scripts().unwrap().errors.is_empty());
+    assert_eq!(eval(&mut s, "start"), "0,1,1,1");
+    assert_eq!(
+        eval(&mut s, "changes.splice(0).join()"),
+        "a:closed>open,b:closed>closed"
+    );
+    eval(
+        &mut s,
+        r#"document.getElementById('results').innerHTML =
+            '<details id=c open></details><details id=d name=g open></details>'"#,
+    );
+    s.settle_timers().unwrap();
+    assert_eq!(
+        eval(&mut s, "changes.join()"),
+        "c:closed>open,d:closed>closed"
+    );
+}
+
+#[test]
+fn details_tasks_are_not_script_timers_and_ignore_replaced_builtins() {
+    let mut s = session("<details></details>");
+    let summary = eval(
+        &mut s,
+        r#"
+        var d = document.querySelector('details'), changes = [];
+        d.ontoggle = e => changes.push(e.newState);
+        window.Boolean = () => false;
+        d.open = true;
+        var id = setTimeout(() => changes.push('timer'), 0);
+        clearTimeout(1);
+        var invalid = false;
+        try {
+            Reflect.set(d, 'open', false, {_id:d._id});
+        } catch (e) { invalid = e instanceof TypeError; }
+        [d.open, id, invalid].join()
+        "#,
+    );
+    assert_eq!(summary, "true,1,true");
+    s.settle_timers().unwrap();
+    assert_eq!(eval(&mut s, "changes.join()"), "open");
+}
+
+#[test]
+fn details_mutual_exclusion_survives_an_exhausted_task_queue() {
+    let config = ScriptConfig {
+        max_timers: 1,
+        ..Default::default()
+    };
+    let mut s = ScriptSession::new(
+        "<details id=a name=g></details><details id=b name=g></details>",
+        config.clone(),
+    )
+    .unwrap();
+    let flags = eval(
+        &mut s,
+        r#"
+        var [a,b] = document.querySelectorAll('details'), log = [];
+        document.addEventListener('toggle', e => log.push(e.target.id), true);
+        a.open = true;
+        a.open = false;
+        a.open = true;
+        b.open = true;
+        [a.open,b.open].join()
+        "#,
+    );
+    assert_eq!(flags, "false,true");
+    let errors = s.take_script_errors().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("折叠通知"));
+    s.settle_timers().unwrap();
+    assert_eq!(eval(&mut s, "log.join()"), "a");
+    // 初始展开项每个元素一条，由节点配额约束，超过单次投递上限也不使文档加载失败。
+    let mut s =
+        ScriptSession::new("<details open></details><details open></details>", config).unwrap();
+    eval(
+        &mut s,
+        "var log = []; document.addEventListener('toggle', e => log.push(e.newState), true);
+         setTimeout(() => log.push('timer'), 0)",
+    );
+    s.settle_timers().unwrap();
+    assert_eq!(eval(&mut s, "log.join()"), "open,timer");
+    let errors = s.take_script_errors().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("折叠通知"));
+    s.settle_timers().unwrap();
+    assert_eq!(eval(&mut s, "log.join()"), "open,timer,open");
+    assert!(s.take_script_errors().unwrap().is_empty());
+}
+
+#[test]
+fn details_tasks_do_not_consume_the_script_settlement() {
+    const MAX: usize = 10_000;
+    for count in [256, 257, 1000, MAX + 1] {
+        let html = format!(
+            "{}<script>var log = [], toggles = 0;
+             document.addEventListener('toggle', () => toggles++, true);
+             setTimeout(() => log.push('timer', toggles), 0)</script>",
+            "<details open></details>".repeat(count)
+        );
+        let config = ScriptConfig {
+            enforce_call_time_limit: false,
+            ..Default::default()
+        };
+        let mut s = ScriptSession::new(&html, config).unwrap();
+        let errors = s.run_document_scripts().unwrap().errors;
+        assert_eq!(errors.len(), usize::from(count > MAX), "{errors:?}");
+        s.settle_timers().unwrap();
+        assert_eq!(
+            eval(&mut s, "log.concat(toggles).join()"),
+            format!("timer,{},{count}", count.min(MAX))
+        );
+    }
+}
+
+/// 没有监听器的通知不进入脚本。执行步只随文档线性增长，不会耗尽墙钟或执行步预算。
+#[test]
+fn unobserved_details_tasks_stay_cheap_and_attribute_handlers_still_run() {
+    let html = format!(
+        "<div id=o></div>{}<details open id=last ontoggle='window.hit = event.newState'></details>",
+        "<details open></details>".repeat(10_000)
+    );
+    let mut s = session(&html);
+    let before = s.steps_used().unwrap();
+    assert!(s.run_document_scripts().unwrap().errors.is_empty());
+    s.settle_timers().unwrap();
+    // 逐条派发至少每条数百步，即数百万步。
+    let used = s.steps_used().unwrap() - before;
+    assert!(used < 1_000_000, "{used}");
+    assert_eq!(eval(&mut s, "window.hit"), "open");
+}
+
+/// 连续通知的样式变更合并为一次，但在下一个任务之前完成，过渡照常从旧值开始。
+#[test]
+fn style_changes_made_by_a_toggle_handler_settle_before_the_next_task() {
+    let mut s = session(
+        "<style>#o{opacity:0;transition:opacity 100ms linear}#o.on{opacity:1}</style>
+         <div id=o></div><details></details>",
+    );
+    eval(
+        &mut s,
+        "var log = [], o = document.getElementById('o'), d = document.querySelector('details');
+         for (const n of ['transitionrun', 'transitionend']) o.addEventListener(n, () => log.push(n));
+         d.ontoggle = () => { o.className = 'on'; };
+         d.open = true;
+         setTimeout(() => { log.push('running'); o.className = ''; }, 0)",
+    );
+    s.settle_timers().unwrap();
+    assert_eq!(
+        eval(&mut s, "log.filter(n => n !== 'transitionrun').join()"),
+        "running,transitionend"
+    );
+    assert!(eval(&mut s, "log.join()").contains("transitionrun"));
+}
+
+#[test]
+fn details_toggled_by_their_own_handler_are_bounded_and_not_lost() {
+    let mut s = session("<details></details>");
+    eval(
+        &mut s,
+        "var d = document.querySelector('details'), count = 0, timers = 0;
+         d.ontoggle = () => { count++; d.open = !d.open; };
+         d.open = true;
+         setTimeout(() => timers++, 0)",
+    );
+    // 1 条原始通知引出 1 条，另有 settle_max_steps = 256 条的固定名额，再加 1 个定时器。
+    assert_eq!(s.settle_timers().unwrap(), 259);
+    assert_eq!(eval(&mut s, "[count, timers].join()"), "258,1");
+    assert!(s.take_script_errors().unwrap().is_empty());
+    eval(&mut s, "d.ontoggle = () => count++");
+    assert_eq!(s.settle_timers().unwrap(), 1);
+    assert_eq!(eval(&mut s, "count"), "259");
+}
+
+#[test]
+fn cloning_an_open_details_queues_its_toggle_only_in_the_live_document() {
+    let mut s = session(
+        "<div id=a><details open></details><details></details>
+         <template><details open></details></template></div>
+         <template id=t><details open></details></template>",
+    );
+    s.settle_timers().unwrap();
+    eval(
+        &mut s,
+        "var log = [];
+         var watch = (root, tag) => { for (const d of root.querySelectorAll('details'))
+           d.ontoggle = e => log.push(tag + ':' + e.oldState + '>' + e.newState); return root; };
+         var a = document.getElementById('a'), t = document.getElementById('t').content;
+         var parsed = new DOMParser().parseFromString('<details open></details>', 'text/html');
+         var shallow = a.firstElementChild.cloneNode(false);
+         shallow.ontoggle = e => log.push('shallow:' + e.newState);
+         var deep = watch(a.cloneNode(true), 'deep');
+         watch(deep.querySelector('template').content, 'nested');
+         var inert = [watch(t.cloneNode(true), 'inert'), watch(parsed.body.cloneNode(true), 'inert')];
+         var imported = watch(document.importNode(t, true), 'import');
+         log.length",
+    );
+    s.settle_timers().unwrap();
+    assert_eq!(
+        eval(&mut s, "log.join()"),
+        "shallow:open,deep:closed>open,import:closed>open"
+    );
+}
+
+#[test]
+fn template_details_keep_inert_notifications_out_of_the_live_queue() {
+    let mut s = session("<template></template><details open name=g></details>");
+    s.run_document_scripts().unwrap();
+    let state = eval(
+        &mut s,
+        r#"
+        var box = document.querySelector('template'), events = [];
+        box.innerHTML = '<details name=g open></details><details name=g open></details>';
+        var [a,b] = box.content.querySelectorAll('details');
+        a.ontoggle = b.ontoggle = e => events.push(e.oldState + '>' + e.newState);
+        [a.open,b.open].join()
+        "#,
+    );
+    assert_eq!(state, "true,false");
+    s.settle_timers().unwrap();
+    assert_eq!(eval(&mut s, "events.length"), "0");
+    eval(&mut s, "document.body.appendChild(box.content)");
+    s.settle_timers().unwrap();
+    assert_eq!(eval(&mut s, "events.join()"), "open>closed");
+}
+
+#[test]
+fn summary_rechecks_the_parent_and_first_position_after_click_handlers() {
+    let mut s = session(
+        "<details><summary id=first><span>内容</span></summary></details><div id=other></div>",
+    );
+    let state = eval(
+        &mut s,
+        r#"
+        var details = document.querySelector('details');
+        var first = document.getElementById('first'), other = document.getElementById('other');
+        first.onclick = () => other.appendChild(first);
+        first.querySelector('span').click();
+        details.appendChild(first);
+        first.onclick = () => details.prepend(document.createElement('summary'));
+        first.click();
+        [details.open, other.hasAttribute('open')].join()
+        "#,
+    );
+    assert_eq!(state, "false,false");
+}
+
+#[test]
+fn details_coalesce_per_element_and_restart_after_delivery() {
+    let mut s = session("<details id=a></details><details id=b></details><div id=c></div>");
+    let initial = eval(
+        &mut s,
+        r#"
+        var a = document.querySelector('#a'), b = document.querySelector('#b'), log = [];
+        document.addEventListener('toggle', e => {
+            log.push([e.target.id, e.oldState, e.newState].join('/'));
+            if (e.target === b && b.open) b.open = false;
+        }, true);
+        a.open = true;
+        b.open = true;
+        a.removeAttribute('open');
+        a.removeAttribute('open');
+        document.querySelector('#c').setAttribute('open', '');
+        log.length
+        "#,
+    );
+    assert_eq!(initial, "0");
+    s.settle_timers().unwrap();
+    assert_eq!(
+        eval(&mut s, "log.join(',')"),
+        "b/closed/open,a/closed/closed,b/open/closed"
+    );
+}
+
+#[test]
+fn details_deliver_queued_state_to_removed_and_reinserted_elements() {
+    let mut s = session(
+        "<details id=a name=g><summary>A</summary></details>\
+         <details id=b name=g><summary>B</summary></details>",
+    );
+    let first = eval(
+        &mut s,
+        r#"
+        var a = document.getElementById('a'), b = document.getElementById('b');
+        var direct = [], captured = [];
+        for (const el of [a, b]) el.addEventListener('toggle', e =>
+          direct.push([e.target.id, e.oldState, e.newState, e.target.isConnected].join('/')));
+        document.addEventListener('toggle', e => captured.push(e.target.id), true);
+        var take = () => JSON.stringify([direct.splice(0), captured.splice(0)]);
+        a.open = true;
+        a.remove();
+        [a.open, a.isConnected, b.open, direct.length, captured.length].join('/')
+        "#,
+    );
+    assert_eq!(first, "true/false/false/0/0");
+    s.settle_timers().unwrap();
+    assert_eq!(eval(&mut s, "take()"), r#"[["a/closed/open/false"],[]]"#);
+
+    let reinsert = eval(
+        &mut s,
+        r#"
+        b.open = true;
+        document.body.insertBefore(a, b);
+        [a.open, a.isConnected, b.open, direct.length, captured.length].join('/')
+        "#,
+    );
+    assert_eq!(reinsert, "false/true/true/0/0");
+    s.settle_timers().unwrap();
+    assert_eq!(
+        eval(&mut s, "take()"),
+        r#"[["b/closed/open/true","a/open/closed/true"],["b","a"]]"#
+    );
+
+    assert_eq!(
+        eval(&mut s, "b.remove(); [b.open,b.isConnected].join('/')"),
+        "true/false"
+    );
+    s.settle_timers().unwrap();
+    assert_eq!(eval(&mut s, "take()"), "[[],[]]");
+}
+
+#[test]
+fn toggle_event_exposes_read_only_state_and_an_optional_element_source() {
+    let mut s = session("<details><summary>more</summary></details>");
+    let state = eval(
+        &mut s,
+        r#"
+        var summary = document.querySelector('summary');
+        var t = new ToggleEvent('toggle', {oldState:'closed',newState:'open',source:summary});
+        var blank = new ToggleEvent('toggle');
+        var err = '';
+        try { new ToggleEvent('toggle', {source:document}); } catch (e) { err = e.name; }
+        [t instanceof Event,t.source===summary,Reflect.set(t,'newState','bad'),t.newState,
+         blank.oldState,blank.newState,blank.source===null,err].join()
+        "#,
+    );
+    assert_eq!(state, "true,true,false,open,,,true,TypeError");
+}
+
+#[test]
+fn details_group_insertion_does_not_invoke_page_array_iteration() {
+    let mut s = session("<details id=a name=g open></details><div id=box></div>");
+    let state = eval(
+        &mut s,
+        r#"
+        var box = document.getElementById('box');
+        var original = Array.prototype[Symbol.iterator], calls = 0;
+        Array.prototype[Symbol.iterator] = function () {
+            calls++;
+            return original.call(this);
+        };
+        try {
+            box.innerHTML = '<details id=b name=g open></details><details id=c name=q open></details>' +
+                            '<details id=d name=q open></details>';
+        } finally {
+            Array.prototype[Symbol.iterator] = original;
+        }
+        calls + ':' + ['a','b','c','d'].map(id => Number(document.getElementById(id).open)).join('')
+        "#,
+    );
+    assert_eq!(state, "0:1010");
+}
+
+#[test]
+fn details_groups_resolve_before_inserted_scripts_and_observers() {
+    let mut s = session("<details id=first name=g open></details><div id=box></div>");
+    let state = eval(
+        &mut s,
+        r#"
+        var box = document.getElementById('box');
+        var first = document.getElementById('first');
+        var records = [];
+        new MutationObserver(rs => records.push(...rs.map(r => r.target.id)))
+          .observe(box, {attributes:true, subtree:true, attributeFilter:['open']});
+        box.innerHTML = '<details id=b name=g open></details><details name=q id=c open></details>' +
+                        '<details id=d name=q open></details><details open name=""></details>';
+        var flags = () => [...box.querySelectorAll('details')].map(el=>Number(el.open)).join('');
+        var before = flags(), other = document.createElement('section');
+        other.innerHTML = '<details name=g id=x open></details>';
+        var probe = document.createElement('script');
+        probe.textContent = 'window.insertedOpen = document.getElementById("x").open';
+        other.appendChild(probe);
+        box.replaceChild(other, document.getElementById('b'));
+        [before, flags(), first.open, window.insertedOpen].join('/')
+        "#,
+    );
+    assert_eq!(state, "0101/0101/true/false");
+    assert_eq!(eval(&mut s, "records.join(',')"), "b,d,x");
+}

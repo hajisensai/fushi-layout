@@ -16,6 +16,7 @@
 //     [--poll-seconds=120] [--max-running=1] [--wsl-distro=fl-local-ref] [--wsl-user=<user>] [--jobs=4]
 //     [--enable] [--once] [--dry-run] [--status]
 
+import { isEntryPoint } from './entry_point.mjs';
 import {
   existsSync,
   mkdirSync,
@@ -727,7 +728,7 @@ async function main() {
   return 0;
 }
 
-if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
+if (isEntryPoint(import.meta.url)) {
   main().then(
     (code) => process.exit(code),
     (e) => {

@@ -8,6 +8,14 @@ cargo run -p fl_engine -- conformance/corpus/smoke/japanese/neutral.html --viewp
 
 ## 资源与坐标
 
+在 Exact 模式下，非整数设备像素比会让原本重合的直角边分别参与两次抗锯齿。生成帧时，普通直角填充、实线框内外沿及矩形裁剪按同一条物理格线对齐。已映射的几何沿用 `transformed` 标记，避免再次按 CSS 像素取整。合并表格边线按中心线和交点独立确定归属。已有坐标变换、圆角和亚像素图元保留原始精度。此处理不改变布局转储或字形前进量。
+
+通过 `img` 展示 SVG 时，内部抗锯齿裁剪和矢量视口使用同一个矩形。小数设备原点下，不能只把裁剪框贴到整像素而留下原处的图像。外层 CSS 盒仍使用上述对齐规则。旋转或斜切的直角盒在绘制时先用双精度把局部原点并入变换，避免在大坐标抵消前分别转为单精度。
+
+分色实线框仍使用现有的 `push`、`box`、`pop` 表达。两端从同一外框和四个边宽推导裁剪带，逐条核对顺序、裁剪、变换、颜色与图层属性。圆角框可以省略零宽边，不能用透明度代替边宽。无法确认整组时按原指令逐条绘制。
+
+通用绘制端和 Windows Skia 共用圆角实线的内外轮廓、斜接和透明度分组。内半径按两个方向分别收缩，计算斜接后再将退化的弧转成直角。边宽已经过缩放时保留分数部分。相邻半透明边先在同一层内绘制，再合成一次。计算峰值图层预算时也要计入这些内部图层。两端各自完成光栅化，颜色混合和曲线抗锯齿仍可能有像素差异。
+
 - `schema` 必须为 `fl-display/2`（绘制端同时接受 `fl-display/1` 的旧帧：第 2 版对第 1 版只做加法）。视口 `viewport` 是 CSS 像素宽高。用 `dpr` 把视口、字形原点和尺寸映射为设备像素，画面裁剪到视口。所有颜色为直通 RGBA8。CSS Color 4 / 5 的颜色（`oklch()`、`lab()`、`color()`、`color-mix()`、相对颜色、`contrast-color()` 等）在引擎内按 Blink 与 skcms 的单精度运算转到 sRGB，不做色域映射，再按 Skia `Sk4f_toL32` 截到 [0, 255]，绘制端不需要再做颜色空间转换。颜色路径里 Blink 调 C 库的 `powf` / `cosf` / `sinf` / `atan2f` 按参考端 glibc 2.43 的实现逐位移植（`crates/fl_blur/src/glibc_mathf.rs`）。
 - 纯色的预乘见下节「半透明颜色的预乘」：`box`、`stroke`、`glyph_run` 与 `glyph_stroke` 可带可选的 `source`。
 - `fonts` 的数组下标是帧内编号。`sha256` 对加载到整形器的字体字节计算，WOFF 容器已解码。`face_index` 是文件内的字体索引，`family` 用于在本次注册表内查找。外部绘制端应以摘要与索引校验实际字体。帧只携带字体标识，跨进程时宿主仍需提供相同的文件。
@@ -161,6 +169,12 @@ L1（getBoundingClientRect）记录变换后四边形的包围盒；跨过投影
 - 对照导出 `export.rs`：路径、文本下标、转储元数据都只在这里算，是 fl_engine 里唯一依赖 `fl_tree` 的模块；
 - 绘制导出 `frame.rs`（本格式）与旧版 `display_list.rs`：都不引用 `fl_tree` 的类型。旧版显示列表的矩形改用 `fragments::Rect` 后 JSON 字段不变，`--display-list-out` 输出逐字节相同。
 
+容器查询与脚本读取也直接使用原生结果。连续排版和分页先交付 `NativeLayout`，只在最终需要转储时由 `export.rs` 转换。脚本按源 DOM 编号取样式、布局盒和变换后的片段，沿树自下而上合并溢出，跳过矩阵注入标记。每个子树只处理一次。
+
+[CSS Conditional Rules 5 的尺寸查询](https://www.w3.org/TR/css-conditional-5/#width)取容器的内容盒。[视觉变换](https://www.w3.org/TR/css-transforms-1/#transform-rendering)改变客户区包围盒，不改变查询尺寸。流内盒在分栏和分页前扣除边框、按包含块解析的内边距与滚动槽，脱流盒在定位后补测。级联依次稳定祖先依赖，按实际 DOM 高度校验收敛，遇到不收敛的布局报告错误。可见性观察只在解锁新节点时重排，解锁集合单调增长。
+
+[容器相对长度](https://www.w3.org/TR/css-contain-3/#container-lengths)在元素自身书写方向确定后求值。每个物理轴独立查找最近能提供该尺寸的祖先，缺少合格容器时才取小视口的对应尺寸。这样 `font-size:5cqi` 与 `writing-mode` 的声明顺序不影响结果。字号中的 `ch` 和 `ex` 用父级字体，其余长度用当前字体。[条件规则](https://www.w3.org/TR/css-conditional-3/#support-definition)和不支持项诊断与级联共用 [CSS 尺寸记号](https://www.w3.org/TR/css-syntax-3/#consume-a-numeric-token)的识别逻辑，只检验语法时不依赖当前容器或字体。字符串、图片地址、注释和标识符中的同形文字保持原样。
+
 Issue #58 的三个开放问题按最小且完整的方案定下，理由如下：
 
 | 问题 | 结论 | 理由 |
@@ -175,7 +189,7 @@ Issue #58 的三个开放问题按最小且完整的方案定下，理由如下�
 
 命令行默认使用 tiny-skia 和整形时的字形轮廓。可选的 Windows Skia 端通过本机字体栅格器绘制相同字形，两者均独立于浏览器。与 Chromium 的图片对照按 [L2](conformance.md) 执行。L3 始终用同一绘制端对 WPT 的两页作直接比较。CPU 结果不能代替 Flutter / Impeller 的最终截图。
 
-`clip-path` 的 `url()` 引用与行内框的 clip-path 尚未覆盖。效果图层尚未覆盖：`backdrop-filter` 的 Backdrop Root 只取最近一层父图层、`filter` 对视口外内容的取样；变换分组与子框架内 `url()` 滤镜只映射用户空间原点，滤镜图不随旋转、缩放变形；`blur()` 在旋转、斜切下按面积等效的各向同性标准差近似。也尚未覆盖 `background-clip: text`、3D 上下文内的深度排序、彩色字体图层、复杂 SVG 和所有渐变语法。字体样式匹配尚未覆盖 `@font-face` 的 `font-variation-settings` 描述符、`local()` 源与 `font` 简写。变换分组内投影的各向异性模糊只按面积等效半径近似。旧版 `--display-list-out`（已废弃，见下节）里子框架的条目按与帧相同的轴对齐映射并入，并按内容盒矩形在几何上裁剪（字形按原点取舍，旋转、斜切下不输出）。
+`clip-path` 的 `url()` 引用尚未覆盖。单行行内框的 clip-path 已生效，跨行拆分的行内框未核验。效果图层尚未覆盖：`backdrop-filter` 的 Backdrop Root 只取最近一层父图层、`filter` 对视口外内容的取样；变换分组与子框架内 `url()` 滤镜只映射用户空间原点，滤镜图不随旋转、缩放变形；`blur()` 在旋转、斜切下按面积等效的各向同性标准差近似。也尚未覆盖 `background-clip: text`（图片层不绘制，底色仍铺满边框盒）、3D 上下文内的深度排序、彩色字体图层、复杂 SVG 和所有渐变语法。字体样式匹配尚未覆盖 `@font-face` 的 `font-variation-settings` 描述符与 `local()` 源，`font` 简写已支持。变换分组内投影的各向异性模糊只按面积等效半径近似。旧版 `--display-list-out`（已废弃，见下节）里子框架的条目按与帧相同的轴对齐映射并入，并按内容盒矩形在几何上裁剪（字形按原点取舍，旋转、斜切下不输出）。
 
 ## 旧版显示列表的废弃
 

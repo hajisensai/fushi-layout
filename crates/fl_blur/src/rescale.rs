@@ -16,7 +16,7 @@
 //! 3. 低分辨率图上 σ' = min(σ / 实际缩放, 135)，照常用三次盒式模糊，输出区比所需多 1 像素，
 //!    结果去掉这 1 像素后带一个放大变换。
 //! 4. 放大发生在结果被画出时（`FilterResult::draw` → `drawSpecial` → `skcpu::Draw::drawBitmap`）：
-//!    抗锯齿地画图像边界经变换后的矩形（`SkScan::AntiFillRect`，24.8 定点覆盖率），着色器是子集上的
+//!    图像的矩形边界在定点范围内用 `SkScan::AntiFillRect`，越界用矩形路径。着色器是子集上的
 //!    kClamp 双线性（lowp），覆盖率经 `scale_1_float` 乘上。
 //!
 //! 本模块按上述顺序逐位移植，输出放大后的采样值与覆盖率，调用方可在两者之间插入
@@ -778,10 +778,8 @@ pub fn apply_coverage(v: u8, coverage: u8) -> u8 {
 
 /// `SkScalarToFixed` 再转 24.8（`SkFixedToFDot8`：`(x + 0x80) >> 8`）。
 ///
-/// Skia 里这一步不会溢出：`SkDraw::drawRect` 先查 `SkRectPriv::FitsInFixed(bbox)`（|坐标| ≤ 32767），
-/// 不满足就改走 `draw_rect_as_path`，到不了 `AntiFillRect`。本移植还没有那条路径分支，裁剪后坐标
-/// 可能超过 32767，`SkFloatToFixed` 饱和到 `SK_MaxS32FitsInFloat` 后再加 0x80 会越过 i32。
-/// 这里在 i64 中计算：32767 以内的结果与 Skia 逐位相同，超出时不溢出（结果按饱和值换算）。
+/// 正常绘制先由 `image_rect_coverage` 检查定点范围。即使单独调用时输入已经饱和，
+/// 也要在 i64 中加 0x80，避免越过 i32。
 fn fdot8(v: f32) -> i32 {
     let fixed = i64::from(saturate2int(v * 65536.0));
     ((fixed + 0x80) >> 8) as i32
@@ -874,6 +872,56 @@ fn anti_fill_rect(rect: Rect, clip: IRect, coverage: &mut [u8]) {
     }
     if b & 0xFF != 0 {
         scanline(&mut put, bot, b & 0xFF);
+    }
+}
+
+/// 覆盖率缓冲区只分配了裁剪区大小。先把整个矩形移到该区的局部坐标，避免远离原点的
+/// 小图层受整页长度影响。按 `Draw::drawRect` 在相交前检查四条边，不能先截短越界的路径。
+fn image_rect_coverage(rect: Rect, clip: IRect, coverage: &mut [u8]) {
+    if clip.is_empty() {
+        return;
+    }
+    let local = Rect {
+        l: rect.l - clip.left as f32,
+        t: rect.t - clip.top as f32,
+        r: rect.r - clip.left as f32,
+        b: rect.b - clip.top as f32,
+    };
+    let tile = IRect::new(0, 0, clip.width(), clip.height());
+    let bounds = [local.l, local.t, local.r, local.b];
+    if bounds.iter().all(|v| (-32767.0..=32767.0).contains(v)) {
+        anti_fill_rect(local, tile, coverage);
+    } else if !local.is_empty() && bounds.iter().all(|v| v.abs() <= f32::MAX * 0.25) {
+        fill_rect_path(local, tile, coverage);
+    }
+}
+
+/// `draw_rect_as_path` 中轴对齐矩形只有两条垂直扫描边。直接按 `SkAnalyticEdge::setLine`
+/// 和 `aaa_walk_convex_edges` 求其交面积，无需在 no_std 模糊核中引入整个路径库。
+/// 裁剪后 x 截断到 1/256 像素，y 吸附到 1/4 像素。用 i64 保存边坐标而非饱和到 16.16，
+/// 因而整行、整列不会在 32768 处截断。局部覆盖面积的分母是 65536。
+fn fill_rect_path(rect: Rect, tile: IRect, coverage: &mut [u8]) {
+    // 整数裁剪界即使超过 f32 连续整数区也不能向上取整。
+    let x = |v: f32| ((v * 256.0) as i64).clamp(0, i64::from(tile.right) << 8);
+    let y = |v: f32| (((v * 256.0) as i64).clamp(0, i64::from(tile.bottom) << 8) + 32) & !63;
+    let (l, t, r, b) = (x(rect.l), y(rect.t), x(rect.r), y(rect.b));
+    if l >= r || t >= b {
+        return;
+    }
+    let width = tile.width() as usize;
+    for row in (t >> 8)..=((b - 1) >> 8) {
+        let dy = b.min((row + 1) << 8) - t.max(row << 8);
+        let start = row as usize * width;
+        for col in (l >> 8)..=((r - 1) >> 8) {
+            let dx = r.min((col + 1) << 8) - l.max(col << 8);
+            let alpha = ((dx * dy * 255 + 32768) >> 16) as u8;
+            // 完整行直接交给 blitAntiRect，部分行经过游程累加器的 snapAlpha。
+            coverage[start + col as usize] = match alpha {
+                0..=7 if dy < 256 => 0,
+                248..=255 if dy < 256 => 255,
+                _ => alpha,
+            };
+        }
     }
 }
 
@@ -1116,7 +1164,7 @@ pub fn blur(layer: &Layer<'_>, sigma: [f32; 2], post: [f32; 2], output: IRect) -
             b: bh as f32,
         });
         let mut cov = vec![0u8; clip_dev.width() as usize * clip_dev.height() as usize];
-        anti_fill_rect(rect, clip_dev, &mut cov);
+        image_rect_coverage(rect, clip_dev, &mut cov);
         let sampler = if upscale_needs_highp(inverse, clip_dev) {
             Sampler::HighpClamp { outset: false }
         } else {
@@ -1221,7 +1269,7 @@ mod tests {
         assert_eq!(fdot8(40_000.0), 8_388_608);
         assert_eq!(fdot8(f32::MAX), 8_388_608);
         assert_eq!(fdot8(-40_000.0), -8_388_607);
-        // 宽于 32767 的裁剪区（Skia 在 drawRect 里改走路径光栅，本移植未覆盖）不再溢出。
+        // 单独测试低层扫描器的防溢出行为，实际绘制的越界分派另测。
         let clip = IRect::new(0, 0, 40_000, 1);
         let mut cov = vec![0u8; 40_000];
         anti_fill_rect(
@@ -1236,6 +1284,68 @@ mod tests {
         );
         assert_eq!(cov[0], 127);
         assert!(cov[1..32_767].iter().all(|&a| a == 255));
+    }
+
+    #[test]
+    fn image_rect_switches_before_clipping_and_rounds_like_the_convex_path() {
+        let limit = 32767_f32;
+        let past = f32::from_bits(limit.to_bits() + 1);
+        let clip = IRect::new(0, 0, 2, 2);
+        // fl_aaa 的通用路径扫描器给出的覆盖率。第一组在定点上限，仍走 AntiFillRect。
+        // 跨过任意一边时，先选路径再裁剪，部分行要计入四分之一像素纵向吸附。
+        for ([l, t, r, b], expected) in [
+            ([0.5, 0., limit, 1.], [127, 255, 0, 0]),
+            ([0.5, 0., past, 1.], [128, 255, 0, 0]),
+            ([-past, 0.37, 1.5, 1.37], [191, 96, 64, 32]),
+            ([0.5, -past, 2., 1.37], [128, 255, 32, 64]),
+            ([0.5, 0.37, 2., past], [96, 191, 128, 255]),
+            ([0.25, 0.37, 0.75, past], [96, 0, 128, 0]),
+            ([0.996, 0.25, past, 2.], [0, 191, 2, 255]),
+            ([past, 0.37, 40000., 1.37], [0; 4]),
+        ] {
+            let rect = Rect { l, t, r, b };
+            let mut cov = [0; 4];
+            image_rect_coverage(rect, clip, &mut cov);
+            assert_eq!(cov, expected, "{rect:?}");
+        }
+    }
+
+    #[test]
+    fn long_blur_keeps_both_ends_of_the_image_on_each_axis() {
+        // 缩小一半再放大两倍，常量长条关于中心对称。旧实现会清零最后 7232 个像素。
+        let n = 40_000;
+        for (w, h, sigma) in [(n, 1, [270., 0.]), (1, n, [0., 270.])] {
+            let mut pixels = [177, 99, 39, 231].repeat(n);
+            image::blur(&mut pixels, w, h, 4, sigma);
+            assert_eq!(&pixels[..4], &[89, 50, 20, 116]);
+            assert!(pixels.chunks_exact(4).eq(pixels.rchunks_exact(4)));
+            assert!(pixels.chunks_exact(4).all(|p| p[3] > 0));
+        }
+    }
+
+    #[test]
+    fn distant_blur_matches_the_same_region_rendered_on_its_own() {
+        // 负图层原点，长轴分数位移，短轴缩放。大画布与单独重画的尾段应完全相同。
+        let input = vec![255; 1024 * 8];
+        let layer = Layer {
+            pixels: &input,
+            bounds: IRect::new(-1024, 0, 0, 8),
+            channels: 1,
+        };
+        let paint =
+            |left| blur(&layer, [0., 270.], [-0.25, 0.], IRect::new(left, 0, 0, 8)).unwrap();
+        let full = paint(-40_000);
+        let end = paint(-1024);
+        assert_eq!(end.coverage[1023], 192);
+        assert_ne!(end.samples[1023], 0);
+        for (a, b) in [
+            (&full.coverage, &end.coverage),
+            (&full.samples, &end.samples),
+        ] {
+            for (line, crop) in a.chunks_exact(40_000).zip(b.chunks_exact(1024)) {
+                assert!(line.ends_with(crop));
+            }
+        }
     }
 
     #[test]

@@ -133,9 +133,18 @@ fn draw_inverse_inner(
     let _ = fl_aaa::draw::draw_path(surface.data_mut(), clip, &path, fill, &paint, ctm(dpr, xf));
 }
 
+/// 以文档原点为基准。offset 为缓冲区起点的整数 CSS 位移，viewport 为完整视口物理像素尺寸。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScrollGrid {
+    pub offset: [f64; 2],
+    pub viewport: [u32; 2],
+}
+
 /// 盒命令的绘制选项：cc 折叠进来的图层透明度、渗色规避方式与设备像素原点偏移。
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BoxPaint {
+    /// 完整的保留视口和局部补片必须生成相同的路径覆盖率。
+    pub(crate) grid: Option<ScrollGrid>,
     /// `PlaybackFoldingIterator` 把 `SaveLayerAlpha` 折进这次绘制时的 alpha（`None` 为不折叠）。
     pub(crate) fold_alpha: Option<f32>,
     /// `BackgroundBleedAvoidance`。
@@ -146,6 +155,51 @@ pub(crate) struct BoxPaint {
     pub(crate) transformed: bool,
     /// 画布左上角在整帧设备像素中的整数偏移（默认 `[0, 0]`）。
     pub(crate) origin: [i32; 2],
+}
+
+impl BoxPaint {
+    fn device(self, surface: &Pixmap) -> RasterClip {
+        let clip = RasterClip::device_at(
+            self.origin[0],
+            self.origin[1],
+            surface.width(),
+            surface.height(),
+        );
+        if let Some(grid) = self.grid {
+            clip.crop_coverage(grid.viewport)
+        } else {
+            clip
+        }
+    }
+}
+
+/// 在固定的视口网格内构造圆角路径，避免当前补片的起点影响 f32 舍入。
+/// 与首屏相交的轴保留原坐标。更远的盒移到自身所在格，避免长章末尾丢失低位。
+/// 格子边界可能不是整数 CSS 像素。仅移动整数 CSS 部分，余数留在设备变换中。
+fn local_box(mut bounds: Bounds, mut opts: BoxPaint, dpr: f64) -> (Bounds, BoxPaint) {
+    let Some(grid) = opts.grid else {
+        return (bounds, opts);
+    };
+    let mut phase = [0.; 2];
+    for (axis, offset) in grid.offset.into_iter().enumerate() {
+        let start = bounds[axis] + offset;
+        let span = f64::from(grid.viewport[axis]).max(1.);
+        let base = if start * dpr >= span || start + bounds[axis + 2] <= 0. {
+            (start * dpr / span).floor() * span
+        } else {
+            0.
+        };
+        let css = (base / dpr).floor();
+        bounds[axis] = start - css;
+        // 整数 CSS 位移仍可能落在设备像素之间，不能截掉该段相位（负数亦同）。
+        let device = offset * dpr;
+        let pixel = device.floor();
+        opts.origin[axis] = opts.origin[axis].saturating_add((pixel - base) as i32);
+        phase[axis] = (css * dpr - base - (device - pixel)) as f32;
+    }
+    // 保留计划只接受平移，进入此处时轴向矩阵已折入 bounds。
+    opts.xf = Transform::from_translate(phase[0], phase[1]);
+    (bounds, opts)
 }
 
 /// `ScopedRasterFlags`：`flags.setAlphaf(flags.getAlphaf() · alpha)`（f32），之后 blitter 取
@@ -179,6 +233,29 @@ fn device_geometry(
     transformed: bool,
 ) -> (f64, Transform, Bounds, Radii, Option<[f64; 4]>) {
     let (bounds, radii, widths) = paint_hints::snapped_geometry(bounds, radii, widths, transformed);
+    // 整设备像素的外框和边宽必须在转成 f32 前还原。先在 CSS 坐标里用 f32
+    // 算描边中线再缩放，可能使右下角只有 254/255 的覆盖率，透出被遮住的底色。
+    // 要求从设备坐标反算能精确回到输入，不能把变换产生的亚像素当作舍入误差。
+    if transformed && xf.is_identity() && radii == [[0.; 2]; 4] && dpr.fract() != 0. {
+        let on_grid = |v: &f64| (v * dpr).round() / dpr == *v;
+        let [x, y, w, h] = bounds;
+        if [x, y, x + w, y + h].iter().all(on_grid) && widths.iter().flatten().all(on_grid) {
+            let pixel = |v: f64| (v * dpr).round();
+            let device = [
+                pixel(x),
+                pixel(y),
+                pixel(x + w) - pixel(x),
+                pixel(y + h) - pixel(y),
+            ];
+            return (
+                1.,
+                Transform::identity(),
+                device,
+                radii,
+                widths.map(|ws| ws.map(pixel)),
+            );
+        }
+    }
     (1., ctm(dpr, xf), bounds, radii, widths)
 }
 
@@ -204,6 +281,25 @@ pub(crate) fn round_rect(
     round_rect_with(surface, dpr, bounds, radii, widths, color, opts);
 }
 
+/// 各边分色的圆角环共用一组内外轮廓和当前补片的原点。
+pub(crate) fn rounded_border_group(
+    surface: &mut Pixmap,
+    dpr: f64,
+    group: &crate::frame::border_bands::Group,
+    opts: BoxPaint,
+) {
+    let r = group.rect;
+    let (bounds, opts) = local_box([r.x, r.y, r.width, r.height], opts, dpr);
+    border_sides::paint_ring(
+        surface,
+        opts.device(surface),
+        ctm(dpr, opts.xf),
+        bounds,
+        group,
+        false,
+    );
+}
+
 /// `round_rect` 带上 alpha 折叠与渗色规避（`kBackgroundBleedShrinkBackground` 时背景按半边宽
 /// 内缩；`kBackgroundBleedClipLayer` 由 `box_decoration_clip_layer` 处理）。
 pub(crate) fn round_rect_with(
@@ -219,13 +315,9 @@ pub(crate) fn round_rect_with(
     if color[3] == 0 {
         return;
     }
+    let (bounds, opts) = local_box(bounds, opts, dpr);
     let paint_color = fold_color(color, opts.fold_alpha);
-    let device = RasterClip::device_at(
-        opts.origin[0],
-        opts.origin[1],
-        surface.width(),
-        surface.height(),
-    );
+    let device = opts.device(surface);
     let (dpr, xf, bounds, radii, widths) =
         device_geometry(dpr, opts.xf, bounds, radii, widths, opts.transformed);
     let Some(widths) = widths else {
@@ -266,13 +358,9 @@ pub(crate) fn shrunk_background(
     if color[3] == 0 {
         return;
     }
+    let (bounds, opts) = local_box(bounds, opts, dpr);
     let paint_color = fold_color(color, opts.fold_alpha);
-    let device = RasterClip::device_at(
-        opts.origin[0],
-        opts.origin[1],
-        surface.width(),
-        surface.height(),
-    );
+    let device = opts.device(surface);
     let (dpr, xf, bounds, radii, widths) = device_geometry(
         dpr,
         opts.xf,
@@ -334,6 +422,11 @@ pub(crate) fn renderable([_, _, w, h]: Bounds, radii: Radii) -> bool {
         && r[1][1] + r[2][1] <= h
 }
 
+pub(crate) enum LayerBorders<'a> {
+    Pieces(&'a [BorderDraw]),
+    Ring(&'a crate::frame::border_bands::Group),
+}
+
 /// `kBackgroundBleedClipLayer`：`ClipContouredRect(PixelSnappedContouredBorder, AA)` 后
 /// `BeginLayer()`，背景按直角吸附矩形 `FillRect`（`is_rounded_fill` 为假），各边框部分改画
 /// 内框的反向填充（快速路径）或跳过外框裁剪（复杂路径），`EndLayer()` 按同一裁剪以 alpha 1
@@ -344,14 +437,17 @@ pub(crate) fn box_decoration_clip_layer(
     bounds: Bounds,
     radii: Radii,
     bg_color: [u8; 4],
-    borders: &[BorderDraw],
+    borders: LayerBorders,
     opts: BoxPaint,
 ) {
+    let band_xf = opts.xf;
+    let (bounds, opts) = local_box(bounds, opts, dpr);
     let (xf, transformed) = (opts.xf, opts.transformed);
     let (w, h) = (surface.width(), surface.height());
     let (cdpr, cxf, cbounds, cradii, _) =
         device_geometry(dpr, xf, bounds, radii, None, transformed);
-    let mut clip = RasterClip::device(w, h);
+    let open = opts.device(surface);
+    let mut clip = open.clone();
     let outer = sk_rrect(cbounds, cradii);
     if outer.kind == RRectType::Rect || outer.kind == RRectType::Empty {
         clip.clip_rect(
@@ -373,10 +469,21 @@ pub(crate) fn box_decoration_clip_layer(
     };
     // Skia `saveLayer` 的新图层设备有自己的裁剪栈，初始全开：层内绘制不受外框裁剪，
     // 只在 `restore` 时按外框裁剪回写一次（Chrome 158 / 真实 Skia 实测外沿只有一次 AA 覆盖）。
-    let open = RasterClip::device(w, h);
+    if clip.is_empty() {
+        return;
+    }
     if bg_color[3] != 0 {
         draw_rect(&mut layer, &open, cdpr, cxf, sk_rect(cbounds), bg_color);
     }
+    let borders = match borders {
+        LayerBorders::Ring(group) => {
+            // 外框在合层时只裁一次。内部仍需裁去内轮廓，并按相邻边颜色做斜接。
+            border_sides::paint_ring(&mut layer, open, cxf, cbounds, group, true);
+            restore_layer(surface, &layer, 1., &clip);
+            return;
+        }
+        LayerBorders::Pieces(draws) => draws,
+    };
     for &(band, widths, color) in borders {
         if color[3] == 0 {
             continue;
@@ -422,7 +529,7 @@ pub(crate) fn box_decoration_clip_layer(
                     1.,
                     Some((band_bounds, band_radii)),
                     None,
-                    xf,
+                    band_xf,
                     transformed,
                 );
             }
@@ -443,22 +550,6 @@ struct BorderBox {
 fn nearly_equal(a: f32, b: f32) -> bool {
     let fin = |v: f32| if v.is_finite() { v } else { 0. };
     (fin(a) - fin(b)).abs() <= 1. / 4096.
-}
-
-/// Blink 的内框半径（`FloatRoundedRect::Radii::Outset(−边宽)`）：每个维度大于 0 才减，结果经
-/// `gfx::SizeF` 钳制（不大于 8ε 记 0）。与 `inset_radii`（任一维塌缩则整角归零）不同。
-fn blink_inner_radii(radii: [[f32; 2]; 4], [t, r, b, l]: [f32; 4]) -> [[f32; 2]; 4] {
-    let trivial = 8. * f32::EPSILON;
-    let mut out = radii;
-    for (c, d) in out.iter_mut().zip([[l, t], [r, t], [r, b], [l, b]]) {
-        for (v, w) in c.iter_mut().zip(d) {
-            if *v > 0. {
-                let n = *v + -w;
-                *v = if n > trivial { n } else { 0. };
-            }
-        }
-    }
-    out
 }
 
 /// `GraphicsContext::FillDRRect` 的 `IsSimpleDRRect`：四边等宽、每个角外内半径都各向同性且
@@ -581,7 +672,7 @@ fn border(
             ((h - t - b) as f32).max(0.),
         ];
         let o_radii = radii.map(|[u, v]| [u as f32, v as f32]);
-        let i_radii = blink_inner_radii(o_radii, widths.map(|v| v as f32));
+        let i_radii = paint_hints::inner_radii(o_radii, widths.map(|v| v as f32));
         if bleed == Bleed::ClipLayer {
             // DrawBleedAdjustedDRRect(kBackgroundBleedClipLayer)：外框已裁在图层上。
             let i = i_rect;
@@ -859,7 +950,7 @@ pub(crate) fn restore_layer(
     if alpha == 0 || surface.width() != child.width() || surface.height() != child.height() {
         return;
     }
-    let b = clip.bounds();
+    let b = clip.buffer_bounds();
     let sw = surface.width() as usize;
     let sh = surface.height() as usize;
     let x0 = b.l.max(0) as usize;
@@ -1098,6 +1189,42 @@ pub(crate) fn stroke_round_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distant_scroll_cells_keep_subpixel_corners() {
+        // 超过单精度可逐个表示整数的范围，横竖两个轴分别覆盖正、负向滚动。
+        let draw = |offset: [f64; 2]| {
+            let mut surface = Pixmap::new(130, 120).unwrap();
+            let opts = BoxPaint {
+                grid: Some(ScrollGrid {
+                    offset,
+                    viewport: [130, 120],
+                }),
+                transformed: true,
+                ..BoxPaint::default()
+            };
+            round_rect_with(
+                &mut surface,
+                1.25,
+                [7.25, 8.625, 54.5, 57.25],
+                [[9.25, 13.625]; 4],
+                Some([1.5; 4]),
+                [78, 32, 148, 173],
+                opts,
+            );
+            surface
+        };
+        let first = draw([0., 0.]);
+        assert!(first.data().iter().any(|&v| v != 0));
+        for offset in [
+            [104. * 200_000., 0.],
+            [-104. * 200_000., 0.],
+            [0., 96. * 200_000.],
+            [0., -96. * 200_000.],
+        ] {
+            assert!(draw(offset).data() == first.data(), "{offset:?}");
+        }
+    }
 
     #[test]
     fn elliptical_ring_respects_asymmetric_widths() {
@@ -1344,7 +1471,7 @@ mod tests {
             rect,
             radii,
             [0, 0, 255, 255],
-            &[(None, [3.; 4], [255, 0, 0, 128])],
+            LayerBorders::Pieces(&[(None, [3.; 4], [255, 0, 0, 128])]),
             BoxPaint::default(),
         );
         let px = |x, y| s.pixel(x, y).unwrap();

@@ -94,6 +94,19 @@ impl LineFragments {
         self.open.insert(elem);
     }
 
+    /// 盒边在内容摆放之后才补记，并入与它相接的那一段。
+    pub(super) fn widen_box(&mut self, elem: NodeId, rect: Rect) {
+        let touches = |p: &&mut Rect| p.x <= rect.x + rect.width && rect.x <= p.x + p.width;
+        let part = self
+            .boxes
+            .get_mut(&elem)
+            .and_then(|parts| parts.iter_mut().rev().find(touches));
+        match part {
+            Some(part) => *part = union_rect(*part, rect),
+            None => self.record_box(elem, rect),
+        }
+    }
+
     /// 记录文本节点在当前槽写入的一个字素簇矩形。同一文本节点、同一双向段、
     /// 相邻槽（字体回退切开的整形段）属于同一个文本片段项。
     pub(super) fn record_text(&mut self, node: NodeId, cluster: usize, rect_idx: usize) {
@@ -219,8 +232,10 @@ impl LayoutContext<'_> {
     pub(super) fn inline_chain(&self, mut owner: NodeId, container: NodeId) -> Vec<NodeId> {
         let mut chain = Vec::new();
         while owner != container {
-            chain.push(owner);
-            let Some(parent) = self.dom.node(owner).parent else {
+            if self.style(owner).display != Display::Contents {
+                chain.push(owner);
+            }
+            let Some(parent) = self.box_parent(owner) else {
                 break;
             };
             owner = parent;
@@ -393,6 +408,7 @@ impl LayoutContext<'_> {
         flat_text_items(items, &mut flat);
         let mut current: Option<(NodeId, Vec<(usize, usize)>)> = None;
         let mut done: Vec<(NodeId, Vec<(usize, usize)>)> = Vec::new();
+        let runs = self.caret_runs.borrow();
         for (item, &count) in flat.iter().zip(before) {
             let Some(InlinePayload::Text {
                 text_node_id,
@@ -415,7 +431,14 @@ impl LayoutContext<'_> {
             }
             let id = (cluster_idx, count);
             match current.as_mut() {
-                Some((node, ids)) if *node == text_node_id => ids.push(id),
+                // 一个源节点可跨越多个视觉段。跨段合并会把中间其他节点的
+                // 可见文字纳入该节点的命中区域。
+                Some((node, ids))
+                    if *node == text_node_id
+                        && !runs.starts.contains(&(text_node_id, cluster_idx)) =>
+                {
+                    ids.push(id)
+                }
                 _ => {
                     done.extend(current.take());
                     current = Some((text_node_id, vec![id]));

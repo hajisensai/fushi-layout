@@ -40,6 +40,8 @@ pub use subframe_paint::affine;
 #[path = "border_line.rs"]
 pub(crate) mod border_line;
 pub use border_line::{BorderEdge, BorderLine};
+#[path = "border_bands.rs"]
+pub(crate) mod border_bands;
 #[path = "border_complex.rs"]
 mod border_complex;
 #[path = "border_measure.rs"]
@@ -351,6 +353,7 @@ pub enum Command {
 
 /// 竖排装饰线的矢量图样（虚线、圆点、波浪线）。资源与矩形在排版时生成，
 /// 物化时只按首个兼容矩形的最终位移平移，覆盖其后 `count` 个兼容矩形。
+#[derive(Clone)]
 pub(crate) struct VerticalPath {
     pub uri: String,
     pub rect: Rect,
@@ -371,7 +374,7 @@ fn is_zero_gap(gap: &[f64; 2]) -> bool {
 }
 
 type RasterResult = Result<Option<(Rect, tiny_skia::Pixmap)>, String>;
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) enum RasterMode {
     #[default]
     Portable,
@@ -383,6 +386,8 @@ type RasterTask = Box<dyn FnOnce(f64, [f64; 2], RasterMode) -> RasterResult>;
 // 旧的显示列表与新命令由同一次布局产生，旧调用方无需反序列化新格式。
 #[derive(Default)]
 pub(crate) struct Scene {
+    /// 生成内容的朗读片段。终排后移交宿主，不属于绘制命令。
+    pub(crate) speech: crate::style::generated::speech::Map,
     /// 不随视口平移的纯色画布前缀。只用于宿主保留的未分层帧，不进入帧协议。
     pub(crate) canvas_prefix: usize,
     pub(crate) mode: RasterMode,
@@ -435,6 +440,91 @@ pub(crate) fn snapped(rect: Rect, scale: f64) -> Rect {
         width: snap(rect.x + rect.width) - x,
         height: snap(rect.y + rect.height) - y,
     }
+}
+
+/// 对齐的是共享边，而不是各盒的位移或尺寸。相邻两块即使宽度一奇一偶，
+/// 交界处也只会得到同一条设备格线。内外沿都从原坐标映射，避免二次取整。
+fn align_device_edges(rect: &mut Rect, widths: Option<&mut [f64; 4]>, dpr: f64) -> bool {
+    let edges = [rect.y, rect.x + rect.width, rect.y + rect.height, rect.x];
+    if edges.iter().any(|v| v.fract() != 0.)
+        || widths
+            .as_ref()
+            .is_some_and(|w| w.iter().any(|v| v.fract() != 0.))
+    {
+        return false;
+    }
+    let outer = snapped(*rect, dpr);
+    let mut changed = outer != *rect;
+    if let Some(widths) = widths {
+        let snap = |v: f64| (v * dpr + 0.5).floor();
+        for ((w, edge), direction) in widths.iter_mut().zip(edges).zip([1., -1., -1., 1.]) {
+            let width = (snap(edge + direction * *w) - snap(edge)) * direction / dpr;
+            changed |= width != *w;
+            *w = width;
+        }
+    }
+    *rect = outer;
+    changed
+}
+
+fn uses_device_grid(dpr: f64) -> bool {
+    dpr >= 1.
+        && dpr.fract() != 0.
+        && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+}
+
+/// 仅对引擎生成的直角盒和矩形裁剪使用设备网格。布局、字形和装饰线保留各自的精度。
+/// 已映射的几何不再按 CSS 像素取整。一般变换组仍处在局部坐标系内，整组跳过。
+fn align_publication_boxes(
+    commands: &mut [Command],
+    dpr: f64,
+    native_joins: bool,
+) -> Result<(), String> {
+    if !uses_device_grid(dpr) {
+        return Ok(());
+    }
+    let mut i = 0;
+    while i < commands.len() {
+        if matches!(&commands[i], Command::Push { clip: Some(_), .. }) {
+            if let Some(group) = border_bands::Group::read(&commands[i..]) {
+                // 圆角的四边由两端共同还原，剪带不能独立吸附而偏离圆弧。
+                if native_joins || group.radii != [[0.; 2]; 4] {
+                    let count = group.command_count;
+                    group.align(&mut commands[i..i + count], dpr);
+                    i += count;
+                    continue;
+                }
+            }
+        }
+        match &mut commands[i] {
+            Command::PushTransform { .. } => i = crate::transform_raster::group_end(commands, i)?,
+            Command::Box {
+                rect,
+                radii,
+                widths,
+                transformed,
+                bleed: None,
+                ..
+            } if !*transformed && *radii == [[0.; 2]; 4] => {
+                *transformed = align_device_edges(rect, widths.as_mut(), dpr);
+            }
+            Command::Push {
+                clip:
+                    Some(Clip {
+                        rect,
+                        radii,
+                        transform: None,
+                    }),
+                transformed,
+                ..
+            } if !*transformed && *radii == [[0.; 2]; 4] => {
+                *transformed = align_device_edges(rect, None, dpr);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 fn mix_border(a: [u8; 4], b: [u8; 4], coverage: f64) -> [u8; 4] {
@@ -620,6 +710,16 @@ impl Scene {
         self.background_item_source(rect, radii, color, None, transformed);
     }
 
+    /// 网格线段已经按共同的中心线和交点分配了覆盖区。逐段再吸附两侧
+    /// 会改变线宽并把窄线移出所属网格。保留线段的原始覆盖率与交点归属。
+    pub(crate) fn grid_segment(&mut self, rect: Rect, color: [u8; 4]) {
+        let start = self.command_count();
+        self.box_item(snapped(rect, 1.), [[0.; 2]; 4], None, color);
+        if uses_device_grid(self.dpr) {
+            self.mark_transformed(start);
+        }
+    }
+
     /// 给 `start` 之后录下、尚无源色的盒与描边补上光栅流水线源色：颜色等于表中某个量化色时
     /// 取对应的源色（见 docs/display.md「光栅流水线源色」）。边框按 Blink 展开成多条盒、分色带与
     /// 点线描边，这些图元都用同一条边的颜色，Chrome 对它们一样按 `SkPaint` 的浮点色选绘制器；
@@ -694,23 +794,13 @@ impl Scene {
         // 与 skia_border::Ring::from_commands 的识别条件一致；不满足时仍走下面的分色带。
         let native = self.native_border_joins() && w > l + r && h > t + b;
         if radii != [[0.; 2]; 4] || native {
-            let bands = [
-                [x, y, w, t],
-                [x + w - r, y + t, r, h - t - b],
-                [x, y + h - b, w, b],
-                [x, y + t, l, h - t - b],
-            ];
-            for (i, [x, y, width, height]) in bands.into_iter().enumerate() {
+            for (i, band) in border_bands::rects(rect, widths).into_iter().enumerate() {
                 // 直角原生路径要四条带齐全，skia_border 才能识别整圈边框并按边画斜接。
-                if (width <= 0. || height <= 0. || colors[i][3] == 0) && radii != [[0.; 2]; 4] {
+                if (band.width <= 0. || band.height <= 0. || colors[i][3] == 0)
+                    && radii != [[0.; 2]; 4]
+                {
                     continue;
                 }
-                let band = Rect {
-                    x,
-                    y,
-                    width,
-                    height,
-                };
                 self.commands.push(Command::Push {
                     opacity: 1.,
                     clip: Some(Clip {
@@ -987,7 +1077,8 @@ impl Scene {
                     transform: None,
                 }),
                 fold: false,
-                transformed: false,
+                // 内层视口必须和紧随的矢量图使用同一矩形。单独吸附会切掉边缘采样。
+                transformed: uses_device_grid(self.dpr),
             });
         }
         self.image(src, rect);
@@ -1284,6 +1375,8 @@ impl Scene {
             windows_marks::align(&mut self, registry)?;
         }
         self.materialize(dpr, viewport, mode)?;
+        let native_joins = self.native_border_joins();
+        align_publication_boxes(&mut self.commands, dpr, native_joins)?;
         // 单独合成的滚动内容没有可靠的 RGB 底色。用现有透明组明确表达隔离，
         // 即使组的不透明度为 1，也不能在其内部预混 LCD 子像素颜色。
         #[cfg(all(windows, feature = "windows-skia"))]
@@ -1351,13 +1444,14 @@ impl Scene {
 }
 
 /// 区分常规装饰片段与首像素的部分遮挡，剪裁在最终设备坐标中进行。
+#[derive(Clone)]
 pub(crate) enum InkClip {
     Segment([bool; 2]),
     Leading(f64),
 }
 
 /// 以文本节点为单位索引，匿名块位移只影响块内的字形。试排可以按检查点撤回。
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct PaintRuns {
     #[cfg(all(windows, feature = "windows-skia"))]
     vertical_marks: BTreeMap<usize, [f64; 2]>,
@@ -1383,6 +1477,7 @@ pub(crate) struct PaintRuns {
 type GlyphStrokePaint = (f64, [u8; 4], Option<[f32; 4]>);
 
 /// 排版时的视觉顺序和两套输出中对应的槽位。不能跨越绘制层、延迟图片或行边界。
+#[derive(Clone)]
 struct EmittedGlyphs {
     line: usize,
     visual: usize,

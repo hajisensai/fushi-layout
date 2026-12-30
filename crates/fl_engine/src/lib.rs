@@ -12,7 +12,9 @@ mod glyph_mask;
 mod layers;
 mod painter;
 mod raster_cache;
+mod text_update;
 pub use raster_cache::RasterCache;
+pub use text_update::TextUpdate;
 #[cfg(all(windows, feature = "windows-skia"))]
 mod skia_painter;
 mod styled_stroke;
@@ -27,7 +29,7 @@ pub mod display_list;
 pub mod document_mode;
 pub mod dom;
 mod export;
-pub use export::ScrollPlan;
+pub use export::{EmbeddedDocument, ScrollPlan};
 pub mod font_features;
 pub mod fonts;
 pub mod fragments;
@@ -51,6 +53,7 @@ pub mod pixel_snap;
 mod rotated_surface;
 pub mod ruby;
 pub mod script_layout;
+pub mod scroll_context;
 pub mod style;
 pub mod subframe;
 pub mod text;
@@ -165,7 +168,7 @@ pub fn render_html_with_lang(
 
 /// 原生分页渲染：返回与 [`render_html`] 相同格式的显示列表与布局树，外加各页的页盒与页面区域。
 ///
-/// **新增 API，需 Maintainer 评审**（docs/pagination.md「页盒（分页上下文）」）。以加法方式新增，
+/// **正式公共接口**（GOVERNANCE.md 裁定 R4，用法见 docs/pagination.md「原生分页入口」）。以加法方式扩展，
 /// 不改动 [`RenderOptions`]：其视口尺寸在这里是 `@page { size: auto }` 时的页盒尺寸，
 /// `@page` 的 `size` 与 `margin` 决定页盒与页面区域，排版视口是页面区域。
 pub fn render_html_paged(

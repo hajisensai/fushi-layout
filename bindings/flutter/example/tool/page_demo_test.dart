@@ -1,22 +1,144 @@
-import 'dart:io';
-import 'dart:ui' show SemanticsAction;
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi_layout/flow.dart';
 import 'package:fushi_layout/session.dart';
 import 'package:fushi_layout/spread.dart';
 import 'package:fl_view_example/page_demo.dart';
-import 'package:fl_view_example/preview_transport.dart';
+import 'reader_transport.dart';
+import 'tracked_transports.dart';
 
 void main() {
+  testWidgets('窄屏换主题和显示密度保留分页位置、旧书签与连续流正文', (tester) async {
+    final tracked = TrackedTransports();
+    Future<FlTransport> connect() => tracked.watch(connectReader());
+    final page = find.byType(FlSpreadView);
+    final stream = find.byType(FlFlowView);
+    FlNativePage current() => tester.widget<FlSpreadView>(page).spread.first;
+    FlFlowView flow() => tester.widget<FlFlowView>(stream);
+    Future<void> until(bool Function() done) async {
+      final elapsed = Stopwatch()..start();
+      while (!done()) {
+        if (elapsed.elapsed > const Duration(seconds: 25)) {
+          fail(
+              '阅读器更新超时 ${tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).join(" ")}');
+        }
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump(const Duration(milliseconds: 30));
+      }
+    }
+
+    Future<void> background(ui.Image image, int rgba,
+        {bool pageBorder = false}) async {
+      final bytes = (await tester.runAsync(
+          () => image.toByteData(format: ui.ImageByteFormat.rawRgba)))!;
+      int matches = 0;
+      for (int i = 0; i < bytes.lengthInBytes; i += 4) {
+        if (bytes.getUint32(i) == rgba) matches++;
+      }
+      expect(matches, greaterThan(image.width * image.height ~/ 2),
+          reason: '切换后的正文图片应以对应纸色为主');
+      if (pageBorder) {
+        // 342 × 2.75 = 940.5。底色须铺满末列，不能在白色画布上只覆盖半个像素。
+        for (int y = 0; y < image.height; y++) {
+          final right = ((y + 1) * image.width - 1) * 4;
+          expect(bytes.getUint32(right), rgba, reason: '第 $y 行的末列没有铺满纸色');
+        }
+      }
+    }
+
+    Future<void> choose(String text) async {
+      await tester.tap(find.byTooltip('阅读主题'));
+      await tester.pumpAndSettle();
+      await tester
+          .tap(find.widgetWithText(CheckedPopupMenuItem<ReaderPaper>, text));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+    }
+
+    await tester.binding.setSurfaceSize(const Size(360, 740));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final ratio = ValueNotifier(2.75);
+    addTearDown(ratio.dispose);
+    await tester.pumpWidget(MaterialApp(
+        home: ValueListenableBuilder<double>(
+      valueListenable: ratio,
+      builder: (context, dpr, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(devicePixelRatio: dpr),
+        child: child!,
+      ),
+      child: PageDemo(connect: connect, initialPaired: false),
+    )));
+    await until(() => page.evaluate().isNotEmpty);
+    expect(current().dpr, 2.75);
+    await background(current().image, 0xfffdf5ff);
+    final paragraph =
+        current().semantics.firstWhere((item) => item.label.contains('木门后'));
+    final image = find.byWidgetPredicate(
+        (widget) => widget is RawImage && widget.image == current().image);
+    await tester.tap(find.text('存书签'));
+    await tester.pump();
+    expect(find.text('已保存本次会话书签'), findsOneWidget);
+    final box = tester.getRect(image);
+    final point = paragraph.bounds.center;
+    await tester.tapAt(box.topLeft +
+        Offset(
+          point.dx * box.width / current().size.width,
+          point.dy * box.height / current().size.height,
+        ));
+    await until(() => tester.widget<FlSpreadView>(page).picks.isNotEmpty);
+    expect(find.textContaining('值班员捧着'), findsOneWidget);
+    expect(tester.getRect(image), box, reason: '两行选句提示不能移动正文或改变拖选坐标');
+    await tester.tap(find.text('下一屏'));
+    await until(() => current().index == 1);
+    final anchor = current().first!.anchor.toJson();
+    await tester.tap(find.text('存书签'));
+    await tester.pump();
+    final before = current();
+    await choose('深色');
+    await until(() => current() != before);
+    expect(current().first!.anchor.toJson(), anchor);
+    await background(current().image, 0x121212ff, pageBorder: true);
+    ratio.value = 2;
+    await tester.pump();
+    ratio.value = 2.5;
+    await tester.pump();
+    await until(() => current().dpr == 2.5);
+    expect(current().first!.anchor.toJson(), anchor);
+    await background(current().image, 0x121212ff);
+    await tester.tap(find.text('上一屏'));
+    await until(() => current().index == 0);
+    await tester.tap(find.text('回书签'));
+    await until(() => current().index == 1);
+    expect(current().first!.anchor.toJson(), anchor);
+    await tester.tap(find.byTooltip('连续阅读'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await until(() => stream.evaluate().isNotEmpty);
+    expect(flow().reader.settings.theme, 'dark');
+    await background(flow().viewport.active.raster.image, 0x121212ff);
+    await tester.tap(find.text('下一屏'));
+    await until(() => !flow().viewport.atStart);
+    final offset = flow().viewport.offset;
+    await choose('纸色');
+    await until(() => flow().reader.settings.theme == 'sepia');
+    expect(flow().viewport.offset, closeTo(offset, 1));
+    await background(flow().viewport.active.raster.image, 0xf4ecd8ff);
+    await tester.tap(find.text('切到竖排'));
+    await until(() => flow().reader.vertical);
+    expect(flow().reader.settings.theme, 'sepia');
+    await background(flow().viewport.active.raster.image, 0xf4ecd8ff);
+    await tester.pumpWidget(const SizedBox());
+    await until(() => tracked.done);
+    tracked.verify();
+  });
+
   testWidgets('原生对开缩放后点击、跨缝拖选、翻页和跨方向书签', (tester) async {
     await tester.binding.setSurfaceSize(const Size(940, 710));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    final root = Directory.current.parent.parent.parent.path;
-    Future<FlTransport> connect() => PreviewTransport.start(
-        executable: Platform.environment['FL_TEST_EXE'] ??
-            '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}',
-        resourceRoot:
-            Platform.environment['FL_TEST_FONTS'] ?? '$root/conformance/fonts');
+    final processes = TrackedTransports();
+    Future<FlTransport> connect() => processes.watch(connectReader());
     await tester.pumpWidget(MaterialApp(home: PageDemo(connect: connect)));
     final view = find.byType(FlSpreadView);
     FlSpreadView current() => tester.widget<FlSpreadView>(view);
@@ -105,8 +227,8 @@ void main() {
     final link = tester.semantics
         .simulatedAccessibilityTraversal()
         .singleWhere((n) => n.label == '河岸小站' && n.flagsCollection.isLink);
-    expect(link.getSemanticsData().hasAction(SemanticsAction.tap), true);
-    link.owner!.performAction(link.id, SemanticsAction.tap);
+    expect(link.getSemanticsData().hasAction(ui.SemanticsAction.tap), true);
+    link.owner!.performAction(link.id, ui.SemanticsAction.tap);
     await until(() => find.text('旧线笔记').evaluate().isNotEmpty);
     await turn('返回原文');
     final firstChapter = spread().first.first!.anchor.chapter;
@@ -127,17 +249,11 @@ void main() {
     expect(spread().first.first!.anchor.chapter, firstChapter);
     expect(spread().first.index, 0);
     await tester.pumpWidget(const SizedBox());
-    await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 100)));
-    await tester.pump();
+    await until(() => processes.done);
+    processes.verify();
   });
   testWidgets('奇数末页保留空白侧，空白和中缝不会命中文字', (tester) async {
-    final root = Directory.current.parent.parent.parent.path;
-    final transport = (await tester.runAsync(() => PreviewTransport.start(
-        executable: Platform.environment['FL_TEST_EXE'] ??
-            '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}',
-        resourceRoot: Platform.environment['FL_TEST_FONTS'] ??
-            '$root/conformance/fonts')))!;
+    final transport = (await tester.runAsync(connectReader))!;
     final session = FlSession(transport);
     addTearDown(session.close);
     final raster = (await tester.runAsync(() => session.loadChapter(

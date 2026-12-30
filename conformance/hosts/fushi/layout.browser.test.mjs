@@ -24,6 +24,7 @@ const chrome = process.env.CHROME ?? '';
 const engine = process.env.FL_ENGINE ?? '';
 const differ = join(dirname(engine), process.platform === 'win32' ? 'fl-conformance.exe' : 'fl-conformance');
 const fonts = new URL('../../fonts/fonts.css', import.meta.url).href;
+const fontRoot = fileURLToPath(new URL('../../fonts/', import.meta.url));
 const extractor = fileURLToPath(new URL('../../reference/extract.mjs', import.meta.url));
 // 参考答案由本机 Chrome 当场生成，引擎按本机平台的字体后端对齐。
 const glyphMetrics = resolveGlyphMetrics({ env: process.env.FL_GLYPH_METRICS, referencePlatform: process.platform });
@@ -57,7 +58,7 @@ test('原创宿主几何对照（行内断行、选择器、列表、表格和�
     await t.test(name, () => {
       const file = name + '.html';
       const act = join(dir, name + '.json');
-      run(engine, [join(input, file), '--case-id', file, '--glyph-metrics', glyphMetrics, '--out', act]);
+      run(engine, [join(input, file), '--case-id', file, '--resource-root', fontRoot, '--glyph-metrics', glyphMetrics, '--out', act]);
       run(differ, ['diff', join(ref, name, variant + '.json'), act]);
     });
   }

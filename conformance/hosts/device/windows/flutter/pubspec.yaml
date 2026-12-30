@@ -1,0 +1,13 @@
+name: fl_bench
+publish_to: none
+environment:
+  sdk: '>=3.5.0 <4.0.0'
+dependencies:
+  crypto: 3.0.8
+  flutter:
+    sdk: flutter
+  fushi_layout:
+    path: ../../../bindings/flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter

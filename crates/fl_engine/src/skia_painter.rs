@@ -13,6 +13,7 @@ use crate::{
     },
     images::Image,
     style::inset_radii,
+    transform_raster::Space,
 };
 use skia_safe::{
     font::Edging, images, surfaces, AlphaType, Canvas, Color, ColorType, Data, Font, FontHinting,
@@ -283,6 +284,26 @@ fn draw_centered_stroke(canvas: &Canvas, dpr: f64, pair: &[Command]) -> Result<b
         canvas.restore_to_count(save);
     })?;
     Ok(true)
+}
+
+/// 仅在本次直角盒绘制期间替换设备矩阵，保留现有裁剪、图层和源色状态。
+/// 同一盒的背景和描边必须使用同一个局部原点。
+fn with_box_origin(
+    canvas: &Canvas,
+    dpr: f64,
+    space: Option<Space>,
+    rect: Bounds,
+    draw: impl FnOnce(Bounds),
+) {
+    let Some((local, xf)) = space.and_then(|s| s.local_box(rect, dpr)) else {
+        return draw(rect);
+    };
+    let count = canvas.save();
+    canvas.set_matrix(&skia_safe::M44::from(Matrix::new_all(
+        xf.sx, xf.kx, xf.tx, xf.ky, xf.sy, xf.ty, 0., 0., 1.,
+    )));
+    draw(local);
+    canvas.restore_to_count(count);
 }
 
 fn draw_box(
@@ -622,6 +643,7 @@ fn draw_glyphs(
 /// 投影已按进入时的画布矩阵映射（偏移经线性部分，模糊按行列式平方根，同通用绘制端）。
 enum Saved {
     Save(usize),
+    Transform(usize, Option<Space>),
     Shadow(Vec<DropShadow>),
     /// fl-display/2 `push_effect`：独立透明表面，出栈时滤镜后按透明度与混合模式合成。
     /// 滤镜同投影，已按进入时的画布矩阵映射。
@@ -1090,6 +1112,8 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
     let mut patterns = skia_svg::PatternCache::default();
     let mut instances = BTreeMap::new();
     let mut saves: Vec<Saved> = Vec::new();
+    // SkCanvas 本身只保留单精度矩阵。保留同一栈的双精度仿射，用于按局部原点画盒。
+    let mut affine_space = Some(Space::IDENTITY);
     // 与 `saves` 平行：该层是否开了透明图层（含投影图层的独立表面）。Skia 在透明图层里不出 LCD 文字。
     let mut layered: Vec<bool> = Vec::new();
     let mut consumed = None;
@@ -1116,8 +1140,20 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
         };
         match command {
             Command::Push { opacity, clip, .. } => {
-                if skia_border::draw(canvas, dpr, &commands[index..])? {
-                    next_index = index + 12;
+                // 合并不得越过背景图层的结束位置，也不能在外框已经裁剪后再裁一次。
+                let end = clip_layer.map_or(commands.len(), |(end, ..)| end);
+                let outer = clip_layer.map(|(_, _, rect, radii)| (rect, radii));
+                if let Some(group) = crate::frame::border_bands::Group::read(&commands[index..end])
+                {
+                    if group.radii != [[0.; 2]; 4] {
+                        crate::border_sides::check_layer_budget(
+                            &group.colors,
+                            pixels,
+                            saves.len() + usize::from(outer.is_some()),
+                        )?;
+                    }
+                    skia_border::draw(canvas, dpr, &group, outer)?;
+                    next_index = index + group.command_count;
                     continue;
                 }
                 if pixels * (saves.len() as u64 + 2) > 128 * 1024 * 1024 {
@@ -1168,7 +1204,8 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                 }
                 // 命令坐标是 CSS px、绘制时乘 DPR，所以设备矩阵为 S(dpr)·M·S(1/dpr)。
                 // 没有合成层的仿射分组与 Blink 一样把矩阵并入画布，在变换下直接绘制。
-                saves.push(Saved::Save(canvas.save()));
+                saves.push(Saved::Transform(canvas.save(), affine_space));
+                affine_space = affine_space.and_then(|current| current.then(m));
                 layered.push(false);
                 let d = dpr as f32;
                 let k = |v: f64| v as f32;
@@ -1243,6 +1280,10 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                 layered.pop();
                 match saves.pop().ok_or("图层栈下溢")? {
                     Saved::Save(count) => {
+                        canvas.restore_to_count(count);
+                    }
+                    Saved::Transform(count, previous) => {
+                        affine_space = previous;
                         canvas.restore_to_count(count);
                     }
                     Saved::Shadow(shadows) => {
@@ -1409,6 +1450,7 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                 }
                 // 同一外框不透明填充后紧接另一不透明填充或边框，不能在两次
                 // source-over 之间透出被完全覆盖的颜色。边框环和内沿各自保持独立的几何。
+                let box_space = affine_space.filter(|_| bleed.is_none() && clip_layer.is_none());
                 if widths.is_none() && *radii == [[0.; 2]; 4] {
                     if let Some((offset, stroke, ink)) = next_cover(&commands[index + 1..], rect) {
                         let Some([t, r, b, l]) = stroke else {
@@ -1418,14 +1460,16 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                         // 先画边框再填内侧会在非整数 DPR 下把画布颜色混入内沿。
                         if color[3] == 255 && [t, r, b, l] != [t; 4] {
                             consumed = Some(index + 1 + offset);
-                            let inside = Bounds {
-                                x: rect.x + l,
-                                y: rect.y + t,
-                                width: rect.width - l - r,
-                                height: rect.height - t - b,
-                            };
-                            draw_box(canvas, dpr, *rect, *radii, stroke, ink);
-                            draw_box(canvas, dpr, inside, *radii, None, *color);
+                            with_box_origin(canvas, dpr, box_space, *rect, |outer| {
+                                let inside = Bounds {
+                                    x: outer.x + l,
+                                    y: outer.y + t,
+                                    width: outer.width - l - r,
+                                    height: outer.height - t - b,
+                                };
+                                draw_box(canvas, dpr, outer, *radii, stroke, ink);
+                                draw_box(canvas, dpr, inside, *radii, None, *color);
+                            });
                             continue;
                         }
                     }
@@ -1463,7 +1507,9 @@ fn render(frame: &Frame, fonts: &FontRegistry, opaque: bool) -> Result<Pixmap, S
                         target.restore_to_count(save);
                     })?;
                 } else {
-                    draw_box(canvas, dpr, *rect, *radii, *widths, *color)
+                    with_box_origin(canvas, dpr, box_space, *rect, |local| {
+                        draw_box(canvas, dpr, local, *radii, *widths, *color);
+                    });
                 }
             }
             Command::Image { resource, rect } => draw_image(

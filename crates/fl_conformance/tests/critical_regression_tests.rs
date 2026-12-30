@@ -84,6 +84,28 @@ fn repository_critical_manifest_is_valid_and_codeowners_protected() {
 }
 
 #[test]
+fn critical_manifest_must_cover_each_core_variant() {
+    let root = repo_root();
+    let conf = root.join("conformance");
+    let text = fs::read_to_string(conf.join("critical_regressions.toml")).unwrap();
+    let original = critical::CriticalManifest::from_toml(&text).unwrap();
+    let matrix_text = fs::read_to_string(conf.join("matrix.toml")).unwrap();
+    let config = fl_conformance::matrix::MatrixConfig::from_toml(&matrix_text).unwrap();
+    let core = fl_conformance::matrix::expand(&config, true).unwrap();
+    assert!(!core.is_empty());
+    for variant in core {
+        let mut manifest = original.clone();
+        for entry in &mut manifest.entries {
+            entry.variants.retain(|v| v != &variant.id);
+        }
+        manifest.entries.retain(|e| !e.variants.is_empty());
+        let errors = critical::validate_manifest(&manifest, &conf, Some(&root)).unwrap();
+        let expected = format!("关键回归清单未覆盖核心组合：{}", variant.id);
+        assert!(errors.contains(&expected), "未报告 {expected}：{errors:?}");
+    }
+}
+
+#[test]
 fn critical_guard_passes_baseline_and_blocks_missing_and_regression() {
     let root = repo_root();
     let text =
@@ -97,6 +119,11 @@ fn critical_guard_passes_baseline_and_blocks_missing_and_regression() {
     let ok_report = critical::check_results(&manifest, &baseline_checks);
     assert!(ok_report.ok, "基线应通过：{ok_report:?}");
     assert_eq!(ok_report.blocking_passed, ok_report.blocking_total);
+    assert_eq!(ok_report.passed_checks.len(), ok_report.blocking_passed);
+    for entry in &ok_report.unpassed_entries {
+        assert_eq!(entry.pixels_by_variant.len(), entry.total_variants);
+        assert!(entry.pixels_by_variant.values().all(|&px| px == 42));
+    }
     assert!(ok_report.blocking_total >= 20);
     assert!(ok_report.unpassed_total > 0);
     assert_eq!(ok_report.unpassed_still_failing, ok_report.unpassed_total);
@@ -162,6 +189,26 @@ fn critical_guard_passes_baseline_and_blocks_missing_and_regression() {
     assert_eq!(mu_report.missing.len(), 1);
     assert_eq!(mu_report.missing[0].entry_id, unpassed_entry.id);
 
+    // 非阻断项也不能把工具故障、缺测或自相矛盾的记录当作普通像素差异。
+    for (pass, pixels) in [(false, None), (false, Some(0)), (true, Some(42))] {
+        let mut inconsistent = baseline_checks.clone();
+        let row = inconsistent
+            .results
+            .iter_mut()
+            .find(|row| {
+                row.id == unpassed_entry.case_id && row.variant == unpassed_entry.variants[0]
+            })
+            .unwrap();
+        row.pass = pass;
+        row.failed_pixels = pixels;
+        let report = critical::check_results(&manifest, &inconsistent);
+        assert!(!report.ok);
+        assert!(report.fatal_errors.iter().any(|s| s.contains("像素统计")));
+    }
+    let mut absent = baseline_json.clone();
+    absent.as_object_mut().unwrap().remove("failures");
+    assert!(critical::EngineChecksFile::from_json(&absent.to_string()).is_err());
+
     // 5. 未通过条目全部转绿 → 不阻断，但出现在 promotion_candidates 提示评审升级
     let mut promoted = baseline_json.clone();
     for row in promoted["results"].as_array_mut().unwrap() {
@@ -193,6 +240,27 @@ fn critical_guard_passes_baseline_and_blocks_missing_and_regression() {
     let inc_report = critical::check_results(&manifest, &incomplete_checks);
     assert!(!inc_report.ok, "未完整结束的 engine-checks.json 必须阻断");
     assert!(!inc_report.fatal_errors.is_empty());
+}
+
+#[test]
+fn critical_check_requires_distinct_and_nonempty_evidence() {
+    let text =
+        fs::read_to_string(repo_root().join("conformance/critical_regressions.toml")).unwrap();
+    let mut manifest = critical::CriticalManifest::from_toml(&text).unwrap();
+    let mut checks: critical::EngineChecksFile =
+        serde_json::from_value(build_baseline_engine_checks(&manifest)).unwrap();
+    checks.results.push(checks.results[0].clone());
+    assert!(!critical::check_results(&manifest, &checks).ok);
+    checks.results.last_mut().unwrap().level = "unknown".to_owned();
+    assert!(!critical::check_results(&manifest, &checks).ok);
+    checks.results.pop();
+    assert!(critical::check_results(&manifest, &checks).ok);
+    manifest.entries.push(manifest.entries[0].clone());
+    assert!(!critical::check_results(&manifest, &checks).ok);
+    manifest.entries.last_mut().unwrap().variants.clear();
+    assert!(!critical::check_results(&manifest, &checks).ok);
+    manifest.entries.clear();
+    assert!(!critical::check_results(&manifest, &checks).ok);
 }
 
 #[test]

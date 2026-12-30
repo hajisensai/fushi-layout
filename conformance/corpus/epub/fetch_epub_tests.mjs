@@ -13,6 +13,7 @@
 //     --out              输出目录，默认 conformance/out/epub-tests
 //     --group            只打包某一组（layout / pagination / reading-order），可重复
 //     --check-upstream   忽略缓存重新下载全部文件，逐个比对摘要（升级提交前后手动跑）
+import { isEntryPoint } from '../../../tools/entry_point.mjs';
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -22,7 +23,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CONFORMANCE = path.resolve(HERE, "..", "..");
 export const MANIFEST_PATH = path.join(HERE, "epub-tests.json");
 export const GROUPS = ["layout", "pagination", "reading-order"];
-export const CHECKS = ["spine"];
+export const CHECKS = ["spine", "layout", "pagination"];
 const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -48,6 +49,11 @@ export function validateManifest(manifest) {
     if (!c.topic) errors.push(`${where}: 缺少 topic`);
     if (!Array.isArray(c.checks) || c.checks.some((k) => !CHECKS.includes(k))) {
       errors.push(`${where}: checks 只能取 ${CHECKS.join(" / ")}`);
+    }
+    if (Array.isArray(c.checks) &&
+        (new Set(c.checks).size !== c.checks.length ||
+        c.checks.some((tag) => tag !== "spine" && tag !== c.group))) {
+      errors.push(`${where}: 检查重复或与组别不符`);
     }
     const files = c.files ?? {};
     for (const required of ["mimetype", "META-INF/container.xml"]) {
@@ -221,7 +227,7 @@ async function main() {
   console.error(`${verb}：${index.length} 本 EPUB（提交 ${up.commit.slice(0, 12)}），目录 ${books}`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isEntryPoint(import.meta.url)) {
   main().catch((e) => {
     console.error(e.message);
     process.exit(1);

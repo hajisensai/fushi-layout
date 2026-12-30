@@ -1,6 +1,6 @@
 # 路线图：面向多语种出版级规范的需求重定与实施计划
 
-状态：**生效（2026-12-19 重定；阶段 0–4 多语种出版级核心排版能力已落地实现，当前推进阶段 5 宿主集成、对比台与真机切换）**。各语种排版细则见 [docs/typography-specs.md](typography-specs.md)，仲裁与切换规则见 [GOVERNANCE.md](../GOVERNANCE.md)。
+状态：**生效（2026-12-19 重定；阶段 0–4 多语种出版级核心排版能力已落地实现，当前推进阶段 5 宿主集成与真机切换）**。「已落地实现」指代码与自动化断言已合入，已知缺口见[实现审计](typography-audit.md)，不等于切换验收通过。六类内容目前都没有完成切换验收。各语种排版细则见 [docs/typography-specs.md](typography-specs.md)，仲裁、切换门槛与 2026-12-25 的七项裁定见 [GOVERNANCE.md](../GOVERNANCE.md#裁定记录)。
 
 ## 1. 核心目标
 
@@ -45,7 +45,7 @@
 - **R1-1 脚本感知字体分派与度量协调（已落地实现）**：已落地按 Unicode Script 路由与跨字体 `x-height` 视觉谐调（`fonts.rs` `x_height_ratio` 协调缩放）及多基线对齐。
 - **R1-2 语言标签透传与可变字体 `opsz`（已落地实现）**：已落地 `DomTree::set_default_lang` / `effective_lang`、引擎无破坏加法入口 `fl_engine::render_html_with_lang`、命令行 `--lang <bcp47>`、宿主 `View.default_lang` / JSON `Settings.default_lang` 透传（不覆盖显式 `lang`）以及可变字体光学字号轴 `opsz` 自动绑定（`font_match.rs`）。
 - **R1-3 线性光空间文本抗锯齿与笔画浓度补偿（已落地实现）**：已在 `glyph_mask.rs` 与 `painter.rs` 落地 `Platform::Publication`（`Exact` 后端默认启用），采用 sRGB 2.4 线性光纯灰阶抗锯齿渲染、无微调线性轮廓与明暗主题笔画浓度补偿，消除横向 RGB 彩边。
-- **R1-4 整形库升级评估（规划中）**：独立验证并评估 `rustybuzz` → `HarfRust` 迁移。
+- **R1-4 整形库升级评估** 已完成[锁定语料的并行对照](shaping-evaluation.md)。5 个竖排样本存在位置差异，保留当前实现。
 
 ### 阶段 2：第一梯队 —— JLREQ & CLREQ 出版级排版攻坚（已落地实现）
 - **T2-1 基本版面（`kihon-hanmen`）与行网格（`line_grid.rs`，已落地实现）**：落地 `compute_kihon_hanmen` 与 CSS `line-grid` / `line-snap` 行网格锁定，标准 `<ruby>` 与混排西文落入预设行间不撑裂行距。
@@ -71,6 +71,8 @@
 ---
 
 ## 4. 验收体系（V1–V4 + 宿主真机门禁）
+
+切换以下表加「可见正文不丢失」为准，细则见[切换门槛](../GOVERNANCE.md#切换门槛)。与 Chromium 的几何对照（Q0–Q3）和 `ratchet.json` 不是进度指标。[联测记录与剩余条件](integration-acceptance.md)按内容类型列出公开模板、阅读器书签、桌面绑定和发布验收各自的进度。
 
 | 维度 | 内容 | 门禁要求 |
 |---|---|---|

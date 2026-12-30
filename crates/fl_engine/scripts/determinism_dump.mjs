@@ -21,7 +21,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { availableParallelism } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compareDirs, compareManifests, joinPath, listHtml, manifestOf, renderRequest } from './determinism.mjs';
+import { assertRenderOutputs, compareDirs, compareManifests, joinPath, listHtml, manifestOf, renderRequest } from './determinism.mjs';
 import { parseBatch } from './ordered_jobs.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -128,6 +128,7 @@ function coreVariants(differ) {
       '--line-height', v.line_height, '--writing-mode', v.writing_mode, '--theme', v.theme, '--ui-scale', String(v.ui_scale)],
   }));
   if (!variants.length) fail('矩阵为空');
+  if (new Set(variants.map((v) => v.id)).size !== variants.length) fail('核心矩阵组合编号重复');
   return variants;
 }
 
@@ -170,6 +171,14 @@ async function dump(argv) {
     writeFileSync(join(opt.out, request.stem + '.error.txt'), normalizeError(String(row.error)) + '\n');
     console.log('渲染失败', request.stem);
   }
+  if (!failed.length) {
+    const stems = requests.map((r) => r.stem);
+    // Android 的产物由调用方在 dump 结束后拉回主机。所有平台在发布摘要前再次按原计划核对。
+    if (opt.engine !== join(repo, 'crates/fl_engine/scripts/android_engine.mjs')) {
+      assertRenderOutputs(opt.out, stems);
+    }
+    writeFileSync(join(opt.out, 'render-plan.json'), JSON.stringify(stems) + '\n');
+  }
   console.log(`${requests.length} 次渲染（${cases.length} 个用例 × ${variants.length} 组合 × ${BACKENDS.length} 组后端，含交互步），` +
     `失败 ${failed.length}，用时 ${((Date.now() - started) / 1000).toFixed(1)} s，输出 ${opt.out}`);
   return failed.length ? 1 : 0;
@@ -189,7 +198,11 @@ function compare(dirs) {
  */
 function manifest(args) {
   if (args.length !== 2) fail('用法：determinism_dump.mjs manifest <输出目录> <摘要文件>');
-  const files = manifestOf(resolve(args[0]));
+  const dir = resolve(args[0]);
+  assertRenderOutputs(dir, JSON.parse(readFileSync(join(dir, 'render-plan.json'), 'utf8')));
+  const files = manifestOf(dir);
+  // 渲染计划只用于检查完整性，摘要与原来的三类引擎产物保持兼容。
+  delete files['render-plan.json'];
   mkdirSync(dirname(resolve(args[1])), { recursive: true });
   writeFileSync(args[1], JSON.stringify(files, null, 1) + '\n');
   console.log(`${Object.keys(files).length} 个文件的摘要写入 ${args[1]}`);

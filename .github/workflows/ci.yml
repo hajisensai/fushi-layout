@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  # 与 tools/unit_status.mjs 严格同公式（fl-unit-v1），仅在尚未包含 tools/unit_status.mjs 的旧 PR 分支上回退使用。
+  # 与 tools/unit_status.mjs 严格同公式（fl-unit-v2），仅在尚未包含 tools/unit_status.mjs 的旧 PR 分支上回退使用。
   FL_UNIT_CHECK_FALLBACK: |
     const { createHash } = require('node:crypto');
     const { appendFileSync } = require('node:fs');
@@ -19,7 +19,7 @@ env:
     const unit = process.env.UNIT, sha = process.env.HEAD_SHA, repo = process.env.GITHUB_REPOSITORY;
     const readOnly = process.env.READ_ONLY === '--read-only';
     const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
-    const digest = createHash('sha256').update(`fl-unit-v1\n${unit}\n${tree}\n`).digest('hex').slice(0, 16);
+    const digest = createHash('sha256').update(`fl-unit-v2\n${unit}\n${tree}\n`).digest('hex').slice(0, 16);
     (async () => {
       let run = true;
       if (!readOnly) {
@@ -41,7 +41,7 @@ env:
     const { execFileSync } = require('node:child_process');
     const unit = process.env.UNIT, sha = process.env.HEAD_SHA, repo = process.env.GITHUB_REPOSITORY, expected = process.env.DIGEST;
     const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
-    const actual = createHash('sha256').update(`fl-unit-v1\n${unit}\n${tree}\n`).digest('hex').slice(0, 16);
+    const actual = createHash('sha256').update(`fl-unit-v2\n${unit}\n${tree}\n`).digest('hex').slice(0, 16);
     if (actual !== expected) throw new Error(`digest 漂移：期望 ${expected}，实际 ${actual}`);
     (async () => {
       const payload = { state: 'success', context: `fl-unit/${unit}`, description: `hosted: ${unit} green digest=${actual}`, target_url: process.env.RUN_URL };
@@ -151,6 +151,10 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.unit.outputs.run == 'true'
+        with:
+          node-version: 24
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.unit.outputs.run == 'true'
       - if: steps.unit.outputs.run == 'true'
@@ -181,7 +185,9 @@ jobs:
           node tools/third_party_notices.mjs --check
       - name: CI 与本机门工具单测
         if: steps.unit.outputs.run == 'true'
-        run: node --test tools/*.test.mjs
+        run: |
+          for f in tools/*.mjs; do node --check "$f"; done
+          node --test tools/*.test.mjs
       # fl_engine 的 cargo 级回归（如 cascade-important 的 Ahem 断言）读锁定字体，字体文件不入库。
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.unit.outputs.run == 'true'
@@ -193,7 +199,7 @@ jobs:
         timeout-minutes: 10
       # 含语言覆盖与登记源一致性守卫（repository_registry_is_complete）
       - if: steps.unit.outputs.run == 'true'
-        run: cargo test
+        run: cargo test --locked
       - name: 覆盖守卫 CLI 自检
         if: steps.unit.outputs.run == 'true'
         run: cargo run -q -p fl_conformance -- coverage conformance
@@ -315,6 +321,9 @@ jobs:
       - name: Windows 原生绘制端 clippy
         if: steps.unit.outputs.run == 'true'
         run: cargo clippy --locked --all-targets --features fl_engine/windows-skia -- -D warnings
+      - name: Windows 宿主工具链路径
+        if: steps.unit.outputs.run == 'true'
+        run: node --test bindings/flutter/native/toolchain.test.mjs
       - name: Windows 原生绘制与字体轴测试
         if: steps.unit.outputs.run == 'true'
         run: |
@@ -365,6 +374,18 @@ jobs:
         run: |
           dpr="$(echo 'import AppKit; print(Int(NSScreen.main?.backingScaleFactor ?? 1))' | swift -)"
           FL_WK_DPR="$dpr" FL_WK_HOST="$RUNNER_TEMP/wkhost" node --test conformance/reference/script_clock.browser.test.mjs
+      # 两个 macOS 检查共用同一次调度和检出，避免其中一路长时间排队后拿不到机器。
+      # 未涉及引擎的完整运行仍执行上面的 WebKit 测试，不产生确定性摘要。
+      - name: macOS ARM64 脚本、导入表和确定性转储
+        if: needs.changes.outputs.engine == 'true'
+        timeout-minutes: 60
+        uses: ./.github/actions/desktop-determinism
+        with:
+          platform: macos-arm64
+        env:
+          TARGET_ARGS: ''
+          FEATURE_ARGS: ''
+          BIN_DIR: target/release
 
   # 跨平台确定性：同一输入、同一选项在各平台、各架构、32 / 64 位构建上的 L1 转储、显示列表、fl-display/1 帧与
   # CPU 绘制的 PNG 必须逐字节相同（docs/conformance.md「跨平台确定性」）。每一路都是必需检查（见 PR 说明）。
@@ -384,7 +405,6 @@ jobs:
           - { name: windows-x86_64, os: windows-latest, target: '', features: '' }
           - { name: windows-i686, os: windows-latest, target: i686-pc-windows-msvc, features: '' }
           - { name: windows-x86_64-skia, os: windows-latest, target: '', features: fl_engine/windows-skia }
-          - { name: macos-arm64, os: macos-latest, target: '', features: '' }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -401,84 +421,17 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.name }}
-      - name: 32 位 Linux 的 C 工具链
-        if: matrix.target == 'i686-unknown-linux-gnu'
-        run: |
-          if dpkg -s gcc-multilib >/dev/null 2>&1; then echo "gcc-multilib 已安装"; else sudo apt-get update && sudo apt-get install -y gcc-multilib; fi
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: conformance/fonts/files
           key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
         timeout-minutes: 10
-      # 32 位两路跑 fl_script 的全部脚本测试（含 P12 的 NaN 载荷、确定性数学），其余平台只跑数学测试；
-      # 两种情况都核对实际执行数，过滤后 0 个也不会显示绿。
-      - name: QuickJS 脚本测试（32 位全量，其余平台确定性数学；核对执行数）
-        run: |
-          set -euo pipefail
-          if [[ "${{ matrix.target }}" == i686-* ]]; then
-            cargo test --locked --release $TARGET_ARGS -p fl_script --test script_tests 2>&1 | tee "$RUNNER_TEMP/script.log"
-            grep -q 'test nan_payload_survives_float64array_roundtrip ... ok' "$RUNNER_TEMP/script.log"
-            grep -q 'test math_functions_use_deterministic_libm ... ok' "$RUNNER_TEMP/script.log"
-            grep -Eq 'test result: ok\. [1-9][0-9]+ passed; 0 failed' "$RUNNER_TEMP/script.log"
-          else
-            cargo test --locked --release $TARGET_ARGS -p fl_script --test script_tests math_functions_use_deterministic_libm \
-              -- --exact 2>&1 | tee "$RUNNER_TEMP/script.log"
-            grep -Eq 'test result: ok\. 1 passed' "$RUNNER_TEMP/script.log"
-          fi
-      - run: cargo build --locked --release $TARGET_ARGS $FEATURE_ARGS -p fl_engine -p fl_conformance
-      # 链接结果层面的守卫：引擎二进制不得从平台 C 库导入超越函数与 fma（scripts/check_imports.mjs）。
-      # windows-skia 构建另给出 Skia 静态库：Skia 自身对 CRT 数学函数的引用归属原生绘制端（只在
-      # --painter windows-skia 下执行，比较的产物不经过它），其余禁用导入照样判红（check_imports.mjs 头注释）。
-      - name: 引擎导入表不含平台数学函数
-        env:
-          SKIA: ${{ contains(matrix.features, 'windows-skia') }}
-        run: |
-          set -euo pipefail
-          engine="$BIN_DIR/fl-engine"
-          [ -f "$engine.exe" ] && engine="$engine.exe"
-          native=()
-          if [ "$SKIA" = true ]; then
-            shopt -s nullglob
-            # cargo 1.100 起 build 目录改为 build/<包名>/<哈希>/，旧版是 build/<包名>-<哈希>/，两种都认。
-            for lib in "$BIN_DIR"/build/skia-bindings-*/out/skia/*.lib "$BIN_DIR"/build/skia-bindings/*/out/skia/*.lib; do native+=(--native-lib "$lib"); done
-            [ ${#native[@]} -gt 0 ] || { echo "找不到 skia-bindings 的静态库" >&2; exit 2; }
-          fi
-          # macOS 自带 bash 3.2 在 set -u 下展开空数组会报 unbound variable，用 ${a[@]+...} 写法。
-          node crates/fl_engine/scripts/check_imports.mjs "$engine" ${native[@]+"${native[@]}"}
-      - name: 引擎批量输出全部语料 × 核心矩阵（默认后端与 directwrite）
-        run: >-
-          node crates/fl_engine/scripts/determinism_dump.mjs dump --out determinism-out
-          --engine "$BIN_DIR/fl-engine" --differ "$BIN_DIR/fl-conformance" ${FL_JOBS:+--jobs "$FL_JOBS"}
-      # 先只上传摘要；全量产物暂存进本次运行专用的缓存，只有摘要不一致时 determinism-compare 才取回。
-      # 缓存键带上摘要的哈希（不用 run_attempt）：只重跑某一路时，内容不变就是同一个键，内容变了就是新键；
-      # determinism-compare 由摘要算出同样的键取回。
-      - name: 输出摘要与全量暂存
-        id: stash
-        run: |
-          set -euo pipefail
-          node crates/fl_engine/scripts/determinism_dump.mjs manifest determinism-out "determinism-hash/${{ matrix.name }}.json"
-          mkdir -p determinism-full
-          mv determinism-out "determinism-full/${{ matrix.name }}"
-          echo "digest=$(node crates/fl_engine/scripts/determinism_dump.mjs digest "determinism-hash/${{ matrix.name }}.json")" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: ./.github/actions/desktop-determinism
         with:
-          name: determinism-hash-${{ matrix.name }}
-          path: determinism-hash
-          if-no-files-found: error
-          retention-days: 7
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: determinism-full/${{ matrix.name }}
-          key: determinism-full-${{ github.run_id }}-${{ matrix.name }}-${{ steps.stash.outputs.digest }}
-          enableCrossOsArchive: true
+          platform: ${{ matrix.name }}
+          target: ${{ matrix.target }}
+          features: ${{ matrix.features }}
 
   # Android（bionic）：NDK 交叉编译四种原生目标。模拟器只实测 x86_64，
   # Linux 与 macOS 的原生 ARM 运行不计作 Android ARM 真机验收。
@@ -613,7 +566,7 @@ jobs:
   # 本 PR 没改引擎相关路径时矩阵被跳过，这里以成功结束并注明「已跳过」：分支保护的必需检查应设为本 job
   # （矩阵各路在跳过时不展开，不适合作必需检查）。
   determinism-compare:
-    needs: [changes, determinism, determinism-android]
+    needs: [changes, determinism, determinism-android, webkit-host]
     if: ${{ !cancelled() }}
     # 持有 actions: write（删缓存），固定用托管 runner，见文件头。
     runs-on: ubuntu-latest
@@ -630,6 +583,7 @@ jobs:
           FULL: ${{ needs.changes.outputs.full }}
           REASON: ${{ needs.changes.outputs.reason }}
           DESKTOP: ${{ needs.determinism.result }}
+          MACOS: ${{ needs.webkit-host.result }}
           ANDROID: ${{ needs.determinism-android.result }}
         run: |
           if [ "$CHANGES" != success ]; then
@@ -646,8 +600,8 @@ jobs:
             echo "run=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "$DESKTOP" != success ] || [ "$ANDROID" != success ]; then
-            echo "上游平台没有全部成功（determinism: $DESKTOP，determinism-android: $ANDROID），无法确认跨平台一致" >&2
+          if [ "$DESKTOP" != success ] || [ "$MACOS" != success ] || [ "$ANDROID" != success ]; then
+            echo "上游平台没有全部成功（determinism: $DESKTOP，webkit-host: $MACOS，determinism-android: $ANDROID），无法确认跨平台一致" >&2
             exit 1
           fi
           echo "run=true" >> "$GITHUB_OUTPUT"
@@ -857,36 +811,31 @@ jobs:
           node --check conformance/reference/extract_webkit.mjs
           node --check conformance/reference/compare_refs.mjs
           node --check conformance/reference/font_coverage.mjs
-          node --test conformance/reference/font_coverage.test.mjs conformance/reference/compare_refs.test.mjs
+          node --test conformance/reference/compare_refs.test.mjs
       - name: JS 工具语法检查与单测
         if: steps.unit.outputs.run == 'true'
         run: |
-          node --check conformance/fonts/fetch_fonts.mjs
-          node --check conformance/reference/extract.mjs
-          node --check conformance/reference/matrix_inject.mjs
-          node --check conformance/reference/common.mjs
-          node --check conformance/reference/steps.mjs
-          node --check conformance/reference/proc.mjs
-          node --check conformance/reference/script_clock.mjs
-          node --test conformance/reference/extract.test.mjs conformance/reference/matrix_inject.test.mjs conformance/reference/common.test.mjs conformance/reference/steps.test.mjs conformance/reference/proc.test.mjs conformance/reference/script_clock.test.mjs
-          node --test conformance/reference/batch.test.mjs conformance/fonts/fetch_fonts.test.mjs
-          for f in conformance/hosts/fushi/*.mjs; do node --check "$f"; done
-          node --test conformance/hosts/fushi/classify.test.mjs
-          for f in conformance/hosts/reader/*.mjs crates/fl_engine/scripts/*.mjs; do node --check "$f"; done
-          node --test conformance/hosts/reader/*.test.mjs crates/fl_engine/scripts/*.test.mjs conformance/reference/extract.stress.test.mjs
-          node --check conformance/corpus/epub/fetch_epub_tests.mjs
-          node --test conformance/corpus/epub/fetch_epub_tests.test.mjs
+          for f in conformance/reference/*.mjs conformance/fonts/*.mjs conformance/hosts/{fushi,reader,corpus,srs,device,device/windows}/*.mjs bindings/flutter/native/*.mjs crates/fl_engine/scripts/*.mjs conformance/corpus/epub/*.mjs; do node --check "$f"; done
+          # 锁定字体、真浏览器和原生宿主的用例留给各自依赖就绪后的步骤。
+          offline=()
+          for f in conformance/reference/*.test.mjs conformance/hosts/reader/*.test.mjs; do
+            case "$f" in
+              *.browser.test.mjs|*.locked.test.mjs|*/compare_refs.test.mjs) continue ;;
+              *) offline+=("$f") ;;
+            esac
+          done
+          node --test "${offline[@]}" conformance/fonts/*.test.mjs conformance/hosts/fushi/classify.test.mjs conformance/hosts/corpus/*.test.mjs conformance/hosts/srs/*.test.mjs conformance/hosts/device/windows/*.test.mjs bindings/flutter/native/*.test.mjs crates/fl_engine/scripts/*.test.mjs conformance/corpus/epub/*.test.mjs
       - uses: ./.github/actions/chrome-for-testing
         if: steps.unit.outputs.run == 'true'
       - name: 矩阵注入真浏览器测试（层叠优先级、fl-tree 路径）
         if: steps.unit.outputs.run == 'true'
-        run: node --test conformance/reference/matrix_inject.browser.test.mjs
+        run: node tools/ci_browser_tests.mjs conformance/reference/matrix_inject.browser.test.mjs
       - name: 交互步骤真浏览器测试（逐步输出、原生 toggle、类型校验）
         if: steps.unit.outputs.run == 'true'
-        run: node --test conformance/reference/steps.browser.test.mjs
+        run: node tools/ci_browser_tests.mjs conformance/reference/steps.browser.test.mjs
       - name: 提取器并发页面真浏览器测试（每个页面可见、能出帧）
         if: steps.unit.outputs.run == 'true'
-        run: node --test conformance/reference/extract.browser.test.mjs
+        run: node tools/ci_browser_tests.mjs conformance/reference/extract.browser.test.mjs
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.unit.outputs.run == 'true'
         with:
@@ -897,7 +846,7 @@ jobs:
         timeout-minutes: 10
       - name: 字体覆盖与宿主快照测试
         if: steps.unit.outputs.run == 'true'
-        run: node --test conformance/reference/font_coverage.locked.test.mjs conformance/hosts/fushi/fonts.test.mjs
+        run: node tools/ci_browser_tests.mjs conformance/reference/*.locked.test.mjs conformance/hosts/fushi/fonts.test.mjs
       # 用到词典语料（锁定字体），放在取字体之后。
       - name: 参考端虚拟时钟真浏览器测试（确定性、动画静止状态、子框架共用时钟、脚本链上限、外网与导航守卫）
         if: steps.unit.outputs.run == 'true'
@@ -1151,6 +1100,7 @@ jobs:
         if: steps.unit.outputs.run == 'true'
         run: |
           cargo build --locked --release -q -p fl_engine -p fl_conformance
+          cargo build --locked --release -q -p fl_host --example fl_view_host
           cargo test --release --locked -p fl_engine --no-run
       # tar 保留构建时的时间戳，reference 里 cargo 据此判为最新、不再编译。
       - name: 打包 release 构建产物
@@ -1297,10 +1247,13 @@ jobs:
           cat conformance/out/engine-summary.md >> "$GITHUB_STEP_SUMMARY"
           # V1/V2 与容器回归使用生产 Exact。浏览器文字差异归档，漏跑及工具错误阻断。
           cargo test --locked --release -p fl_engine --test typography_specs --test typography_v2_benchmark --test grid --test tables --test flex_baselines --test style_cascade_metrics
-          node --test tools/typography_workbench.test.mjs tools/verify_typography_run.test.mjs
-          FL_BROWSER_DIAGNOSTIC=1 FL_GLYPH_METRICS=exact FL_ENGINE="${CARGO_TARGET_DIR:-$PWD/target}/release/fl-engine" node --test conformance/hosts/fushi/snapshot.test.mjs conformance/hosts/fushi/layout.browser.test.mjs
+          node tools/ci_browser_tests.mjs tools/typography_workbench.test.mjs tools/verify_typography_run.test.mjs
+          release="${CARGO_TARGET_DIR:-$PWD/target}/release"
+          FL_BROWSER_DIAGNOSTIC=1 FL_GLYPH_METRICS=exact FL_ENGINE="$release/fl-engine" FL_VIEW_HOST="$release/examples/fl_view_host" \
+            node tools/ci_browser_tests.mjs conformance/hosts/fushi/snapshot*.test.mjs conformance/hosts/fushi/layout.browser.test.mjs conformance/hosts/reader/*.browser.test.mjs
           FL_BROWSER_DIAGNOSTIC=1 FL_GLYPH_METRICS=exact FL_REFERENCE_DIR="$PWD/conformance/out/engine-reference" FL_HYPHEN_DATA="$(dirname "$CHROME")/hyphen-data" \
             cargo test --release --locked -p fl_engine -- --ignored --show-output
+          FL_POPUP_PROFILE=release FL_POPUP_REQUIRE_EVIDENCE=1 node conformance/hosts/corpus/popup_breaks.mjs
           "${CARGO_TARGET_DIR:-target}/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json || { status=$?; [ "$status" -eq 1 ] || exit "$status"; echo "归档 L1 差异见报告"; }
       - name: V3 自绘回归与完整性守卫（G7，Chrome L2 单列）
         if: steps.unit.outputs.run == 'true'
@@ -1450,7 +1403,7 @@ jobs:
               }
               const missing = [];
               for (const unit of units) {
-                const want = createHash("sha256").update(`fl-unit-v1\n${unit}\n${treeSha}\n`).digest("hex").slice(0, 16);
+                const want = createHash("sha256").update(`fl-unit-v2\n${unit}\n${treeSha}\n`).digest("hex").slice(0, 16);
                 const hit = statuses.find(
                   (s) => s.context === `fl-unit/${unit}` && s.state === "success" && /(?:^|\s)digest=([0-9a-f]{16})(?=\s|$)/.exec(s.description || "")?.[1] === want,
                 );

@@ -26,11 +26,12 @@ use std::ops::Range;
 
 use super::{
     snap_layout_unit, BlockResult, DisplayItem, InlineItem, InlinePayload, LayoutContext, LineGeom,
-    MarginStrut, NodeId, PositionedGlyph, Rect, StyledFontSubrun, VerticalBlockResult, IDENTITY,
+    MarginStrut, NodeId, PositionedGlyph, Rect, StyledFontSubrun, VerticalBlockResult,
+    VerticalInlineSpace, IDENTITY,
 };
 use crate::style::overflow_style::{ClipBox, ContentVisibility, ScrollbarWidth, TextOverflow};
 use crate::style::{ComputedStyle, Direction, LengthOrAuto, Overflow, WritingMode};
-use crate::text::{ceil_layout_unit, is_vertical_upright, shape_run, ShapeOptions};
+use crate::text::{ceil_layout_unit, is_vertical_upright, ShapeOptions};
 
 /// 滚动条主题。决定真实滚动条是否占位，以及 `scrollbar-gutter` 的预留厚度。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -133,6 +134,8 @@ fn unit_fits(start: f64, end: f64, limit: f64, rtl: bool) -> bool {
 #[derive(Debug, Default)]
 pub(super) struct OverflowState {
     pub(super) theme: ScrollbarTheme,
+    pub(super) bars: BTreeMap<NodeId, super::scrollbar_paint::Bars>,
+    pub(super) viewport_bars: Option<super::scrollbar_paint::Bars>,
     clamp: Option<Clamp>,
     /// 被 `text-overflow` / line-clamp 省略号隐藏的原子行内盒（Blink `SetIsTruncated`）。
     pub(super) truncated: BTreeSet<NodeId>,
@@ -154,6 +157,21 @@ pub(super) struct OverflowState {
 }
 
 impl OverflowState {
+    /// 仅保留成行所需的溢出信息。绘制滚动条等页内状态由新布局重新生成。
+    pub(super) fn copy_flow(&self) -> Self {
+        Self {
+            clamp: self.clamp,
+            truncated: self.truncated.clone(),
+            skipped: self.skipped.clone(),
+            cv_observed: self.cv_observed.clone(),
+            lock_depth: self.lock_depth,
+            auto_scrollbar: self.auto_scrollbar.clone(),
+            glyph_units: self.glyph_units.clone(),
+            truncated_copy_starts: self.truncated_copy_starts.clone(),
+            ..Self::new(self.theme, self.cv_unlocked.clone())
+        }
+    }
+
     /// 单遍排版的初始状态：滚动条主题与此前各遍累积解锁的 `content-visibility: auto` 元素。
     pub(super) fn new(theme: ScrollbarTheme, cv_unlocked: BTreeSet<NodeId>) -> Self {
         Self {
@@ -318,19 +336,13 @@ impl LayoutContext<'_> {
         ) && !self.is_viewport_defining(id)
     }
 
-    /// Blink `Document::ViewportDefiningElement`：根元素；根为 visible 时其 body。
+    /// 视口的溢出来源不再建立本地滚动容器。
     pub(super) fn is_viewport_defining(&self, id: NodeId) -> bool {
-        let Some(root) = self.dom.document_element() else {
-            return false;
-        };
-        if id == root {
-            return true;
-        }
-        let root_style = self.style(root);
-        self.dom.tag_name(id) == Some("body")
-            && self.dom.node(id).parent == Some(root)
-            && !root_style.overflow_x.clips()
-            && !root_style.overflow_y.clips()
+        self.boxes.viewport.propagates(id, self.style(id))
+    }
+
+    pub(super) fn local_scroll_container(&self, id: NodeId, style: &ComputedStyle) -> bool {
+        self.boxes.viewport.local_scroll(id, style)
     }
 
     /// 块盒排版入口：在 [`Self::layout_block_box_flow`] 外处理 line-clamp 状态、
@@ -410,10 +422,9 @@ impl LayoutContext<'_> {
         id: NodeId,
         origin_x: f64,
         avail_y: f64,
-        containing_height: f64,
+        space: VerticalInlineSpace,
         is_bfc_root: bool,
         is_root_html: bool,
-        content_height_override: Option<f64>,
         parent_wm: WritingMode,
     ) -> VerticalBlockResult {
         let style = self.style(id);
@@ -443,23 +454,15 @@ impl LayoutContext<'_> {
         let clamped_before = self.overflow.clamp.is_some_and(|c| c.bottom.is_some());
         let outer_first = self.enter_past_clamp(clamped_before);
         let mut result = if table {
-            self.layout_vertical_table(
-                id,
-                origin_x,
-                avail_y,
-                containing_height,
-                is_bfc_root,
-                content_height_override,
-            )
+            self.layout_vertical_table(id, origin_x, avail_y, space, is_bfc_root)
         } else {
             self.layout_vertical_block_flow(
                 id,
                 origin_x,
                 avail_y,
-                containing_height,
+                space,
                 is_bfc_root,
                 is_root_html,
-                content_height_override,
                 parent_wm,
             )
         };
@@ -929,7 +932,10 @@ impl LayoutContext<'_> {
         } else {
             let effective_span = (line.edges.1 - line.edges.0 - line.hung_inline).max(0.0);
             let overflows = effective_span > line.line_width + ellipsis_eps();
-            if !overflows || !style.has_non_visible_overflow() {
+            if !overflows
+                || !style.has_non_visible_overflow()
+                || (self.is_viewport_defining(line.container_id) && !style.contains_paint())
+            {
                 return;
             }
             match &style.overflow_ext.text_overflow {
@@ -974,7 +980,10 @@ impl LayoutContext<'_> {
                     .find(|c| !c.is_control())
                     .is_some_and(is_vertical_upright));
         let lang = self.dom.effective_lang(line.container_id);
-        let run = shape_run(
+        let font = style
+            .pick_cluster(self.fonts, &text, Some(&self.face_pool))
+            .unwrap_or(font);
+        let run = style.font_emoji.shape(
             &text,
             font,
             ShapeOptions {
@@ -1228,6 +1237,7 @@ impl LayoutContext<'_> {
                     text: text.clone(),
                     item_indices: Vec::new(),
                     local_ranges: vec![(0, text.len())],
+                    word_breaks: Vec::new(),
                 };
                 self.paint_vertical_run(&[], &sub, &run, center_x, start, None);
             }
@@ -1423,11 +1433,15 @@ impl LayoutContext<'_> {
     }
 
     /// 绘制时的溢出裁剪轴：overflow 非 visible 的轴，paint 包含时两轴都裁剪。
-    pub(super) fn clip_axes(&self, style: &ComputedStyle) -> (bool, bool) {
+    pub(super) fn clip_axes(&self, id: NodeId, style: &ComputedStyle) -> (bool, bool) {
         if style.contains_paint() {
             return (true, true);
         }
-        (style.overflow_x.clips(), style.overflow_y.clips())
+        let axes = (style.overflow_x.clips(), style.overflow_y.clips());
+        if (axes.0 || axes.1) && self.is_viewport_defining(id) {
+            return (false, false);
+        }
+        axes
     }
 
     /// Blink `LayoutBox::OverflowClipRect` 中的 `overflow-clip-margin`：只在两轴均为

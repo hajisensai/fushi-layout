@@ -207,6 +207,7 @@ fn composite_in_space(
             render(
                 local,
                 &transform_raster::Target {
+                    grid: None,
                     cache: target.cache,
                     images: target.images,
                     faces: target.faces,
@@ -782,7 +783,7 @@ fn draw_raster_pipeline(
 }
 
 pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String> {
-    draw_on(frame, fonts, Some(Color::WHITE), None)
+    draw_on(frame, fonts, Some(Color::WHITE), None, None)
 }
 
 pub(crate) fn draw_cached(
@@ -790,7 +791,34 @@ pub(crate) fn draw_cached(
     fonts: &FontRegistry,
     cache: &crate::RasterCache,
 ) -> Result<Pixmap, String> {
-    draw_on(frame, fonts, Some(Color::WHITE), Some(cache))
+    draw_on(frame, fonts, Some(Color::WHITE), Some(cache), None)
+}
+
+impl crate::ScrollPlan {
+    /// 用同一套坐标和裁剪规则绘制滚动帧及其补片。仅静态、无图像且能整体平移的
+    /// 命令流可创建该计划。独立帧、动画和原生分页仍按整帧的设备坐标绘制。
+    /// position 是整帧的滚动位置，补片再加上片内起点，单位 CSS px。
+    pub fn rasterize(
+        &self,
+        frame: &Frame,
+        fonts: &FontRegistry,
+        position: [f64; 2],
+    ) -> Result<Pixmap, String> {
+        let offset: [f64; 2] = std::array::from_fn(|i| position[i] - self.base_scroll[i]);
+        if offset
+            .iter()
+            .any(|v| v.fract() != 0. || (*v * frame.dpr).fract() != 0.)
+        {
+            return Err("滚动位置与原视口的像素相位不一致".into());
+        }
+        // 相位只限制复用的两帧。网格必须锚定文档，同一滚动位置重新排版时也要
+        // 选中相同的格子，与第一次加载的位置无关。CSS 像素的小数部分留在盒内。
+        let grid = layers::ScrollGrid {
+            offset: position.map(f64::floor),
+            viewport: self.viewport,
+        };
+        draw_on(frame, fonts, Some(Color::WHITE), None, Some(grid))
+    }
 }
 
 /// 帧入口的结构校验（两个绘制端共用）：`bleed.clip_layer` 的命令数是帧里的不可信输入，
@@ -816,6 +844,7 @@ fn draw_on(
     fonts: &FontRegistry,
     background: Option<Color>,
     cache: Option<&crate::RasterCache>,
+    grid: Option<layers::ScrollGrid>,
 ) -> Result<Pixmap, String> {
     if !ACCEPTED_SCHEMAS.contains(&frame.schema.as_str()) {
         return Err("未知绘制协议".into());
@@ -833,6 +862,7 @@ fn draw_on(
         .collect::<Result<Vec<_>, _>>()?;
     let target = transform_raster::Target {
         cache,
+        grid,
         images: &frame.images,
         faces: &faces,
         keys: &frame.fonts,
@@ -874,11 +904,15 @@ pub(crate) fn render(
                 widths: None,
                 color,
                 bleed: None,
-                transformed: false,
+                transformed,
                 source: None,
             }) = commands.first()
             {
+                // 物理网格上的纸面也带 transformed。只有顶层原点、无滚动相位修正、
+                // 没有局部画布裁切时，才按已映射的完整边界直接初始化整幅图。
+                let full_frame = target.grid.is_none() && target.size.is_none();
                 if color[3] == 255
+                    && (!*transformed || full_frame)
                     && *radii == [[0.0; 2]; 4]
                     && r.x.is_finite()
                     && r.y.is_finite()
@@ -886,8 +920,8 @@ pub(crate) fn render(
                     && r.height.is_finite()
                     && r.x * dpr <= 0.0
                     && r.y * dpr <= 0.0
-                    && (r.x + r.width) * dpr >= f64::from(w)
-                    && (r.y + r.height) * dpr >= f64::from(h)
+                    && r.x + r.width >= f64::from(w) / dpr
+                    && r.y + r.height >= f64::from(h) / dpr
                 {
                     return Some(*color);
                 }
@@ -929,9 +963,30 @@ pub(crate) fn render(
         | crate::glyph_metrics::GlyphMetricsBackend::DirectWrite => glyph_mask::Platform::Linux,
     };
     let mut text = glyph_mask::Cache::new(platform);
+    // 仅在整幅画布仍为同一不透明色时，同色纯色填充对任意覆盖率都是恒等的。
+    // 再分别量化源色和底色会在部分覆盖处暗一个色阶。矩阵入栈照常处理，
+    // 遇到第一条其他绘制、裁剪、图层或出栈就不再作此推断，不修改命令序号。
+    let mut uniform = full_opaque_first.filter(|_| target.grid.is_none() && target.size.is_none());
     for (index, raw) in commands.iter().enumerate() {
         if index < skip_to {
             continue;
+        }
+        if let Some(base) = uniform {
+            match raw {
+                Command::Box {
+                    color,
+                    widths: None,
+                    bleed: None,
+                    source: None,
+                    radii,
+                    ..
+                } if *color == base && *radii == [[0.; 2]; 4] => continue,
+                Command::PushTransform {
+                    matrix,
+                    layer: false,
+                } if transform_raster::draws_in_place(matrix, false) => {}
+                _ => uniform = None,
+            }
         }
         // 轴对齐的正缩放与平移直接改写命令坐标；旋转、斜切把矩阵交给光栅器。
         let mode = space.mode(dpr);
@@ -943,6 +998,23 @@ pub(crate) fn render(
             Mode::General(xf) => xf,
             _ => Transform::identity(),
         };
+        if matches!(raw, Command::Push { clip: Some(_), .. }) {
+            if let Some(group) = crate::frame::border_bands::Group::read(&commands[index..])
+                .filter(|g| g.radii != [[0.; 2]; 4])
+            {
+                crate::border_sides::check_layer_budget(&group.colors, pixels, stack.len())?;
+                // 裁剪带必须在变换前严格相符。对整圈施加同一矩阵，斜接线才不会被分别裁断。
+                let opts = layers::BoxPaint {
+                    grid: target.grid,
+                    xf: space.device(dpr),
+                    origin,
+                    ..Default::default()
+                };
+                layers::rounded_border_group(&mut surface, dpr, &group, opts);
+                skip_to = index + group.command_count;
+                continue;
+            }
+        }
         if let Some((opacity, folded)) = folded_box(commands, index) {
             skip_to = index + 3;
             // PaintLayerPainter::PaintedOutputInvisible：透明度低于 0.0004 时整棵子树不画。
@@ -958,7 +1030,13 @@ pub(crate) fn render(
                 ..
             } = map(folded)
             {
+                let (r, xf) = if radii == [[0.; 2]; 4] {
+                    space.local_box(r, dpr).unwrap_or((r, xf))
+                } else {
+                    (r, xf)
+                };
                 let opts = layers::BoxPaint {
+                    grid: target.grid,
                     fold_alpha: Some(opacity as f32),
                     bleed: Bleed::None,
                     xf,
@@ -1218,6 +1296,7 @@ pub(crate) fn render(
                 // 渗色规避由 frame 端按 ComputeBleedAvoidance 写进 `bleed`（轴对齐映射已缩放内缩
                 // 宽度），这里只读字段。
                 let opts = layers::BoxPaint {
+                    grid: target.grid,
                     xf,
                     transformed: *transformed,
                     origin,
@@ -1245,6 +1324,7 @@ pub(crate) fn render(
                         let Command::Box {
                             rect: raw_rect,
                             radii: raw_radii,
+                            transformed: raw_mapped,
                             ..
                         } = raw
                         else {
@@ -1252,6 +1332,37 @@ pub(crate) fn render(
                         };
                         // 帧入口已校验 n 不越过整帧命令表；分组内的子切片再截到切片末尾。
                         let end = (index + 1 + n).min(commands.len());
+                        if let Some(group) =
+                            crate::frame::border_bands::Group::read(&commands[index + 1..end])
+                                .filter(|g| {
+                                    g.command_count == *n
+                                        && g.rect == *raw_rect
+                                        && g.radii == *raw_radii
+                                        && g.radii != [[0.; 2]; 4]
+                                })
+                        {
+                            crate::border_sides::check_layer_budget(
+                                &group.colors,
+                                pixels,
+                                stack.len() + 1,
+                            )?;
+                            let local = layers::BoxPaint {
+                                xf: space.device(dpr),
+                                transformed: *raw_mapped,
+                                ..opts
+                            };
+                            layers::box_decoration_clip_layer(
+                                &mut surface,
+                                dpr,
+                                bounds(raw_rect),
+                                *raw_radii,
+                                *color,
+                                layers::LayerBorders::Ring(&group),
+                                local,
+                            );
+                            skip_to = end;
+                            continue;
+                        }
                         if let Some(draws) =
                             clip_layer_borders(&commands[index + 1..end], raw_rect, raw_radii)
                         {
@@ -1277,7 +1388,7 @@ pub(crate) fn render(
                                 bounds(r),
                                 *radii,
                                 *color,
-                                &draws,
+                                layers::LayerBorders::Pieces(&draws),
                                 opts,
                             );
                             skip_to = end;
@@ -1286,14 +1397,19 @@ pub(crate) fn render(
                     }
                     _ => {}
                 }
+                let (rect, xf) = if bleed.is_none() && *radii == [[0.; 2]; 4] {
+                    space.local_box(*r, dpr).unwrap_or((*r, xf))
+                } else {
+                    (*r, xf)
+                };
                 layers::round_rect_with(
                     &mut surface,
                     dpr,
-                    bounds(r),
+                    bounds(&rect),
                     *radii,
                     *widths,
                     *color,
-                    opts,
+                    layers::BoxPaint { xf, ..opts },
                 );
             }
             Command::Image { rect: r, resource } => {
@@ -1888,6 +2004,91 @@ mod tests {
         }
     }
 
+    fn paper(color: [u8; 4]) -> Command {
+        Command::Box {
+            rect: Bounds {
+                x: 0.,
+                y: 0.,
+                width: 12.,
+                height: 12.,
+            },
+            radii: [[0.; 2]; 4],
+            widths: None,
+            color,
+            bleed: None,
+            transformed: true,
+            source: None,
+        }
+    }
+
+    #[test]
+    fn uniform_canvas_ends_at_the_first_draw_or_effect() {
+        let base = [18, 18, 18, 255];
+        let red = [255, 0, 0, 255];
+        // 画过异色内容后再覆盖同色矩形，仍须与逐层绘制一致，包括分数像素的边缘。
+        let picture = sample(vec![
+            paper(base),
+            Command::PushTransform {
+                matrix: [1., 0., -2., 0., 1., 0., 0., 0., 1.],
+                layer: false,
+            },
+            shape(3.25, 7., base, None),
+            shape(3.25, 7., red, None),
+            shape(6.25, 3., base, None),
+            Command::Pop,
+        ]);
+        let expected = sequential(&[
+            paper(base),
+            shape(1.25, 7., red, None),
+            shape(4.25, 3., base, None),
+        ]);
+        assert_eq!(picture.data(), expected.data());
+        let boundary = picture.pixel(6, 4).unwrap().red();
+        assert!(boundary > base[0] && boundary < red[0]);
+
+        // 高精度光栅源与普通 RGBA8 不共享省略条件。独立混合组里的同色也有视觉效果。
+        let mut precise = shape(1., 7., base, None);
+        if let Command::Box { source, .. } = &mut precise {
+            *source = Some([1., 0., 0., 1.]);
+        }
+        let wide = sample(vec![paper(base), precise]);
+        assert_eq!(wide.pixel(5, 4).unwrap().red(), 255);
+        let effect = sample(vec![
+            paper(base),
+            Command::PushEffect {
+                opacity: 1.,
+                blend: BlendMode::Multiply,
+                filter: vec![],
+                backdrop: vec![],
+                clip: None,
+            },
+            shape(1., 7., base, None),
+            Command::Pop,
+        ]);
+        assert!(effect.pixel(5, 4).unwrap().red() < 18);
+    }
+
+    #[test]
+    fn shifted_raster_tile_clips_the_paper_at_its_actual_origin() {
+        let target = transform_raster::Target {
+            grid: None,
+            cache: None,
+            images: &[],
+            faces: &[],
+            keys: &[],
+            viewport: [12., 12.],
+            dpr: 1.5,
+            origin: [16, 17],
+            size: Some([4, 3]),
+        };
+        let color = [18, 18, 18, 255];
+        let tile = render(&[paper(color)], &target, Some(Color::WHITE)).unwrap();
+        // 原画布 18×18，只有左上两个像素落入该补片。
+        for (i, p) in tile.data().chunks_exact(4).enumerate() {
+            assert_eq!(p, if i < 2 { color } else { [255; 4] });
+        }
+    }
+
     /// 依次画每个盒子：白底上逐条 `layers::round_rect`。
     fn sequential(shapes: &[Command]) -> Pixmap {
         let mut canvas = Pixmap::new(18, 18).unwrap();
@@ -2354,6 +2555,7 @@ mod tests {
             })
             .unwrap();
         let target = transform_raster::Target {
+            grid: None,
             cache: None,
             images: &[],
             faces: &faces,
@@ -2489,6 +2691,21 @@ mod tests {
                 },
                 radii: [[4., 4.]; 4],
                 widths: None,
+                color: [255, 0, 0, 140],
+                bleed: None,
+                transformed: false,
+                source: Some(source),
+            },
+            // 8. 直角盒在旋转后用局部原点绘制，非零原点的覆盖率补片应和整帧同相位。
+            Command::Box {
+                rect: Bounds {
+                    x: 41.25,
+                    y: 29.125,
+                    width: 17.,
+                    height: 11.,
+                },
+                radii: [[0.; 2]; 4],
+                widths: Some([0., 2., 2., 0.]),
                 color: [255, 0, 0, 140],
                 bleed: None,
                 transformed: false,

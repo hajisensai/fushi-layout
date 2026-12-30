@@ -9,7 +9,7 @@
 // - 浏览器有、引擎没有的真实时间来源（CSS 动画 / 过渡 / Web Animations、子框架）取浏览器的静止状态；
 // - 没有确定静止状态的页面、外网请求、load 后的主框架导航、失控的外链脚本链都判失败。
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -17,7 +17,7 @@ import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { corpusRoot, resolveCaseId } from './common.mjs';
-import { Cdp, createPageTarget, launch, navigateAndWaitLoad } from './extract.mjs';
+import { Cdp, closeBrowser, createPageTarget, launch, navigateAndWaitLoad } from './extract.mjs';
 import { wkwebviewDriver } from './extract_webkit.mjs';
 import { buildScriptClockInjectScript, settleScriptClock } from './script_clock.mjs';
 
@@ -67,11 +67,43 @@ function runNode(args) {
 
 const chrome = process.env.CHROME ?? '';
 const wkHost = process.env.FL_WK_HOST ?? '';
-/** WKWebView 不能模拟 DPR，取屏幕的 backingScaleFactor；CI 的 macOS runner 屏幕是 1 倍时用 FL_WK_DPR=1。 */
-const wkDpr = Number(process.env.FL_WK_DPR ?? 2);
+// 多显示器可同时有不同倍率。测量和提取都使用实际离屏窗口，显式给定的倍率仍须匹配。
+const wkSkip = wkHost === '' || !existsSync(wkHost) ? '未设置 FL_WK_HOST（请先编译 wkwebview_host.swift）' : false;
+/** @returns {number} */
+function measureDpr() {
+  const raw = execFileSync(wkHost, ['--measure-dpr', '360', '640'], { encoding: 'utf8', timeout: 30000 });
+  const dpr = Number(raw.trim());
+  assert.ok(Number.isFinite(dpr) && dpr > 0, '宿主未返回有效窗口倍率');
+  return dpr;
+}
+const wkDpr = wkSkip ? 0 : Number(process.env.FL_WK_DPR ?? measureDpr());
 const webkitArgs = (out, files) => [
   join(here, 'extract_webkit.mjs'), '--wk-host', wkHost, '--dpr', String(wkDpr), '--out', out, ...files,
 ];
+
+test('WebKit：离屏窗口倍率与实际页面一致，显式倍率不符时报错', { skip: wkSkip }, async () => {
+  const actual = measureDpr();
+  const file = join(dir, 'probe.html');
+  writeFileSync(file, '<!doctype html><meta charset="utf-8">');
+  assert.equal(Number(await runWebKitPage(file, 'devicePixelRatio')), actual);
+  const driver = await wkwebviewDriver(wkHost, 30000);
+  try {
+    const page = await driver.newPage({ vw: 360, vh: 640, dpr: actual + 1, timeout: 30000, scripts: [] });
+    await assert.rejects(page.goto(pathToFileURL(file).href), /与 --dpr .* 不符/);
+    await page.close();
+  } finally {
+    await driver.close();
+  }
+});
+
+test('WebKit：缺失、非正或非有限的探测尺寸被拒绝', { skip: wkSkip }, () => {
+  for (const args of [[], ['360'], ['0', '640'], ['360', '-1'], ['nan', '640'], ['360', 'inf']]) {
+    const r = spawnSync(wkHost, ['--measure-dpr', ...args], { encoding: 'utf8', timeout: 30000 });
+    assert.equal(r.status, 2);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /需要正数宽高/);
+  }
+});
 
 /** @type {Backend[]} */
 const backends = [
@@ -85,8 +117,7 @@ const backends = [
   },
   {
     name: 'WebKit',
-    skip:
-      wkHost === '' || !existsSync(wkHost) ? '未设置 FL_WK_HOST（macOS 上用 swiftc 编译的 wkwebview_host.swift）' : false,
+    skip: wkSkip,
     extract: (out, files) => runNode(webkitArgs(out, files)),
     extractParallel: async (out, files) => {
       const rs = await Promise.all(files.map((f) => runNode(webkitArgs(out, [f]))));
@@ -135,9 +166,10 @@ function diff(a, b) {
  * @returns {Promise<string>}
  */
 async function runChromiumPage(file, expr = LOG_JS) {
-  const { proc, transport, profile } = await launch(chrome, 30000);
+  const browser = await launch(chrome, 30000);
+  let cdp;
   try {
-    const cdp = await Cdp.connect(transport, 30000);
+    cdp = await Cdp.connect(browser.transport, 30000);
     const targetId = await createPageTarget(cdp);
     const { sessionId: sid } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
     await cdp.send('Page.enable', {}, sid);
@@ -151,16 +183,9 @@ async function runChromiumPage(file, expr = LOG_JS) {
     await navigateAndWaitLoad(cdp, sid, pathToFileURL(file).href);
     await settleScriptClock(evaluate);
     const log = await evaluate(expr);
-    cdp.ws.close();
     return String(log);
   } finally {
-    proc.kill();
-    await new Promise((ok) => (proc.exitCode !== null ? ok(undefined) : proc.once('exit', ok)));
-    try {
-      rmSync(profile, { recursive: true, force: true });
-    } catch {
-      // Windows 上 Chromium 子进程偶尔晚一点释放文件锁。
-    }
+    await closeBrowser(cdp, browser);
   }
 }
 

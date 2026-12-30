@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { CLOSE_AFTER, github, MAX_WRITES, sync } from './conformance_issues.mjs';
-import { buildReport, caseIds, checkBatch, diffCounts, kinds, validate } from './conformance_report.mjs';
+import { buildReport, caseIds, checkBatch, diffCounts, kinds, validate, verifyRunPlan } from './conformance_report.mjs';
 
 const run = { id: '50', sha: 'a'.repeat(40) };
 const bot = { login: 'github-actions[bot]' };
@@ -143,6 +143,34 @@ test('人工跟踪的用例只维护一条机器人评论，不自动关闭人�
   assert.ok(issues.every((i) => i.number < 200), '人工单覆盖的页面不另建机器人单');
 });
 
+test('本轮 L1 交互步按页面连续，允许乱序、不同前缀长度和单组合', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-l1-steps-'));
+  try {
+    const ids = ['dict/mdx/a.html', 'dict/mdx/b.html'];
+    const write = (name, data) => writeFileSync(join(dir, name), JSON.stringify(data));
+    write('engine-batch-report.json', { total_runs: 2, passed_runs: 2, failed_runs: 0,
+      failures: [], case_errors: [] });
+    const run = (steps) => {
+      const results = ids.flatMap((id, i) => [0, ...steps[i]].map((step) => ({
+        level: 'L1', group: step ? 'interaction' : 'dict', id, pass: true,
+        variant: VARIANTS[0] + (step ? '-step' + step : ''),
+      })));
+      const counts = Object.fromEntries(ids.map((id, i) => [id, steps[i].length]));
+      write('engine-checks.json', { complete: true, failures: [],
+        scope: { variants: [VARIANTS[0]], stepCounts: { [VARIANTS[0]]: counts } }, results: results.reverse() });
+      return buildReport(dir, ids);
+    };
+    assert.equal(run([[], []]).pages.length, 2);
+    const ten = Array.from({ length: 10 }, (_, i) => i + 1);
+    assert.equal(run([ten, [1]]).pages.length, 13);
+    assert.throws(() => run([[2], [1]]), /交互步骤断号.*a\.html#step2/);
+    assert.throws(() => run([[1, 3], [1, 2]]), /交互步骤断号.*a\.html#step3/);
+    assert.throws(() => run([[...ten.slice(0, 8), 10], []]), /交互步骤断号.*a\.html#step10/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('交互步作为独立行，缺测的交互步保留到复测', async () => {
   const { report, own, api } = fixture();
   report.pages.push({ id: 'dict/mdx/jquery-entry.html#step3', results: [{}, { box_rect: 2, cluster_rect: 1 }, {}] });
@@ -226,10 +254,12 @@ function outputDir({ complete = true, failures = [], stale = false, missingDiff 
     results.push({ level: 'L3', group: 'wpt', id: 'wpt/x', variant, pass: false, failedPixels: 1 });
   }
   const put = (path, text) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, text); };
-  put(join(dir, 'engine-checks.json'), JSON.stringify({ scope: { variants: VARIANTS }, complete, summary: {}, failures, results }));
+  const stepCounts = Object.fromEntries(VARIANTS.map((v) => [v, { [ids[1]]: 1 }]));
+  put(join(dir, 'engine-checks.json'), JSON.stringify({ scope: { variants: VARIANTS, stepCounts }, complete, summary: {}, failures, results }));
   put(join(dir, 'engine-batch-report.json'), JSON.stringify({ total_runs: 6, passed_runs: 5, failed_runs: 1,
-    failures: [{ case: ids[0], variant: VARIANTS[1] }], case_errors: [] }));
-  if (!missingDiff) put(join(dir, 'engine/smoke/a', VARIANTS[1] + '.diff'), '[{"kind":"box_rect"},{"kind":"cluster_rect"}]\n2 处不一致（最大几何偏差 1 px）\n');
+    failures: [{ case_id: ids[0], variant: VARIANTS[1], passed: false, mismatch_count: 2,
+      first_mismatch: { kind: 'box_rect', path: '0' } }], case_errors: [] }));
+  if (!missingDiff) put(join(dir, 'engine/smoke/a', VARIANTS[1] + '.diff'), '[{"kind":"box_rect","path":"0"},{"kind":"cluster_rect"}]\n2 处不一致（最大几何偏差 1 px）\n');
   put(join(dir, 'engine/dict/mdx/e', VARIANTS[2] + '-step1.diff'), '[{"kind":"box_rect"}]\n1 处不一致\n');
   if (stale) put(join(dir, 'engine-regression/a', VARIANTS[0] + '.diff'), '[{"kind":"tag"}]\n1 处不一致\n');
   return { dir, expected: ['dict/mdx/e.html', 'regression/a.html', 'smoke/a.html'] };
@@ -246,6 +276,66 @@ test('从 engine-checks.json 与逐项 .diff 生成摘要，交互步与回归�
       { id: 'regression/a.html', results: [{}, {}, {}] },
       { id: 'smoke/a.html', results: [{}, { box_rect: 1, cluster_rect: 1 }, {}] },
     ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('完整删掉所有组合的末步、漏跑像素层或替换词典计划时必须阻断', (t) => {
+  const { dir, expected } = outputDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'engine-checks.json');
+  const run = JSON.parse(readFileSync(file, 'utf8'));
+  const rows = run.results.filter((r) => r.level === 'L1');
+  const results = rows.flatMap((r) => [r, { ...r, level: 'L2' }]).reverse();
+  verifyRunPlan({ ...run, results }, expected, true);
+  assert.throws(() => verifyRunPlan(run, expected, true), /漏跑.*L2/);
+  assert.throws(() => verifyRunPlan({ ...run, results: [...results, results[0]] }, expected, true), /重复/);
+  const record = (input) => {
+    writeFileSync(file, JSON.stringify(input));
+    return buildReport(dir, expected);
+  };
+  assert.throws(() => record({ ...run, results: rows.filter((r) => r.group !== 'interaction') }), /漏跑.*step1/);
+  assert.throws(() => record({ ...run, scope: { variants: VARIANTS } }), /交互计划/);
+  const copy = structuredClone(run);
+  copy.scope.stepCounts[VARIANTS[0]] = { 'dict/old.html': 1 };
+  assert.throws(() => record(copy), /交互计划/);
+  copy.scope.stepCounts[VARIANTS[0]] = { 'dict/mdx/e.html': 0 };
+  assert.throws(() => record(copy), /意外.*step1/);
+  copy.scope.stepCounts[VARIANTS[0]] = { 'dict/mdx/e.html': 2 };
+  assert.throws(() => record(copy), /漏跑.*step2/);
+  rows[0].variant = [rows[0].variant];
+  assert.throws(() => record({ ...run, results: rows }), /编号无效/);
+});
+
+test('初始态失败按完整路径和组合一一匹配，允许乱序，交互步和回归页不能顶替', () => {
+  const pages = ['smoke/latin/basic.html', 'smoke/arabic/basic.html'].map((id, index) =>
+    ({ id, results: VARIANTS.map((_, i) => i === index ? { tag: 1 } : {}) }));
+  const failures = pages.map(({ id }, i) => ({ case_id: id, variant: VARIANTS[i], passed: false,
+    mismatch_count: 1, first_mismatch: { kind: 'tag' } }));
+  pages.push({ id: 'dict/mdx/e.html#step1', results: [{ tag: 1 }, {}, {}] },
+    { id: 'regression/basic.html', results: [{ tag: 1 }, {}, {}] });
+  const report = { variants: VARIANTS, pages };
+  const batch = { total_runs: 6, passed_runs: 4, failed_runs: 2, case_errors: [] };
+  checkBatch(report, { ...batch, failures: [...failures].reverse() });
+  for (const change of [
+    { case_id: failures[1].case_id }, { variant: VARIANTS[2] }, failures[1],
+    { case_id: pages[2].id }, { case_id: pages[3].id }, { passed: true },
+    { mismatch_count: 2 }, { first_mismatch: { kind: 'box_rect' } },
+    { error: 'error' }, { case_id: [failures[0].case_id] }, { variant: [VARIANTS[0]] },
+  ]) {
+    const changed = [{ ...failures[0], ...change }, failures[1]];
+    assert.throws(() => checkBatch(report, { ...batch, failures: changed }), /批量报告/);
+  }
+});
+
+test('失败组合混入差异条数和种类相同、首项明细不同的旧 .diff 时不发布', () => {
+  const { dir, expected } = outputDir();
+  try {
+    const path = join(dir, 'engine/smoke/a', VARIANTS[1] + '.diff');
+    const text = readFileSync(path, 'utf8');
+    writeFileSync(path, text.replace('"path":"0"', '"path":"1"'));
+    assert.throws(() => buildReport(dir, expected), /批量报告/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

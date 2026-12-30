@@ -81,7 +81,9 @@ enum Subst {
 }
 
 fn is_longhand_of(longhand: &str, shorthand: &str) -> bool {
-    longhand.len() > shorthand.len()
+    // font-size-adjust 与 font-size 分别层叠，名称前缀不表示简写关系。
+    shorthand != "font-size"
+        && longhand.len() > shorthand.len()
         && longhand.starts_with(shorthand)
         && longhand.as_bytes()[shorthand.len()] == b'-'
 }
@@ -110,9 +112,11 @@ pub(super) fn finalize<'a, K: Copy>(
             if k.starts_with("--") || super::first_var(v).is_none() {
                 Subst::Same
             } else {
-                match substitute_property(v, props, registry) {
-                    Some(s) => Subst::Changed(s),
-                    None => Subst::Invalid,
+                let value = substitute_property(v, props, registry);
+                if super::presentation::invalid_substitution(k, value.as_deref()) {
+                    Subst::Changed("unset".to_owned())
+                } else {
+                    value.map_or(Subst::Invalid, Subst::Changed)
                 }
             }
         })

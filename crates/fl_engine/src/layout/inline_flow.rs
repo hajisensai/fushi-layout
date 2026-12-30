@@ -55,7 +55,7 @@ impl<'a> LayoutContext<'a> {
         children: &[NodeId],
         (mut origin_x, origin_y, mut max_width): (f64, f64, f64),
         marker_width: Option<f64>,
-        first_line: Option<inline_lines::FirstLine>,
+        mut first_line: Option<inline_lines::FirstLine>,
         letter: Option<f64>,
     ) -> InlineResult {
         // 只属于这一层行内内容；须在原子行内盒等嵌套排版之前取走。
@@ -66,7 +66,13 @@ impl<'a> LayoutContext<'a> {
             buf: logical_buf,
             mut collapsed,
             anchors: mut float_anchors,
-        } = self.collect_line_items(container_id, children, marker_width);
+        } = self.collect_paragraph(
+            container_id,
+            children,
+            marker_width,
+            false,
+            first_line.as_mut(),
+        );
         if items.is_empty() {
             // 没有行盒：段内浮动都是前导浮动，放在本段的起点（Blink `PositionLeadingFloats`）。
             for &(f, _) in &float_anchors {
@@ -147,7 +153,6 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
-        let mut first_line = first_line;
         let letter_overlay = letter.map(|_| {
             container_style.text_indent = crate::style::LengthPercentage::Px(0.);
             if let Some(c) = first_line
@@ -167,26 +172,10 @@ impl<'a> LayoutContext<'a> {
             .replace(self.compute_hang_clearance(container_id, origin_x, max_width, false));
 
         self.measure_atomics(&items, max_width);
-        // 段内带浮动时首行样式不另行断行（段内浮动要随行重放，见 floats.rs）。
-        let mut first_line = first_line.filter(|_| float_anchors.is_empty());
-        // 首行样式：首行用首行样式重新收集、整形并断行，其余各行从首行断点续断
-        // （inline_lines.rs）；逐行可用区间同样取本 BFC 的排除区。
-        let planned = first_line.take().and_then(|line| {
-            self.plan_first_line(
-                container_id,
-                children,
-                marker_width,
-                (&items, &logical_buf, &collapsed),
-                (origin_x, lines_y, max_width),
-                line,
-            )
-        });
-        let (lines, slots) = if let Some(plan) = planned {
-            items = plan.collected.items;
-            collapsed = plan.collected.collapsed;
-            first_line = Some(plan.first_line);
-            (plan.lines, plan.slots)
-        } else if max_width.is_finite()
+        if let Some(line) = &first_line {
+            self.measure_opening_boxes(&items, line, max_width);
+        }
+        let (lines, slots) = if max_width.is_finite()
             && (!float_anchors.is_empty()
                 || self
                     .exclusions
@@ -204,22 +193,25 @@ impl<'a> LayoutContext<'a> {
                 marker_width,
                 anonymous_after_sibling,
                 &float_anchors,
+                first_line.as_ref(),
             )
         } else {
-            let lines = self.wrap_inline_lines(
-                container_id,
-                &mut items,
-                &logical_buf,
-                max_width,
-                false,
-                &mut collapsed,
-                None,
-            );
+            let lines = self.with_first_line(first_line.as_ref(), |ctx| {
+                ctx.wrap_inline_lines(
+                    container_id,
+                    &mut items,
+                    &logical_buf,
+                    max_width,
+                    false,
+                    &mut collapsed,
+                    None,
+                )
+            });
             (lines, Vec::new())
         };
 
         // 1. 逐行求行盒高度与基线。
-        let (geoms, y, annot_end) = self.line_geoms(
+        let (mut geoms, mut y, annot_end) = self.line_geoms(
             container_id,
             &container_style,
             &lines,
@@ -227,9 +219,28 @@ impl<'a> LayoutContext<'a> {
             lines_y,
             marker_width,
             anonymous_after_sibling,
-            &slots,
             first_line.as_ref(),
         );
+        let targets = self.align_lines_to_columns(&container_style, &geoms, y, &slots);
+        let mut d = 0.0_f64;
+        for (i, g) in geoms.iter_mut().enumerate() {
+            if let Some(&Some(start)) = targets.get(i) {
+                d = d.max(start - g.top);
+            }
+            d += slots.get(i).map_or(0., |s| s.skip);
+            if d != 0. {
+                g.top += d;
+                g.bottom += d;
+                g.baseline += d;
+                if let Some(b) = &mut g.over_rt_baseline {
+                    *b += d;
+                }
+                if let Some(b) = &mut g.under_rt_baseline {
+                    *b += d;
+                }
+            }
+        }
+        y += d;
         self.horizontal_annotation_end = annot_end;
 
         // 2. 逐行排版，再为跨行尾随折叠空格定位下一行首逻辑字符的光标位置（支持混排 bidi）。
@@ -242,6 +253,7 @@ impl<'a> LayoutContext<'a> {
         let mut track = Vec::new();
         let mut track_starts = Vec::new();
         let mut line_edges: Vec<(f64, f64)> = Vec::with_capacity(line_count);
+        let levels = self.bidi_levels(&items, container_id, &container_style);
         // `unicode-bidi: plaintext` 各段的基础方向：同一段的各行共用（见 plaintext_line_direction）。
         let mut plaintext_paragraph = None;
         for (line_idx, line) in lines.iter().enumerate() {
@@ -253,9 +265,19 @@ impl<'a> LayoutContext<'a> {
             let trim_end = trim_trailing_spaces(&items, line.range.start, line.range.end);
             let merged = rejoin_cluster_fragments(&items[line.range.start..trim_end]);
             // `box-decoration-break: clone` 的行内盒在本行断开的一侧也有完整的盒边。
-            let cloned =
-                self.clone_line_edges(container_id, &items, line.range.clone(), merged.as_ref());
+            let cloned = self.clone_line_edges(
+                container_id,
+                &items,
+                line.range.clone(),
+                merged.as_ref(),
+                false,
+            );
             let line_items = cloned.as_deref().unwrap_or(merged.as_ref());
+            // CSS Text 3 §6.3。强制换行前也应用末行对齐，但分页仍须知道下一行存在。
+            let align_as_last =
+                is_last_line || line_items.last().is_some_and(InlineItem::is_forced_break);
+            #[cfg(test)]
+            popup_probe::line(container_id, line_idx, line_items);
             if line_items.is_empty() {
                 line_edges.push((origin_x, origin_x));
                 continue;
@@ -333,12 +355,14 @@ impl<'a> LayoutContext<'a> {
                 let edges = self.place_single_line_with_ruby(
                     line_items,
                     ParagraphContext::around(&items, line.range.start, trim_end)
-                        .with_tab_origin(tab_origin),
+                        .with_tab_origin(tab_origin)
+                        .with_bidi(&levels),
                     container_id,
                     container_style,
                     origin_x,
                     geoms[line_idx],
                     max_width,
+                    align_as_last,
                     line.trim_start,
                     line.hyphen_owner,
                     &mut inline_elem_bounds,
@@ -347,22 +371,26 @@ impl<'a> LayoutContext<'a> {
                 edges
             } else {
                 self.last_line_hung_inline = 0.0;
-                self.place_single_line(
+                let saved = std::mem::replace(&mut self.placing_horizontal_line, true);
+                let edges = self.place_single_line(
                     line_items,
                     ParagraphContext::around(&items, line.range.start, trim_end)
-                        .with_tab_origin(tab_origin),
+                        .with_tab_origin(tab_origin)
+                        .with_bidi(&levels),
                     items.get(line.range.end),
                     container_id,
                     container_style,
                     origin_x,
                     geoms[line_idx],
                     max_width,
-                    is_last_line,
+                    align_as_last,
                     line.trim_start,
                     line.hyphen_owner,
                     &mut inline_elem_bounds,
                     &mut line_frags,
-                )
+                );
+                self.placing_horizontal_line = saved;
+                edges
             };
             if let Some(saved) = saved_overlay {
                 self.lines.overlay = saved;
@@ -378,7 +406,7 @@ impl<'a> LayoutContext<'a> {
                     .insert(container_id, (delta, geoms[0].baseline - origin_y));
             }
             if has_ruby {
-                for (elem_id, rect) in inline_elem_bounds {
+                for (elem_id, rect) in self.visual_box_parts(inline_elem_bounds) {
                     if elem_id != container_id {
                         fragments.entry(elem_id).or_default().push(rect);
                     }
@@ -440,11 +468,14 @@ impl<'a> LayoutContext<'a> {
         // 与下一行首个逻辑字素簇的逻辑起点各产出零宽矩形。
         if !track.is_empty() {
             track.push((y - origin_y, self.display_items.len()));
+            self.tracks
+                .record_float_gaps(container_id, &slots, lines.len());
             self.tracks.record_leads(
                 container_id,
                 &mut track,
                 geoms.iter().map(|g| (g.fragment_lead, g.fragment_gap)),
             );
+            self.record_hyphen_ends(container_id, &lines);
             self.tracks.lines.insert(container_id, track);
             self.tracks.line_starts.insert(container_id, track_starts);
         }
@@ -453,6 +484,8 @@ impl<'a> LayoutContext<'a> {
             &lines,
             &line_edges,
             &geoms,
+            &levels,
+            container_id,
             &container_style,
             origin_x,
             max_width,
@@ -488,8 +521,23 @@ impl<'a> LayoutContext<'a> {
                 self.split_lines.insert(first, split_anchors);
             }
         }
-        self.emit_collapsed_marks(&items, &collapsed, &lines, container_style.direction);
-        self.place_inline_oof_marks(&items, &collapsed, &lines, &geoms, &container_style);
+        self.emit_collapsed_marks(
+            &items,
+            &collapsed,
+            &lines,
+            &levels,
+            container_id,
+            &container_style,
+        );
+        self.place_inline_oof_marks(
+            &items,
+            &collapsed,
+            &lines,
+            &geoms,
+            &levels,
+            container_id,
+            &container_style,
+        );
         self.active_hang_clearance = saved_hang_clearance;
         if let Some(saved) = letter_overlay {
             self.lines.overlay = saved;
@@ -542,7 +590,7 @@ impl<'a> LayoutContext<'a> {
                 )
                 || st.table.role != crate::style::TableRole::Other
                 || inline_size != LengthOrAuto::Auto
-                || (!vertical && st.width_keyword.is_some())
+                || st.inline_keyword().is_some()
             {
                 return false;
             }
@@ -671,7 +719,7 @@ impl<'a> LayoutContext<'a> {
                         descent: (d - shift).max(0.0),
                     });
                 }
-                cur = self.dom.node(e).parent;
+                cur = self.box_parent(e);
             }
         };
         for it in line_items {
@@ -683,12 +731,9 @@ impl<'a> LayoutContext<'a> {
                     unite_owner(it.owner_elem, &mut ext);
                     let style = self.style(it.owner_elem);
                     if style.line_height == LineHeight::Normal {
-                        if let Some(f) = crate::text::pick_font_for_cluster_with_pool(
-                            self.fonts,
-                            &style.font_family,
-                            &it.shaped_text,
-                            Some(&self.face_pool),
-                        ) {
+                        if let Some(f) =
+                            style.pick_cluster(self.fonts, &it.shaped_text, Some(&self.face_pool))
+                        {
                             let eff_size = self.subrun_effective_font_size(style, &f.family);
                             let (a, d) = typo_extent(f.metrics(eff_size));
                             let shift = self.inline_shift(it.owner_elem, container_id, None);
@@ -709,14 +754,14 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
                 InlinePayload::Atomic { elem_id } => {
-                    if let Some(a) = self.atomic_boxes.get(elem_id) {
+                    if let Some(a) = self.line_atomic(elem_id) {
                         let st = self.style(*elem_id);
                         if st.align_top {
                             top_height = top_height.max(a.margin_height);
                         } else if st.align_bottom {
                             bottom_height = bottom_height.max(a.margin_height);
                         } else {
-                            let owner = self.dom.node(*elem_id).parent.unwrap_or(container_id);
+                            let owner = self.box_parent(*elem_id).unwrap_or(container_id);
                             let shift = self.inline_shift(owner, container_id, None);
                             ext.unite(VExtent {
                                 ascent: (a.baseline + shift).max(0.0),
@@ -736,7 +781,7 @@ impl<'a> LayoutContext<'a> {
         ext
     }
 
-    /// 逐行求行盒高度与基线（CSS 2.1 §10.8）。`slots` 非空时各行先按浮动排除区下移。
+    /// 逐行求行盒高度与基线（CSS 2.1 §10.8）。先保留自然坐标，换栏和浮动避让在定位时依次计入。
     /// `first_line` 为首行样式时首行按首行样式求行高（支柱也取首行样式）。
     /// 返回各行几何、末行之后的块向位置与留给后继兄弟的注解空白。
     #[allow(clippy::too_many_arguments)]
@@ -749,7 +794,6 @@ impl<'a> LayoutContext<'a> {
         origin_y: f64,
         marker_width: Option<f64>,
         anonymous_after_sibling: bool,
-        slots: &[floats::LineSlot],
         first_line: Option<&inline_lines::FirstLine>,
     ) -> (Vec<LineGeom>, f64, f64) {
         let mut geoms: Vec<LineGeom> = Vec::with_capacity(lines.len());
@@ -757,9 +801,9 @@ impl<'a> LayoutContext<'a> {
             container,
             lines,
             items,
-            false,
-            false,
+            None,
             anonymous_after_sibling,
+            first_line,
         );
         let snap_mode = container_style.line_snap;
         let grid_step = if snap_mode != crate::style::LineSnap::None {
@@ -773,8 +817,6 @@ impl<'a> LayoutContext<'a> {
         let mut prev_snap_under_leading: f64 = 0.0;
         let mut last_snap_under_excess: f64 = 0.0;
         for (idx, line) in lines.iter().enumerate() {
-            // 被浮动挤到下方的行整体下移（见 floats.rs）。
-            y += slots.get(idx).map_or(0., |s| s.skip);
             let mut gap_before = if snap_enabled {
                 0.0
             } else {
@@ -805,19 +847,7 @@ impl<'a> LayoutContext<'a> {
             // 行内标记参与首行行盒。外置标记仅在自身基线更低时向下推开内容，
             // 标记基线以下的部分不扩大列表项的首行行距。
             if idx == 0 && container_style.display == Display::ListItem {
-                let (marker, text) = container_style.marker_content();
-                let visible = text.map_or(
-                    container_style.list_style_type != ListStyleType::None,
-                    |s| !s.is_empty(),
-                );
-                if visible && marker.font_size > 0. {
-                    let metrics = self.marker_line_extent(container);
-                    if marker_width.is_some() {
-                        ext.unite(metrics);
-                    } else if container_style.list_style_position == ListStylePosition::Outside {
-                        ext.ascent = ext.ascent.max(metrics.ascent);
-                    }
-                }
+                self.include_marker_extent(container, marker_width.is_some(), false, &mut ext);
             }
             // CSS Line Grid 1 / JLREQ §3.3.3：行盒吸附至行网格，标准 50% `<ruby>` 落入行间留白，
             // 保持与普通正文行完全相等的基线步进 `grid_step`，彻底消除「行間ムラ」；同时在首行、
@@ -845,24 +875,12 @@ impl<'a> LayoutContext<'a> {
                         }
                     }
                     if idx == 0 && container_style.display == Display::ListItem {
-                        let (marker, text) = container_style.marker_content();
-                        let visible = text.map_or(
-                            container_style.list_style_type != ListStyleType::None,
-                            |s| !s.is_empty(),
+                        ctx.include_marker_extent(
+                            container,
+                            marker_width.is_some(),
+                            true,
+                            &mut nat,
                         );
-                        if visible && marker.font_size > 0.0 {
-                            let mm = ctx.resolve_font_metrics(marker);
-                            if marker_width.is_some() {
-                                nat.unite(VExtent {
-                                    ascent: mm.ascent,
-                                    descent: mm.descent,
-                                });
-                            } else if container_style.list_style_position
-                                == ListStylePosition::Outside
-                            {
-                                nat.ascent = nat.ascent.max(mm.ascent);
-                            }
-                        }
                     }
                     let has_annotations = items[line.range.clone()].iter().any(|it| {
                         matches!(it.payload, InlinePayload::RubyColumn { .. })
@@ -964,23 +982,6 @@ impl<'a> LayoutContext<'a> {
         } else {
             y += annotations[lines.len()].gap_before;
         }
-        // 栏坐标排版：越过栏底的行移到下一栏的栏顶（见 floats.rs）。
-        let tops: Vec<f64> = geoms.iter().map(|g| g.top).collect();
-        let push = self.align_lines_to_columns(container_style, &tops, y);
-        for (g, &d) in geoms.iter_mut().zip(&push) {
-            if d != 0. {
-                g.top += d;
-                g.bottom += d;
-                g.baseline += d;
-                if let Some(b) = &mut g.over_rt_baseline {
-                    *b += d;
-                }
-                if let Some(b) = &mut g.under_rt_baseline {
-                    *b += d;
-                }
-            }
-        }
-        y += push.last().copied().unwrap_or(0.);
         (geoms, y, if snap_enabled { 0.0 } else { annot_end })
     }
 
@@ -1087,36 +1088,15 @@ impl<'a> LayoutContext<'a> {
         })
     }
 
-    /// 行内项 `idx` 在所在行中按 UAX #9 解析出的双向段方向（找不到所在行时取段落方向）。
-    pub(super) fn item_run_rtl(
-        items: &[InlineItem],
-        lines: &[LineInfo],
-        idx: usize,
-        base: Direction,
-    ) -> bool {
-        let Some(line) = lines.iter().find(|l| l.range.contains(&idx)) else {
-            return base == Direction::Rtl;
-        };
-        let mut text = String::new();
-        let mut pos = 0;
-        for (i, it) in items[line.range.clone()].iter().enumerate() {
-            if line.range.start + i == idx {
-                pos = text.len();
-            }
-            text.push_str(&it.shaped_text);
-        }
-        bidi_visual_runs(&text, base)
-            .iter()
-            .find(|r| r.byte_start <= pos && pos < r.byte_end)
-            .map_or(base == Direction::Rtl, |r| r.rtl)
-    }
-
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn place_inline_oof_marks(
         &mut self,
         items: &[InlineItem],
         marks: &[CollapsedMark],
         lines: &[LineInfo],
         geoms: &[LineGeom],
+        levels: &paragraph_bidi::BidiLevels,
+        container_id: NodeId,
         container_style: &ComputedStyle,
     ) {
         for mark in marks {
@@ -1138,7 +1118,14 @@ impl<'a> LayoutContext<'a> {
             } else {
                 after_item.unwrap_or(line.range.start)
             };
-            let rtl = Self::item_run_rtl(items, lines, probe, container_style.direction);
+            let rtl = self.item_run_rtl(
+                items,
+                line.range.clone(),
+                probe,
+                levels,
+                container_id,
+                container_style,
+            );
             let prev = after_item.filter(|&a| line.range.contains(&a));
             let Some(x) = self.oof_inline_position(items, line, prev, rtl) else {
                 continue;
@@ -1256,13 +1243,17 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 为 [`CollapsedMark`] 产出零宽矩形（Blink：折叠空白映射到相邻光标位置；整个文本节点都被折叠时没有矩形）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_collapsed_marks(
         &mut self,
         items: &[InlineItem],
         marks: &[CollapsedMark],
         lines: &[LineInfo],
-        direction: Direction,
+        levels: &paragraph_bidi::BidiLevels,
+        container_id: NodeId,
+        container_style: &ComputedStyle,
     ) {
+        let direction = container_style.direction;
         let visible_nodes: BTreeSet<NodeId> = items
             .iter()
             .filter_map(|it| match it.payload {
@@ -1314,7 +1305,19 @@ impl<'a> LayoutContext<'a> {
                         if text_node_id!=text_node || first<=cluster_idx{return None;}
                         let r=self.text_clusters.get(&text_node)?.rects.get(first)?.first()?;
                         // 光标的行内起点随该簇所在双向段的方向（RTL 段在右缘）。
-                        let rtl = Self::item_run_rtl(items, lines, next, direction);
+                        let rtl = lines.iter().find(|l| l.range.contains(&next)).map_or(
+                            direction == Direction::Rtl,
+                            |line| {
+                                self.item_run_rtl(
+                                    items,
+                                    line.range.clone(),
+                                    next,
+                                    levels,
+                                    container_id,
+                                    container_style,
+                                )
+                            },
+                        );
                         Some((if rtl {r.x+r.width}else{r.x},r.y))
                     });
                     let Some((x, y)) = leading

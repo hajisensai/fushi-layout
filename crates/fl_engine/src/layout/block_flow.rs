@@ -120,24 +120,20 @@ impl<'a> LayoutContext<'a> {
             return BlockResult::empty();
         }
         if style.writing_mode == WritingMode::HorizontalTb {
-            self.prepare_size_keywords(id);
+            self.resolve_inline_keywords(id, &mut style, Some(containing_width));
+            self.size_column_part(id, &mut style, containing_width);
         }
 
         // 若本块建立了正交竖排流（水平父级中的 vertical-rl / vertical-lr 容器），建立独立竖排 BFC 排版。
         if style.writing_mode != WritingMode::HorizontalTb {
             let result =
                 self.layout_orthogonal_vertical_block(id, avail_x, avail_y, &style, is_bfc_root);
-            // 正交子盒在水平方向也须按父级的行内起始边对齐。
-            if !is_bfc_root
-                && self
-                    .dom
-                    .node(id)
-                    .parent
-                    .and_then(|p| self.styles.get(&p))
-                    .is_some_and(|parent| parent.direction == Direction::Rtl)
-            {
+            // 正交子盒按父级行内轴分配外边距（包括竖排的替换元素）。
+            if !is_bfc_root {
                 let r = self.box_rects[&id];
-                let dx = avail_x + containing_width - style.margin[1] - r.width - r.x;
+                let dx = avail_x
+                    + self.horizontal_flow_offset(id, &style, containing_width, r.width)
+                    - r.x;
                 if dx != 0. {
                     self.shift_subtree_x(id, dx);
                 }
@@ -176,8 +172,12 @@ impl<'a> LayoutContext<'a> {
             let (content_w, content_h) = self.replaced_content_size(id, &style, containing_width);
             let border_w = content_w + bl + br + pl + pr;
             let border_h = snap_layout_unit(content_h + vp);
-            let (_, eff_ml, _) = self.resolve_block_width_and_margins(id, &style, containing_width);
-            let box_x = avail_x + eff_ml;
+            let box_x = avail_x
+                + if is_bfc_root {
+                    style.margin[3]
+                } else {
+                    self.horizontal_flow_offset(id, &style, containing_width, border_w)
+                };
             let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
             let rect = Rect {
                 x: snap_layout_unit(box_x),
@@ -197,64 +197,16 @@ impl<'a> LayoutContext<'a> {
             };
         }
 
-        // 内在宽度使用内容盒度量，边框和内边距只在最终边框盒中加一次。
-        if let Some(kw) = style.width_keyword {
-            let hp = pl + pr + bl + br;
-            let (min_w, max_w) = self.intrinsic_widths(id);
-            let content_w = match kw {
-                crate::style::IntrinsicSize::MinContent => min_w,
-                crate::style::IntrinsicSize::MaxContent => max_w,
-                crate::style::IntrinsicSize::FitContent => {
-                    let ml = if style.margin_auto[3] {
-                        0.0
-                    } else {
-                        style.margin[3]
-                    };
-                    let mr = if style.margin_auto[1] {
-                        0.0
-                    } else {
-                        style.margin[1]
-                    };
-                    let avail = (containing_width - hp - ml - mr).max(0.0);
-                    max_w.min(avail.max(min_w))
-                }
-            };
-            style.width = LengthOrAuto::Px(
-                content_w
-                    + if style.box_sizing == BoxSizing::BorderBox {
-                        hp
-                    } else {
-                        0.
-                    },
-            );
-        }
         // aspect-ratio：width 为 auto 时可由确定高度反推，或被转移的 min/max 约束。
         self.aspect_resolve_block_width(id, &mut style, containing_width);
-        let (content_width, eff_ml, eff_mr) =
-            self.resolve_block_width_and_margins(id, &style, containing_width);
+        let (content_width, offset) =
+            self.block_width_and_offset(id, &style, containing_width, is_bfc_root);
         let border_width = content_width + bl + br + pl + pr;
         // 滚动条与 scrollbar-gutter 占用边框与内边距之间的空间，从内容盒中扣除。
         let scrollbar = self.scrollbar_strut(id, &style);
         let content_width = (content_width - scrollbar[1] - scrollbar[3]).max(0.);
 
-        // RTL 容器里没有 auto 外边距的块盒过度约束时忽略行内结束侧（左）外边距，盒子贴行内起始
-        // 侧（右）摆放（CSS 2.1 §10.3.3；Blink `ResolveInlineMargins`）。这对显式宽度与
-        // fit-content（表单控件不拉伸、max-width 收缩）都成立；拉伸的 auto 宽度结果与靠左相同。
-        let parent_dir = self
-            .dom
-            .node(id)
-            .parent
-            .and_then(|p| self.styles.get(&p))
-            .map_or(style.direction, |s| s.direction);
-        let box_x = if !is_bfc_root
-            && parent_dir == Direction::Rtl
-            && !style.margin_auto[1]
-            && !style.margin_auto[3]
-        {
-            avail_x + (containing_width - border_width - eff_mr)
-        } else {
-            avail_x + eff_ml
-        };
+        let box_x = avail_x + offset;
 
         // 表格单元格自身的块布局不看 CSS 块尺寸属性（Blink `ComputeMinimumRowBlockSize`：
         // 「Cell's block layout ignores CSS block size properties」；测量时约束空间的
@@ -286,26 +238,15 @@ impl<'a> LayoutContext<'a> {
         // CSS Multi-column Layout 1 §2：即使只容得下一栏，内外边距也不穿过列盒折叠。
         let multicol = style.columns.active();
         // CSS Overflow：可滚动的值建立独立格式化上下文；clip 单独使用时仍折叠。
-        let scroll_container = [style.overflow_x, style.overflow_y].iter().any(|v| {
-            use crate::style::Overflow;
-            matches!(v, Overflow::Auto | Overflow::Hidden | Overflow::Scroll)
-        });
+        let scroll_container = self.local_scroll_container(id, &style);
         // 建立独立块格式化上下文（`display: flow-root`、layout / paint 包含等，见
         // `finish_overflow_extras`）的盒与子盒之间不折叠外边距（Blink `IsNewFormattingContext`）。
-        // `establishes_independent_fc` 已含 `flow_root`。
+        // 包括 flow-root、分栏和本地滚动容器。传播给视口的 overflow 不隔断外边距。
         let independent = self.establishes_independent_fc(id);
-        let flow_root = style.flow_root;
-        let has_top_barrier =
-            is_bfc_root || independent || multicol || scroll_container || !no_top_edge;
+        let has_top_barrier = is_bfc_root || independent || !no_top_edge;
         // 末子元素下外边距只在本盒 `height: auto`（且无 min-height 撑高）时与本盒下外边距折叠。
-        let has_bottom_barrier = is_bfc_root
-            || independent
-            || multicol
-            || scroll_container
-            || flow_root
-            || !no_bottom_edge
-            || explicit_height.is_some()
-            || has_min_h;
+        let has_bottom_barrier =
+            is_bfc_root || independent || !no_bottom_edge || explicit_height.is_some() || has_min_h;
 
         let content_x = box_x + bl + pl + scrollbar[3];
 
@@ -320,6 +261,8 @@ impl<'a> LayoutContext<'a> {
             let inner = (snap_layout_unit(border_width)
                 - floor_layout_unit(pl)
                 - floor_layout_unit(pr)
+                - scrollbar[1]
+                - scrollbar[3]
                 - bl
                 - br)
                 .max(0.);
@@ -331,7 +274,7 @@ impl<'a> LayoutContext<'a> {
                 0.
             };
             (
-                snap_layout_unit(box_x) + bl + floor_layout_unit(pl) + offset,
+                snap_layout_unit(box_x) + bl + floor_layout_unit(pl) + scrollbar[3] + offset,
                 width,
             )
         } else {
@@ -368,6 +311,10 @@ impl<'a> LayoutContext<'a> {
             }
         }
 
+        // 横排块盒的行内尺寸在排子盒时已经确定，`width: auto` 也不例外。正交竖排子盒的块尺寸
+        // 百分比以它为基准（CSS Writing Modes 4 §7.2、CSS Sizing 3 §5.2.1）。
+        let saved_width = (!style.writing_mode.is_vertical())
+            .then(|| self.width_override.insert(id, content_width));
         let flow = if is_fieldset {
             let frame = fieldset_layout::FieldsetFrame {
                 box_x,
@@ -403,10 +350,11 @@ impl<'a> LayoutContext<'a> {
             // 顺序填充、定高的分栏：交给块流 / 行内排版当前栏的高度（不可拆分浮动断在栏前）。
             let column_height = (style.columns.sequential()
                 && style.writing_mode == WritingMode::HorizontalTb
-                && !matches!(style.height, LengthOrAuto::Auto))
+                && (!matches!(style.height, LengthOrAuto::Auto) || self.sized_column_line(id)))
             .then_some(explicit_height)
             .flatten()
-            .filter(|h| *h > 0.);
+            .filter(|h| *h > 0.)
+            .map(column_layout::fragmentainer_size);
             if has_block_child {
                 self.pending_column_height = column_height;
                 self.layout_block_children(
@@ -460,6 +408,15 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         };
+        match saved_width {
+            Some(Some(width)) => {
+                self.width_override.insert(id, width);
+            }
+            Some(None) => {
+                self.width_override.remove(&id);
+            }
+            None => {}
+        }
 
         self.container_inline_width = saved_container_w;
 
@@ -480,6 +437,11 @@ impl<'a> LayoutContext<'a> {
         }
         self.intrinsic_content_heights
             .insert(id, flow.content_height);
+        if style.columns.part.is_some() {
+            if let Some(part) = self.tracks.part_sizes.get_mut(&id) {
+                part.natural = flow.content_height;
+            }
+        }
 
         // aspect-ratio（CSS Sizing 4 §5）：高度为 auto 时由整个盒的宽度换算（多栏时不取列宽）；
         // min-height: auto 的自动最小尺寸让可见溢出的内容继续撑高盒子。
@@ -633,8 +595,6 @@ impl<'a> LayoutContext<'a> {
         }
         let collapsed_through = !is_bfc_root
             && !independent
-            && !multicol
-            && !scroll_container
             && !is_button
             && !is_details
             && !is_fieldset

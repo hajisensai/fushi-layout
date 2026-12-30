@@ -1,8 +1,14 @@
-# Flutter 宿主原型
+# Flutter 宿主
 
-`FlView` 接收一张已解码的 CPU 位图、`fl-display/2` 元数据、可选高亮层和阅读节点。示例用 [fl_host](../../docs/host-api.md) 的真实静态会话生成元数据，并用同版本的 fl-engine 绘制原图。支持切换横竖排、平移和缩放、首句高亮开关、点按坐标、长按与语义操作。组件不执行网页脚本，不打开链接。符合平移条件的页面可以在滚动时只绘制新露出的区域。正式 FFI 和 Fushi 生产页面尚未接入。
+`FlView` 接收一张已解码的 CPU 位图、`fl-display/2` 元数据、可选高亮层和阅读节点。示例用 [fl_host](../../docs/host-api.md) 的真实静态会话生成元数据，并用同版本的 fl-engine 绘制原图。支持切换横竖排、平移和缩放、首句高亮开关、点按坐标、长按与语义操作。组件不执行网页脚本，不打开链接。符合平移条件的页面可以在滚动时只绘制新露出的区域。独立阅读器已通过 `dart:ffi` 调用原生会话，Fushi 生产页面仍须另行接入和验收。
+
+## 进程内原生会话
+
+[原生接入](native/README.md)说明如何构建 Android、iOS 和桌面库。独立导入 [FlNativeTransport](lib/native_transport.dart)，即可用同一套 FlSession 控制原生会话。阅读器示例见 [native.dart](example/lib/native.dart)。
 
 ## Windows 实时示例
+
+要验证进程内的阅读器，在 x64 MSVC 开发人员 PowerShell 中从仓库根目录运行 `./bindings/flutter/build_windows.ps1 -NativeReader`。它将 [native.dart](example/lib/native.dart) 编译为 Windows 发布版，随附单个排版适配器 `fl_dart.dll`、原创章节、锁定简中字体和许可。打包前先核验 Flutter 资源，再用随包 DLL 运行原生分页、横竖排切换、拖选、跨章、书签和连续流组件测试。通过后输出 `fl-reader-native-windows-x64.zip`。目标电脑需要 x64 的 Visual C++ 运行库。解压整个目录后运行 `fl_view_example.exe`。这个入口不依赖预览子进程。构建原生库及真机验收范围见[原生接入](native/README.md)。
 
 从仓库根目录运行 `./bindings/flutter/build_windows.ps1`。需要 Windows x64、PowerShell 7、Node、Rust、Flutter 和 C++ 桌面工具链。可传 `-Flutter <flutter.bat 绝对路径>` 指定 SDK，`-Offline` 仅限制 pub 使用已有缓存。构建会核对锁定字体与对应许可的 SHA-256。首次从同一上游提交获取许可，后续从 conformance/fonts/files 复用已核验的副本。脚本生成独立桌面工程，验证实际随包进程，再输出压缩包路径和 SHA-256。解压整个目录后启动 `fl_view_example.exe`，不要单独复制 EXE。
 
@@ -28,13 +34,44 @@ final fonts = FlDeviceFont.fallback(catalog, selected: chosen, japaneseFirst: tr
 final transport = await PreviewTransport.start(read: readPackage, deviceFonts: fonts);
 ```
 
-其中 `chosen` 为宿主选中的字面，`readPackage` 为原有包资源回调。文件和索引不得取自内容输入。每个进程只在启动时接收一次字体字节，最多 12 项、单项 48 MiB、总计 96 MiB。对照与普通预览不启用该通道。Windows 实时排版和 Android 试读共用选字与回退规则。Android 只允许两个系统字体目录内的直接子文件。
+其中 `chosen` 为宿主选中的字面，`readPackage` 为原有包资源回调。文件和索引不得取自内容输入。每个进程只在启动时接收一次字体字节，最多 12 项、单项 48 MiB、总计 96 MiB。枚举得到的字体按整份文件长度计算，优先保留所选字面，遇到超出剩余额度的回退项就继续查找同语种的较小候选。读取时仍复核实际长度和总量。对照与普通预览不启用该通道。Windows 实时排版和 Android 试读共用选字与回退规则。Android 只允许两个系统字体目录内的直接子文件。
 
 在安装 Meiryo 的 Windows 上，构建 `fl_view_host` 的 release 示例后，进入 `bindings/flutter/example` 执行 `flutter test tool/device_fonts_test.dart`，验证字体选择、失败回退及恢复原始像素。自定义 `FL_TEST_EXE` 和 `FL_TEST_FONTS` 可改测打包后的宿主及其随包字体。
 
+## Android 进程内阅读器预览
+
+在 Windows 上从仓库根目录运行 [build_android_native.ps1](build_android_native.ps1)，生成独立包 `dev.fushilayout.fl_native_reader`。它以 [native.dart](example/lib/native.dart) 为入口，使用 `FlNativeTransport` 加载随包的 `libfl_dart.so`，保留 Flutter 模板的渲染器设置。试读使用内置原创章节和锁定简中字体，可与下方的进程版同时安装。
+
+准备 PowerShell 7、Node 24、Python 3.10 以上、JDK 21、Flutter 3.50、Android SDK Build Tools 36.0.0 和 NDK 28.2.13676358。设置 `ANDROID_HOME`、`JAVA_HOME`，可传入 `-Flutter`、`-Ndk` 和 `-BuildTools`。首次准备资源时执行以下命令，离线环境可从已核验的缓存复制同一字体和许可。
+
+```powershell
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+node conformance/fonts/fetch_fonts.mjs
+./bindings/flutter/copy_preview_fonts.ps1 -ReaderOnly -pack (Join-Path $PWD 'target/native-reader-fonts')
+./bindings/flutter/build_android_native.ps1 -Offline
+```
+
+`-Offline` 限制 Cargo、pub 和 Gradle 的依赖解析，请先准备匹配版本的 Flutter 引擎、Gradle 分发包和依赖缓存。每轮都在 `target/fl-native-<随机编号>` 中创建新工程。脚本末行给出 APK 绝对路径，同一工程的 `size-report.json` 记录 APK、每个架构的适配器、Flutter 引擎、AOT 库和资源摘要。默认使用 `target` 下的 Rust 构建缓存，设置 `CARGO_TARGET_DIR` 时请用绝对路径。
+
+APK 为 **release 模式、本轮独立调试签名**，只供本机试用。不同轮次的证书不同，请勿用它覆盖已安装的同包名应用。脚本不安装 APK，不使用产品签名。最低 API 24，支持 ARM64、ARMv7 和 x86_64。打包后同时检查证书、包名、原生符号、ELF 加载段、APK 内 16 KiB 对齐、字体和许可。验包与设备画面、交互和无障碍验收分别进行。
+
+可先运行 `python -B bindings/flutter/android_preview/test_verify.py`。在保留本轮 Rust 产物的条件下，可用 `python -B bindings/flutter/android_preview/native_reader.py verify <APK路径>` 重新核对二进制和资源。自定义缓存时保持构建时的 `CARGO_TARGET_DIR`，可在 `verify` 前加 `--target <缓存目录>` 校验该值。复核只读本次工程里的原始 APK。需要生成报告时，`--out` 只接受该工程内尚不存在的 `size-report.json`。
+
+### 两种 Android 入口共用的模拟器复测
+
+两种入口都可以从标题栏切换明亮、深色、纸色。分页与连续阅读分别保留当前位置，屏幕密度变化后按原文锚点重排。选句和书签提示按系统字号预留固定行高。进入连续阅读时沿用当前纸色，返回后仍保留原来的分页设置。
+
+在空闲的专用模拟器上安装本轮 APK。`$apk` 取当前仓库构建脚本末行输出的路径，进程版把 `native` 换为 `process` 并选择对应 APK。测试将核对指定模拟器里的 APK 并重启该试读应用。操作前关闭读屏手势接管，另行检查 TalkBack 焦点和朗读。
+
+```powershell
+python -B bindings/flutter/android_preview/reader_flow.py --serial emulator-5554 --variant native --apk $apk
+```
+
+脚本先核对 APK 摘要和入口。所有点击按应用当前无障碍节点定位，窗口切走时停止。它检查注记往返、点按选句前后的正文位置、翻页、跨章书签、横竖排和对开、三种主题入口、连续滚动与恢复。只输出包名、摘要和已完成步骤。图像颜色、末列覆盖和实际合成仍需通过像素测试和设备画面另外核验。
+
 ## Android 阅读器调试预览
 
-这是内置原创章节的独立 APK，默认单页，可切对开和连续阅读。Android 后台线程通过 ProcessBuilder 启动安装目录中的 Rust 预览宿主，沿用桌面消息协议。每个会话独立持有一个进程，关闭会话、通信超时或 Flutter 引擎解绑时释放。默认读取 APK 内登记的字体与样式，不打开个人书架。未接入生产 C ABI 或移动端正式发布渠道。
+这是内置原创章节的独立 APK，默认单页，可切对开和连续阅读。Android 后台线程通过 ProcessBuilder 启动安装目录中的 Rust 预览宿主，沿用桌面消息协议。每个会话独立持有一个进程，关闭会话、通信超时或 Flutter 引擎解绑时释放。默认读取 APK 内登记的字体与样式，不打开个人书架。这个预览包仍用进程桥，不走进程内 C ABI，也不面向正式发布渠道。
 
 点工具栏的字体图标（“选择排版字体”），搜索文件名或字面编号，例如输入 `SansCJK`。选择后以原文锚点重排，保留书签与注记返回记录。连续阅读继承进入时的字体，之后可独立切换，退出后分页设置不变。用“恢复随包字体”切回。此预览只修改内置试读的字体声明，不改用户书籍的 CSS。
 
@@ -105,7 +142,7 @@ cargo run --locked -p fl_host --example flutter_fixture
 
 给 `PreviewTransport.start` 传入 `read` 可启用包模式，不能同时指定 `resourceRoot`。回调按用途和规范键查宿主自己的条目表，缺失返回 null。不要用键拼接文件路径。每个包单独创建会话，回调内不能等待同一会话的排队命令。默认预览窗口沿用随包字体目录。
 
-桌面程序的 `--package` 模式在一条命令执行期间可以逐行发出 resource 请求，带 kind、key 和 limit。每次响应先给四字节小端无符号长度，随后紧跟二进制正文，无额外换行。0xffffffff 代表缺失，0 代表空文件。Dart 每条命令最多响应 512 次、合计 128 MiB，等待回复和回调共用 30 秒。协议错误终止预览进程。此协议仅用于桌面联调，正式移动端 ABI 另行评审。
+桌面程序的 `--package` 模式在一条命令执行期间可以逐行发出 resource 请求，带 kind、key 和 limit。每次响应先给四字节小端无符号长度，随后紧跟二进制正文，无额外换行。0xffffffff 代表缺失，0 代表空文件。Dart 每条命令最多响应 512 次、合计 128 MiB，等待回复和回调共用 30 秒。协议错误终止预览进程。此协议仅用于桌面联调。移动端与正式接入使用[进程内会话](native/README.md)和 C ABI。
 
 [联调测试](example/tool/live_session_test.dart)用同一份字体、CSS 和带空格的日文文件名分别走 Dart 回调和目录，比较最终 RGBA，并确认缺图后发生像素变化。
 
@@ -161,8 +198,12 @@ Windows 示例工具栏的「原生分页」打开包含两章正文和一条注
 
 ## 原生跨章导航
 
+书签可用普通片段 ID、命名锚点或 EPUB CFI。解包时记录包内路径和 spine 在 package 元素中的偶数步号，itemref 自身的 ID 可区分重复资源。链接可以是 `#epubcfi(/4/2/1:3)` 或 `../package.opf#epubcfi(/6/4[chapter-ref]!/4/2/1:3)`。向 `follow` 传原始链接，不预先解码。连续阅读调用 `FlFlowReader.follow(view, section, href)`，section 为链接来源。原生分页的 `fragmentPoint` 标明实际学习位置，`media` 提供时间和百分比位置。恢复和重排保留原目标。目标不存在、不可见、越出资源根或章节加载失败时保留当前画面。
+
+脚本默认关闭。只有宿主已批准包内脚本且为这个条目提供交互连接时，才可显式指定 `FlSpineItem.freezeScripts`。加载后按当前主文档 DOM 冻结成新静态章节。宿主也可直接调用 `FlSession.freezeChapter`，用可选的 units 校验冻结后的学习单位数。后续翻页不再次运行脚本。详见[内容定位与文档交接](../../docs/host-api.md#内容定位与文档交接)。
+
 - `spine.dart` 的 FlSpine 按书脊的出现顺序建表。key 是书籍、内容版本和本次引用的稳定组合。resource 是宿主已经解析的包内路径。重复引用共享资源路径，书签用各自不同的 key。普通翻页跳过 linear 为 false 的条目，但目录与书内链接仍可单独打开它。
-- 用 FlSpineReader 统一管理当前屏和一个相邻屏。connect 每次提供独立传输，load 只返回净化后的静态章节、学习单位总数和可选包内 entry。settings 是单页视口。paired 和 reverse 由调用方按阅读偏好和书脊方向决定。调用 show 打开首章、指定条目或书签，turn 顺读或回翻，follow 只解析登记的包内目标，back 返回上一个链接来源。章节导航与重排要串行调用。
+- 用 FlSpineReader 统一管理当前屏和一个相邻屏。connect 每次提供独立传输，load 返回章节、学习单位总数和可选包内 entry。默认只加载净化后的静态章节。settings 是单页视口。paired 和 reverse 由调用方按阅读偏好和书脊方向决定。调用 show 打开首章、指定条目或书签，turn 顺读或回翻，follow 只解析登记的包内目标，back 返回上一个链接来源。章节导航与重排要串行调用。
 - 在章末或章首调用 prepareBoundary 提前准备下一章首屏或上一章末屏。预取失败由调用者处理，前台切换失败时原章和选区仍可用。普通跨章完成后保留来时的边界屏供立即回翻。不同书籍或内容版本使用独立阅读器。current 及其会话与图像的生命周期由阅读器管理，宿主只读并在退出时 await close。
 - [示例](example/lib/page_demo.dart)中的书签和返回历史只保存在内存。这里是章节边界整屏切换，不把两章拼在同一个对开里。未经验证的外部 URL 不交给系统打开。
 
@@ -213,4 +254,4 @@ flutter test --no-pub -r expanded tool/media_change_test.dart tool/live_session_
 
 在主界面选择“实时时钟”查看日出。云层由 CSS 关键帧驱动。600 毫秒后 setTimeout 改变类名，触发太阳、天空和湖面的过渡。可以暂停、继续和重播。画面由 Rust 端渲染，Flutter 负责显示和计时。
 
-FlSession.loadRealtime 和 tick 提供手动时钟，FlRaster.timeline 返回经过时间和下一次唤醒时间。FlPlayback 独占会话和位图，使用 Flutter Ticker 驱动，最多保留一个在途采样请求。等待中跳过的节拍不补发，空闲后停止。控件销毁时释放 FlPlayback，不另行释放它提供的图像。
+FlSession.loadRealtime 和 tick 提供手动时钟，FlRaster.timeline 返回经过时间和下一次唤醒时间。两种入口都可传入 `frameDocument` 和 `scriptPreloads`。前者指定当前包内主文档的规范键，只有显式传入才启用子窗口交互。定时器和动画随同源窗口统一推进，朗读位置带有 `/::document/` 路径段。FlPlayback 独占会话和位图，使用 Flutter Ticker 驱动，最多保留一个在途采样请求。等待中跳过的节拍不补发，空闲后停止。控件销毁时释放 FlPlayback，不另行释放它提供的图像。

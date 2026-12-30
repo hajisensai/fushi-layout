@@ -16,6 +16,8 @@ const chrome = process.env.CHROME ?? '';
 const engine = process.env.FL_ENGINE ?? '';
 const differ = join(dirname(engine), 'fl-conformance.exe');
 const fonts = new URL('../../../conformance/fonts/fonts.css', import.meta.url).href;
+// 临时 HTML 和仓库可能不在同一卷。仅允许加载锁定字体目录下的资源。
+const fontRoot = dirname(fileURLToPath(fonts));
 const extractor = fileURLToPath(new URL('../../../conformance/reference/extract.mjs', import.meta.url));
 
 /** @param {string} cmd @param {string[]} args */
@@ -240,7 +242,8 @@ test('原生矢量、文字填色与行框基线对照', {
         const id = name + '.html';
         const out = join(work,'actual',name,variant);
         const expected = join(ref,name,variant);
-        run(engine,[join(input,id),'--case-id',id,'--painter','windows-skia','--glyph-metrics',glyphMetrics,'--dpr',String(dpr),'--out',out+'.json','--png-out',out+'.png']);
+        run(engine,[join(input,id),'--case-id',id,'--resource-root',fontRoot,
+          '--painter','windows-skia','--glyph-metrics',glyphMetrics,'--dpr',String(dpr),'--out',out+'.json','--png-out',out+'.png']);
         run(differ,['diff',expected+'.json',out+'.json']);
         run(differ,['pixel-diff',expected+'.png',out+'.png','--layout',expected+'.json']);
       });

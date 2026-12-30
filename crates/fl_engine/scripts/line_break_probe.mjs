@@ -27,6 +27,7 @@
 //
 // 退出码：0 无确认退步（未给基线时恒为 0）；1 相对基线存在确认断点退步；2 用法或运行错误。
 
+import { isEntryPoint } from '../../../tools/entry_point.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -526,4 +527,4 @@ function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main();
+if (isEntryPoint(import.meta.url)) main();

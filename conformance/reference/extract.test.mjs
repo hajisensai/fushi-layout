@@ -10,10 +10,12 @@ import { PassThrough } from 'node:stream';
 import { lockedFontHints } from './preload_fonts.mjs';
 
 import {
+  Cdp,
   PipeTransport,
   waitEmulatedMetrics,
   assertNoBlockedRequests,
   caseIdFor,
+  closeBrowser,
   createPageTarget,
   repaintWholeView,
   evaluateString,
@@ -31,6 +33,11 @@ const DOC = {
     children: [{ nodeType: 1, nodeId: 2, localName: 'html', children: [] }],
   },
 };
+
+test('浏览器回收拒绝非本次 launch 启动的进程，不能误用外部进程号或目录', () => {
+  const fake = { proc: { kill: () => assert.fail('不得终止未知进程') } };
+  assert.throws(() => closeBrowser(undefined, fake), /本次 launch/);
+});
 
 /** @param {number} ms @returns {Promise<void>} */
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
@@ -56,6 +63,56 @@ test('unlockedFonts：报告非锁定字体', async () => {
     },
   };
   assert.deepEqual(await unlockedFonts(cdp, 's'), ['Arial']);
+});
+
+test('unlockedFonts：生成字形按元素路径归属宿主，跳过的元素占下标，文字与注释不占', async () => {
+  const dom = structuredClone(DOC);
+  const host = {
+    nodeType: 1, nodeId: 5, localName: 'div',
+    pseudoElements: [
+      { nodeType: 1, nodeId: 6, pseudoType: 'before' },
+      { nodeType: 1, nodeId: 7, pseudoType: 'after' },
+    ],
+    shadowRoots: [{ nodeType: 11, shadowRootType: 'open', children: [{
+      nodeType: 1, nodeId: 8, localName: 'li',
+      pseudoElements: [{ nodeType: 1, nodeId: 9, pseudoType: 'marker' }],
+    }] }],
+  };
+  dom.root.children[0].children = [
+    { nodeType: 1, nodeId: 3, localName: 'head' }, { nodeType: 3 }, { nodeType: 8 }, host,
+  ];
+  const generated = new Map();
+  const cdp = {
+    send: async (method, params) => {
+      if (method === 'DOM.getDocument') return dom;
+      assert.equal(method, 'CSS.getPlatformFontsForNode');
+      return { fonts: [6, 9].includes(params.nodeId) ? [{ isCustomFont: true, glyphCount: 1 }] : [] };
+    },
+  };
+  assert.deepEqual(await unlockedFonts(cdp, 's', generated), []);
+  assert.deepEqual([...generated], [
+    ['/0/1', [['::before', true], ['::after', false]]],
+    ['/0/1/s/0', [['::marker', true]]],
+  ]);
+});
+
+test('unlockedFonts：跨查询批次的伪元素同时检查系统字体和宿主行盒', async () => {
+  const dom = structuredClone(DOC);
+  const html = dom.root.children[0];
+  html.children = Array.from({ length: 63 }, (_, i) => ({ nodeType: 1, nodeId: 3 + i, localName: 'span' }));
+  // html 与 63 个元素占满第一批，最后一个元素的伪元素从下一批开始。
+  html.children.at(-1).pseudoElements = [{ nodeType: 1, nodeId: 66, pseudoType: 'before' }];
+  const cdp = {
+    send: async (method, params) => {
+      if (method === 'DOM.getDocument') return dom;
+      const glyphCount = params.nodeId === 66 ? 1 : 0;
+      return { fonts: [{ familyName: glyphCount ? 'System' : 'Unused', isCustomFont: false, glyphCount }] };
+    },
+  };
+  const generated = new Map();
+  assert.deepEqual(await unlockedFonts(cdp, 's', generated), ['System']);
+  assert.deepEqual([...generated], [['/0/62', [['::before', true]]]]);
+  assert.deepEqual(await unlockedFonts(cdp, 's'), ['System']);
 });
 
 test('assertNoBlockedRequests：有拦截记录即抛错并去重', () => {
@@ -133,6 +190,19 @@ test('caseIdFor：显式 --case-root 时取相对路径，根外用例判失败�
   } finally {
     rmSync(a, { recursive: true, force: true });
   }
+});
+
+test('CDP 截图超时单独标识，旧请求的迟到回复不能完成下一次截图', async () => {
+  const incoming = new PassThrough();
+  const cdp = new Cdp(new PipeTransport(new PassThrough(), incoming), 1000);
+  const method = 'Page.captureScreenshot';
+  await assert.rejects(cdp.send(method, {}, 's1', 10), { name:'CdpCommandTimeout', method });
+  assert.equal(cdp.pending.size, 0);
+  const next = cdp.send(method, {}, 's1');
+  incoming.write(JSON.stringify({ id:1, result:{ data:'stale' } }) + '\0');
+  incoming.write(JSON.stringify({ id:2, result:{ data:'fresh' } }) + '\0');
+  assert.deepEqual(await next, { data:'fresh' });
+  assert.equal(cdp.pending.size, 0);
 });
 
 test('PipeTransport：按 NUL 切分消息，跨 chunk 拼接，多条消息同 chunk 也能拆开', async () => {

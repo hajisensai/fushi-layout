@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi_layout/fushi_layout.dart';
 import 'package:fushi_layout/session.dart';
+import 'package:fushi_layout/realtime.dart';
 
 Future<(FlRaster, FlOverlay)> fixture(String name) async {
   final String base = 'example/assets/$name';
@@ -69,6 +70,49 @@ void main() {
     }
   });
 
+  test('控制台计数只在请求后返回，缺失、伪造和未知项仍被拒绝', () {
+    const running = <String, dynamic>{
+      'unknown_properties': 0,
+      'unsupported_values': 0,
+      'unknown_at_rules': 0,
+      'rejected_selectors': 0,
+      'resource_errors': 0,
+      'permission_denied': 0,
+      'script_errors': 0,
+      'static_fallback': false,
+    };
+    const active = {...running, 'console_errors': 2};
+    final fallback = {...running, 'static_fallback': true, 'script_errors': 1};
+    expect(
+        FlDiagnostics.fromJson(running, scripts: true).consoleErrors, isNull);
+    expect(
+        FlDiagnostics.fromJson(active, scripts: true, reportConsole: true)
+            .consoleErrors,
+        2);
+    expect(
+        FlDiagnostics.fromJson(fallback, scripts: true, reportConsole: true)
+            .consoleErrors,
+        isNull);
+    expect(() => FlDiagnostics.fromJson(active, scripts: true),
+        throwsFormatException);
+    expect(
+        () => FlDiagnostics.fromJson({...running, 'script_errors': null},
+            scripts: false, reportConsole: true),
+        throwsFormatException);
+    for (final bad in [
+      running,
+      {...running, 'message': 'secret'},
+      {...active, 'other': 0},
+      {...fallback, 'console_errors': 0},
+      for (final n in <Object?>[null, -1, '0', 1.5, false])
+        {...active, 'console_errors': n},
+    ]) {
+      expect(
+          () => FlDiagnostics.fromJson(bad, scripts: true, reportConsole: true),
+          throwsFormatException);
+    }
+  });
+
   test('FlSettings 排版增强参数默认省略，开启后按协议 1 字段序列化', () {
     const FlSettings defaults = FlSettings();
     final Map<String, dynamic> defaultJson = defaults.toJson();
@@ -83,6 +127,13 @@ void main() {
     expect(defaultJson.containsKey('default_lang'), isFalse);
     expect(defaultJson.containsKey('kihon_hanmen'), isFalse);
     expect(defaultJson.containsKey('hanging_punctuation'), isFalse);
+    const FlSettings off = FlSettings(hangingPunctuation: false);
+    expect(off.hangingPunctuation, isFalse);
+    expect(off.copyWith(hangingPunctuation: null).hangingPunctuation, isNull);
+    expect(off.toJson()['hanging_punctuation'], isFalse);
+    expect(off, isNot(const FlSettings()));
+    expect(off.copyWith(hangingPunctuation: null), const FlSettings());
+    expect(off.copyWith(dpr: 2).toJson()['hanging_punctuation'], isFalse);
     expect(defaultJson.containsKey('harmonize_fonts'), isFalse);
     expect(defaultJson.containsKey('punctuation_style'), isFalse);
 
@@ -280,6 +331,55 @@ void main() {
     expect(tester.takeException(), isA<StateError>());
   });
 
+  test('连续流兼容旧光标，拒绝不属于所报音节的端点', () async {
+    const version = (document: 1, revision: 0);
+    const start = {'path': '1/0', 'node_index': 0, 'offset': 2};
+    const end = {'path': '1/0/0', 'node_index': 0, 'offset': 1};
+    final reply = <String, dynamic>{
+      'protocol': 1,
+      'document': 1,
+      'revision': 0,
+      'matches': 0,
+      'overlay': [],
+      'caret': start,
+    };
+    final session = FlSession(_RecordingTransport((_) => reply));
+    addTearDown(session.close);
+    Future<FlMark> hit() => session.hit(version, ui.Offset.zero);
+    final legacy = await hit();
+    expect(legacy.offset, 2);
+    expect(legacy.position, isNull);
+    expect(legacy.caret, (path: '1/0', nodeIndex: 0, offset: 2));
+    reply['position'] = start;
+    reply['caret'] = end;
+    await expectLater(hit(), throwsFormatException);
+    reply['cluster_end'] = end;
+    expect((await hit()).caret, (path: '1/0/0', nodeIndex: 0, offset: 1));
+    for (final bad in [
+      null,
+      {...end, 'offset': 2},
+      {...start, 'node_index': 1}
+    ]) {
+      reply['caret'] = bad;
+      await expectLater(hit(), throwsFormatException);
+    }
+    reply['caret'] = start;
+    for (final bad in [
+      null,
+      start,
+      {...end, 'offset': 0},
+      {...end, 'offset': -1},
+      {...end, 'node_index': 0x100000000},
+      {...end, 'offset': 0x100000000}
+    ]) {
+      reply['cluster_end'] = bad;
+      await expectLater(hit(), throwsFormatException);
+    }
+    reply.remove('position');
+    reply['cluster_end'] = end;
+    await expectLater(hit(), throwsFormatException);
+  });
+
   test('协议与图层校验', () async {
     final (FlRaster page, _) = await fixture('vertical');
     addTearDown(page.image.dispose);
@@ -329,9 +429,9 @@ void main() {
     }
   });
 
-  test('FlSession.load 与 loadResilient 按可选参数转发 entry 字段', () async {
-    final Map<String, dynamic> meta = jsonDecode(
-        File('example/assets/horizontal.json').readAsStringSync());
+  test('加载时只转发显式指定的主文档位置和脚本预载', () async {
+    final Map<String, dynamic> meta =
+        jsonDecode(File('example/assets/horizontal.json').readAsStringSync());
     final String pngBase64 =
         base64Encode(File('example/assets/horizontal.png').readAsBytesSync());
     final List<Map<String, dynamic>> sent = <Map<String, dynamic>>[];
@@ -345,6 +445,9 @@ void main() {
         'revision': 0,
         'png': pngBase64,
       };
+      if (request['op'] == 'load_realtime') {
+        reply['timeline'] = {'elapsed_ms': 0, 'next_ms': null};
+      }
       if (request['op'] == 'load_resilient') {
         reply['diagnostics'] = <String, dynamic>{
           'unknown_properties': 0,
@@ -374,7 +477,17 @@ void main() {
         scripts: true, entry: 'OEBPS/ch2.xhtml');
     addTearDown(res2.page.image.dispose);
 
-    expect(sent.length, 4);
+    final FlRaster r3 = await session.loadRealtime('<p>e</p>', view);
+    addTearDown(r3.image.dispose);
+    final FlRaster r4 = await session.loadRealtime('<p>f</p>', view,
+        frameDocument: 'Pages/home.html', scriptPreloads: ['main.js']);
+    addTearDown(r4.image.dispose);
+
+    expect(sent.length, 6);
+    expect(sent[4]['op'], 'load_realtime');
+    expect(sent[4].containsKey('frame_document'), isFalse);
+    expect(sent[5]['frame_document'], 'Pages/home.html');
+    expect(sent[5]['script_preloads'], ['main.js']);
     expect(sent[0]['op'], 'load');
     expect(sent[0].containsKey('entry'), isFalse);
     expect(sent[1]['op'], 'load');
@@ -384,6 +497,19 @@ void main() {
     expect(sent[3]['op'], 'load_resilient');
     expect(sent[3]['entry'], 'OEBPS/ch2.xhtml');
     expect(res2.diagnostics.scriptErrors, 0);
+    expect(sent[2].containsKey('report_console'), isFalse);
+    expect(sent[3].containsKey('report_console'), isFalse);
+
+    final FlPlayback playback =
+        FlPlayback(FlSession(transport), const TestVSync());
+    addTearDown(playback.dispose);
+    await playback.load('<iframe></iframe>', view,
+        frameDocument: 'demo/live.html', scriptPreloads: ['move.js']);
+    expect(playback.failed, isFalse);
+    expect(playback.finished, isTrue);
+    expect(playback.playing, isFalse);
+    expect(sent.last['frame_document'], 'demo/live.html');
+    expect(sent.last['script_preloads'], ['move.js']);
   });
 }
 

@@ -20,7 +20,7 @@ use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 use crate::dom::{DomTree, NodeId, NodeKind};
 use crate::frame::Linear;
 use crate::style::{ComputedStyle, Direction, WritingMode};
-use crate::text::{is_vertical_upright, VisualBidiRun};
+use crate::text::is_vertical_upright;
 
 /// CSS `text-orientation` 计算值（`sideways-right` 是 `sideways` 的旧别名）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,10 +89,16 @@ pub(crate) fn parse_writing_mode(val: &str) -> Option<(WritingMode, bool)> {
 
 /// 解析 `text-orientation`（继承属性）。不认识的值返回 `None`，声明被忽略。
 pub(crate) fn parse_text_orientation(
+    name: &str,
     val: &str,
     parent: TextOrientation,
 ) -> Option<TextOrientation> {
     Some(match val.trim().to_ascii_lowercase().as_str() {
+        // EPUB 3.3 附录 E.1.1 只为该前缀属性保留这三个旧值。
+        "vertical-right" if name == "-epub-text-orientation" => TextOrientation::Mixed,
+        "rotate-right" | "rotate-normal" if name == "-epub-text-orientation" => {
+            TextOrientation::Sideways
+        }
         "mixed" | "initial" => TextOrientation::Mixed,
         "upright" => TextOrientation::Upright,
         "sideways" | "sideways-right" => TextOrientation::Sideways,
@@ -119,7 +125,7 @@ pub(crate) fn parse_unicode_bidi(val: &str, parent: UnicodeBidi) -> Option<Unico
 pub(crate) fn supports(name: &str, value: &str) -> Option<bool> {
     Some(match name {
         "text-orientation" | "-epub-text-orientation" | "-webkit-text-orientation" => {
-            parse_text_orientation(value, TextOrientation::Mixed).is_some()
+            parse_text_orientation(name, value, TextOrientation::Mixed).is_some()
                 && !matches!(value, "inherit" | "initial" | "unset")
         }
         "unicode-bidi" => {
@@ -310,6 +316,19 @@ pub(crate) fn block_contexts(key: NodeId, style: &ComputedStyle) -> Vec<BidiCont
     }
 }
 
+/// CSS Ruby 1 §3.5：ruby 容器在外层行中是一个隔离单位，内部各柱按容器自身的方向排列。
+pub(crate) fn ruby_context(key: NodeId, style: &ComputedStyle) -> BidiContext {
+    BidiContext {
+        key,
+        enter: match (style.unicode_bidi, style.direction) {
+            (UnicodeBidi::Plaintext, _) => FSI,
+            (_, Direction::Ltr) => LRI,
+            (_, Direction::Rtl) => RLI,
+        },
+        exit: PDI,
+    }
+}
+
 /// 行内元素在 Blink `EnterInline` 中注入的控制符（CSS Writing Modes 4 §2.4.2 Table 2）。
 pub(crate) fn inline_contexts(key: NodeId, style: &ComputedStyle, out: &mut Vec<BidiContext>) {
     let ltr = style.direction == Direction::Ltr;
@@ -351,113 +370,196 @@ pub(crate) fn inline_contexts(key: NodeId, style: &ComputedStyle, out: &mut Vec<
     }
 }
 
-/// 在逻辑行文本中按每个片段的双向上下文注入控制符，运行 UAX #9，再把视觉段映射回
-/// 原始（未注入）字节偏移。`pieces` 按逻辑顺序给出 `(原始字节起止, 自外向内的上下文链)`，
-/// 起止必须单调且覆盖 `text`。只含控制符的空段被丢弃。
-pub(crate) fn bidi_runs_with_contexts(
-    text: &str,
-    pieces: &[((usize, usize), &[BidiContext])],
-    base: Direction,
-) -> Vec<VisualBidiRun> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    // 注入后的字符串，以及 (注入串起点, 原始起点, 长度) 的映射段。
-    let mut aug = String::with_capacity(text.len() + 8);
-    let mut segments: Vec<(usize, usize, usize)> = Vec::with_capacity(pieces.len());
-    let mut open: Vec<BidiContext> = Vec::new();
-    let mut cursor = 0usize;
-    for &((start, end), chain) in pieces {
-        // 片段之间（或之前）未被任何片段覆盖的原始文本按当前上下文原样保留。
-        if start > cursor {
-            segments.push((aug.len(), cursor, start - cursor));
-            aug.push_str(&text[cursor..start]);
+/// L1 对空白重置的分类，取自解析前的原始类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineEndClass {
+    /// S / B：自身与其前的空白恒重置。
+    Separator,
+    /// WS 与隔离控制符：位于分隔符前或行尾时重置。
+    Whitespace,
+    /// X9 移除的 BN 与嵌入控制符：不隔断两侧的空白。
+    Removed,
+    Other,
+}
+
+/// 段落文本中一个片段或注入控制符的嵌入层级。
+#[derive(Debug, Clone, Copy)]
+struct LevelEntry {
+    level: u8,
+    class: LineEndClass,
+    /// 片段下标。注入的控制符为 `None`：它们不占行内项，但仍隔开两侧的同级片段。
+    piece: Option<usize>,
+}
+
+/// 一行内的视觉段：从行左到行右排列，`pieces` 保持逻辑顺序。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LevelRun {
+    pub rtl: bool,
+    pub pieces: Vec<usize>,
+}
+
+/// 一个 UAX #9 段落（强制换行之间）的嵌入层级。§3.4 规定层级按整段求出，
+/// 断行后逐行只做 L1 与 L2，所以各行共用同一份结果。
+#[derive(Debug, Clone)]
+pub(crate) struct ParagraphLevels {
+    base: u8,
+    entries: Vec<LevelEntry>,
+    /// 片段下标到 `entries` 下标。
+    at: Vec<usize>,
+}
+
+impl ParagraphLevels {
+    /// `pieces` 按逻辑顺序给出 `(文本, 自外向内的双向上下文链)`。
+    pub(crate) fn resolve(pieces: &[(&str, &[BidiContext])], base: Direction) -> Self {
+        let mut text = String::new();
+        // (字节起点, 字节终点, 片段下标)
+        let mut spans: Vec<(usize, usize, Option<usize>)> = Vec::with_capacity(pieces.len());
+        let mut open: Vec<BidiContext> = Vec::new();
+        let push = |text: &mut String, spans: &mut Vec<_>, s: &str, piece| {
+            let start = text.len();
+            text.push_str(s);
+            spans.push((start, text.len(), piece));
+        };
+        let mut buf = [0_u8; 4];
+        for (i, &(piece, chain)) in pieces.iter().enumerate() {
+            let common = open
+                .iter()
+                .zip(chain.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            while open.len() > common {
+                if let Some(ctx) = open.pop() {
+                    push(&mut text, &mut spans, ctx.exit.encode_utf8(&mut buf), None);
+                }
+            }
+            for ctx in &chain[common..] {
+                push(&mut text, &mut spans, ctx.enter.encode_utf8(&mut buf), None);
+                open.push(*ctx);
+            }
+            push(&mut text, &mut spans, piece, Some(i));
         }
-        let common = open
+        let base_level = match base {
+            Direction::Ltr => Level::ltr(),
+            Direction::Rtl => Level::rtl(),
+        };
+        let info = BidiInfo::new(&text, Some(base_level));
+        let mut entries: Vec<LevelEntry> = Vec::with_capacity(spans.len());
+        let mut at = vec![0; pieces.len()];
+        for (start, end, piece) in spans {
+            if let Some(i) = piece {
+                at[i] = entries.len();
+            }
+            entries.push(if start == end {
+                // 空片段（软连字符等）没有自己的层级，分行后取本行内的邻居。
+                LevelEntry {
+                    level: base_level.number(),
+                    class: LineEndClass::Removed,
+                    piece,
+                }
+            } else {
+                LevelEntry {
+                    level: info.levels[start].number(),
+                    class: line_end_class(&info.original_classes[start..end]),
+                    piece,
+                }
+            });
+        }
+        Self {
+            base: base_level.number(),
+            entries,
+            at,
+        }
+    }
+
+    /// 片段 `[first, last]` 组成一行时的视觉段（L1、L2）。
+    pub(crate) fn line_runs(&self, first: usize, last: usize) -> Vec<LevelRun> {
+        let mut line = self.entries[self.at[first]..=self.at[last]].to_vec();
+        let mut trailing = true;
+        for entry in line.iter_mut().rev() {
+            match entry.class {
+                LineEndClass::Separator => trailing = true,
+                LineEndClass::Whitespace | LineEndClass::Removed => {}
+                LineEndClass::Other => trailing = false,
+            }
+            if trailing && entry.class != LineEndClass::Removed {
+                entry.level = self.base;
+            }
+        }
+        // X9 移除的字符与空片段沿用本行内的前一层级。行首没有前邻时取后邻，
+        // 不能跨到上一行或下一行取值。
+        let mut previous = line
             .iter()
-            .zip(chain.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        while open.len() > common {
-            if let Some(ctx) = open.pop() {
-                aug.push(ctx.exit);
+            .find(|e| e.class != LineEndClass::Removed)
+            .map_or(self.base, |e| e.level);
+        for entry in &mut line {
+            if entry.class == LineEndClass::Removed {
+                entry.level = previous;
+            }
+            previous = entry.level;
+        }
+        let mut runs: Vec<(u8, LevelRun)> = Vec::new();
+        for entry in &line {
+            if runs.last().is_none_or(|(level, _)| *level != entry.level) {
+                runs.push((
+                    entry.level,
+                    LevelRun {
+                        rtl: entry.level % 2 == 1,
+                        pieces: Vec::new(),
+                    },
+                ));
+            }
+            if let Some((_, run)) = runs.last_mut() {
+                run.pieces.extend(entry.piece);
             }
         }
-        for ctx in &chain[common..] {
-            aug.push(ctx.enter);
-            open.push(*ctx);
-        }
-        let (s, e) = (start.max(cursor), end.max(start.max(cursor)));
-        if e > s {
-            segments.push((aug.len(), s, e - s));
-            aug.push_str(&text[s..e]);
-        }
-        cursor = cursor.max(end);
+        reorder_visual(runs)
+            .into_iter()
+            .filter(|run| !run.pieces.is_empty())
+            .collect()
     }
-    if cursor < text.len() {
-        segments.push((aug.len(), cursor, text.len() - cursor));
-        aug.push_str(&text[cursor..]);
-    }
-    while let Some(ctx) = open.pop() {
-        aug.push(ctx.exit);
-    }
+}
 
-    // 注入串偏移 → 原始偏移：落在映射段内按段平移，落在控制符上取下一个映射段的起点。
-    let to_orig = |a: usize| -> usize {
-        for &(aug_start, orig_start, len) in &segments {
-            if a < aug_start {
-                return orig_start;
-            }
-            if a <= aug_start + len {
-                return orig_start + (a - aug_start);
-            }
+/// 整个片段都由可重置字符组成时才参与 L1；空格带附标时不是空白。
+fn line_end_class(classes: &[BidiClass]) -> LineEndClass {
+    use BidiClass::{B, BN, FSI, LRE, LRI, LRO, PDF, PDI, RLE, RLI, RLO, S, WS};
+    let mut out = LineEndClass::Removed;
+    for class in classes {
+        match class {
+            S | B => return LineEndClass::Separator,
+            WS | LRI | RLI | FSI | PDI => out = LineEndClass::Whitespace,
+            BN | LRE | RLE | LRO | RLO | PDF => {}
+            _ => return LineEndClass::Other,
         }
-        text.len()
-    };
-
-    let base_level = match base {
-        Direction::Ltr => Level::ltr(),
-        Direction::Rtl => Level::rtl(),
-    };
-    let bidi = BidiInfo::new(&aug, Some(base_level));
-    let Some(para) = bidi.paragraphs.first() else {
-        return vec![VisualBidiRun {
-            byte_start: 0,
-            byte_end: text.len(),
-            rtl: base == Direction::Rtl,
-        }];
-    };
-    let (levels, runs) = bidi.visual_runs(para, 0..aug.len());
-    let mut out: Vec<VisualBidiRun> = Vec::with_capacity(runs.len());
-    for range in runs {
-        let (s, e) = (to_orig(range.start), to_orig(range.end));
-        if e <= s {
-            continue;
-        }
-        // 段的方向取段内第一个非控制符的级别（控制符被 X9 移除，级别无意义）。
-        let rtl = aug[range.clone()]
-            .char_indices()
-            .find(|&(_, c)| !is_bidi_control(c))
-            .and_then(|(i, _)| levels.get(range.start + i))
-            .map_or(base == Direction::Rtl, |l| l.is_rtl());
-        out.push(VisualBidiRun {
-            byte_start: s,
-            byte_end: e,
-            rtl,
-        });
-    }
-    if out.is_empty() {
-        out.push(VisualBidiRun {
-            byte_start: 0,
-            byte_end: text.len(),
-            rtl: base == Direction::Rtl,
-        });
     }
     out
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, LRE | RLE | PDF | LRO | RLO | LRI | RLI | FSI | PDI)
+/// UAX #9 L2：从最高层级到最低奇数层级，依次把层级不低于它的连续段整体反转。
+pub(crate) fn reorder_visual<T>(mut runs: Vec<(u8, T)>) -> Vec<T> {
+    let max = runs.iter().map(|(l, _)| *l).max().unwrap_or(0);
+    let min_odd = runs
+        .iter()
+        .map(|(l, _)| *l)
+        .filter(|l| l % 2 == 1)
+        .min()
+        .unwrap_or(max + 1);
+    let mut level = max;
+    while level >= min_odd && level > 0 {
+        let mut i = 0;
+        while i < runs.len() {
+            if runs[i].0 >= level {
+                let start = i;
+                while i < runs.len() && runs[i].0 >= level {
+                    i += 1;
+                }
+                runs[start..i].reverse();
+            } else {
+                i += 1;
+            }
+        }
+        level -= 1;
+    }
+    runs.into_iter().map(|(_, r)| r).collect()
 }
 
 /// UAX #9 P2/P3：段落首个强字符决定基础方向，`skip_isolates` 时跳过隔离符与其配对 PDI
@@ -512,14 +614,17 @@ mod tests {
     #[test]
     fn text_orientation_accepts_legacy_alias() {
         assert_eq!(
-            parse_text_orientation("sideways-right", TextOrientation::Mixed),
+            parse_text_orientation("text-orientation", "sideways-right", TextOrientation::Mixed),
             Some(TextOrientation::Sideways)
         );
         assert_eq!(
-            parse_text_orientation("inherit", TextOrientation::Upright),
+            parse_text_orientation("text-orientation", "inherit", TextOrientation::Upright),
             Some(TextOrientation::Upright)
         );
-        assert_eq!(parse_text_orientation("auto", TextOrientation::Mixed), None);
+        assert_eq!(
+            parse_text_orientation("text-orientation", "auto", TextOrientation::Mixed),
+            None
+        );
     }
 
     #[test]
@@ -542,43 +647,77 @@ mod tests {
         assert_eq!(first_strong_direction("123 !?", true), None);
     }
 
+    fn shape(runs: &[LevelRun]) -> Vec<(bool, &[usize])> {
+        runs.iter().map(|r| (r.rtl, r.pieces.as_slice())).collect()
+    }
+
     #[test]
     fn override_reverses_latin_inside_ltr_paragraph() {
         // 「ab」+ <bdo dir=rtl>「cd」</bdo> + 「ef」：中间片段被 RLO 强制为 RTL。
-        let text = "abcdef";
         let rlo = [ctx(7, RLO, PDF)];
         let none: &[BidiContext] = &[];
-        let pieces = [((0, 2), none), ((2, 4), &rlo[..]), ((4, 6), none)];
-        let runs = bidi_runs_with_contexts(text, &pieces, Direction::Ltr);
-        let shape: Vec<(usize, usize, bool)> = runs
-            .iter()
-            .map(|r| (r.byte_start, r.byte_end, r.rtl))
-            .collect();
-        assert_eq!(shape, vec![(0, 2, false), (2, 4, true), (4, 6, false)]);
+        let pieces = [("ab", none), ("cd", &rlo[..]), ("ef", none)];
+        let levels = ParagraphLevels::resolve(&pieces, Direction::Ltr);
+        assert_eq!(
+            shape(&levels.line_runs(0, 2)),
+            [(false, &[0][..]), (true, &[1]), (false, &[2])]
+        );
     }
 
     #[test]
     fn isolate_keeps_neighbouring_numbers_out_of_rtl_run() {
         // RTL 段落里隔离的 LTR 片段不与后面的数字合并成一段。
-        let text = "\u{05D0} ab 12";
         let lri = [ctx(3, LRI, PDI)];
-        let a_len = '\u{05D0}'.len_utf8();
         let none: &[BidiContext] = &[];
-        let pieces = [
-            ((0, a_len + 1), none),
-            ((a_len + 1, a_len + 3), &lri[..]),
-            ((a_len + 3, text.len()), none),
-        ];
-        let runs = bidi_runs_with_contexts(text, &pieces, Direction::Rtl);
-        assert!(runs
-            .iter()
-            .any(|r| r.byte_start == a_len + 1 && r.byte_end == a_len + 3 && !r.rtl));
-        // 映射回原始偏移后各段首尾相接覆盖全文。
-        let mut covered: Vec<(usize, usize)> =
-            runs.iter().map(|r| (r.byte_start, r.byte_end)).collect();
+        let pieces = [("\u{05D0} ", none), ("ab", &lri[..]), (" 12", none)];
+        let levels = ParagraphLevels::resolve(&pieces, Direction::Rtl);
+        let runs = levels.line_runs(0, 2);
+        assert!(runs.contains(&LevelRun {
+            rtl: false,
+            pieces: vec![1]
+        }));
+        // 各段恰好覆盖全部片段一次。
+        let mut covered: Vec<usize> = runs.iter().flat_map(|r| r.pieces.clone()).collect();
         covered.sort_unstable();
-        assert_eq!(covered.first().map(|r| r.0), Some(0));
-        assert_eq!(covered.last().map(|r| r.1), Some(text.len()));
-        assert!(covered.windows(2).all(|w| w[0].1 == w[1].0));
+        assert_eq!(covered, [0, 1, 2]);
+    }
+
+    #[test]
+    fn adjacent_isolates_stay_separate_runs() {
+        // 两个相邻隔离在 RTL 段落中按段落方向排列，不能因层级相同并成一个 LTR 段。
+        let (a, b) = ([ctx(3, LRI, PDI)], [ctx(4, LRI, PDI)]);
+        let pieces = [("ab", &a[..]), ("cd", &b[..])];
+        let levels = ParagraphLevels::resolve(&pieces, Direction::Rtl);
+        assert_eq!(
+            shape(&levels.line_runs(0, 1)),
+            [(false, &[1][..]), (false, &[0])]
+        );
+    }
+
+    #[test]
+    fn lines_keep_paragraph_levels_and_reset_only_trailing_whitespace() {
+        let none: &[BidiContext] = &[];
+        // W7：数字前最近的强字符是上一行的 L，层级为 2 而不是 1 上的 EN。
+        let pieces = ["\u{05D2}", " ", "ab", " ", "12", " ", "34"].map(|t| (t, none));
+        let levels = ParagraphLevels::resolve(&pieces, Direction::Rtl);
+        assert_eq!(shape(&levels.line_runs(4, 6)), [(false, &[4, 5, 6][..])]);
+        // L1：同一空格在行中为 2 级，在行尾回到段落层级，落到 RTL 行的左端。
+        assert_eq!(
+            shape(&levels.line_runs(2, 3)),
+            [(true, &[3][..]), (false, &[2])]
+        );
+        // N1：行尾中性字符夹在两行的 R 之间，仍是 RTL。
+        let pieces = ["\u{05D0}", "!", " ", "\u{05D1}"].map(|t| (t, none));
+        let levels = ParagraphLevels::resolve(&pieces, Direction::Ltr);
+        assert_eq!(shape(&levels.line_runs(0, 1)), [(true, &[0, 1][..])]);
+    }
+
+    #[test]
+    fn empty_pieces_follow_their_own_line() {
+        let none: &[BidiContext] = &[];
+        // 软连字符断行后留在上一行，不能取下一行首字的层级。
+        let pieces = ["ab", "", "\u{05D0}"].map(|t| (t, none));
+        let levels = ParagraphLevels::resolve(&pieces, Direction::Ltr);
+        assert_eq!(shape(&levels.line_runs(0, 1)), [(false, &[0, 1][..])]);
     }
 }

@@ -37,6 +37,22 @@ Script owner 由本人在 PR 里自荐、Maintainer 合并即生效；连续 90 
 
 Fushi 里各类可控内容（查词弹窗 → 歌词 / 有声书 → 阅读器 → Anki 卡面 → 漫画叠加层 → 小工具）从 WebView 切到 fushi-layout 的条件：
 
-1. 对应语种梯队的核心规范不变量（V1）、段落排版美学量化指标（V2）、容器盒布局与自绘 Reftest（V3）及八路跨平台确定性（V4）全部通过；
-2. 真机 Flutter 最终画面（明暗/纸色主题、横竖排、高分屏缩放）、核心交互、无障碍及端到端性能（首字、翻页、滚动 P50/P95 与内存预算）全部验收通过，且排版显示效果不低于并显著优于旧 WebView；
+1. 对应语种梯队的核心规范不变量（V1）、段落排版美学量化指标（V2）、容器盒布局与自绘 Reftest（V3）及八路跨平台确定性（V4）全部通过，且**可见正文不丢失**：作者内容中应当可见的正文不得缺失、截断、错序、被错误遮挡或画不出来；
+2. 真机 Flutter 最终画面（明暗/纸色主题、横竖排、高分屏缩放）、核心交互、无障碍、脚本沙箱及端到端性能（首字、翻页、滚动 P50/P95 与内存预算）全部验收通过，且排版显示效果不低于并显著优于旧 WebView；
 3. 按内容类型整类切换（禁止按语言分流），达标默认启用并保留一个完整发布周期的整类回退开关；观察期满无阻断缺陷后删除对应 WebView 实现。
+
+与 Chromium 的几何一致程度（Q0–Q3）只作诊断，不是放行或阻断条件。V1–V4 的定义见[排版规范第 6 节](docs/typography-specs.md#6-四层自动化验证体系v1v4与宿主配置落地状态)，按内容类型的抽样、记录与回退细则见[治理变更裁定](docs/roadmap-governance.md)。没有证据的项目一律记为未验证，不能推定通过。
+
+## 裁定记录
+
+以下由 @hajisensai 于 2026-12-25 批准。
+
+| 编号 | 裁定 | 细则 |
+|---|---|---|
+| R1 | 六类内容的切换门槛由「与 Chromium 几何一致（Q0–Q3）」改为 V1–V4 加「可见正文不丢失」，保留真机、交互、无障碍、沙箱与性能验收。Q0–Q3 只作诊断 | [切换门槛](#切换门槛)、[按内容验收](docs/roadmap-governance.md#切换门槛细则) |
+| R2 | `conformance/ratchet.json` 冻结为归档浏览器度量的历史基线，不再代表项目进度 | [对照标准](docs/conformance.md#ratchetjson-的地位) |
+| R3 | 左右页与空白页按 CSS Fragmentation 3 与 CSS Paged Media 3，不跟随 Chrome 的打印结果 | [原生分页](docs/pagination.md#强制断点)、[分歧登记](conformance/divergences.toml) |
+| R4 | `fl_host` 会话接口（[#144](https://github.com/hajisensai/fushi-layout/issues/144)）与原生分页入口 `render_paged` / `PageOptions` 为正式公共接口，后续变更按公共契约处理 | [会话接口](docs/host-api.md)、[分页入口](docs/pagination.md#原生分页入口) |
+| R5 | 异宽页拼接的裁剪图层在 8 位合成时可与不分段结果相差 1 个色阶，接受 | [逐页重排](docs/pagination.md#逐页重排page_reflowrs) |
+| R6 | 字体缺少地区标点或无缝破折号字形时属于字体要求，引擎不合成字形、位移或连线 | [字体要求](docs/typography-specs.md#13-字体要求) |
+| R7 | 全段断行带来的耗时增加，在性能修复后重测，再按实测值定预算。目前不定数值 | [性能记录](docs/performance.md#耗时预算) |

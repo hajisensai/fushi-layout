@@ -15,13 +15,31 @@
 
 | 分组 | 数量 | 内容 | 对照层 |
 |---|---:|---|---|
-| `layout` | 9 | `css-epub-*`：EPUB 前缀 CSS 属性（断字、CJK 断行、末行对齐、纵中横、字形方向、全角转换、下划线位置、断词、书写模式） | 内容文档锁定字体后进 L1；接入前需按 WPT 的方式改编字体 |
+| `layout` | 9 | `css-epub-*`：EPUB 前缀 CSS 属性（断字、CJK 断行、末行对齐、纵中横、字形方向、全角转换、下划线位置、断词、书写模式） | `check_layout.py` 比较 L1、显示帧与独立规范断言 |
 | `pagination` | 6 | `rendition:flow` 的 paginated / scrolled-continuous / scrolled-doc、固定版式忽略 flow、`layout` 缺省值、`align-x-center` 逐页居中 | 阅读系统行为，结果格式 `fl-epub-rs/1` |
 | `reading-order` | 6 | 书脊顺序、重复引用、`linear="no"`、`page-progression-direction`（缺省 / ltr / rtl） | 同上；`checks` 含 `spine` 的由 `hosts/reader/w3c.py --check-host` 核对 |
 
-`checks` 字段列出已经有自动检查的项目，空表示只登记、尚未接入。
+`checks` 列出已经接入的自动检查。同一本书可以同时验证书脊和版式，按检查名分别计入报告。未登记、漏项和执行失败均不计通过。
 
 未收录 `css-epub-text-emphasis`，因为它自带字体文件 `KentenGeneric.otf`，而上游许可声明只覆盖 EPUB、Markdown、HTML 文档，字体的许可需要另行确认。固定版式（`lay-fxl-*`、`fxl-*`）、媒体覆盖（`mol-*`）、脚本（`scr-*`）等与排版引擎无关的用例也没有收录。
+
+## 阅读视口与分页
+
+在仓库根目录准备好清单中的 `pagination` 组、锁定字体、Python 3.10 以上版本和 Flutter，然后执行下列命令。
+
+```sh
+node conformance/fonts/fetch_fonts.mjs
+cargo build --locked --release -p fl_host --example fl_view_host
+(cd bindings/flutter && flutter pub get && cd example && flutter pub get)
+python3 -B -m unittest discover -s conformance/corpus/epub
+python3 -B conformance/corpus/epub/check_pagination.py
+```
+
+可以通过 `--books` 指定含许可的离线目录，通过 `--host` 指定已经构建的 `fl_view_host`。脚本核验许可、ZIP 条目和 SHA-256，读取 6 本测试书的 OPF 和 20 个书脊位置。只处理锁定样本内的 XHTML 和已知样式。口径与原生加载器分别统计的学习单位一致时才能加载。
+
+导出只存放在临时目录。Noto Serif 同时注册为正文字体和宿主后备，覆盖 UA 样式为 `code` 指定的通用族。两张固定页的 `fixed.css` 指向原书未附带的 STIX 字体，加载器保留定位声明，用同一份 Noto Serif 替代缺失的字面。此组考察内容视口和交互，不对替代字体作视觉等价声明。
+
+Flutter 测试直接启动包会话，实际翻页、跨章滚动和回翻，并在组件树读取页面边界。另测左右页留白、无缝对开、第二页加载失败以及滚动与换章手势的分工。报告只记录锁定书的结果，检查名见[分页规范](../../../docs/pagination.md)。补充交互用例的变体不计入原书数量。
 
 ## 拉取与校验
 
@@ -39,6 +57,27 @@ node --test conformance/corpus/epub/fetch_epub_tests.test.mjs
 ```
 
 打包规则：`mimetype` 放在第一项，所有条目都用 STORED（不压缩），时间戳固定为 1980-01-01，不带扩展字段，所以同一份清单在任何机器上打出的书逐字节相同。
+
+## 字素、显示帧与前缀 CSS
+
+在仓库根目录用 Python 3.10 或以上版本执行。先按上面的命令打包 `layout` 组并安装仓库锁定字体。
+
+```sh
+node conformance/fonts/fetch_fonts.mjs
+cargo build --locked --release -p fl_engine --bin fl-engine
+python3 -B conformance/corpus/epub/check_layout.py --engine target/release/fl-engine
+```
+
+`--books` 可指向含 `LICENSE.md` 的离线打包目录。脚本核对许可和每本书的所有条目、顺序与 SHA-256，按 OPF 书脊读取 9 本书的 16 个内容页。在临时目录注入经清单核对的 Noto Serif 与 Noto Sans JP。正文、规则次序和文字示例不变。原书、去除等价后备声明的前缀版本、仅采用标准属性的版本分别比较 L1 与 `fl-display/2`。相同输入只渲染一次。结果按 `fl-epub-rs/1` 输出，每本均须同时通过 `layout`、`frame`、`behavior`。
+
+| 验证内容 | 独立断言 |
+|---|---|
+| 断字和断词 | 在 144 像素窄栏核对手动软连字符的位置、自动断点与实际绘出的 U+2010 字形，并检查禁止断字、普通英文与 break-all 的区别 |
+| 日文禁则 | 在 192 像素和常用宽度逐行检查「々」「ぁ」。上游文字说明与 [CSS Text 3 §5.3](https://www.w3.org/TR/css-text-3/#line-break-property) 不一致的部分按规范判断，normal 与 strict 禁止这两个行首，loose 允许 |
+| 书写模式与纵中横 | 检查数字在组内的方向、字素坐标、行进方向、列的推进方向及日文和西文字形的矩阵 |
+| 末行、全角与下划线 | 检查实际行首尾空白、转换字形和线条相对基线、竖排列的位置 |
+
+[EPUB 3.3 附录 E.1.1](https://www.w3.org/TR/epub-33/#sec-css-prefixed-writing-modes-text-orientation) 所列的旧字形方向仅在相应的 EPUB 属性上生效。旧 `-epub-text-combine: horizontal <number>` 没有可直接替换的无前缀值。引擎按 [CSS Writing Modes 2010 §7](https://www.w3.org/TR/2010/WD-css3-writing-modes-20101202/#text-combine) 比较整个元素的可见扩展字素簇数。超限保持普通竖排。合字、跨标签和横排对照由 `vertical.rs` 补测。
 
 ## 升级上游提交
 
