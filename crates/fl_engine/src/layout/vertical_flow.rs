@@ -707,61 +707,31 @@ impl<'a> LayoutContext<'a> {
             for (rank, (li, _)) in visual.visual_items().into_iter().enumerate() {
                 visual_rank[li] = rank;
             }
-            let mut ligatures = ligature_split::LigatureSplit::default();
-            let (effective_col_height, justify_extra, justify_space) = loop {
-                let pass_para = ParagraphContext {
-                    unligated: &ligatures.unligated,
-                    ..col_para
-                };
-                let height = if ligatures.unligated.is_empty() {
-                    col_height
-                } else {
-                    self.measure_line_inline_size_at(col_items, true, pass_para, line.trim_start)
-                };
-                let effective = (height - hang_first - hang_end).max(0.0);
-                let mut slots = if should_justify && body_start < body_end {
-                    self.body_slots(col_items, body_start, body_end, false)
-                } else {
-                    Vec::new()
-                };
-                ligatures.drop_kept(&mut slots);
-                let extra = if !slots.is_empty() && max_height.is_finite() && max_height > effective
+            let effective_col_height = (col_height - hang_first - hang_end).max(0.0);
+            let slots = if should_justify && body_start < body_end {
+                self.body_slots(col_items, body_start, body_end, false)
+            } else {
+                Vec::new()
+            };
+            let extra =
+                if !slots.is_empty() && max_height.is_finite() && max_height > effective_col_height
                 {
-                    max_height - effective
+                    max_height - effective_col_height
                 } else {
                     0.0
                 };
-                let spacing = cjk_spacing_layout::spread_justification(
-                    &slots,
-                    extra,
-                    col_items.len(),
-                    container_style.font_size,
-                    &|li| visual_rank[li],
-                );
-                let covered = self.covered_in_column(
-                    col_items,
-                    pass_para,
-                    &visual,
-                    &spacing,
-                    line.trim_start,
-                    compress_end,
-                );
-                if ligatures.refine(col_items, &covered, &spacing, extra > 0.) {
-                    continue;
-                }
-                let compression = effective - max_height;
-                let plan = self.compression_plan(col_items, container_style, compression);
-                break if let Some(plan) = plan {
-                    (effective, -compression, plan)
-                } else {
-                    (effective, extra, spacing)
-                };
-            };
+            let spacing = cjk_spacing_layout::spread_justification(
+                &slots,
+                extra,
+                col_items.len(),
+                container_style.font_size,
+                &|li| visual_rank[li],
+            );
+            let compression = effective_col_height - max_height;
+            let (justify_extra, justify_space) = self
+                .compression_plan(col_items, container_style, compression)
+                .map_or((extra, spacing), |plan| (-compression, plan));
             let justify_space = visual.physical_spacing(&justify_space);
-            let col_para = ParagraphContext {
-                unligated: &ligatures.unligated,
-                ..col_para
-            };
             let align = alignment_after_justification(
                 container_style,
                 align,

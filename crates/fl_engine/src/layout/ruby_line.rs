@@ -91,96 +91,67 @@ impl<'a> LayoutContext<'a> {
         });
         let compress_end =
             exact && self.end_trim(line_items, para, None, max_width, false, trim_start);
-        let mut ligatures = ligature_split::LigatureSplit::default();
-        let (mut units, line_width, spacing, align, first, end) = loop {
-            let pass_para = ParagraphContext {
-                unligated: &ligatures.unligated,
-                ..para
+        let mut units =
+            self.ruby_line_units(line_items, para, order.as_ref(), trim_start, compress_end);
+        // 对齐用的行宽取自将要绘制的同一批字形，不另行测量。
+        let mut line_width = hyphen_width
+            + if exact {
+                self.ruby_line_width(line_items, para, &units, &tab_distances)
+            } else {
+                self.measure_line_inline_size_at(line_items, false, para, trim_start)
             };
-            let units = self.ruby_line_units(
+        let (first, end, body_start, body_end) = if exact {
+            self.horizontal_hanging(
+                container_id,
+                container_style,
                 line_items,
-                pass_para,
-                order.as_ref(),
+                para,
+                origin_x,
+                max_width,
+                line_width,
+                is_last_line,
                 trim_start,
-                compress_end,
-            );
-            // 对齐用的行宽取自将要绘制的同一批字形，不另行测量。
-            let mut line_width = hyphen_width
-                + if exact {
-                    self.ruby_line_width(line_items, para, &units, &tab_distances)
-                } else {
-                    self.measure_line_inline_size_at(line_items, false, para, trim_start)
-                };
-            let (first, end, body_start, body_end) = if exact {
-                self.horizontal_hanging(
-                    container_id,
-                    container_style,
-                    line_items,
-                    para,
-                    origin_x,
-                    max_width,
-                    line_width,
-                    is_last_line,
-                    trim_start,
-                    hyphen.is_some(),
-                    |i| {
-                        units
-                            .iter()
-                            .find(|unit| unit.items.contains(&i))
-                            .and_then(|unit| unit.run.as_ref()?.advances.get(i - unit.items.start))
-                            .copied()
-                            .unwrap_or(0.)
-                    },
-                )
-            } else {
-                (0., 0., 0, line_items.len())
-            };
-            line_width = (line_width - first - end).max(0.);
-            let align = if exact && is_last_line {
-                container_style
-                    .text_align_last
-                    .unwrap_or(container_style.text_align)
-            } else {
-                container_style.text_align
-            };
-            let justify = exact
-                && align == TextAlign::Justify
-                && (!is_last_line || container_style.text_align_last.is_some());
-            let has_room = justify && max_width.is_finite() && max_width > line_width;
-            let spacing = self
-                .compression_plan(line_items, container_style, line_width - max_width)
-                .unwrap_or_else(|| {
-                    let mut slots = if has_room {
-                        self.body_slots(line_items, body_start, body_end, hyphen.is_some())
-                    } else {
-                        Vec::new()
-                    };
-                    ligatures.drop_kept(&mut slots);
-                    cjk_spacing_layout::spread_justification(
-                        &slots,
-                        max_width - line_width,
-                        line_items.len(),
-                        container_style.font_size,
-                        &|i| i,
-                    )
-                });
-            if exact {
-                let mut covered = vec![false; line_items.len()];
-                for unit in &units {
-                    let at = unit.items.start;
-                    let slice = &line_items[unit.items.clone()];
-                    for (sub, shaped) in unit.run.iter().flat_map(|run| &run.shaped) {
-                        let clusters = shaped.glyphs.iter().map(|g| g.cluster_byte);
-                        let covered = &mut covered[at..at + slice.len()];
-                        ligature_split::mark_covered(slice, sub, clusters, covered);
-                    }
-                }
-                if ligatures.refine(line_items, &covered, &spacing, has_room) {
-                    continue;
-                }
-            }
-            break (units, line_width, spacing, align, first, end);
+                hyphen.is_some(),
+                |i| {
+                    units
+                        .iter()
+                        .find(|unit| unit.items.contains(&i))
+                        .and_then(|unit| unit.run.as_ref()?.advances.get(i - unit.items.start))
+                        .copied()
+                        .unwrap_or(0.)
+                },
+            )
+        } else {
+            (0., 0., 0, line_items.len())
         };
+        line_width = (line_width - first - end).max(0.);
+        let align = if exact && is_last_line {
+            container_style
+                .text_align_last
+                .unwrap_or(container_style.text_align)
+        } else {
+            container_style.text_align
+        };
+        let justify = exact
+            && align == TextAlign::Justify
+            && (!is_last_line || container_style.text_align_last.is_some());
+        let has_room = justify && max_width.is_finite() && max_width > line_width;
+        let spacing = self
+            .compression_plan(line_items, container_style, line_width - max_width)
+            .unwrap_or_else(|| {
+                let slots = if has_room {
+                    self.body_slots(line_items, body_start, body_end, hyphen.is_some())
+                } else {
+                    Vec::new()
+                };
+                cjk_spacing_layout::spread_justification(
+                    &slots,
+                    max_width - line_width,
+                    line_items.len(),
+                    container_style.font_size,
+                    &|i| i,
+                )
+            });
         if let Some(hyphen) = hyphen {
             // 断字符在断开处所在视觉段的行尾侧，与普通行一致。
             let last = line_items.iter().rposition(|it| !it.is_forced_break());

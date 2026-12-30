@@ -396,56 +396,18 @@ fn justification_never_gives_space_to_hanging_spaces() {
     assert_eq!(p.xs(&["a", "c"]), [0., 48.]);
 }
 
+/// 范围标注按跨节点合字的标记切分字形。含注音的行同样要留下这些标记。
 #[test]
-fn letter_spacing_from_justification_splits_optional_ligatures_only() {
-    let Some(_) = conformance_fonts_dir() else {
-        return;
-    };
-    // CSS Text 3 §6.4.3 与 §8：字间加了空隙后不能再用可选连字。
-    let css = "font:40px 'FL Noto Serif';text-align:justify;text-align-last:justify;\
-               text-justify:inter-character";
-    for axis in ["width:390px", "height:390px;writing-mode:vertical-rl"] {
-        for body in [
-            "office fin",
-            "office <ruby>x<rt>r</rt></ruby> fin",
-            "of<b style='font-weight:400'>fi</b>ce fin",
-        ] {
-            let render = |extra: &str| {
-                noto(&format!("<p style=\"{css};{axis};{extra}\">{body}</p>"))
-                    .unwrap()
-                    .glyphs()
-            };
-            let (auto, none) = (render(""), render("font-variant-ligatures:none"));
-            assert_eq!(auto.len(), none.len(), "{axis} {body}");
-            for (a, b) in auto.iter().zip(&none) {
-                assert_eq!(a.0, b.0, "{axis} {body}");
-                assert!(
-                    near(a.1, b.1) && near(a.2, b.2),
-                    "{axis} {body} {a:?} {b:?}"
-                );
-            }
-            // 作者强制的连字整体算一个字，内部不插空隙。
-            let forced = render("font-feature-settings:'liga' 1");
-            assert!(forced.len() < none.len(), "{axis} {body}");
-        }
-    }
-    // 没有字间扩展时连字照常。
-    let plain = noto("<p style=\"font:40px 'FL Noto Serif'\">office fin</p>").unwrap();
-    assert!(plain.glyphs().len() < 10);
-}
-
-/// 拆开连字前的那趟整形已记下跨节点合字，重排后不得留下这些标记，范围标注会据此切分字形。
-#[test]
-fn splitting_a_ligature_across_nodes_drops_its_recorded_parts() {
+fn ligatures_across_nodes_are_recorded_on_lines_with_ruby() {
     let Some(fonts) = conformance_fonts_dir() else {
         return;
     };
-    let parts = |css: &str, body: &str| {
+    let parts = |body: &str| {
         let dom = DomTree::parse_document(&format!(
             r#"<!doctype html><link rel="stylesheet" href="fonts.css"><body>
-            <p style="font:40px 'FL Noto Serif';width:300px;{css}">{body}</p></body>"#
+            <p style="font:40px 'FL Noto Serif';width:300px">{body}</p></body>"#
         ));
-        let mut options = base_options("spec/split-ligature-marks.html");
+        let mut options = base_options("spec/ligature-marks.html");
         options.resource_root = Some(fonts.clone());
         let (out, _) = glyph_metrics::with_backend(GlyphMetricsBackend::Exact, || {
             render_parsed_dom(dom, &fonts, &options, &Axes::default())
@@ -456,16 +418,11 @@ fn splitting_a_ligature_across_nodes_drops_its_recorded_parts() {
             .filter_map(|node| out.hit_map.ligature_part(node, 0))
             .collect::<Vec<_>>()
     };
-    let spread = "text-align-last:justify;text-justify:inter-character";
     for body in [
         "f<span>i</span>",
         "f<span>i</span> <ruby>x<rt>r</rt></ruby>",
     ] {
-        assert_eq!(parts("", body), [(0, 2), (1, 2)], "{body}");
-        assert_eq!(parts(spread, body), [], "{body}");
-        // 作者强制的连字没有拆开，标记照旧。
-        let forced = format!("{spread};font-feature-settings:'liga' 1");
-        assert_eq!(parts(&forced, body), [(0, 2), (1, 2)], "{body}");
+        assert_eq!(parts(body), [(0, 2), (1, 2)], "{body}");
     }
 }
 

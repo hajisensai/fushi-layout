@@ -1145,7 +1145,6 @@ impl<'a> LayoutContext<'a> {
                     (&before, &after),
                     cjk_spacing_layout::is_line_head(items, first)
                         && self.line_start_trim(items, 0),
-                    &[],
                 );
                 let is_rtl = !vertical && self.style(sub.owner_elem).direction == Direction::Rtl;
                 has_rtl_or_complex |= is_rtl;
@@ -2134,7 +2133,6 @@ impl<'a> LayoutContext<'a> {
                 &items[first_idx],
                 (before.as_str(), after.as_str()),
                 false,
-                &[],
             );
             let starts: Vec<usize> = sub.text.char_indices().map(|(at, _)| at).collect();
             let mut xs = vec![0.0_f64; starts.len()];
