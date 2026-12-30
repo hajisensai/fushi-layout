@@ -548,7 +548,7 @@ impl<'a> LayoutContext<'a> {
                 .before
                 .iter()
                 .rev()
-                .find(|it| !it.is_space())
+                .find(|it| !it.is_space() && !cjk_spacing_layout::at_line_edge(it))
                 .is_none_or(InlineItem::is_forced_break);
             let measure_vertical_item_advance = |target_idx: usize, compress_last: bool| -> f64 {
                 let it = &col_items[target_idx];
@@ -564,13 +564,13 @@ impl<'a> LayoutContext<'a> {
                     .find(|c| !c.is_control())
                     .is_some_and(|c| crate::writing_modes::is_upright_in_vertical(style, c));
                 let mut features: Vec<rustybuzz::Feature> = Vec::new();
-                if line.trim_start && target_idx == 0 {
+                if line.trim_start && cjk_spacing_layout::is_line_head(col_items, target_idx) {
                     features.extend(cjk_spacing_layout::line_start_trim_feature(
                         &it.shaped_text,
                         upright,
                     ));
                 }
-                if compress_last && target_idx + 1 == col_items.len() {
+                if compress_last && cjk_spacing_layout::line_tail(col_items) == Some(target_idx) {
                     features.push(rustybuzz::Feature::new(
                         rustybuzz::ttf_parser::Tag::from_bytes(if upright {
                             b"vhal"
@@ -629,7 +629,8 @@ impl<'a> LayoutContext<'a> {
             let mut hang_first = 0.0_f64;
             let mut hang_first_idx: Option<usize> = None;
             if hang.first && is_para_start {
-                if let Some(first) = col_items.first() {
+                if let Some(head) = cjk_spacing_layout::line_head(col_items) {
+                    let first = &col_items[head];
                     if first.is_plain_text()
                         && first
                             .shaped_text
@@ -637,10 +638,10 @@ impl<'a> LayoutContext<'a> {
                             .next()
                             .is_some_and(crate::text::cjk_spacing::is_hanging_open_punct)
                     {
-                        let adv = measure_vertical_item_advance(0, false);
+                        let adv = measure_vertical_item_advance(head, false);
                         if adv > 0.0 && adv <= hang_start_clear + 0.5 {
                             hang_first = adv;
-                            hang_first_idx = Some(0);
+                            hang_first_idx = Some(head);
                         }
                     }
                 }
@@ -667,7 +668,7 @@ impl<'a> LayoutContext<'a> {
             if hang.last || hang.force_end || hang.allow_end {
                 if let Some(last_li) = col_items[..spaces.end]
                     .iter()
-                    .rposition(|it| !it.is_forced_break())
+                    .rposition(|it| !it.is_forced_break() && !cjk_spacing_layout::at_line_edge(it))
                     .filter(|&idx| col_items[idx].is_plain_text() && Some(idx) != hang_first_idx)
                 {
                     if let Some(ch) = col_items[last_li].shaped_text.chars().next() {
@@ -698,7 +699,7 @@ impl<'a> LayoutContext<'a> {
                 }
             }
             let effective_col_height = (col_height - hang_first - hang_end).max(0.0);
-            let body_start = if hang_first_idx == Some(0) { 1 } else { 0 };
+            let body_start = hang_first_idx.map_or(0, |at| at + 1);
             let body_end = hang_end_idx.unwrap_or(col_items.len());
             let justify_slots = if should_justify && body_start < body_end {
                 let mut slots = self.justification_slots(&col_items[body_start..body_end], false);

@@ -5,9 +5,9 @@ mod bands;
 mod column;
 mod opening;
 use super::{
-    cjk_spacing_layout, line_indent, trim_trailing_spaces, BTreeMap, BTreeSet, BreakProbe,
-    CollapsedMark, Direction, Hyphens, InlineItem, InlinePayload, LayoutContext, LineInfo, NodeId,
-    OverflowWrap, ParagraphContext, TextAlign, WhiteSpace,
+    cjk_spacing_layout, line_indent, trim_trailing_spaces, visible_ruby_text, BTreeMap, BTreeSet,
+    BreakProbe, CollapsedMark, Direction, Hyphens, InlineItem, InlinePayload, LayoutContext,
+    LineInfo, NodeId, OverflowWrap, ParagraphContext, TextAlign, WhiteSpace,
 };
 use crate::style::{HyphenateLimitLast, LineBreak, TextWrapStyle, WordBreak};
 use bands::{Progress, Sets};
@@ -22,6 +22,8 @@ struct Path {
     gaps: usize,
     overflow: f64,
     emergency: usize,
+    /// 仅为避开末行断字限制而作的应急断开次数。
+    evasions: usize,
     eojeol_splits: usize,
     isolated_tail: usize,
     cost: f64,
@@ -34,6 +36,7 @@ impl Path {
             (
                 p.overflow,
                 p.emergency,
+                p.evasions,
                 p.eojeol_splits,
                 p.isolated_tail,
                 if balance { p.lines } else { 0 },
@@ -77,7 +80,45 @@ struct Graph {
     last_plain: usize,
     korean: Vec<(usize, usize)>,
     orphan: usize,
-    nonmonotone: bool,
+    shrink: Shrink,
+}
+
+/// 自然宽度在行尾后移、行首前移时至多还能减少多少。只有实际前进量
+/// 为负的项会使行变窄，正宽的原子盒与收紧后仍为正的字距不会。
+struct Shrink {
+    first: usize,
+    ahead: Vec<f64>,
+    behind: Vec<f64>,
+}
+
+impl Shrink {
+    fn new(first: usize, advances: &[f64]) -> Self {
+        let n = advances.len();
+        let (mut ahead, mut behind) = (vec![0.; n + 1], vec![0.; n + 1]);
+        for i in (0..n).rev() {
+            ahead[i] = f64::max(0., ahead[i + 1] - advances[i]);
+        }
+        for i in 0..n {
+            behind[i + 1] = f64::max(0., behind[i] - advances[i]);
+        }
+        // 逐元素向上取整使同一前缀在两行中至多相差一个布局单位。
+        for v in ahead.iter_mut().chain(&mut behind).filter(|v| **v > 0.) {
+            *v += 1. / 64.;
+        }
+        Self {
+            first,
+            ahead,
+            behind,
+        }
+    }
+
+    fn ahead(&self, at: usize) -> f64 {
+        self.ahead[at - self.first]
+    }
+
+    fn behind(&self, at: usize) -> f64 {
+        self.behind[at - self.first]
+    }
 }
 
 /// 试排只提供强制区间、所有合法软断点和可复用的整形数据。
@@ -141,6 +182,7 @@ struct Origin<'a> {
     cloned: f64,
     forbid_last: bool,
     protect_last: bool,
+    whole_tail: bool,
     incoming: &'a [GapRow],
     shared: bool,
 }
@@ -484,7 +526,12 @@ impl Fragment {
 impl LayoutContext<'_> {
     fn allows_emergency(&self, it: &InlineItem) -> bool {
         let st = self.style(it.owner_elem);
-        it.is_plain_text()
+        // 注音柱与纵中横按一个不可分单元参与，两侧仍是可用的应急边界。
+        (it.is_plain_text()
+            || matches!(
+                it.payload,
+                InlinePayload::RubyColumn { .. } | InlinePayload::TextCombine { .. }
+            ))
             && !it.is_space()
             && !it.is_soft_hyphen()
             && self.item_allows_wrap(it)
@@ -537,7 +584,8 @@ impl LayoutContext<'_> {
         }
         let tracks = self.ruby_tracks(&para.items[at], para.vertical)?;
         let driver = RubyCut::principal(tracks.full);
-        if driver == 0 {
+        // 投影要求各轨在每个断点都前进，单个断行单位的注音做不到。
+        if driver == 0 || (1..3).any(|k| tracks.full[k] > 0. && tracks.cuts[k].is_empty()) {
             return None;
         }
         let measured = if tracks.independent {
@@ -548,6 +596,7 @@ impl LayoutContext<'_> {
         Some(Projection {
             measured,
             at,
+            bases: tracks.cuts[0].len(),
             tracks: tracks.cuts,
             full: tracks.full,
             driver,
@@ -559,11 +608,23 @@ impl LayoutContext<'_> {
             .filter(RubyTracks::splittable)
     }
 
+    /// 只有一个断行单位的注音无法随基文分配。整柱放得进最窄的一行时
+    /// 保持完整，否则注音整体留在首片，其余各片没有注音。
+    fn keeps_group(&self, para: Paragraph<'_>, tracks: &RubyTracks) -> bool {
+        let narrowest = self
+            .line_slots
+            .iter()
+            .flatten()
+            .fold(para.width, |width, s| width.min(s.width));
+        (1..3).any(|k| tracks.full[k] > 0. && tracks.cuts[k].is_empty())
+            && tracks.full.into_iter().fold(0., f64::max) <= narrowest + 1. / 64.
+    }
+
     fn ruby_data(&self, item: &InlineItem, vertical: bool) -> Option<RubyTracks> {
         let InlinePayload::RubyColumn {
             ruby_elem,
             base_items,
-            rt_elem: Some(rt),
+            rt_elem,
             rt_items,
             rtc_elem,
             rtc_items,
@@ -573,7 +634,6 @@ impl LayoutContext<'_> {
             return None;
         };
         if base_items.len() < 2
-            || rt_items.len() < 2
             || matches!(
                 self.style(*ruby_elem).white_space,
                 WhiteSpace::Nowrap | WhiteSpace::Pre
@@ -582,11 +642,16 @@ impl LayoutContext<'_> {
             return None;
         }
         let (base, b, bs) = self.track_cuts(item, vertical, base_items, *ruby_elem, true);
-        let (ann, a, rs) = self.track_cuts(item, vertical, rt_items, *rt, false);
-        let (other, c, cs) = rtc_elem.filter(|_| !rtc_items.is_empty()).map_or_else(
-            || (vec![(0, 0.)], 0., true),
-            |id| self.track_cuts(item, vertical, rtc_items, id, false),
-        );
+        // 没有可见内容的注音轨不约束基文，断点固定在轨首。
+        let reading = |elem: &Option<NodeId>, items: &[InlineItem]| {
+            elem.filter(|_| !visible_ruby_text(items).is_empty())
+                .map_or_else(
+                    || (vec![(0, 0.)], 0., true),
+                    |id| self.track_cuts(item, vertical, items, id, false),
+                )
+        };
+        let (ann, a, rs) = reading(rt_elem, rt_items);
+        let (other, c, cs) = reading(rtc_elem, rtc_items);
         Some(RubyTracks {
             opening: None,
             cuts: [base, ann, other],
@@ -607,7 +672,10 @@ impl LayoutContext<'_> {
             let mut graph = self.break_graph(para, first, end, probe, bounds, Some(&projected));
             graph.measured = projected.measured.take();
             let paths = self.solve_graph(para, &mut graph);
-            if projected.restore(self, para, &mut graph, &paths) {
+            // 主轨单位少于基文时，提前用完注音可能避免投影图中的超宽。
+            let last = paths.last().unwrap()[0];
+            let short = projected.tracks[projected.driver].len() < projected.bases;
+            if !(short && last.overflow > 0.) && projected.restore(self, para, &mut graph, &paths) {
                 return (graph, paths);
             }
         }
@@ -698,7 +766,10 @@ impl LayoutContext<'_> {
             if let Some(p) = projection.filter(|p| p.at == at) {
                 p.append(&mut nodes);
             } else if at < content_end {
-                if let Some(tracks) = self.graph_tracks(item, at, vertical) {
+                if let Some(tracks) = self
+                    .graph_tracks(item, at, vertical)
+                    .filter(|t| !self.keeps_group(para, t))
+                {
                     let needs_all_widths = !self.fixed_capacity(para, at);
                     if !compact_column(&tracks, needs_all_widths, |cut| {
                         nodes.push((at, None, Some(cut)))
@@ -731,19 +802,16 @@ impl LayoutContext<'_> {
         let last = points.len() - 1;
         let orphan = (1..last)
             .rev()
-            .find(|&i| points[i].1.is_none() && !emergency.contains(&points[i].0))
+            .find(|&i| {
+                let (at, hyphen, cut) = points[i];
+                hyphen.is_none() && (cut.is_some() || !emergency.contains(&at))
+            })
             .unwrap_or(1);
         let last_plain = (1..last)
             .rev()
             .find(|&i| points[i].1.is_none())
             .unwrap_or(0);
-        let nonmonotone = items[first..end].iter().any(|item| {
-            let st = self.style(item.owner_elem);
-            st.letter_spacing < 0.
-                || st.word_spacing < 0.
-                || item.edges.iter().any(|e| e.advance < 0.)
-                || matches!(item.payload, InlinePayload::Atomic { .. })
-        });
+        let shrink = Shrink::new(first, &self.advance_floor(para, first..end));
         Graph {
             measured: None,
             opening,
@@ -753,9 +821,51 @@ impl LayoutContext<'_> {
             last_plain,
             korean,
             orphan,
-            nonmonotone,
+            shrink,
         }
     }
+
+    /// 各项在本段任一行中的前进量。首行另有样式时，两种样式取较小值。
+    fn advance_floor(&mut self, para: Paragraph<'_>, range: std::ops::Range<usize>) -> Vec<f64> {
+        if let Some(data) = para.positions {
+            return data.advances(range).collect();
+        }
+        let source = self.lines.alternate.clone().filter(|_| para.base == 0);
+        let head = source.as_ref().map_or(para.items, |s| &s.items);
+        let mut floor = self.shrinking_advances(head, para.vertical, range.clone());
+        if let Some(normal) = self.lines.continuation.take() {
+            let first = std::mem::replace(&mut self.lines.overlay, normal);
+            let rest = self.shrinking_advances(para.items, para.vertical, range);
+            self.lines.continuation = Some(std::mem::replace(&mut self.lines.overlay, first));
+            for (a, b) in floor.iter_mut().zip(rest) {
+                *a = a.min(b);
+            }
+        }
+        floor
+    }
+
+    /// 没有任何收紧来源时不必整形，前进量按零计即可。
+    fn shrinking_advances(
+        &self,
+        items: &[InlineItem],
+        vertical: bool,
+        range: std::ops::Range<usize>,
+    ) -> Vec<f64> {
+        let may_shrink = items[range.clone()].iter().any(|item| {
+            let st = self.style(item.owner_elem);
+            st.letter_spacing < 0.
+                || st.word_spacing < 0.
+                || item.edges.iter().any(|e| e.advance < 0.)
+                || matches!(item.payload, InlinePayload::Atomic { .. })
+        });
+        if !may_shrink {
+            return vec![0.; range.len()];
+        }
+        self.paragraph_shape_data(items, vertical)
+            .advances(range)
+            .collect()
+    }
+
     fn trace_lines(
         &self,
         items: &[InlineItem],
@@ -900,9 +1010,11 @@ impl LayoutContext<'_> {
         let mut goal = None;
         let mut overflow_bound = None;
         let mut complete = false;
+        // 注音柱按集合编号缓存片段，各轮求解须共用同一组编号。
+        let mut sets = Sets::default();
         loop {
             let mut search = Search {
-                sets: Sets::default(),
+                sets: std::mem::take(&mut sets),
                 guide,
                 goal,
                 paths: vec![Vec::new(); last + 1],
@@ -937,6 +1049,7 @@ impl LayoutContext<'_> {
                 }
                 overflow_bound = Some(best.overflow);
             }
+            sets = search.sets;
             if let Some(first) = first_overlay {
                 self.lines.continuation = Some(std::mem::replace(&mut self.lines.overlay, first));
             }
@@ -987,6 +1100,7 @@ impl LayoutContext<'_> {
             cloned,
             forbid_last,
             protect_last,
+            whole_tail: false,
             incoming: &incoming,
             shared: paths[i].len() > 1,
         };
@@ -1028,18 +1142,31 @@ impl LayoutContext<'_> {
                 if graph.points[j].1.is_none() {
                     continue;
                 }
-                if self.tail_fits(para, graph, j, line) {
-                    tails.insert(j);
-                } else if !graph.nonmonotone {
+                match self.tail_excess(para, graph, j, line) {
+                    None => {
+                        tails.insert(j);
+                    }
                     // 更早的断点只会留下更长的余文。
-                    break;
+                    Some(excess) => {
+                        let shrink = graph.shrink.behind(graph.points[j].0);
+                        if shrink == 0. || excess > shrink {
+                            break;
+                        }
+                    }
                 }
             }
             tails
         })
     }
 
-    fn tail_fits(&self, para: Paragraph<'_>, graph: &Graph, j: usize, line: usize) -> bool {
+    /// 从断点 `j` 起的余文在 `line` 行超出的宽度，放得下时为 `None`。
+    fn tail_excess(
+        &self,
+        para: Paragraph<'_>,
+        graph: &Graph,
+        j: usize,
+        line: usize,
+    ) -> Option<f64> {
         let Paragraph { items, text, .. } = para;
         let last = graph.points.len() - 1;
         let end = graph.points[last].0;
@@ -1048,7 +1175,7 @@ impl LayoutContext<'_> {
             start += 1;
         }
         if start == end {
-            return true;
+            return None;
         }
         let cloned = para.clones.opening(start, false);
         let (origin, avail) = self.line_box(para, line, cloned);
@@ -1062,6 +1189,7 @@ impl LayoutContext<'_> {
                 cloned,
                 forbid_last: false,
                 protect_last: true,
+                whole_tail: false,
                 incoming: &[],
                 shared: false,
             },
@@ -1080,7 +1208,7 @@ impl LayoutContext<'_> {
             hyphen: None,
             terminal: true,
         };
-        let fit = self.candidate_fit_end(items, text, start, end, forced);
+        let fit = self.candidate_fit_end(items, text, start, end, forced, para.clones);
         let edge = Fragment {
             start,
             fit,
@@ -1089,8 +1217,9 @@ impl LayoutContext<'_> {
             until: None,
         };
         let mut cache = MeasureCache::default();
-        self.measure_edge(para, edge, &items[start..fit], row, None, &mut cache)
-            .2
+        let (natural, _, fits) =
+            self.measure_edge(para, edge, &items[start..fit], row, None, &mut cache);
+        (!fits).then_some(natural - avail)
     }
 
     fn split_cost(
@@ -1140,7 +1269,7 @@ impl LayoutContext<'_> {
                     return Split::Stop;
                 }
             }
-            if same_column && cut.index[1] != 0 && from.is_some_and(|prev| !cut.follows(prev)) {
+            if same_column && cut.linear && from.is_some_and(|prev| !cut.follows(prev)) {
                 return Split::Skip;
             }
             // 整组能移往次行且本行容得下全部注音时，保持短群组完整。
@@ -1181,6 +1310,8 @@ impl LayoutContext<'_> {
         prefix_width: Option<f64>,
         cache: &mut MeasureCache,
     ) -> (f64, f64, bool) {
+        #[cfg(test)]
+        width_tests::count(1, 0);
         let Row {
             node,
             origin,
@@ -1457,38 +1588,55 @@ impl LayoutContext<'_> {
         true
     }
 
-    fn overflow_action(&self, search: &Search, nonmonotone: bool, measured: Measured<'_>) -> Split {
+    fn overflow_action(
+        &self,
+        para: Paragraph<'_>,
+        graph: &Graph,
+        search: &Search,
+        measured: Measured<'_>,
+        prefix_width: Option<f64>,
+        cache: &mut MeasureCache,
+    ) -> Split {
         let Measured {
             edge,
             row,
+            slice,
             natural,
             used,
             fits,
-            ..
         } = measured;
         let Row {
             path,
             avail,
             seen_word,
+            leading_shy,
             ..
         } = row;
         let until = edge.until;
         let overflow_bound = search.overflow_bound;
-        // 连字符只在断开时出现，行末约物可能悬挂。负边距使宽度不单调，
-        // 不能因当前边超宽而排除更远的断点。
-        if !fits && row.leading_shy {
-            return Split::Skip;
-        }
-        if !fits && seen_word {
-            let excess = natural - avail;
+        // 连字符只在断开时出现，行末约物可能悬挂，后文还可能有负边距。
+        // 扣除这些余地后仍然超宽，更远的断点才不可能放下。
+        if !fits && (seen_word || leading_shy) {
+            let excess = natural - avail - graph.shrink.ahead(edge.fit);
             if until.is_none()
-                && !nonmonotone
                 && excess > 1. / 64.
-                && overflow_bound.is_none_or(|bound| path.overflow + excess * excess > bound)
+                && (leading_shy
+                    || overflow_bound.is_none_or(|bound| path.overflow + excess * excess > bound))
             {
-                return Split::Stop;
+                let bare = Row {
+                    hyphen: None,
+                    ..row
+                };
+                let fits_without_hyphen = leading_shy
+                    && row.hyphen.is_some()
+                    && self
+                        .measure_edge(para, edge, slice, bare, prefix_width, cache)
+                        .2;
+                if !fits_without_hyphen {
+                    return Split::Stop;
+                }
             }
-            if overflow_bound.is_none() {
+            if leading_shy || overflow_bound.is_none() {
                 return Split::Skip;
             }
         }
@@ -1531,13 +1679,17 @@ impl LayoutContext<'_> {
         let overflow_bound = search.overflow_bound;
         let line = base + path.lines;
         let (origin, avail) = self.line_box(para, line, cloned);
-        // 末行限制只禁止直接到段尾。余文本就放得下时没有溢出，
-        // 不能为了绕开该限制而在词内应急断开。
+        // 末行限制只禁止直接到段尾。余文本就放得下时，为绕开该限制而
+        // 应急断开只优于超宽和更多次的应急断开。
         let whole_tail = origin_node.forbid_last
             && graph.has_emergency()
             && self
                 .final_line_tails(para, graph, search, line)
                 .contains(&i);
+        let origin_node = Origin {
+            whole_tail,
+            ..origin_node
+        };
         let mut scan = Scan {
             complete: search.complete,
             ..Scan::default()
@@ -1554,7 +1706,7 @@ impl LayoutContext<'_> {
             let to = boundary + usize::from(until.is_some());
             // CSS Text 3 §5.5：只有本行没有其他可接受的断点时，才能在词内任意处断开。
             // 仅按全段最少次数择优，会把短词切开或把长词接在短词后面切开。
-            if (scan.regular_fit || whole_tail) && graph.emergency_at(to, i == 0) {
+            if scan.regular_fit && graph.emergency_at(j, i == 0) {
                 continue;
             }
             let mut row = Row {
@@ -1696,10 +1848,11 @@ impl LayoutContext<'_> {
             used,
             fits,
         };
-        let overflow = match self.overflow_action(search, graph.nonmonotone, measured) {
-            Split::Cost(v) => v,
-            other => return other,
-        };
+        let overflow =
+            match self.overflow_action(para, graph, search, measured, prefix_width, cache) {
+                Split::Cost(v) => v,
+                other => return other,
+            };
         let mut next = self.advance(para, graph, row, candidate, used, overflow);
         let emergency = next.emergency > row.path.emergency;
         if emergency {
@@ -1741,7 +1894,7 @@ impl LayoutContext<'_> {
         } = candidate;
         let i = node.i;
         let hyphen = graph.points[j].1;
-        let to = edge.boundary + usize::from(edge.until.is_some());
+        let emergency = graph.emergency_at(j, i == 0);
         let korean = &graph.korean;
         let charge = graph.planner.charge(self, para, edge, peak);
         let waste = edge.waste();
@@ -1750,7 +1903,8 @@ impl LayoutContext<'_> {
             gaps: 0,
             progress,
             prev: (i, k),
-            emergency: path.emergency + usize::from(graph.emergency_at(to, i == 0)),
+            emergency: path.emergency + usize::from(emergency),
+            evasions: path.evasions + usize::from(emergency && node.whole_tail),
             eojeol_splits: path.eojeol_splits + korean[j].0,
             isolated_tail: path.isolated_tail + korean[j].1,
             lines: path.lines + 1,
@@ -2007,6 +2161,7 @@ struct RubyTracks {
 struct Projection {
     measured: Option<column::MeasuredAxis>,
     at: usize,
+    bases: usize,
     tracks: [Vec<(usize, f64)>; 3],
     full: [f64; 3],
     driver: usize,
@@ -2085,7 +2240,7 @@ fn compact_column(
     mut emit: impl FnMut(RubyCut),
 ) -> bool {
     let [b, a, c] = &tracks.cuts;
-    if !tracks.independent || needs_all_widths {
+    if !tracks.independent || needs_all_widths || a.is_empty() || c.is_empty() {
         return false;
     }
     let [base, rt, rtc] = tracks.full;
@@ -2237,7 +2392,9 @@ impl RubyCut {
     }
 
     fn follows(self, earlier: Self) -> bool {
-        (0..3).all(|k| self.index[k] > earlier.index[k] || (k == 2 && self.index[k] == 0))
+        (0..3).all(|k| {
+            self.index[k] > earlier.index[k] || (k > 0 && self.index[k] == 0 && self.full[k] == 0.)
+        })
     }
 
     /// 对每一片只计算超出整柱主导轨的额外宽度，避免通过错配轨道人为填满行宽。
@@ -2363,8 +2520,9 @@ fn publish_ruby_breaks(
         let (CollapsedMark::Space { after_item, .. }
         | CollapsedMark::EmptyInline { after_item, .. }
         | CollapsedMark::OutOfFlow { after_item, .. }) = mark;
-        if let Some(index) = after_item {
-            *index = after[*index];
+        // 段尾被丢弃的折叠空格仍可作锚点，下标等于项数，收口到末项。
+        if let Some((index, last)) = after_item.as_mut().zip(after.len().checked_sub(1)) {
+            *index = after[(*index).min(last)];
         }
     }
     *items = rebuilt;
@@ -2487,9 +2645,9 @@ pub(super) fn resume_ruby(
     };
     if index[0] == 0
         || index[0] >= base_items.len()
-        || index[1] == 0
-        || index[1] >= rt_items.len()
-        || (index[2] > 0 && index[2] >= rtc_items.len())
+        || (index[1] == 0 && !visible_ruby_text(rt_items).is_empty())
+        || index[1] > rt_items.len()
+        || index[2] > rtc_items.len()
     {
         return None;
     }
@@ -2506,7 +2664,7 @@ pub(super) fn resume_ruby(
 }
 
 #[cfg(test)]
-mod width_tests;
+pub(super) mod width_tests;
 
 #[cfg(test)]
 mod tests {

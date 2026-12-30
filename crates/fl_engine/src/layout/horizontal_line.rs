@@ -158,16 +158,18 @@ impl<'a> LayoutContext<'a> {
             .before
             .iter()
             .rev()
-            .find(|it| !it.is_space())
+            .find(|it| !it.is_space() && !cjk_spacing_layout::at_line_edge(it))
             .is_none_or(InlineItem::is_forced_break);
         let is_para_end =
             is_last_line || line_items.last().is_some_and(InlineItem::is_forced_break);
         let (hang_start_clear, hang_end_clear) = self.active_hang_clearance.unwrap_or_else(|| {
             self.compute_hang_clearance(container_id, origin_x, max_width, false)
         });
+        let head = cjk_spacing_layout::line_head(line_items);
         let hang_first = if hang.first
             && is_para_start
-            && line_items.first().is_some_and(|it| {
+            && head.is_some_and(|at| {
+                let it = &line_items[at];
                 it.is_plain_text()
                     && it
                         .shaped_text
@@ -175,7 +177,7 @@ impl<'a> LayoutContext<'a> {
                         .next()
                         .is_some_and(crate::text::cjk_spacing::is_hanging_open_punct)
             }) {
-            let adv = item_advance(0);
+            let adv = item_advance(head.unwrap_or(0));
             if adv > 0. && adv <= hang_start_clear + 0.5 {
                 adv
             } else {
@@ -184,8 +186,8 @@ impl<'a> LayoutContext<'a> {
         } else {
             0.
         };
-        let hang_first_idx = (hang_first > 0.).then_some(0usize);
-        let body = usize::from(hang_first_idx.is_some());
+        let hang_first_idx = head.filter(|_| hang_first > 0.);
+        let body = hang_first_idx.map_or(0, |at| at + 1);
         let spaces = self.space_hang(
             line_items,
             is_para_end,
@@ -209,7 +211,7 @@ impl<'a> LayoutContext<'a> {
         }
         let Some(last) = line_items[..spaces.end]
             .iter()
-            .rposition(|it| !it.is_forced_break())
+            .rposition(|it| !it.is_forced_break() && !cjk_spacing_layout::at_line_edge(it))
             .filter(|&idx| line_items[idx].is_plain_text() && Some(idx) != hang_first_idx)
         else {
             return no_end;
@@ -302,16 +304,18 @@ impl<'a> LayoutContext<'a> {
             let first_li = sub.item_indices[0];
             let last_li = *sub.item_indices.last().expect("非空");
             let mut feature: Vec<rustybuzz::Feature> = Vec::new();
-            if trim_start && first_li == 0 {
+            if trim_start && cjk_spacing_layout::is_line_head(line_items, first_li) {
                 feature.extend(cjk_spacing_layout::line_start_trim_feature(
                     &sub.text, false,
                 ));
             }
-            if compress_end && last_li + 1 == line_items.len() {
+            if let Some((from, to)) =
+                cjk_spacing_layout::tail_range(line_items, &sub).filter(|_| compress_end)
+            {
                 feature.push(rustybuzz::Feature::new(
                     rustybuzz::ttf_parser::Tag::from_bytes(b"halt"),
                     1,
-                    sub.local_ranges.last().expect("非空").0..,
+                    from..to,
                 ));
             }
             cjk_spacing_layout::push_kaiming_features(style, &sub.text, false, &mut feature);

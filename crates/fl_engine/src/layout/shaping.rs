@@ -185,7 +185,7 @@ impl<'a> LayoutContext<'a> {
                             next_line_char(line_items, end),
                             &line_items[sub.item_indices[0]],
                             (before.as_str(), after.as_str()),
-                            trim_start && first == 0,
+                            trim_start && cjk_spacing_layout::is_line_head(line_items, first),
                         );
                         let sub_style = self.style(sub.owner_elem);
                         self.apply_text_autospace(
@@ -352,9 +352,10 @@ impl<'a> LayoutContext<'a> {
         vertical: bool,
         trim_start: bool,
     ) -> bool {
-        let Some(last) = items.last() else {
+        let Some(tail) = cjk_spacing_layout::line_tail(items) else {
             return false;
         };
+        let last = &items[tail];
         let style = self.style(last.owner_elem);
         if measured.is_some_and(|width| {
             width <= available + 1. / 64. || width > available + style.font_size
@@ -369,19 +370,19 @@ impl<'a> LayoutContext<'a> {
         if width <= available + 1. / 64. || width > available + style.font_size {
             return false;
         }
-        let last_edges: f64 = last.edges.iter().map(|e| e.advance).sum();
-        let prefix_width = if items.len() > 1 {
+        let last_edges: f64 = items[tail..]
+            .iter()
+            .flat_map(|it| &it.edges)
+            .map(|e| e.advance)
+            .sum();
+        let prefix_width = if tail > 0 {
             let prefix_para = ParagraphContext {
                 before: para.before,
-                after: &items[items.len() - 1..],
+                after: &items[tail..],
                 tab_origin: para.tab_origin,
             };
-            let w = self.measure_line_inline_size_at(
-                &items[..items.len() - 1],
-                vertical,
-                prefix_para,
-                trim_start,
-            );
+            let w =
+                self.measure_line_inline_size_at(&items[..tail], vertical, prefix_para, trim_start);
             if vertical {
                 ceil_layout_unit(w)
             } else {
@@ -417,7 +418,7 @@ impl<'a> LayoutContext<'a> {
                 next_line_char(slice, end),
                 &slice[first],
                 (&before, &after),
-                trim_start && first == 0,
+                trim_start && cjk_spacing_layout::is_line_head(slice, first),
             );
             self.apply_text_autospace(
                 &mut shaped,
@@ -443,6 +444,8 @@ impl<'a> LayoutContext<'a> {
         context: (&str, &str),
         trim_line_start: bool,
     ) -> crate::text::ShapedRun {
+        #[cfg(test)]
+        super::optimal::width_tests::count(0, sub.text.chars().count());
         let style = self.style(sub.owner_elem);
         let mut extra: Vec<rustybuzz::Feature> = trim_line_start
             .then(|| {
@@ -669,7 +672,7 @@ impl<'a> LayoutContext<'a> {
             let first_li = sub.item_indices[0];
             let last_li = *sub.item_indices.last().unwrap_or(&first_li);
             let mut features: Vec<rustybuzz::Feature> = Vec::new();
-            if trim_start && first_li == 0 {
+            if trim_start && cjk_spacing_layout::is_line_head(items, first_li) {
                 features.extend(cjk_spacing_layout::line_start_trim_feature(
                     &sub.text, shape_vert,
                 ));

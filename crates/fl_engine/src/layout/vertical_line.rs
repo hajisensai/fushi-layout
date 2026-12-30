@@ -325,12 +325,14 @@ impl<'a> LayoutContext<'a> {
             let lead_li = if rtl { last_li } else { first_li };
             let shape_vert = sub.upright;
             let mut start_feature: Vec<rustybuzz::Feature> = Vec::new();
-            if trim_line_start && first_li == 0 {
+            if trim_line_start && cjk_spacing_layout::is_line_head(col_items, first_li) {
                 start_feature.extend(cjk_spacing_layout::line_start_trim_feature(
                     &sub.text, shape_vert,
                 ));
             }
-            if compress_line_end && last_li + 1 == col_items.len() {
+            if let Some((from, to)) =
+                cjk_spacing_layout::tail_range(col_items, &sub).filter(|_| compress_line_end)
+            {
                 start_feature.push(rustybuzz::Feature::new(
                     rustybuzz::ttf_parser::Tag::from_bytes(if shape_vert {
                         b"vhal"
@@ -338,7 +340,7 @@ impl<'a> LayoutContext<'a> {
                         b"halt"
                     }),
                     1,
-                    sub.local_ranges.last().expect("非空").0..,
+                    from..to,
                 ));
             }
             cjk_spacing_layout::push_kaiming_features(
