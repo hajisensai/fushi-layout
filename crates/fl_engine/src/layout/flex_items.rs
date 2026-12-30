@@ -423,7 +423,16 @@ impl<'a> LayoutContext<'a> {
             LengthOrAuto::Auto => return self.quirky_auto_height_percentage_base(parent),
             length => self.resolve_length_raw(length, None),
         };
-        specified.map(|h| Self::to_content_size(h, pt + pb + bt + bb, ps.box_sizing))
+        let vp = pt + pb + bt + bb;
+        specified.map(|h| {
+            let h = Self::to_content_size(h, vp, ps.box_sizing);
+            let percent = matches!(ps.min_height, MinSize::Percent(_))
+                || matches!(ps.max_height, MaxSize::Percent(_));
+            let base = percent
+                .then(|| self.containing_block_definite_height(parent))
+                .flatten();
+            self.clamp_content_height(h, ps, base, vp)
+        })
     }
 
     /// 单行文本框（text / number / password）影子里的内部编辑区（`TextControlInnerEditorElement`，
@@ -470,6 +479,85 @@ impl<'a> LayoutContext<'a> {
                 .map(|pw| (pw * percent / 100.0 + px).max(0.0)),
             length => self.resolve_length_raw(length, None),
         };
-        specified.map(|w| Self::to_content_size(w, pl + pr + bl + br, ps.box_sizing))
+        let hp = pl + pr + bl + br;
+        specified.map(|w| {
+            let w = Self::to_content_size(w, hp, ps.box_sizing);
+            let percent = matches!(ps.min_width, MinSize::Percent(_))
+                || matches!(ps.max_width, MaxSize::Percent(_));
+            let base = percent
+                .then(|| self.containing_block_definite_width(parent))
+                .flatten();
+            let max = self.resolve_max_size_content(ps.max_width, base, hp, ps.box_sizing, None);
+            let min = self.resolve_min_size_content(ps.min_width, base, hp, ps.box_sizing, None);
+            w.min(max.unwrap_or(f64::INFINITY)).max(min.unwrap_or(0.))
+        })
+    }
+
+    /// 正交盒行内轴百分比的基准（CSS Writing Modes 4 §7.3.1）：需要确定可用尺寸的计算在包含块
+    /// 该轴不确定时改用后备约束，百分比也在其中；§7.3 规定定尺寸阶段按盒自身的行内轴计算，
+    /// 所以这里不适用 CSS 2.1 §10.5「包含块高度为 auto 时百分比按 auto」。网格区域尚未定下时
+    /// 百分比是循环的，求轨道贡献时按 auto（CSS Sizing 3 §5.2.1），不取后备约束。
+    pub(super) fn orthogonal_percent_base(&self, id: NodeId, vertical: bool) -> Option<f64> {
+        let in_grid = self.dom.node(id).parent.is_some_and(|p| {
+            self.dom.tag_name(p).is_some() && self.style(p).grid.active && !self.is_out_of_flow(id)
+        });
+        if !in_grid {
+            return Some(self.orthogonal_available_inline(id, vertical));
+        }
+        if vertical {
+            self.containing_block_definite_height(id)
+        } else {
+            self.containing_block_definite_width(id)
+        }
+    }
+
+    /// 弹性项目在容器块轴上的百分比基准：容器该轴的确定尺寸 `explicit`；不确定时只有正交项目
+    /// 另有后备约束。`vertical` 是该轴为物理竖轴。
+    pub(super) fn flex_item_block_base(
+        &self,
+        id: NodeId,
+        explicit: Option<f64>,
+        vertical: bool,
+    ) -> Option<f64> {
+        explicit.or_else(|| {
+            (self.style(id).writing_mode.is_vertical() == vertical)
+                .then(|| self.orthogonal_available_inline(id, vertical))
+        })
+    }
+
+    /// 正交盒的可用行内尺寸：包含块该轴确定时取其尺寸，否则取包含块的 max 尺寸（以其 min 尺寸为
+    /// 下限）与初始包含块尺寸中的较小者。
+    pub(super) fn orthogonal_available_inline(&self, id: NodeId, vertical: bool) -> f64 {
+        let (definite, initial) = if vertical {
+            (
+                self.containing_block_definite_height(id),
+                self.viewport_height,
+            )
+        } else {
+            (
+                self.containing_block_definite_width(id),
+                self.viewport_width,
+            )
+        };
+        if let Some(size) = definite {
+            return size;
+        }
+        let Some(parent) = self.dom.node(id).parent else {
+            return initial;
+        };
+        let ps = self.style(parent);
+        let (min, max, pb) = if vertical {
+            let vp = ps.padding[0] + ps.padding[2] + ps.border_width[0] + ps.border_width[2];
+            (ps.min_height, ps.max_height, vp)
+        } else {
+            let hp = ps.padding[1] + ps.padding[3] + ps.border_width[1] + ps.border_width[3];
+            (ps.min_width, ps.max_width, hp)
+        };
+        // §7.3.1 只取固定的 min/max 尺寸，百分比不参与。
+        let max = self.resolve_max_size_content(max, None, pb, ps.box_sizing, None);
+        let min = self.resolve_min_size_content(min, None, pb, ps.box_sizing, None);
+        let max = max.unwrap_or(f64::INFINITY);
+        let min = min.unwrap_or(0.);
+        initial.min(max.max(min))
     }
 }

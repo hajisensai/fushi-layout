@@ -10,6 +10,35 @@ impl LayoutContext<'_> {
         available.map_or(max, |a| max.min(min.max(a.max(0.0))))
     }
 
+    /// 在 `f` 期间把 `block`（内容区）作为盒的确定块尺寸：正交后代的行内尺寸取自它，
+    /// 求固有行内尺寸前要先给出（CSS Writing Modes 4 §7.3）。
+    pub(super) fn with_block_size<R>(
+        &mut self,
+        id: NodeId,
+        vertical: bool,
+        block: Option<f64>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(block) = block else {
+            return f(self);
+        };
+        let slot = |ctx: &mut Self, size: Option<f64>| {
+            let map = if vertical {
+                &mut ctx.width_override
+            } else {
+                &mut ctx.height_override
+            };
+            match size {
+                Some(v) => map.insert(id, v),
+                None => map.remove(&id),
+            }
+        };
+        let saved = slot(self, Some(block));
+        let result = f(self);
+        slot(self, saved);
+        result
+    }
+
     /// 比例换算依赖本次布局中另一轴的确定尺寸，不沿用试排时的值。
     fn keyword_sizes(&mut self, id: NodeId, style: &ComputedStyle) -> (f64, f64) {
         if let Some(sizes) = self.aspect_keyword_sizes(id, style) {

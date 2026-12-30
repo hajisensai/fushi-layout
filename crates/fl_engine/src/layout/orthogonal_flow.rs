@@ -24,18 +24,16 @@ impl<'a> LayoutContext<'a> {
 
     /// 按 CSS Writing Modes 3 §7.3.1 与 CSS Sizing 3 §5 解析竖排父盒中正交横排子盒的内容宽度。
     ///
-    /// 子盒的行内轴（物理宽度）对应竖排包含块的块轴。包含块宽度确定时直接用它；不确定时按
-    /// §7.3.1 以初始包含块（视口）宽度作为可用空间：百分比宽度相对它解析（Chromium 实测
-    /// `width: 50%` 在 360px 视口下得 180px），`auto` 时扣除自身水平 margin / border / padding
-    /// 后按 `fit-content` 收缩包裹。
+    /// 子盒的行内轴（物理宽度）对应竖排包含块的块轴；可用空间与百分比基准见
+    /// `orthogonal_available_inline`。`auto` 扣除自身水平 margin / border / padding 后按
+    /// `fit-content` 收缩包裹。
     pub(super) fn resolve_orthogonal_horizontal_content_width(
         &mut self,
         id: NodeId,
         style: &ComputedStyle,
     ) -> f64 {
-        let avail_space = self
-            .containing_block_definite_width(id)
-            .unwrap_or(self.viewport_width);
+        let avail_space = self.orthogonal_available_inline(id, false);
+        let percent_base = self.orthogonal_percent_base(id, false);
         let hp =
             style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
         let resolved = style.has_inline_keywords().then(|| {
@@ -44,7 +42,7 @@ impl<'a> LayoutContext<'a> {
             copy
         });
         let style = resolved.as_ref().unwrap_or(style);
-        let preferred = match self.resolve_length_raw(style.width, Some(avail_space)) {
+        let preferred = match self.resolve_length_raw(style.width, percent_base) {
             Some(w) => Self::to_content_size(w, hp, style.box_sizing),
             // aspect-ratio：正交盒的行内轴（宽度）auto 按 fit-content；块尺寸（高度）确定时取比例
             // 换算值（同竖排正交盒 `layout_orthogonal_vertical_block`）。
@@ -62,7 +60,23 @@ impl<'a> LayoutContext<'a> {
             }
         };
         // 实排通过 width_override 传入内容宽度，逻辑 min/max 必须在这里先约束。
-        self.clamp_content_width(preferred, style, avail_space, hp)
+        let max = self.resolve_max_size_content(
+            style.max_width,
+            percent_base,
+            hp,
+            style.box_sizing,
+            None,
+        );
+        let min = self.resolve_min_size_content(
+            style.min_width,
+            percent_base,
+            hp,
+            style.box_sizing,
+            None,
+        );
+        preferred
+            .min(max.unwrap_or(f64::INFINITY))
+            .max(min.unwrap_or(0.0))
     }
 
     /// 复用实际排版路径测量正交子盒的边框盒。试排时只写临时几何表，
@@ -404,29 +418,9 @@ impl<'a> LayoutContext<'a> {
         let ml = style.margin[3];
         let box_x = avail_x + ml;
         let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
-        let definite_cb_h = self.containing_block_definite_height(id);
-        // 正交盒可用空间受父盒的 min/max 约束。父盒高度不确定时，max-height 只约束
-        // fit-content 的可用空间，不能用作百分比高度的基准。确定时
-        // containing_block_definite_height 已给出父盒内容盒高度（border-box 已扣边框与内边距）。
-        let mut avail_space = definite_cb_h.unwrap_or(self.viewport_height);
-        if let Some(parent) = self.dom.node(id).parent {
-            if !self.height_override.contains_key(&parent) {
-                let parent_style = self.style(parent);
-                let vp = parent_style.padding[0]
-                    + parent_style.padding[2]
-                    + parent_style.border_width[0]
-                    + parent_style.border_width[2];
-                avail_space = self.clamp_content_height(
-                    avail_space,
-                    parent_style,
-                    self.containing_block_definite_height(parent),
-                    vp,
-                );
-            }
-        }
         let space = VerticalInlineSpace {
-            available: avail_space,
-            percent_base: definite_cb_h,
+            available: self.orthogonal_available_inline(id, true),
+            percent_base: self.orthogonal_percent_base(id, true),
             fixed: None,
         };
         // 替换元素按自身逻辑轴求替换尺寸，行内轴的可用尺寸即上面的可用空间。
@@ -477,7 +471,7 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
-    /// 正交竖排盒的内容区高度：`fit-content` 取可用空间，百分比取包含块的确定高度。
+    /// 正交竖排盒的内容区高度：`fit-content` 与百分比都以可用行内尺寸为基准。
     fn orthogonal_vertical_content_height(
         &mut self,
         id: NodeId,
