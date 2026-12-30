@@ -613,7 +613,7 @@ impl LayoutContext<'_> {
             return forward;
         }
         // 只有方向会改变判定的非对称盒边才需解析双向顺序。
-        let order = self.line_visual_runs(pair, root, style);
+        let order = self.line_visual_runs(pair, None, root, style);
         if order
             .visual_items()
             .into_iter()
