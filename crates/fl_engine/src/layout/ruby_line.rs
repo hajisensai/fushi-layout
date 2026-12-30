@@ -50,6 +50,7 @@ impl<'a> LayoutContext<'a> {
         let line_items = relocated.as_deref().unwrap_or(line_items);
         let mut line_width = self.measure_line_inline_size_at(line_items, false, para, trim_start);
         let tab_distances = self.line_tab_distances(line_items, para, trim_start);
+        let head = |at| cjk_spacing_layout::is_line_head(line_items, at);
         let hyphen = hyphen_owner.map(|owner| (owner, self.shaped_hyphen(owner)));
         if let Some((_, runs)) = &hyphen {
             line_width += ceil_layout_unit(runs.iter().map(|r| r.total_advance).sum::<f64>());
@@ -70,7 +71,7 @@ impl<'a> LayoutContext<'a> {
                 trim_start,
                 hyphen.is_some(),
                 |i| {
-                    self.shape_ruby_run_with_trim(&line_items[i..=i], false, trim_start && i == 0)
+                    self.shape_ruby_run_with_trim(&line_items[i..=i], false, trim_start && head(i))
                         .advances[0]
                 },
             )
@@ -170,7 +171,7 @@ impl<'a> LayoutContext<'a> {
                     let slice = &line_items[start..i];
                     cursor_x += slice[0].edge_width(3);
                     let mut run =
-                        self.shape_ruby_run_with_trim(slice, false, trim_start && start == 0);
+                        self.shape_ruby_run_with_trim(slice, false, trim_start && head(start));
                     for (k, &(before, after)) in spacing[start..i].iter().enumerate() {
                         if k == 0 {
                             cursor_x += before;

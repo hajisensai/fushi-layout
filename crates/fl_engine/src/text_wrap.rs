@@ -332,8 +332,8 @@ impl LayoutContext<'_> {
                 && self.lines.alternate.is_none()
                 && !paragraph_overflowed(&probe, &lines)
                 && !items.iter().any(|it| {
-                    matches!(&it.payload, InlinePayload::RubyColumn { base_items, rt_items, .. }
-                    if base_items.len() > 1 && rt_items.len() > 1)
+                    matches!(&it.payload, InlinePayload::RubyColumn { base_items, .. }
+                    if base_items.len() > 1)
                 }))
         {
             return lines;

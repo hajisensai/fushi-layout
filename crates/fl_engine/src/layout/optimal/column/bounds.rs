@@ -287,6 +287,11 @@ impl Axis<'_, '_> {
             .is_some_and(super::Advances::independent);
         let mut previous = vec![f64::NEG_INFINITY; prices.len()];
         let mut monotone = true;
+        let final_unit = if n == 0 {
+            0
+        } else {
+            column.final_unit(false, k)
+        };
         for i in (0..n).rev() {
             let from = track.cuts[i];
             let largest = bounds.limit(i == 0, false).max(bounds.limit(i == 0, true));
@@ -295,9 +300,9 @@ impl Axis<'_, '_> {
                 cost: f64::INFINITY,
             };
             for (j, &to) in track.cuts[i + 1..].iter().enumerate() {
-                let last = to == items.len();
+                let at_end = to == items.len();
                 let mut w = track.fragment(ctx, items, k, from, to, para.vertical);
-                if last && k == 0 {
+                if at_end && k == 0 {
                     w = w.min(track.width(ctx, items, from, to, para.vertical));
                 }
                 monotone &= w >= previous[to];
@@ -308,22 +313,27 @@ impl Axis<'_, '_> {
                 if positive && used > largest {
                     break;
                 }
-                let Some(next) =
-                    bounds.estimate(para, used, (i == 0, last), free_tail, prices[to], sharing)
-                else {
-                    continue;
-                };
-                if k == 0 {
-                    spans[from].record(j + 1, last);
-                }
-                if i == 0 {
-                    head.record(used, last, next);
-                } else {
-                    needs.add(from, to, used, para.width, last && with_tail);
-                    joint.offer(k, para, from..to, used, last, bounds.tail_room);
-                }
-                if next.better(best, para.balance) {
-                    best = next;
+                // 注音的末个单位也可留在中间片，此后的基文不再带注音。
+                let early = k > 0 && at_end && from >= final_unit;
+                for last in [Some(at_end), early.then_some(false)].into_iter().flatten() {
+                    let ends = (i == 0, last);
+                    let Some(next) =
+                        bounds.estimate(para, used, ends, free_tail, prices[to], sharing)
+                    else {
+                        continue;
+                    };
+                    if k == 0 {
+                        spans[from].record(j + 1, last);
+                    }
+                    if i == 0 {
+                        head.record(used, last, next);
+                    } else {
+                        needs.add(from, to, used, para.width, last && with_tail);
+                        joint.offer(k, para, from..to, used, last, bounds.tail_room);
+                    }
+                    if next.better(best, para.balance) {
+                        best = next;
+                    }
                 }
             }
             prices[from] = best;
@@ -344,7 +354,10 @@ impl Suffix {
         sharing: Option<Sharing<'_>>,
     ) -> Self {
         let bounds = Bounds::new(ctx, para, at, column, overflow, variable);
-        let items = tracks(&para.items[at]);
+        // 没有可见内容的注音轨只有轨首一个位置。
+        let all = tracks(&para.items[at]);
+        let items: [&[InlineItem]; 3] =
+            std::array::from_fn(|k| &all[k][..*column.tracks[k].cuts.last().unwrap()]);
         let mut needs = std::array::from_fn(|k| {
             Needs::new(
                 items[k].len(),
@@ -383,7 +396,7 @@ impl Suffix {
         }
     }
 
-    /// 每片必须包含基文，每条读音轨也都必须向前推进。用剩余基文
+    /// 每片必须包含基文，读音轨在用完之前也都必须向前推进。用剩余基文
     /// 能提供的最大行数，分别查三轨的最小超宽，三者同时发生时只取最大值。
     fn overflow(&self, base: usize, lines: usize, progress: Progress, sets: &Sets) -> f64 {
         let mut best = self.needs[0].minimum(&[base], lines);

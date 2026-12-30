@@ -21,7 +21,7 @@ impl TrackEnds {
 
 impl RubyTracks {
     pub(super) fn splittable(&self) -> bool {
-        self.cuts.iter().all(|v| !v.is_empty())
+        !self.cuts[0].is_empty()
     }
 
     fn with_opening(mut self, first: Self) -> Option<Self> {
@@ -158,7 +158,12 @@ impl Graph {
                 .is_some_and(|v| !v.emergency.is_empty())
     }
 
-    pub(super) fn emergency_at(&self, at: usize, first: bool) -> bool {
+    /// 柱内断点与柱侧的应急边界可以同在一项，只有后者算应急。
+    pub(super) fn emergency_at(&self, index: usize, first: bool) -> bool {
+        let (at, _, cut) = self.points[index];
+        if cut.is_some() {
+            return false;
+        }
         self.opening
             .as_ref()
             .filter(|_| first)

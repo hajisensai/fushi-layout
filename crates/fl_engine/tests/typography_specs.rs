@@ -4572,8 +4572,11 @@ fn check_opening_ruby_tracks(
         };
         let label = format!("{mode} {axis} {opening} {base}/{main}/{second}");
         // 初始全角使三轨都有合法断点。反向样式使首行的拉丁字母
-        // 不可分，不能从下一行借用全角断点来消除溢出。
-        assert_eq!(size > 48., reverse, "{label} {size}");
+        // 不可分，不能从下一行借用全角断点来消除溢出。CSS Ruby 1 允许
+        // 基文断在注音末尾，所以只有基文不可分时才溢出，不可分的注音
+        // 整条留在首行。
+        let stuck = reverse && base.is_ascii();
+        assert_eq!(size > 48., stuck, "{label} {size}");
         for (node, original) in [
             (ruby, base),
             (&ruby.children[0], main),
@@ -4587,7 +4590,8 @@ fn check_opening_ruby_tracks(
             assert!(c.iter().all(|c| c.rects.len() == 1), "{label}");
             let cross = |a: &Cluster| if vertical { a.rects[0].x } else { a.rects[0].y };
             let rows = c.chunk_by(|a, b| cross(a) == cross(b)).count();
-            assert_eq!(rows, if reverse { 1 } else { 2 }, "{label} {original}");
+            let whole = stuck || reverse && original.is_ascii();
+            assert_eq!(rows, if whole { 1 } else { 2 }, "{label} {original}");
         }
     }
 }
@@ -4808,3 +4812,6 @@ fn acceptable_hyphen_still_precludes_emergency_breaks() {
     let css = "width:160px;overflow-wrap:anywhere;hyphenate-limit-last:always";
     assert_eq!(optimal_rows(&text, css), ["aaa", "a"]);
 }
+
+#[path = "typography_specs/line_solver.rs"]
+mod line_solver;
