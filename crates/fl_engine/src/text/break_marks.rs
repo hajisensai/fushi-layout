@@ -18,7 +18,8 @@ pub(super) fn forbidden_marks(line_break: LineBreak, system: WritingSystem) -> &
 /// 连用的 —— 是破折号，不属于连接号。
 pub(super) fn forbids_mark(units: &[LbUnit], i: usize, marks: &[char]) -> bool {
     let mark = units[i].base_char;
-    if !marks.contains(&mark) || ends_with_space(units[i - 1].raw_lb) {
+    let left = &units[i - 1];
+    if !marks.contains(&mark) || left.base_char == '\t' || ends_with_space(left.raw_lb) {
         return false;
     }
     mark != '\u{2014}'
@@ -60,8 +61,9 @@ pub(super) fn breaks_after_preserved_space(left: char, right: UaxLb) -> bool {
 }
 
 /// CLREQ 只禁止开始引号在行尾、结束引号在行首，外侧可断。单引号与双引号同样按
-/// OP、CL 处理，U+2019 作撇号时保持 QU：两侧都是西文字母或数字，或者没有待闭合的
-/// 开始引号而右侧是西文（’97）。
+/// OP、CL 处理，U+2019 作撇号时保持 QU。右侧是西文字母或数字，并且左侧也是西文
+/// （don’t）、左侧是空格或开始标点（‘the ’90s’，结束引号不会紧跟在它们后面），或者
+/// 没有待闭合的开始引号（’97）时，都是撇号。
 pub(super) fn classify_single_quotes(units: &mut [LbUnit]) {
     let western = |unit: &LbUnit| is_letter_or_number(unit.gc) && !is_east_asian_fwh(unit.ea);
     let mut open = false;
@@ -72,8 +74,14 @@ pub(super) fn classify_single_quotes(units: &mut [LbUnit]) {
                 UaxLb::OpenPunctuation
             }
             '\u{2019}' => {
-                let after_word = i > 0 && western(&units[i - 1]);
-                if units.get(i + 1).is_some_and(western) && (after_word || !open) {
+                let elided = i > 0 && {
+                    let left = &units[i - 1];
+                    western(left)
+                        || ends_with_space(left.raw_lb)
+                        || matches!(left.base_char, '\t' | '\u{a0}' | '\u{3000}' | '\u{201c}')
+                        || left.base_lb == UaxLb::OpenPunctuation
+                };
+                if units.get(i + 1).is_some_and(western) && (elided || !open) {
                     continue;
                 }
                 open = false;

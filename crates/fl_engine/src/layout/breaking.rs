@@ -2088,8 +2088,14 @@ impl<'a> LayoutContext<'a> {
         if self.style(owner).direction == Direction::Rtl {
             return line_start;
         }
+        // 制表符与空格一样隔开字形簇，字形前进量也不是它占的宽度。
+        let exact =
+            crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
         let same_text = |item: &InlineItem| {
-            item.is_plain_text() && !item.is_space() && item.owner_elem == owner
+            item.is_plain_text()
+                && !item.is_space()
+                && item.owner_elem == owner
+                && !(exact && tab_stops::is_preserved_tab(item))
         };
         let mut window_start = line_start;
         while window_start > 0
