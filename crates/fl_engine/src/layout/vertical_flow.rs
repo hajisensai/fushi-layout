@@ -411,6 +411,7 @@ impl<'a> LayoutContext<'a> {
         // 供竖排分栏按行盒断开。
         let mut track = Vec::new();
         let mut track_starts = Vec::new();
+        let levels = self.bidi_levels(&items, container_id, &container_style);
         for (col_idx, line) in lines.iter().enumerate() {
             let range = &line.range;
             let width = column_widths[col_idx];
@@ -519,7 +520,10 @@ impl<'a> LayoutContext<'a> {
             };
             let max_height = (max_height - indent).max(0.);
             // 列内各项按 UAX #9 重排后的视觉顺序沿列摆放（与横排 `place_single_line` 同一重排）。
-            let visual = self.line_visual_runs(col_items, container_id, container_style);
+            let col_para =
+                ParagraphContext::around(&items, range.start, trim_end).with_bidi(&levels);
+            let visual =
+                self.line_visual_runs(col_items, Some(col_para), container_id, container_style);
             let relocated = self.place_vertical_edges_visually(
                 col_items,
                 &visual,
@@ -532,7 +536,6 @@ impl<'a> LayoutContext<'a> {
             // 与横排一样按视觉顺序领取余数；段首/列尾悬挂标点不计入有效列高。
             let should_justify = align == TextAlign::Justify
                 && (!is_last || container_style.text_align_last == Some(TextAlign::Justify));
-            let col_para = ParagraphContext::around(&items, range.start, trim_end);
             let col_height =
                 self.measure_line_inline_size_at(col_items, true, col_para, line.trim_start);
             let compress_end = self.end_trim(
@@ -698,49 +701,67 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
             }
-            let effective_col_height = (col_height - hang_first - hang_end).max(0.0);
             let body_start = hang_first_idx.map_or(0, |at| at + 1);
-            let body_end = hang_end_idx.unwrap_or(col_items.len());
-            let justify_slots = if should_justify && body_start < body_end {
-                let mut slots = self.justification_slots(&col_items[body_start..body_end], false);
-                if body_start > 0 {
-                    for slot in &mut slots {
-                        if slot.unit != usize::MAX {
-                            slot.unit += body_start;
-                        }
-                    }
-                }
-                slots
-            } else {
-                Vec::new()
-            };
-            let justify_extra = if !justify_slots.is_empty()
-                && max_height.is_finite()
-                && max_height > effective_col_height
-            {
-                max_height - effective_col_height
-            } else {
-                0.0
-            };
+            let body_end = hang_end_idx.unwrap_or(spaces.end);
             let mut visual_rank = vec![0_usize; col_items.len()];
             for (rank, (li, _)) in visual.visual_items().into_iter().enumerate() {
                 visual_rank[li] = rank;
             }
-            let justify_space = cjk_spacing_layout::spread_justification(
-                &justify_slots,
-                justify_extra,
-                col_items.len(),
-                container_style.font_size,
-                &|li| visual_rank[li],
-            );
-            let compression = effective_col_height - max_height;
-            let plan = self.compression_plan(col_items, container_style, compression);
-            let justify_extra = if plan.is_some() {
-                -compression
-            } else {
-                justify_extra
+            let mut ligatures = ligature_split::LigatureSplit::default();
+            let (effective_col_height, justify_extra, justify_space) = loop {
+                let pass_para = ParagraphContext {
+                    unligated: &ligatures.unligated,
+                    ..col_para
+                };
+                let height = if ligatures.unligated.is_empty() {
+                    col_height
+                } else {
+                    self.measure_line_inline_size_at(col_items, true, pass_para, line.trim_start)
+                };
+                let effective = (height - hang_first - hang_end).max(0.0);
+                let mut slots = if should_justify && body_start < body_end {
+                    self.body_slots(col_items, body_start, body_end, false)
+                } else {
+                    Vec::new()
+                };
+                ligatures.drop_kept(&mut slots);
+                let extra = if !slots.is_empty() && max_height.is_finite() && max_height > effective
+                {
+                    max_height - effective
+                } else {
+                    0.0
+                };
+                let spacing = cjk_spacing_layout::spread_justification(
+                    &slots,
+                    extra,
+                    col_items.len(),
+                    container_style.font_size,
+                    &|li| visual_rank[li],
+                );
+                let covered = self.covered_in_column(
+                    col_items,
+                    pass_para,
+                    &visual,
+                    &spacing,
+                    line.trim_start,
+                    compress_end,
+                );
+                if ligatures.refine(col_items, &covered, &spacing, extra > 0.) {
+                    continue;
+                }
+                let compression = effective - max_height;
+                let plan = self.compression_plan(col_items, container_style, compression);
+                break if let Some(plan) = plan {
+                    (effective, -compression, plan)
+                } else {
+                    (effective, extra, spacing)
+                };
             };
-            let justify_space = plan.unwrap_or(justify_space);
+            let justify_space = visual.physical_spacing(&justify_space);
+            let col_para = ParagraphContext {
+                unligated: &ligatures.unligated,
+                ..col_para
+            };
             let align = alignment_after_justification(
                 container_style,
                 align,
@@ -775,7 +796,7 @@ impl<'a> LayoutContext<'a> {
             let before = self.cluster_rect_counts(col_items);
             let (col_end, marker_slot) = self.place_single_vertical_column(
                 col_items,
-                ParagraphContext::around(&items, range.start, trim_end),
+                col_para,
                 container_style,
                 col_x,
                 col_y,

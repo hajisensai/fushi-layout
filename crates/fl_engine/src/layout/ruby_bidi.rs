@@ -1,8 +1,9 @@
 //! CSS Ruby 1 §3.5。基文与各注音轨独立执行 UAX #9，隔离外侧文本。
 //! 视觉顺序只用于分段整形、分配空隙和摆放。断点与 DOM 偏移始终按逻辑顺序。
 use super::{
-    ceil_layout_unit, client_rects, record_inline_bound, BTreeMap, Direction, Display, InlineItem,
-    InlinePayload, LayoutContext, LineVisualOrder, NodeId, Rect, RubyRun, StyledFontSubrun,
+    ceil_layout_unit, client_rects, distribute_and_record_advances, record_inline_bound, BTreeMap,
+    Direction, Display, InlineItem, InlinePayload, LayoutContext, LineVisualOrder, LineVisualRun,
+    NodeId, ParagraphContext, Rect, RubyRun, StyledFontSubrun,
 };
 
 pub(super) struct VisualTrack {
@@ -52,7 +53,7 @@ impl LayoutContext<'_> {
                 .map(|s| (s, false))
                 .collect();
         }
-        let order = self.line_visual_runs(items, root, style);
+        let order = self.line_visual_runs(items, None, root, style);
         let mut runs = Vec::new();
         for run in &order.runs {
             let text: Vec<_> = run
@@ -79,6 +80,67 @@ impl LayoutContext<'_> {
             right_start,
         });
         runs
+    }
+}
+
+impl LayoutContext<'_> {
+    /// 含注音行里同一视觉段的正文。前后文取自整段，与测量及普通行一致。
+    pub(super) fn shape_ruby_line_run(
+        &self,
+        line: &[InlineItem],
+        range: std::ops::Range<usize>,
+        rtl: bool,
+        para: ParagraphContext<'_>,
+        trim_start: bool,
+        compress_end: bool,
+    ) -> RubyRun {
+        let mut out = RubyRun {
+            advances: vec![0.0; range.len()],
+            ..Default::default()
+        };
+        let indices: Vec<usize> = range.clone().collect();
+        let mut subruns = self.split_indexed_style_font_runs(line, &indices, false);
+        if rtl {
+            subruns.reverse();
+            out.visual = Some(VisualTrack {
+                order: LineVisualOrder {
+                    runs: vec![LineVisualRun {
+                        rtl,
+                        items: (0..range.len()).collect(),
+                    }],
+                    has_rtl: true,
+                },
+                slots: (0..range.len()).rev().collect(),
+                right_start: false,
+            });
+        }
+        for mut sub in subruns {
+            let Some(shaped) =
+                self.shape_line_subrun(line, &sub, para, rtl, false, trim_start, compress_end)
+            else {
+                continue;
+            };
+            for li in &mut sub.item_indices {
+                *li -= range.start;
+            }
+            let advances = distribute_and_record_advances(
+                |pos| line[range.start + sub.item_indices[pos]].paint_owner(),
+                &shaped.glyphs,
+                &sub.local_ranges,
+                rtl,
+                false,
+                |group| {
+                    if !rtl {
+                        out.ligatures.push((out.shaped.len(), group));
+                    }
+                },
+            );
+            for (&li, advance) in sub.item_indices.iter().zip(advances) {
+                out.advances[li] = advance;
+            }
+            out.shaped.push((sub, shaped));
+        }
+        out
     }
 }
 

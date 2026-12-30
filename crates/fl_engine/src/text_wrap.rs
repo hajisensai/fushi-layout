@@ -660,6 +660,7 @@ impl LayoutContext<'_> {
                 &items[first],
                 (&before, &after),
                 false,
+                &[],
             );
             let last_tail = shaped.glyphs.last().map(|g| g.x_advance - g.x_offset);
             self.apply_text_autospace(&mut shaped, &sub, items, end, false, false);
@@ -745,6 +746,7 @@ impl LayoutContext<'_> {
                 &slice[first],
                 (&before, &after),
                 false,
+                &[],
             );
             self.apply_text_autospace(&mut shaped, &sub, slice, end, false, false);
             total += shaped.total_advance;
@@ -833,8 +835,7 @@ impl LayoutContext<'_> {
                     // 安全点，重整形末尾切片并叠加未取整的 `ShapeResult::Width()`（`f32`）。
                     let tail = ParagraphContext {
                         before: &items[..safe],
-                        after: &[],
-                        tab_origin: 0.0,
+                        ..ParagraphContext::default()
                     };
                     u.positions[safe_rel] + self.measure_unsnapped_text(&items[safe..trimmed], tail)
                 }

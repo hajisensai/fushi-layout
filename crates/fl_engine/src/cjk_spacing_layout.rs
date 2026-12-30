@@ -1066,7 +1066,7 @@ impl LayoutContext<'_> {
     ///
     /// 文本项取字素簇首字符，原子行内盒按 U+FFFC，纵中横按 U+3042；强制换行与列表标记不参与。
     /// `hyphen` 为行尾插入的连字符：它参与机会判定（使前一字符的后置机会不再是行末），
-    /// 本身的机会记在 `usize::MAX` 上，不分配到任何项。最后若停在后置机会上，
+    /// 归档后端把它本身的机会记在 `usize::MAX` 上，不分配到任何项。最后若停在后置机会上，
     /// 去掉行末那一处（`allows_trailing_expansion = false`）。
     pub(super) fn justification_slots(
         &self,
@@ -1193,6 +1193,10 @@ impl LayoutContext<'_> {
             if added {
                 slots.sort_by_key(|s| (s.unit, !s.before));
             }
+        }
+        if exact {
+            // 连字符前无法落到任何项的机会不能分走余量，否则行填不满（CSS Text 3 §6.4）。
+            slots.retain(|s| s.unit != usize::MAX);
         }
         slots
     }

@@ -2906,6 +2906,14 @@ pub struct ShapedRun {
 }
 
 impl ShapedRun {
+    /// RTL 段的字形按视觉顺序给出，簇字节递减。
+    pub(crate) fn is_rtl(&self) -> bool {
+        self.glyphs
+            .first()
+            .zip(self.glyphs.last())
+            .is_some_and(|(first, last)| first.cluster_byte > last.cluster_byte)
+    }
+
     /// 结构体本身加字形数组与族名的字节数估计（整形缓存按字节封顶用）。
     pub(crate) fn heap_bytes(&self) -> usize {
         std::mem::size_of::<Self>()

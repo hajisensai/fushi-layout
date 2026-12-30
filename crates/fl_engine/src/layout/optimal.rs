@@ -146,6 +146,7 @@ struct Paragraph<'a> {
     /// 试排只提示是否值得先核验两行路径的理论下界。
     check_pair: bool,
     positions: Option<&'a super::breaking::ParagraphShapeData>,
+    bidi: &'a std::cell::OnceCell<super::paragraph_bidi::BidiLevels>,
 }
 
 enum Split {
@@ -1997,6 +1998,10 @@ impl LayoutContext<'_> {
                 .iter()
                 .any(|it| matches!(it.payload, InlinePayload::RubyColumn { .. }))
         {
+            let levels = para
+                .bidi
+                .get_or_init(|| self.bidi_levels(para.items, container, self.style(container)));
+            let ctx = ctx.with_bidi(levels);
             self.visual_word_gaps(slice, ctx, container, origin, avail, last, trim, hyphen)
         } else {
             let em = self.style(container).font_size;
@@ -2076,6 +2081,7 @@ impl LayoutContext<'_> {
             .any(|it| self.allows_emergency(it))
             .then(|| crate::akshara::akshara_boundaries(text));
         let styled = self.lines.continuation.is_some();
+        let bidi = std::cell::OnceCell::new();
         let mut out = Vec::with_capacity(greedy.len());
         let mut selected = BTreeMap::new();
         for range in paragraphs {
@@ -2129,6 +2135,7 @@ impl LayoutContext<'_> {
                 base: out.len(),
                 check_pair: part.len() == 2 && !styled,
                 positions,
+                bidi: &bidi,
             };
             let (graph, paths) = self.solve_paragraph(para, first, end, probe, bounds.as_deref());
             self.trace_lines(items, &graph.points, &paths, part, &mut out, &mut selected);
