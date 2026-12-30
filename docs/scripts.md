@@ -59,4 +59,4 @@
   - SEALREQ 东南亚无空格文字（泰/老挝/高棉/缅甸）音节簇防拆断与多层叠音符防裁切；
   - TLREQ 藏文 `tsek` 断行与 `shad` 保护；MLREQ 传统蒙古文竖排中脊线与 `NNBS`/`MVS` 保护。
 
-后续按 [docs/roadmap.md](roadmap.md) 阶段 5 推进宿主全端绑定、并排对比台、`HarfRust` 迁移评估与 V2–V4 真机验收。
+后续按 [docs/roadmap.md](roadmap.md) 阶段 5 推进宿主接入、逐类切换与 V1–V4、真机验收。`HarfRust` 迁移[评估已完成](shaping-evaluation.md)，保留 rustybuzz。各语种所需的字形见[字体要求](typography-specs.md#13-字体要求)。

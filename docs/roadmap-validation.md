@@ -1,5 +1,7 @@
 # 路线图第一批验证记录
 
+本文按批次保留当时的测试记录，文中的 L1、Q1、Q3 与 ratchet 说法沿用当时口径。现行切换门槛与 `ratchet.json` 的地位见 [GOVERNANCE.md](../GOVERNANCE.md#裁定记录)。
+
 2026-12-16，Windows x64，Rust 1.97.1，Chrome for Testing 158.0.8127.88，DirectWrite 度量、tiny-skia 绘制，三组核心矩阵。使用引擎修改前的 `b97f50e` 与修改后的 `419c5d3`，两端都使用 `1326f8b` 的同一批锁定字体语料。复用相同参考文件、断字词典和脚本步骤，按层级、类别、用例和组合逐一配对。旧版保留原来的引擎实现，测试输入包含八处锁定字体补充。不要与 README 中 Linux 的旧版数字相减。
 
 | 层级 | 旧引擎 | 新引擎 | 新增通过 | 新增失败 |
@@ -30,7 +32,7 @@ cargo run -p fl_conformance -- ratchet check conformance/ratchet.json conformanc
 
 ## 交付状态
 
-未切换任何产品入口。已有[旧宿主基线](host-inventory/baseline.md)、[静态会话](host-api.md)、[离屏渲染](display.md)、[性能记录](performance.md)和[分组汇总](../conformance/hosts/corpus/README.md)。D1–D7、[#144](https://github.com/hajisensai/fushi-layout/issues/144)、[#145](https://github.com/hajisensai/fushi-layout/issues/145) 尚待评审。下一阶段按[工作包依赖](roadmap.md#6-工作包)推进。尚未取得移动端 ABI、真实设备最终画面、性能、独立审查或发布周期证据。
+未切换任何产品入口。已有[旧宿主基线](host-inventory/baseline.md)、[静态会话](host-api.md)、[离屏渲染](display.md)、[性能记录](performance.md)和[分组汇总](../conformance/hosts/corpus/README.md)。D1–D7、[#144](https://github.com/hajisensai/fushi-layout/issues/144)、[#145](https://github.com/hajisensai/fushi-layout/issues/145) 在本批记录时未评审，已于 2026-12-19 [批准](roadmap-governance.md)。后续工作见[分阶段计划](roadmap.md#3-分阶段实施计划)。尚未取得移动端 ABI、真实设备最终画面、性能、独立审查或发布周期证据。
 
 ## 第二批验证（Windows Skia）
 
@@ -335,7 +337,7 @@ Fushi 本地检出 `9cf9cf280b69aa76a0578b0239db6e789557f00f`，导出涉及的�
 
 - `cargo test --locked -p fl_ffi` 在 Windows x86_64 验证会话容量、序号耗尽、拒绝重入及关闭时的析构异常，以及六项[生命周期集成测试](../crates/fl_ffi/tests/lifecycle.rs)。加载原创 HTML 和 Ahem 字体，分段读取元数据，按文档版本再取一次帧，核对完整 PNG。脚本会话跨调用线程交接后读到实际计算的文本。六项集成测试以六线程并行重复 50 轮，均通过。
 - Android API 28 模拟器运行 i686 和 ARMv7，API 36 模拟器运行 x86_64 和 ARM64。每个架构的 release 版各通过两项单元测试和六项集成测试，ARM 经系统转译。另将 x86_64 测试接入已有 Android 确定性任务。远端运行结果另计。
-- 本批仅覆盖[安全 Rust 调用](host-api.md#h5-句柄与结果所有权评审草案)。Android 运行的是测试程序，现有 APK 仍为进程桥。尚未验证 Linux、C 调用端、跨语言异常边界、Dart FFI 或真机。
+- 本批仅覆盖[安全 Rust 调用](host-api.md#h5-句柄与结果所有权d5--145)。Android 运行的是测试程序，现有 APK 仍为进程桥。尚未验证 Linux、C 调用端、跨语言异常边界、Dart FFI 或真机。
 
 ## 第二十九批验证（H8 设备字体与集合索引）
 

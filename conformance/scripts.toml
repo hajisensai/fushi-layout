@@ -1,8 +1,10 @@
 # 语言 / 文字支持的唯一登记源。守卫：crates/fl_conformance/src/coverage.rs。
 #
-# tier 0：Fushi 界面语言用到的文字。某类内容（查词弹窗、歌词、Anki 模板、阅读器）
-#         从 WebView 切到 fushi-layout 之前，所有 T0 格子必须 100%。
-# tier 1：其余主要文字（「绝大多数语言」目标），按认领推进，同样走只升不降守卫。
+# tier 0：Fushi 界面语言用到的文字。某类内容从 WebView 切到 fushi-layout 的条件
+#         见 GOVERNANCE.md「切换门槛」（裁定 R1：V1–V4 全部通过且可见正文不丢失，另加真机等验收）。
+# tier 1：其余主要文字（「绝大多数语言」目标），按认领推进。
+#
+# ratchet.json 是冻结的历史基线（裁定 R2），格子只用于覆盖登记，不代表进度，也不是切换条件。
 #
 # 新增文字：加一节 [scripts.<id>]，tier 0 的还要在 corpus/smoke/<id>/ 放冒烟用例、
 # 在 ratchet.json 给每个特性加格子，否则 CI 红。owners 填 GitHub 账号即认领。

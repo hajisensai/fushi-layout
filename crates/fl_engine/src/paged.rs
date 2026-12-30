@@ -1,7 +1,8 @@
 //! 原生分页的对外类型与 `@page` 页盒解析（CSS Paged Media 3）。
 //!
-//! **新增 API，需 Maintainer 评审**：本模块的公开类型与 [`crate::render_html_paged`] 都以加法方式
-//! 新增，不改动 [`crate::RenderOptions`] 等已有类型的字段（见 docs/pagination.md「页盒（分页上下文）」）。
+//! **正式公共接口**（GOVERNANCE.md 裁定 R4）：本模块的公开类型与 [`crate::render_html_paged`] 都以
+//! 加法方式扩展，不改动 [`crate::RenderOptions`] 等已有类型的字段（见 docs/pagination.md「原生分页入口」）。
+//! 后续变更按公共契约处理。
 //!
 //! 坐标约定：所有页排成一条胶片带。第 0 页的页盒左上角在原点；第 i 页的页盒在页面推进方向上
 //! 偏移 i ×（页盒宽 + 页间距）。横排 LTR 与 `vertical-lr` 向右推进，横排 RTL 与 `vertical-rl`

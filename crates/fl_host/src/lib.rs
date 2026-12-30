@@ -1,4 +1,5 @@
-//! 静态文档会话原型，公共契约评审见 #144。所有操作由所属窗口串行调用。
+//! 文档会话，正式公共接口（GOVERNANCE.md 裁定 R4，讨论见 #144，用法见 docs/host-api.md），
+//! 后续变更按公共契约处理。会话默认处理静态文档，交互须由宿主显式启用。所有操作由所属窗口串行调用。
 pub mod endpoint;
 pub mod overlay;
 mod page_origin;

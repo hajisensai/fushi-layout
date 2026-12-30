@@ -1,4 +1,4 @@
-//! 原生分页入口（新增 API，需 Maintainer 评审）：`@page` 的 size / margin、页面区域的碎片化、
+//! 原生分页入口（正式公共接口，GOVERNANCE.md 裁定 R4）：`@page` 的 size / margin、页面区域的碎片化、
 //! 左右页、行内尺寸不同的页逐页重排。第 i 页的内容与页面区域等大的分栏容器第 i 栏只差
 //! 同一个平移。
 use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
@@ -147,8 +147,8 @@ fn corpus_page_rule_document_paginates() {
     );
     assert_eq!(out.pages[1].page_area.y, 20.);
     assert!(out.pages.len() >= 3);
-    // h2 的 break-before: right 只强制分页、不插空白页（Blink `IsForcedBreakValue`）：
-    // 两个章节标题各自是新一页的第一个盒。
+    // h2 的 break-before: right 强制分页并落在右页，必要时补空白左页（CSS Break 3 §3.1、
+    // CSS Page 3 §3.3，GOVERNANCE.md 裁定 R3）：两个章节标题各自是右页的第一个盒。
     let body = &out.output.layout_dump.root.children[1];
     let heading_pages: Vec<usize> = [2, 7]
         .iter()
@@ -163,6 +163,7 @@ fn corpus_page_rule_document_paginates() {
     for (&i, &page) in [2, 7].iter().zip(&heading_pages) {
         let area = out.pages[page].page_area;
         assert_eq!(body.children[i].rect.y, area.y, "第 {i} 个盒应在页首");
+        assert_eq!(out.pages[page].side, PageSide::Right, "第 {i} 个盒应在右页");
     }
     assert!(heading_pages[0] >= 1 && heading_pages[1] > heading_pages[0]);
 }

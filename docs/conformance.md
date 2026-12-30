@@ -6,7 +6,7 @@
 
 ## 引擎复现
 
-[对照脚本](../crates/fl_engine/README.md) 从 matrix.toml 读取真实组合，并执行引擎 L1、独立 CPU L2 与自绘 WPT L3。CI 将实际 L1 格子与已有 ratchet 比较。差异报告列出每项失败，任何输入或工具错误必须单独报错。CPU L2 用于发现绘制错误，不能代替切换门槛中的最终 Flutter 画面。
+[对照脚本](../crates/fl_engine/README.md) 从 matrix.toml 读取真实组合，并执行引擎 L1、独立 CPU L2 与自绘 WPT L3。CI 将实际 L1 格子与冻结的历史基线比较，通过数下降只作归档报告（见 [ratchet.json 的地位](#ratchetjson-的地位)）。差异报告列出每项失败，任何输入或工具错误必须单独报错。CPU L2 用于发现绘制错误，不能代替切换门槛中的最终 Flutter 画面。
 
 ## 三层标准
 
@@ -20,11 +20,21 @@
 
 ## 四层交付判据与几何诊断（D3、D4）
 
-生产验收以各语种排版规范为准。V1 规范不变量、V2 量化指标、V3 容器布局与关键自绘回归、V4 跨平台确定性均为合并依据。以下 Q1/Q2 与浏览器像素差异仅供历史诊断，真机交付另按治理规则验收。
+生产验收以各语种排版规范为准。V1 规范不变量、V2 量化指标、V3 容器布局与关键自绘回归、V4 跨平台确定性均为合并依据。以下 Q1/Q2 与浏览器像素差异仅供诊断（[裁定 R1](../GOVERNANCE.md#裁定记录)），真机交付另按治理规则验收。
 
 `fl-conformance diff <参考.json> <被测.json> --quality` 只输出布尔值 `q1_geometry` 和 `q2`，退出码仍依据严格 L1（0 通过、1 差异、2 工具错误）。默认 diff 的标准输出保留差异数组。batch 新增 `q1_geometry_runs` 和 `q2_passed_runs`，不随自定义容差改变。输入缺失两项均不计通过。
 
-Q1 几何候选要求节点、字素偏移、矩形数量一致且每个分量差不超过 1 CSS px。`fl-tree/2` 未记录实际行号和栏号，候选仍须结合断点证据才可验收。Q2 固定使用 1/64 CSS px。`ratchet.json` 只升不降口径不变。
+Q1 几何候选要求节点、字素偏移、矩形数量一致且每个分量差不超过 1 CSS px。`fl-tree/2` 未记录实际行号和栏号，候选要结合独立的断点证据才能判定 Q1，两者都不作为验收依据。Q2 固定使用 1/64 CSS px。
+
+### ratchet.json 的地位
+
+[ratchet.json](../conformance/ratchet.json) 自 2026-12-25 起冻结（[裁定 R2](../GOVERNANCE.md#裁定记录)）。它记录 `b4cf7a7`（2026-12-17）时引擎用归档浏览器度量与 Linux Chrome 对照的 L1 结果，170 格共 1407/1407 项。这些数字不代表当前默认的 `Exact` 度量，也不代表项目进度。`Exact` 下的逐格实测与差异归因见[实现审计](typography-audit.md#格子与平台度量)。
+
+守卫代码没有改动，现有行为如下：
+
+- `fl-conformance ratchet check <基线> <结果>` 在通过数低于基线、格子缺失或通过数大于总数时返回 1。`ratchet bump` 只写入不低于原值的通过数，并收录新格子。
+- CI 与本机门先用基线对照自身，检查格式与数值合法，失败即阻断。引擎矩阵跑完后再与实测结果比较，此时返回 1 只写入归档报告，返回其他非零值才阻断。
+- 覆盖守卫仍要求已登记的 T0 特性与词典能力都有格子，也不允许未登记的格子。新文字或新能力照旧随登记补格子，已有格子的数值不再更新，不运行 `ratchet bump`。
 
 ## L1 转储格式
 
@@ -337,11 +347,11 @@ cargo run -q -p fl_conformance -- critical check conformance/critical_regression
 
 ## 守卫
 
-- **L1 诊断**：既有格子不能缺失或减少样本。与 Chrome 的通过数变化单独记录，默认不自动建单。
+- **L1 诊断**：既有格子不能缺失或减少样本，由 `tools/verify_typography_run.mjs` 核对。与 Chrome 的通过数变化单独记录，默认不自动建单。
 - **关键回归**：`critical check` 产出完整的 L2/L3 严格报告，`tools/verify_typography_run.mjs` 核对报告、覆盖与关键自绘回归。
 - **词典格式覆盖**：见 [dictionaries.md](dictionaries.md#守卫)。
 - **语言覆盖**：`conformance/ui_locales.txt`（Fushi 界面语言）每个都映射到 T0 文字；每个 T0 文字有冒烟用例；每个 T0 特性有守卫格子。
 
 ## 切换门槛
 
-按 [GOVERNANCE.md](../GOVERNANCE.md#切换门槛) 对六类内容分别验收 V1–V4、真机画面、核心交互、无障碍与端到端性能。历史 Q1/Q2 与 Chrome 像素差异用于定位问题。默认启用后保留整类回退开关一个完整发布周期。[联测记录](integration-acceptance.md)列出每类实际验证过的输入和仍需的证据。
+见 [GOVERNANCE.md](../GOVERNANCE.md#切换门槛)：按六类内容分别以 V1–V4 全部通过、可见正文不丢失，以及真机关键场景、交互、无障碍、沙箱、同设备性能达标放行。Q0–Q3 只作诊断。默认启用后保留整类回退开关一个完整发布周期。[联测记录](integration-acceptance.md)列出每类实际验证过的输入和仍需的证据。

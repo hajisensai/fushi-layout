@@ -189,7 +189,7 @@ Issue #58 的三个开放问题按最小且完整的方案定下，理由如下�
 
 命令行默认使用 tiny-skia 和整形时的字形轮廓。可选的 Windows Skia 端通过本机字体栅格器绘制相同字形，两者均独立于浏览器。与 Chromium 的图片对照按 [L2](conformance.md) 执行。L3 始终用同一绘制端对 WPT 的两页作直接比较。CPU 结果不能代替 Flutter / Impeller 的最终截图。
 
-`clip-path` 的 `url()` 引用与行内框的 clip-path 尚未覆盖。效果图层尚未覆盖：`backdrop-filter` 的 Backdrop Root 只取最近一层父图层、`filter` 对视口外内容的取样；变换分组与子框架内 `url()` 滤镜只映射用户空间原点，滤镜图不随旋转、缩放变形；`blur()` 在旋转、斜切下按面积等效的各向同性标准差近似。也尚未覆盖 `background-clip: text`、3D 上下文内的深度排序、彩色字体图层、复杂 SVG 和所有渐变语法。字体样式匹配尚未覆盖 `@font-face` 的 `font-variation-settings` 描述符、`local()` 源与 `font` 简写。变换分组内投影的各向异性模糊只按面积等效半径近似。旧版 `--display-list-out`（已废弃，见下节）里子框架的条目按与帧相同的轴对齐映射并入，并按内容盒矩形在几何上裁剪（字形按原点取舍，旋转、斜切下不输出）。
+`clip-path` 的 `url()` 引用尚未覆盖。单行行内框的 clip-path 已生效，跨行拆分的行内框未核验。效果图层尚未覆盖：`backdrop-filter` 的 Backdrop Root 只取最近一层父图层、`filter` 对视口外内容的取样；变换分组与子框架内 `url()` 滤镜只映射用户空间原点，滤镜图不随旋转、缩放变形；`blur()` 在旋转、斜切下按面积等效的各向同性标准差近似。也尚未覆盖 `background-clip: text`（图片层不绘制，底色仍铺满边框盒）、3D 上下文内的深度排序、彩色字体图层、复杂 SVG 和所有渐变语法。字体样式匹配尚未覆盖 `@font-face` 的 `font-variation-settings` 描述符与 `local()` 源，`font` 简写已支持。变换分组内投影的各向异性模糊只按面积等效半径近似。旧版 `--display-list-out`（已废弃，见下节）里子框架的条目按与帧相同的轴对齐映射并入，并按内容盒矩形在几何上裁剪（字形按原点取舍，旋转、斜切下不输出）。
 
 ## 旧版显示列表的废弃
 

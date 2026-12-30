@@ -11,7 +11,7 @@ use fl_engine::{
 use fl_tree::{BoxNode, Rect};
 use std::path::Path;
 
-/// 字体用长写属性：引擎尚未实现 `font` 简写，写成 `font: 10px/1 A` 会整条被丢弃。
+/// 字体用长写属性，逐项写明字族、字号与行高，不依赖 `font` 简写对其余子属性的重置。
 fn render(css: &str, body: &str) -> (BoxNode, Frame) {
     let html = format!(
         r#"<!doctype html><style>
