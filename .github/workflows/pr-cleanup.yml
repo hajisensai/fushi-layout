@@ -1,0 +1,46 @@
+name: PR 收尾清理
+
+# 取消已关闭 / 已合并 PR 遗留的 CI，删掉只属于它们的 Actions 缓存（tools/pr_cleanup.mjs，对应 Fushi 的
+# cache-cleanup.yml 与 merged-pr-cleanup.yml）。每次都是全仓对账，触发多少次、漏掉哪次都不影响结果：
+# - push main：合并就是一次 push，令牌可写，fork PR 与同仓 PR 一并清理；
+# - PR 关闭：只管同仓 PR（fork PR 的 pull_request 令牌只读，留给下一次 push 或定时任务）；
+# - 每日定时：兜住 fork PR 未合并就关闭、以及合并瞬间 PR 状态还没更新的情况。
+# 不用 pull_request_target：GitHub 自 2026-12-02 起对公开仓库默认拦截它。
+# 本 workflow 只检出 main，不检出也不执行 PR 代码。
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [closed]
+  schedule:
+    - cron: '17 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: >-
+      github.repository == 'hajisensai/fushi-layout'
+      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            conformance/reference
+      - name: 取消遗留运行并删除遗留缓存
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node tools/pr_cleanup.mjs
