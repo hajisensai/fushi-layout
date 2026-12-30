@@ -628,6 +628,8 @@ fn boa_bridge(ctx: &mut Context, sources: [&'static str; 2]) -> JsObject {
         }),
         // fl_script 侧是墙钟超时 / 宿主取消检查点；本基准的 Boa 侧没有墙钟预算，空操作。
         ("checkpoint", |_, _, _| Ok(JsValue::undefined())),
+        // fl_script 侧登记页面监听了 `toggle`，决定是否排队折叠通知；本基准的 Boa 侧不投递该事件，空操作。
+        ("observeToggle", |_, _, _| Ok(JsValue::undefined())),
         // `document.compatMode`：与 fl_script 相同，只有主文档处于 quirks 模式时为 BackCompat。
         ("getCompatMode", |_, a, c| {
             let id = a_node(a, 0, c)?;
