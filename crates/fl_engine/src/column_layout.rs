@@ -736,14 +736,45 @@ struct Columns<'p> {
 }
 
 impl Columns<'_> {
-    /// 碎片容器 `index` 的逻辑块终点。
+    /// 碎片容器 `index` 的逻辑块终点。结果用到终点的值本身。
+    /// 只需判断放不放得下时用 `over`，试排结果可以用于更多栏高。
     fn end_at(self, index: usize) -> f64 {
+        if let Some(rows) = self.rows {
+            rows.observe_exact(index);
+        }
+        self.peek_end(index)
+    }
+
+    fn peek_end(self, index: usize) -> f64 {
         let height = if let Some(rows) = self.rows {
             rows.height(index)
         } else {
             self.pages.map_or(self.height, |p| p.block_size(index))
         };
         self.top + libm::fmax(height - self.shrink, 0.)
+    }
+
+    /// 逻辑块位置 `x` 越过碎片容器末端多少，不大于 0 时放得下。
+    fn over(self, index: usize, x: f64) -> f64 {
+        let over = x - self.peek_end(index);
+        self.observe(index, x, over <= 0.);
+        over
+    }
+
+    fn fits(self, index: usize, x: f64) -> bool {
+        self.over(index, x) <= 0.
+    }
+
+    /// 记下「块位置 `x` 放得下或放不下」所依赖的栏高。
+    fn observe(self, index: usize, x: f64, fits: bool) {
+        if let Some(rows) = self.rows {
+            let need = x - self.top + self.shrink;
+            if fits {
+                rows.observe(index, need, f64::INFINITY);
+            } else {
+                rows.observe(index, f64::NEG_INFINITY, need);
+            }
+        }
     }
 
     /// `box-decoration-break: clone` 的盒在每段重复块轴两端的边框与内边距，
@@ -847,13 +878,22 @@ struct Level {
     best: Option<Candidate>,
 }
 
+/// 外栏序号到该栏最小空间缺口。
+type Gaps = BTreeMap<usize, f64>;
+
 /// 试排统计，供列平衡使用。
 #[derive(Default)]
 struct Probe {
     /// 每个碎片容器里内容到达的最远逻辑块位置（相对碎片化根的块起点）。
     extents: Vec<f64>,
-    /// 各自然断点处「再多多少空间就能多放下一个片段」的最小值（Blink MinimumSpaceShortage）。
-    shortage: Option<f64>,
+    /// 同上，但续到下一栏的嵌套栏组只计内容，不计它撑满本栏的部分。
+    reach: Vec<f64>,
+    /// 各自然断点处「再多多少空间就能多放下一个片段」的最小值（Blink MinimumSpaceShortage），
+    /// 按所在的外栏分开记。逐排平衡只能按本排的缺口加高，别排的缺口与它无关。
+    gaps: Gaps,
+    /// 避免断开的盒或块末装饰放不下时所缺的空间。栏数够用时外栏也要按它加高
+    /// （Blink `ColumnLayoutAlgorithm` 在 `has_violating_break` 时继续加高）。
+    cuts: Gaps,
     /// 各栏里不可分内容的最大高度。不限高的栏里还包括 `all` 断点切开的避免断开盒的各段。
     solid: Vec<f64>,
     /// 不限高的栏里不必留在本栏的高度：作者尺寸的留白，以及加高外栏也换不来的内容空间。
@@ -864,6 +904,15 @@ impl Probe {
     fn note_solid(&mut self, column: usize, height: f64) {
         let slot = Self::slot(&mut self.solid, column);
         *slot = libm::fmax(*slot, height);
+    }
+
+    fn note_least(gaps: &mut Gaps, row: usize, s: f64) {
+        let gap = gaps.entry(row).or_insert(s);
+        *gap = libm::fmin(*gap, s);
+    }
+
+    fn least(gaps: &Gaps) -> Option<f64> {
+        gaps.values().copied().reduce(libm::fmin)
     }
 
     fn note_slack(&mut self, column: usize, height: f64) {
@@ -897,6 +946,8 @@ pub(super) struct Pass {
     segments: Vec<(f64, Offset)>,
     /// 各碎片容器起点的断点记号（碎片容器序号 → 记号），供分页的接续排版使用。
     starts: BTreeMap<usize, Option<ResumeAt>>,
+    /// 刚排完的嵌套栏组撑满到这一栏的末端。加高外栏时它同步变高，其后仍没有空间。
+    filled: Option<usize>,
 }
 
 impl Pass {
@@ -916,6 +967,7 @@ impl Pass {
             end: Offset::default(),
             segments: Vec::new(),
             starts: BTreeMap::new(),
+            filled: None,
         }
     }
 
@@ -983,9 +1035,18 @@ impl Pass {
     }
 
     /// 记录一个自然断点。需要回退到更早的断点时中止本次排版并返回 true。
-    fn natural_break(&mut self, appeal: Appeal, column: usize, shortage: Option<f64>) -> bool {
+    fn natural_break(
+        &mut self,
+        appeal: Appeal,
+        cols: Columns<'_>,
+        column: usize,
+        shortage: Option<f64>,
+    ) -> bool {
         if let Some(s) = shortage {
-            self.note_shortage(s);
+            self.note_gap(s, cols, column);
+            if self.levels.iter().any(|level| level.avoid) {
+                self.note_cut(s, cols, column);
+            }
         }
         match self.earlier(appeal, column) {
             Some(at) => {
@@ -996,9 +1057,22 @@ impl Pass {
         }
     }
 
-    fn note_shortage(&mut self, s: f64) {
-        if s > EPSILON {
-            self.probe.shortage = Some(self.probe.shortage.map_or(s, |o| libm::fmin(o, s)));
+    fn note_gap(&mut self, s: f64, cols: Columns<'_>, column: usize) {
+        if s <= EPSILON || self.filled == Some(column) {
+            return;
+        }
+        if let Some(s) = cols.stretch(column, s) {
+            Probe::note_least(&mut self.probe.gaps, cols.row_of(column), s);
+        }
+    }
+
+    /// 碎片容器 `column` 再多 `s` 才能完整放下不该切开的片段。高度上限不允许时不再要求加高。
+    fn note_cut(&mut self, s: f64, cols: Columns<'_>, column: usize) {
+        if s > EPSILON
+            && self.filled != Some(column)
+            && cols.stretch(column, s).is_some_and(|v| v + EPSILON >= s)
+        {
+            Probe::note_least(&mut self.probe.cuts, cols.row_of(column), s);
         }
     }
 
@@ -1028,6 +1102,20 @@ impl Pass {
         }
         let extent = &mut self.probe.extents[column];
         *extent = libm::fmax(*extent, bottom - self.origin);
+        self.note_reach(column, bottom);
+    }
+
+    fn note_reach(&mut self, column: usize, bottom: f64) {
+        let reach = Probe::slot(&mut self.probe.reach, column);
+        *reach = libm::fmax(*reach, bottom - self.origin);
+    }
+
+    /// 嵌套栏组续到下一栏，片段撑满到 `end`，其中内容只到 `reach`。
+    fn note_filled(&mut self, column: usize, end: f64, reach: f64) {
+        let kept = self.probe.reach.get(column).copied().unwrap_or_default();
+        self.note_extent(column, end);
+        self.probe.reach[column] = kept;
+        self.note_reach(column, reach);
     }
 
     /// 源位置 `source` 所在的碎片容器与平移。
@@ -1266,10 +1354,17 @@ impl LayoutContext<'_> {
         loop {
             cols.height = height;
             let pass = self.settle(root, cols);
-            if pass.end.column < count {
-                break;
-            }
-            let Some(shortage) = pass.probe.shortage else {
+            // 栏数够用但切开了避免断开的盒时，仍有更好的栏高。
+            let cut = Probe::least(&pass.probe.cuts);
+            let gap = if pass.end.column < count {
+                cut
+            } else {
+                [Probe::least(&pass.probe.gaps), cut]
+                    .into_iter()
+                    .flatten()
+                    .reduce(libm::fmin)
+            };
+            let Some(shortage) = gap else {
                 break;
             };
             let next = libm::fmin(ceil_layout_unit(height + shortage), cap);
@@ -1386,18 +1481,18 @@ impl LayoutContext<'_> {
     /// 同 `settle`，从给定的提前断点集合开始（接续排版的起点总在其中）。
     fn settle_from(&mut self, root: Root, cols: Columns<'_>, initial: BTreeSet<BreakAt>) -> Pass {
         let mut early = initial;
-        let mut shortage: Option<f64> = None;
+        let mut gaps = Gaps::new();
         // 可选断点由有限的兄弟边界和行首组成。offer 排除了已经兑现的断点，
         // 因此未完成的每遍都严格扩大 early，无需按次数截掉后面的回退。
         loop {
             let mut pass = self.run_pass(root, cols, true, true, early);
-            if let Some(s) = pass.probe.shortage {
-                shortage = Some(shortage.map_or(s, |o| libm::fmin(o, s)));
+            for (row, s) in std::mem::take(&mut gaps) {
+                Probe::note_least(&mut pass.probe.gaps, row, s);
             }
             let Some(at) = pass.rewind else {
-                pass.probe.shortage = shortage;
                 return pass;
             };
+            gaps = pass.probe.gaps;
             early = pass.early;
             let added = early.insert(at);
             debug_assert!(added);
@@ -1412,6 +1507,8 @@ impl LayoutContext<'_> {
         rewindable: bool,
         early: BTreeSet<BreakAt>,
     ) -> Pass {
+        #[cfg(test)]
+        column_pages::record_pass();
         // 每次排版重新确定各页：提前断点改变了页首内容，页名与页面区域随之可能不同。
         if let Some(p) = cols.pages {
             p.reset();
@@ -1681,8 +1778,10 @@ impl LayoutContext<'_> {
     /// 盒在碎片容器 `column` 的逻辑块位置 `y` 起排时，首个不可分片段在当前碎片容器里放不下。
     /// 只做判断，不移动任何东西。
     fn starts_in_next(&self, id: NodeId, y: f64, cols: Columns<'_>, column: usize) -> bool {
-        let end = cols.end_at(column);
-        if y >= end {
+        // 恰好在末端时也放不下，再高一点才有空间。
+        let started = y < cols.peek_end(column);
+        cols.observe(column, y, started);
+        if !started {
             return true;
         }
         let Some(&r) = self.box_rects.get(&id) else {
@@ -1692,12 +1791,12 @@ impl LayoutContext<'_> {
         let size = flow.size(r);
         let style = self.style(id);
         if self.needs_page_columns(id, cols) && !cols.avoid_inside(style, column) {
-            return y + self.first_column_extent(id, cols.wm) > end + EPSILON;
+            return !cols.fits(column, y + self.first_column_extent(id, cols.wm) - EPSILON);
         }
         if self.is_monolithic(id, cols.wm) || cols.avoid_inside(style, column) {
-            return y + size > end;
+            return !cols.fits(column, y + size);
         }
-        if y + size <= end {
+        if cols.fits(column, y + size) {
             return false;
         }
         let Some(children) = self.column_blocks(id) else {
@@ -1714,7 +1813,7 @@ impl LayoutContext<'_> {
         // 没有行盒也没有块级子盒的盒（如只有高度的空块）可在块向尺寸内任意处断开（Blink 拆开它），
         // 只要块起始侧的边框与内边距放得下就从这里开始。
         let Some(lines) = self.tracks.lines.get(&id) else {
-            return y + self.box_start_inset(flow, id) > end;
+            return !cols.fits(column, y + self.box_start_inset(flow, id));
         };
         let gap = self
             .tracks
@@ -1722,7 +1821,10 @@ impl LayoutContext<'_> {
             .get(1)
             .copied()
             .unwrap_or(0.);
-        y + self.box_start_inset(flow, id) + lines[1].0 - gap > end
+        !cols.fits(
+            column,
+            y + self.box_start_inset(flow, id) + lines[1].0 - gap,
+        )
     }
 
     /// 盒在块轴起始侧的边框与已解析内边距之和（兼容 `%` padding）。
@@ -1772,11 +1874,10 @@ impl LayoutContext<'_> {
     /// 盒在逻辑块位置 `y` 起排时，第一个越过碎片容器末端的不可分片段超出多少，
     /// 即再多多少空间就能把它放下（Blink `PropagateSpaceShortage`）。
     fn first_overflow(&self, id: NodeId, y: f64, cols: Columns<'_>, column: usize) -> Option<f64> {
-        let end = cols.end_at(column);
         let &r = self.box_rects.get(&id)?;
         let flow = cols.flow;
         let size = flow.size(r);
-        if y + size <= end {
+        if cols.fits(column, y + size) {
             return None;
         }
         if !self.is_monolithic(id, cols.wm) {
@@ -1801,14 +1902,18 @@ impl LayoutContext<'_> {
                     // 空块按块向尺寸断开，没有不可分片段。
                     let lines = self.tracks.lines.get(&id)?;
                     let text_top = y + self.box_start_inset(flow, id);
-                    if let Some(w) = lines.windows(2).find(|w| text_top + w[1].0 > end) {
-                        return Some(text_top + w[1].0 - end);
+                    let over = lines
+                        .windows(2)
+                        .map(|w| cols.over(column, text_top + w[1].0))
+                        .find(|&over| over > 0.);
+                    if over.is_some() {
+                        return over;
                     }
                 }
                 None => {}
             }
         }
-        Some(y + size - end)
+        Some(cols.over(column, y + size))
     }
 
     /// 最高的不可分片段（Blink 初始平衡排版里的 `TallestUnbreakableBlockSize`）：
@@ -2175,15 +2280,15 @@ impl LayoutContext<'_> {
             y = start + pos.dy;
         } else if y > cols.top {
             let early = pass.early.contains(&BreakAt::Before(id));
-            let fits = y + overflow_size <= cols.end_at(pos.column);
+            let fits = cols.fits(pos.column, y + overflow_size);
             if early || (!fits && (avoid || atom || self.starts_in_next(id, y, cols, pos.column))) {
                 if !early {
                     // 首段放不下：这是在本盒之前的自然断点。
                     let shortage = self.first_overflow(id, y, cols, pos.column).or_else(|| {
                         // 没有行盒的 avoid 块也要为平衡试排上报缺口。
-                        avoid.then(|| y + size - cols.end_at(pos.column))
+                        avoid.then(|| cols.over(pos.column, y + size))
                     });
-                    if pass.natural_break(entry, pos.column, shortage) {
+                    if pass.natural_break(entry, cols, pos.column, shortage) {
                         return;
                     }
                 }
@@ -2218,7 +2323,7 @@ impl LayoutContext<'_> {
         let adjust_lead = self.needs_annotation_space(id, y, cols, pos.column);
         let split = !atom
             && (adjust_lead
-                || y + overflow_size > cols.end_at(pos.column)
+                || !cols.fits(pos.column, y + overflow_size)
                 || pass.early.iter().any(|&at| self.early_within(id, at))
                 || self.has_forced_break(id, cols));
         let children = if split { self.column_blocks(id) } else { None };
@@ -2235,6 +2340,8 @@ impl LayoutContext<'_> {
                         .max(self.lead_extent(id, cols.wm));
                 }
                 pass.probe.note_solid(pos.column, solid);
+                let over = cols.over(pos.column, y + size);
+                pass.note_cut(over, cols, pos.column);
             }
             pass.note_extent(pos.column, y + size);
             if !pass.dry {
@@ -2301,14 +2408,14 @@ impl LayoutContext<'_> {
             && ((children.is_empty() && !has_lines) || !flow.block_size_auto(style));
         if sized {
             let used = self.used_page(id);
-            loop {
+            while !cols.fits(pos.column, bottom - EPSILON) {
                 let end = cols.end_at(pos.column);
                 // clone 的盒在每段两端重复块轴的边框与内边距：断在 `inner` 的末端（让出结束侧），
                 // 下一段的内容从 `inner` 的起点（让出起始侧）续上，消耗的块向尺寸只算内容部分
                 // （Blink `BlockLayoutAlgorithm` 对 clone 的 `consumed_block_size` 不计重复的盒边）。
                 let cut = inner.end_at(pos.column);
                 // 碎片容器没有块向空间时不再推进，避免死循环。
-                if bottom <= end + EPSILON || cut - inner.top <= EPSILON {
+                if cut - inner.top <= EPSILON {
                     break;
                 }
                 let appeal = if avoid {
@@ -2316,7 +2423,7 @@ impl LayoutContext<'_> {
                 } else {
                     Appeal::Perfect
                 };
-                if pass.natural_break(appeal, pos.column, None) {
+                if pass.natural_break(appeal, cols, pos.column, None) {
                     return;
                 }
                 pass.note_extent(pos.column, end);
@@ -2327,6 +2434,15 @@ impl LayoutContext<'_> {
                 bottom = start + size + pos.dy;
             }
             box_end_pos = *pos;
+        }
+        if pass.dry && (cols.rows.is_some() || self.tracks.split.contains(&id)) {
+            // 只有结束侧的边框与内边距会留在末栏之外，盒自身的块向尺寸已在上面拆开。
+            let last = box_end_pos.column;
+            pass.note_cut(cols.over(last, bottom), cols, last);
+            if avoid && box_end_pos.column > first.column && !self.has_forced_break(id, cols) {
+                let end = start + first.dy + size;
+                pass.note_cut(cols.over(first.column, end), cols, first.column);
+            }
         }
         if pass.dry && cols.rows.is_some() && cols.open(first.column) {
             pass.probe
@@ -2455,8 +2571,8 @@ impl LayoutContext<'_> {
                 pass.probe.note_solid(column, height);
             }
         }
-        if let Some(s) = sub.probe.shortage {
-            pass.note_shortage(s);
+        for (row, s) in sub.probe.gaps {
+            Probe::note_least(&mut pass.probe.gaps, row, s);
         }
     }
 
@@ -2485,6 +2601,7 @@ impl LayoutContext<'_> {
         let style = self.style(id);
         let (orphans, widows) = (style.orphans as usize, style.widows as usize);
         let used = self.used_page(id);
+        let nested = pass.dry && cols.rows.is_some();
         let entry_pos = *pos;
         // 首行被排除区推到后面的栏（`jump`）：盒仍从原处开始。
         let mut jumped = false;
@@ -2501,7 +2618,6 @@ impl LayoutContext<'_> {
             if pass.aborted() {
                 return *pos;
             }
-            let end = cols.end_at(pos.column);
             let at = top + lines[start].0 + pos.dy;
             let extra = self
                 .tracks
@@ -2510,7 +2626,7 @@ impl LayoutContext<'_> {
             let dy = pos.dy + extra;
             let mut stop = start;
             let mut early = false;
-            while stop < count && bottom(stop + 1) + dy <= end {
+            while stop < count && cols.fits(pos.column, bottom(stop + 1) + dy) {
                 stop += 1;
                 if stop < count {
                     let at = BreakAt::Line(id, stop);
@@ -2534,9 +2650,9 @@ impl LayoutContext<'_> {
                 && stop < count
                 && !early
                 && gap(stop) > 0.
-                && top + lines[stop].0 + dy >= end - EPSILON;
+                && top + lines[stop].0 + dy >= cols.end_at(pos.column) - EPSILON;
             if stop < count && !early && !across {
-                let shortage = bottom(stop + 1) + dy - end;
+                let shortage = cols.over(pos.column, bottom(stop + 1) + dy);
                 if stop == start {
                     if Self::jump(pos, top + lines[start].0, cols, pass) {
                         if start == 0 {
@@ -2547,7 +2663,7 @@ impl LayoutContext<'_> {
                     }
                     if top + lines[start].0 + pos.dy > cols.top {
                         // 一行也放不下且不在碎片容器顶部：等于在本盒之前断开。
-                        if pass.natural_break(entry, pos.column, Some(shortage)) {
+                        if pass.natural_break(entry, cols, pos.column, Some(shortage)) {
                             return *pos;
                         }
                         Self::step(pos, top + lines[start].0, cols, pass);
@@ -2557,7 +2673,10 @@ impl LayoutContext<'_> {
                         continue;
                     }
                     // 碎片容器顶部至少放一行，保证推进。
-                    pass.note_shortage(shortage);
+                    pass.note_gap(shortage, cols, pos.column);
+                    if nested {
+                        pass.note_cut(shortage, cols, pos.column);
+                    }
                     stop = start + 1;
                 } else {
                     let appeal = self.tracks.fragment_appeal(
@@ -2567,7 +2686,7 @@ impl LayoutContext<'_> {
                         cols,
                         line_appeal(stop - start, count - stop, orphans, widows),
                     );
-                    if pass.natural_break(appeal, pos.column, Some(shortage)) {
+                    if pass.natural_break(appeal, cols, pos.column, Some(shortage)) {
                         return *pos;
                     }
                 }
