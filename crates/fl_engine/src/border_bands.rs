@@ -2,7 +2,7 @@
 //! 识别必须按同一顺序从外框与边宽计算裁剪带，不能从近似相等的浮点值猜测。
 use super::{align_device_edges, Command, Radii, Rect};
 
-/// 上、右、下、左。角归上下两条裁剪带，斜接由识别出完整组的绘制端处理。
+/// 上、右、下、左。内容区为零时左右带高度为零，不因减法的末位误差变成负数。角归上下两条裁剪带，斜接由识别出完整组的绘制端处理。
 pub(super) fn rects(rect: Rect, [t, r, b, l]: [f64; 4]) -> [Rect; 4] {
     let Rect {
         x,
@@ -20,7 +20,7 @@ pub(super) fn rects(rect: Rect, [t, r, b, l]: [f64; 4]) -> [Rect; 4] {
         x,
         y,
         width,
-        height,
+        height: height.max(0.),
     })
 }
 
@@ -52,8 +52,9 @@ impl Group {
         if ![rect.x, rect.y, rect.x + rect.width, rect.y + rect.height]
             .into_iter()
             .all(f64::is_finite)
-            || rect.width <= l + r
-            || rect.height <= t + b
+            // 内容区可以恰好为零。设备格线上的边写成 CSS px 后相减会差末位。
+            || rect.width - l - r < -1e-9
+            || rect.height - t - b < -1e-9
             || widths.iter().any(|v| !v.is_finite() || *v < 0.)
             || radii.iter().flatten().any(|v| !v.is_finite() || *v < 0.)
         {
@@ -69,8 +70,8 @@ impl Group {
         };
         let bands = rects(*rect, *widths);
         for (i, band) in bands.into_iter().enumerate() {
-            // Scene 对直角框保留占位带，对圆角框省略零宽边。透明但有宽度的边
-            // 不能当成缺边，读到的组数和几何只要不符就退回通用图层绘制。
+            // Scene 对直角框保留占位带，对圆角框省略零宽边。透明但有宽度的边也有占位带，
+            // 由绘制端跳过落笔。读到的组数和几何只要不符就退回通用图层绘制。
             if rounded && widths[i] == 0. {
                 continue;
             }
@@ -85,7 +86,7 @@ impl Group {
                 radii: corners,
                 widths: Some(sides),
                 color,
-                source: None,
+                source,
                 bleed: None,
                 transformed: mapped,
             }, Command::Pop] = commands
@@ -100,7 +101,7 @@ impl Group {
                 || bounds != rect
                 || corners != radii
                 || sides != widths
-                || (rounded && color[3] == 0)
+                || !source_matches(*source, *color)
             {
                 return None;
             }
@@ -144,6 +145,17 @@ impl Group {
             *transformed = true;
         }
     }
+}
+
+/// 分色边框只有不透明的边带光栅源色（`ComputedStyle::border_source_table`）。源色已钳到
+/// [0, 1]，不透明时与 `color` 量化到同一个 8 位颜色，边框形状因此不取决于颜色的写法。
+fn source_matches(source: Option<[f32; 4]>, color: [u8; 4]) -> bool {
+    source.is_none_or(|s| {
+        super::exact_metrics()
+            && color[3] == 255
+            && s[3] == 1.
+            && s.iter().all(|v| (0. ..=1.).contains(v))
+    })
 }
 
 #[cfg(test)]
@@ -203,7 +215,15 @@ mod tests {
                     let frame = sample(dpr, widths, COLORS);
                     let count = widths.iter().filter(|w| **w > 0.).count() * 3;
                     let g = Group::read(&frame.commands).unwrap();
-                    assert_eq!(g.widths, widths);
+                    // CSS Values 4：边宽向下取整到整数个设备像素，与所在位置无关。
+                    let device = |w: f64| {
+                        if dpr.fract() == 0. {
+                            w
+                        } else {
+                            (w * dpr).floor() / dpr
+                        }
+                    };
+                    assert_eq!(g.widths, widths.map(device));
                     assert_eq!(g.command_count, count);
                     assert!(Group::read(&frame.commands[..count - 1]).is_none());
                     let verify = |img: tiny_skia::Pixmap| {
@@ -240,18 +260,17 @@ mod tests {
     }
 
     #[test]
-    fn a_transparent_nonzero_side_cannot_be_omitted_from_a_rounded_ring() {
+    fn a_transparent_nonzero_side_keeps_its_place_in_a_rounded_ring() {
         for alpha in [0, 128] {
             for index in 0..4 {
                 let mut colors = COLORS;
                 colors[index][3] = alpha;
                 let frame = sample(1.5, [6., 2., 3., 2.], colors);
                 let mut commands = frame.commands;
-                // 半透明边仍是有效成员，移除它以后不能让下一条绘制命令填补空位。
-                if alpha != 0 {
-                    assert_eq!(Group::read(&commands).unwrap().colors, colors);
-                    commands.drain(index * 3..index * 3 + 3);
-                }
+                // 透明与半透明边都是有效成员：边框颜色不改变边框区域（Backgrounds 3 §4.4）。
+                // 移除它以后不能让下一条绘制命令填补空位。
+                assert_eq!(Group::read(&commands).unwrap().colors, colors);
+                commands.drain(index * 3..index * 3 + 3);
                 assert!(Group::read(&commands).is_none());
             }
         }

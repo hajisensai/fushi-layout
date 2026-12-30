@@ -1273,7 +1273,7 @@ fn layout_run(
     // 替换元素的实际内容盒已确定，先把图形放回 CSS 坐标系，再让外层变换作用于整棵子树。
     ctx.vector_images =
         crate::inline_svg::layout(dom, styles, &ctx.image_sources, &mut ctx.box_rects);
-    ctx.display_items.snap_line_origins();
+    ctx.display_items.snap_line_origins(env.dpr);
     // 嵌套浏览上下文：内容盒确定后、视觉变换之前，子文档以内容盒为视口独立排版。
     ctx.subframes = ctx.layout_subframes(embed, env.resources.map(|r| r.frame_sizes))?;
     // 脚本的 offset* / client* 取变换前的布局盒（见 ScriptGeometry::layout_rects）。

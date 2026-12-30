@@ -153,7 +153,19 @@ impl LayoutContext<'_> {
         // 内容在取整后的位置绘制，变换原点随之移动。
         let dx = (border.x + 0.5).floor() - border.x;
         let dy = (border.y + 0.5).floor() - border.y;
-        let paint = Matrix4::about(&geometry, [dx, dy, 0.]);
+        let paint = if style.device_grid == 1. {
+            Matrix4::about(&geometry, [dx, dy, 0.])
+        } else {
+            // 局部几何在设备格线上，映射后的原点仍取整 CSS 像素，结果不随元素的布局位置变化。
+            let grid = style.device_grid;
+            let x = crate::frame::snap_edge(border.x, grid) - border.x;
+            let y = crate::frame::snap_edge(border.y, grid) - border.y;
+            let mut paint = Matrix4::about(&geometry, [x, y, 0.]);
+            if geometry.planar_translation().is_none() {
+                paint.post_concat(&affine(1., 1., dx - x, dy - y));
+            }
+            paint
+        };
         self.general.insert(
             id,
             General {
@@ -171,18 +183,14 @@ impl LayoutContext<'_> {
         &mut self,
         id: NodeId,
         (sx, sy, tx, ty): (f64, f64, f64, f64),
-        paint_delta: [f64; 2],
+        shift: super::context::PaintShift,
     ) -> bool {
         let Some(g) = self.general.get_mut(&id) else {
             return false;
         };
         g.geometry.post_concat(&affine(sx, sy, tx, ty));
-        g.paint.post_concat(&affine(
-            sx,
-            sy,
-            tx + (1. - sx) * paint_delta[0],
-            ty + paint_delta[1],
-        ));
+        g.paint
+            .post_concat(&affine(sx, sy, tx + shift.boxes[0], ty + shift.boxes[1]));
         true
     }
 

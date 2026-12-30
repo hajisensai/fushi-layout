@@ -317,7 +317,7 @@ fn shared_device_edges_match_one_solid_box_for_even_and_odd_lengths() {
         }
         // 外框落在整 CSS 像素，内沿却在分数设备像素。裁剪与内外边须取同一条线。
         let simple = paint("<div style='width:16px;height:16px'></div>");
-        let nested = paint("<div style='width:14px;height:14px;border:1px solid black;overflow:hidden;background:red'><div style='width:14px;height:14px'></div></div>");
+        let nested = paint("<div style='box-sizing:border-box;width:16px;height:16px;border:1px solid black;overflow:hidden;background:red'><div style='width:100%;height:100%'></div></div>");
         let different = simple
             .pixels()
             .iter()
@@ -356,15 +356,31 @@ fn fractional_svg_uses_the_image_viewport_even_without_a_transform_group() {
                 (frame, image)
             };
             let (frame, plain) = paint("none");
-            let (clip,image) = frame.commands.windows(3).find_map(|cmd|match cmd {
+            // 图像与相邻的背景、边框取同一套设备格线，四边都在整数设备像素上，边缘没有部分覆盖。
+            let image = frame
+                .commands
+                .iter()
+                .find_map(|cmd| match cmd {
+                    Command::Image { rect, .. } => Some(*rect),
+                    _ => None,
+                })
+                .unwrap();
+            for (actual, css) in [
+                (image.x, 37.),
+                (image.y, 35.),
+                (image.x + image.width, 49.),
+                (image.y + image.height, 47.),
+            ] {
+                let expected = f64::floor(css * dpr + 0.5);
+                assert!((actual * dpr - expected).abs() < 1e-9, "{actual} DPR {dpr}");
+            }
+            // 平移后边界落在设备像素之间，仍须有同框的内部裁剪。
+            let (shifted, _) = paint("translate(.3px,.3px)");
+            let (clip,image) = shifted.commands.windows(3).find_map(|cmd|match cmd {
                 [Command::Push{clip:Some(c),..},Command::Image{rect,..},Command::Pop]=>Some((c.rect,*rect)),
                 _=>None,
             }).expect("小数设备边界必须有同框的内部裁剪");
             assert_eq!(clip, image);
-            assert_eq!(
-                (image.x, image.y, image.width, image.height),
-                (37., 35., 12., 12.)
-            );
             assert!(plain
                 .pixels()
                 .iter()

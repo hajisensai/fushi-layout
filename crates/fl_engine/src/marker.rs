@@ -719,7 +719,8 @@ impl LayoutContext<'_> {
         } else if vertical {
             super::snap_layout_unit(pos.cross)
         } else {
-            (pos.cross + 0.5).floor()
+            // 与正文基线同一取整（`PaintRuns::snap_line_origins`），分数边框里的标记才会与正文落在同一条基线上。
+            crate::frame::snap_line_origin(pos.cross, style.device_grid)
         };
         let mut cursor = pos.edge;
         let mut glyphs = Vec::with_capacity(run.glyphs.len());
@@ -817,7 +818,7 @@ impl Position {
     fn disclosure(self, scene: &mut Scene, open: bool, size: f64, color: [u8; 4]) {
         let mut bounds = self.image(self.start(size, 8.), size, size);
         if !self.mode.is_vertical() {
-            bounds.y = (self.cross + 0.5).floor() - size;
+            bounds.y = crate::frame::snap_line_origin(self.cross, scene.grid()) - size;
         }
         // 展开时指向块末，折叠时指向行末。sideways-lr 的物理行末与 vertical-lr 相反。
         let path = match (self.mode, open, self.reversed) {

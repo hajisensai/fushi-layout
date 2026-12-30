@@ -219,7 +219,7 @@ impl LayoutContext<'_> {
     ) {
         for &part in parts {
             let radii = scale.radii(style, part);
-            crate::style::shadow::enqueue(scene, style, part, false);
+            crate::style::shadow::enqueue(scene, style, part, false, scale.active);
             if style.background_color[3] != 0 {
                 let source = style.background_paint_color().source;
                 scene.background_item_source(
@@ -231,7 +231,7 @@ impl LayoutContext<'_> {
                 );
             }
             crate::style::gradient::enqueue(scene, style, part, radii, scale.active, viewport);
-            crate::style::shadow::enqueue(scene, style, part, true);
+            crate::style::shadow::enqueue(scene, style, part, true, scale.active);
             let widths = scale.widths(style.border_width);
             if widths.iter().any(|&v| v > 0.) {
                 let start = scene.commands.len();

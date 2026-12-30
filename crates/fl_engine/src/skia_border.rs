@@ -226,6 +226,10 @@ impl SideCanvas for Native<'_> {
     fn clip_polygon(&mut self, points: &[P], aa: bool) {
         self.0.clip_path(&polygon(points), None, aa);
     }
+    fn pixel(&self) -> f32 {
+        let m = self.0.local_to_device_as_3x3();
+        border_sides::local_pixel(m.scale_x(), m.skew_x(), m.skew_y(), m.scale_y())
+    }
     fn fill_rect(&mut self, rect: [f32; 4], color: Color) {
         let [l, t, r, b] = rect;
         let mut brush = ink(color);
@@ -298,16 +302,8 @@ mod tests {
                 assert_eq!((pixel.green(), pixel.blue(), pixel.alpha()), (0, 0, 255));
                 let ring = Group::read(&frame.commands).unwrap();
                 assert_eq!(ring.colors, COLORS);
-                let inner = |x: f64| (x * dpr + 0.5).floor();
-                assert_eq!(
-                    ring.widths,
-                    [
-                        (inner(9.) - inner(8.)) / dpr,
-                        (inner(88.) - inner(87.)) / dpr,
-                        (inner(48.) - inner(47.)) / dpr,
-                        (inner(9.) - inner(8.)) / dpr,
-                    ]
-                );
+                // CSS Values 4：1px 向下取整到整数个设备像素，四边相同。
+                assert_eq!(ring.widths, [dpr.floor() / dpr; 4]);
             }
         });
     }
@@ -320,17 +316,13 @@ mod tests {
                 let frame = border(dpr, 12., widths, COLORS);
                 let ring = Group::read(&frame.commands).unwrap();
                 assert_eq!(ring.radii, [[12.; 2]; 4]);
-                assert_eq!(ring.widths, widths);
+                assert_eq!(ring.widths, widths.map(|w| (w * dpr).floor() / dpr));
                 for alpha in [0, 128] {
                     let mut colors = COLORS;
                     colors[3][3] = alpha;
                     let frame = border(dpr, 12., widths, colors);
-                    let rounded = Group::read(&frame.commands);
-                    if alpha == 0 {
-                        assert!(rounded.is_none());
-                    } else {
-                        assert_eq!(rounded.unwrap().colors, colors);
-                    }
+                    // 透明边保留占位，斜接仍由四条边共同决定。
+                    assert_eq!(Group::read(&frame.commands).unwrap().colors, colors);
                     let square = border(dpr, 0., widths, colors);
                     assert_eq!(Group::read(&square.commands).unwrap().colors, colors);
                 }

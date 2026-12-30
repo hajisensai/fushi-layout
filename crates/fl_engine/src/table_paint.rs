@@ -53,8 +53,8 @@ impl Edges {
             .or_insert(edge);
     }
 
-    // 边在交点获胜时占据相交边宽的一半，失败则让出这半宽。
-    fn extend(&self, y: usize, x: usize, horizontal: bool, edge: Edge) -> f64 {
+    /// 边在交点是否获胜，以及相交边的最大宽度。
+    fn joint(&self, y: usize, x: usize, horizontal: bool, edge: Edge) -> (bool, f64) {
         let mut own = true;
         let mut cross = 0f64;
         for (row, col, axis) in [
@@ -70,10 +70,68 @@ impl Edges {
                 own &= edge.wins(neighbor);
             }
         }
+        (own, cross)
+    }
+
+    // 边在交点获胜时占据相交边宽的一半，失败则让出这半宽。
+    fn extend(&self, y: usize, x: usize, horizontal: bool, edge: Edge) -> f64 {
+        let (own, cross) = self.joint(y, x, horizontal, edge);
         if own {
             cross * 0.5
         } else {
             -cross * 0.5
+        }
+    }
+
+    /// 设备格线上的线段。每条网格线以自身中心定出首个像素，宽度恰为边宽的整数个像素，
+    /// 单元格内容按半边宽内缩后对齐到同一条线。交点归获胜的一条边，同一来源的前后两段
+    /// 只由前一段覆盖，半透明的边线不会叠色。
+    fn device_rect(
+        &self,
+        (y, x, h): (usize, usize, bool),
+        edge: Edge,
+        xs: &[i64],
+        ys: &[i64],
+        grid: f64,
+    ) -> Rect {
+        let near =
+            |center: i64, width: f64| crate::frame::snap_edge(css(center) - width * 0.5, grid);
+        let (mains, crosses, at) = if h { (xs, ys, x) } else { (ys, xs, y) };
+        let line = crosses[if h { y } else { x }];
+        let joint = |at: usize| {
+            let (y, x) = if h { (y, at) } else { (at, x) };
+            let (own, cross) = self.joint(y, x, h, edge);
+            let first = near(mains[at], cross);
+            (own, first, first + cross)
+        };
+        let shared = at > 0
+            && self
+                .lines
+                .get(&if h {
+                    (y, at - 1, true)
+                } else {
+                    (at - 1, x, false)
+                })
+                .is_some_and(|before| before.wins(edge));
+        let (own, first, last) = joint(at);
+        let start = if own && !shared { first } else { last };
+        let (own, first, last) = joint(at + 1);
+        let end = if own { last } else { first };
+        let across = near(line, edge.width);
+        if h {
+            Rect {
+                x: start,
+                y: across,
+                width: end - start,
+                height: edge.width,
+            }
+        } else {
+            Rect {
+                x: across,
+                y: start,
+                width: edge.width,
+                height: end - start,
+            }
         }
     }
 
@@ -82,7 +140,15 @@ impl Edges {
         // 不能挪到下一行组的纵边之后，否则非整数 DPR 下交点透明度会变化。
         let mut edges = self.lines.iter().collect::<Vec<_>>();
         edges.sort_by_key(|&(&(y, x, h), _)| (y, group_ends.contains(&ys[y]) && !h, x, h));
+        let grid = scene.grid();
         for (&(y, x, h), &e) in edges {
+            if grid != 1. {
+                let rect = self.device_rect((y, x, h), e, xs, ys, grid);
+                if rect.width > 1e-6 && rect.height > 1e-6 && e.color[3] > 0 {
+                    scene.grid_segment(rect, e.color);
+                }
+                continue;
+            }
             let (u, v) = (css(xs[x]), css(ys[y]));
             let half = e.width * 0.5;
             let start = self.extend(y, x, h, e);

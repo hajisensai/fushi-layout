@@ -192,15 +192,33 @@ impl Sequence {
             return None;
         }
         let bounds = self.matrix(style, r).bounds(r.width, r.height)?;
-        let local = frame::snapped(r, 1.);
+        // 原点取整 CSS 像素，四边相对原点对齐到格线，尺寸因此不随元素的布局位置变化。
+        let origin = frame::snapped(r, 1.);
+        let size = frame::snapped(
+            Rect {
+                x: r.x - origin.x,
+                y: r.y - origin.y,
+                ..r
+            },
+            style.device_grid,
+        );
+        let local = Rect {
+            x: origin.x,
+            y: origin.y,
+            width: size.width,
+            height: size.height,
+        };
         // 内容盒与排版时求子文档视口的相同（layout_subframes），换到矩阵的盒局部坐标（原点为盒左上角）。
         let content = is_frame.then(|| {
-            let c = frame::snapped(crate::inline_svg::content_box(r, style), 1.);
-            Rect {
-                x: c.x - local.x,
-                y: c.y - local.y,
-                ..c
-            }
+            let c = crate::inline_svg::content_box(r, style);
+            frame::snapped(
+                Rect {
+                    x: c.x - local.x,
+                    y: c.y - local.y,
+                    ..c
+                },
+                style.device_grid,
+            )
         });
         Some((
             bounds,

@@ -1,6 +1,13 @@
 //! 上下文初始化、盒树分类、尺寸约束与视觉变换。
 use super::*;
 
+/// 变换层绘制原点的取整量，按轴映射后叠加。文字与盒的局部原点取整方式不同，分别给出。
+#[derive(Clone, Copy, Default)]
+pub(super) struct PaintShift {
+    pub text: [f64; 2],
+    pub boxes: [f64; 2],
+}
+
 /// CSS Display 3 §2.5。只有含无盒元素的父节点才需要展开，普通段落沿用 DOM。
 /// 布局、分页试排和各绘制阶段共享同一份顺序，不改动继承、脚本及源位置使用的树。
 #[derive(Default)]
@@ -1058,18 +1065,27 @@ impl<'a> LayoutContext<'a> {
         // 而 baseline_y 在进入本遍之前已对齐，故 y 只需补偿缩放中心的差。
         // 不把这份绘制偏移写入 getBoundingClientRect 与字素簇几何。
         // 纯平移时层内笔尖的分数部分可直接跨过变换边界，不引入额外取整。
-        let dx = if sx == 1. && sy == 1. {
-            0.
+        // 盒在局部坐标中对齐到设备格线（`d`），映射后的原点仍取整 CSS 像素（`c`）：结果不随元素
+        // 的布局位置变化，边框与子盒也保持同一套格线。两者相同时即绕对齐后的原点变换。
+        let shift = if sx == 1. && sy == 1. {
+            PaintShift::default()
         } else {
-            (border_rect.x + 0.5).floor() - border_rect.x
+            let grid = style.device_grid;
+            let origin = [border_rect.x, border_rect.y];
+            let [cx, cy] = origin.map(|v| (v + 0.5).floor() - v);
+            let [dx, dy] = origin.map(|v| crate::frame::snap_edge(v, grid) - v);
+            let line = crate::frame::snap_line_origin(border_rect.y, grid) - border_rect.y;
+            PaintShift {
+                text: [cx, cy - sy * line],
+                boxes: [cx - sx * dx, cy - sy * dy],
+            }
         };
-        let dy = (border_rect.y + 0.5).floor() - border_rect.y;
-        self.transform_subtree(id, sx, sy, page_tx, page_ty, [dx, (1. - sy) * dy]);
+        self.transform_subtree(id, sx, sy, page_tx, page_ty, shift);
     }
 
-    fn transform_text(&mut self, c: NodeId, [sx, sy, tx, ty]: [f64; 4], paint_delta: [f64; 2]) {
+    fn transform_text(&mut self, c: NodeId, [sx, sy, tx, ty]: [f64; 4], shift: PaintShift) {
         self.display_items
-            .transform(c, sx, sy, tx + paint_delta[0], ty + paint_delta[1]);
+            .transform(c, sx, sy, tx + shift.text[0], ty + shift.text[1]);
         if let Some(tc) = self.text_clusters.get_mut(&c) {
             // 只累计实际摊平到字素矩形的变换。一般变换已在逆投影中处理。
             if sx < 0. || sy < 0. {
@@ -1093,21 +1109,21 @@ impl<'a> LayoutContext<'a> {
         sy: f64,
         tx: f64,
         ty: f64,
-        paint_delta: [f64; 2],
+        shift: PaintShift,
     ) {
         // 一般变换子树保持局部坐标，外层仿射并进它的矩阵。
-        if self.fold_into_general(root, (sx, sy, tx, ty), paint_delta) {
+        if self.fold_into_general(root, (sx, sy, tx, ty), shift) {
             return;
         }
         self.display_items
-            .transform(root, sx, sy, tx + paint_delta[0], ty + paint_delta[1]);
+            .transform(root, sx, sy, tx + shift.text[0], ty + shift.text[1]);
         let display = self.style(root).display;
         if display == Display::None {
             return;
         }
         if display != Display::Contents {
             if let Some(surface) = self.rotated.get_mut(&root) {
-                surface.transform(sx, sy, tx + (1. - sx) * paint_delta[0], ty + paint_delta[1]);
+                surface.transform(sx, sy, tx + shift.boxes[0], ty + shift.boxes[1]);
             }
             if let Some(parts) = self.tracks.fragments.get_mut(&root) {
                 for part in parts {
@@ -1117,25 +1133,20 @@ impl<'a> LayoutContext<'a> {
             if let Some(rect) = self.box_rects.get_mut(&root) {
                 // 在局部坐标先对齐四边，再围绕同样对齐过的变换原点映射。
                 // 嵌套变换沿用子级映射结果，不再把中间坐标强行舍入。
+                let grid = self.styles.get(&root).map_or(1., |s| s.device_grid);
                 let paint = self
                     .paint_boxes
                     .entry(root)
-                    .or_insert_with(|| crate::frame::snapped(*rect, 1.));
-                apply_affine_to_rect(
-                    paint,
-                    sx,
-                    sy,
-                    tx + (1. - sx) * paint_delta[0],
-                    ty + paint_delta[1],
-                );
+                    .or_insert_with(|| crate::frame::snapped(*rect, grid));
+                apply_affine_to_rect(paint, sx, sy, tx + shift.boxes[0], ty + shift.boxes[1]);
                 apply_affine_to_rect(rect, sx, sy, tx, ty);
             }
         }
         let children = self.dom.node(root).children.clone();
         for c in children {
             match self.dom.node(c).kind {
-                NodeKind::Element { .. } => self.transform_subtree(c, sx, sy, tx, ty, paint_delta),
-                NodeKind::Text(_) => self.transform_text(c, [sx, sy, tx, ty], paint_delta),
+                NodeKind::Element { .. } => self.transform_subtree(c, sx, sy, tx, ty, shift),
+                NodeKind::Text(_) => self.transform_text(c, [sx, sy, tx, ty], shift),
                 _ => {}
             }
         }

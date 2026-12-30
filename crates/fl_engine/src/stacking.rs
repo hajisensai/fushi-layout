@@ -144,7 +144,14 @@ impl LayoutContext<'_> {
             .paint_boxes
             .get(&id)
             .or_else(|| self.box_rects.get(&id))?;
-        let scaled_widths = scale.widths(style.border_width);
+        let grid = if scale.active { 1. } else { style.device_grid };
+        let radii_box = rect;
+        let mut scaled_widths = scale.widths(style.border_width);
+        let mut rect = rect;
+        if grid != 1. {
+            // 内沿与边框取同一条设备格线，不从未对齐的外框另行推算。
+            (rect, scaled_widths) = crate::frame::snapped_border(rect, scaled_widths, grid, false);
+        }
         let [t, r, b, l] = scaled_widths;
         let mut bounds = Rect {
             x: rect.x + l,
@@ -168,7 +175,7 @@ impl LayoutContext<'_> {
             bounds.height = y1 - y0;
         }
         let mut radii = if cx && cy {
-            crate::style::inset_radii(scale.radii(style, rect), scaled_widths)
+            crate::style::inset_radii(scale.radii(style, radii_box), scaled_widths)
         } else {
             [[0.; 2]; 4]
         };
@@ -178,15 +185,15 @@ impl LayoutContext<'_> {
             rect,
             scaled_widths,
             scale.widths(style.padding),
-            scale.radii(style, rect),
+            scale.radii(style, radii_box),
         ) {
             bounds = margin_bounds;
             radii = margin_radii;
         }
         // 无变换、无圆角的矩形溢出裁剪与背景在同一 CSS 像素边界对齐。
         // 分数裁剪会令 Skia 切换到掩码合成，连远离裁边的图标也会受影响。
-        if !scale.active && radii == [[0.; 2]; 4] {
-            bounds = crate::frame::snapped(bounds, 1.);
+        if !scale.active && (grid != 1. || radii == [[0.; 2]; 4]) {
+            bounds = crate::frame::snapped(bounds, grid);
         }
         Some(Clip {
             rect: bounds,

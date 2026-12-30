@@ -100,6 +100,8 @@ pub(super) struct Collapsed {
     block_lines: Vec<Option<Edge>>,
     /// 行内轴线，下标 `c * rows + r`。
     inline_lines: Vec<Option<Edge>>,
+    /// 盒边对齐所用格线的密度（`frame::grid_scale`）。
+    grid: f64,
 }
 
 impl Collapsed {
@@ -150,7 +152,14 @@ impl Collapsed {
         };
         // Blink `GetCellBorders`：边宽先取 `LayoutUnit(width)`，再按 LayoutUnit 整除 2
         // （奇数个 1/64 px 时向零截断，两半之和比原宽少 1/64 px）。
-        let half = |w: f64| super::table_algo::px(super::table_algo::lu(w) / 2);
+        // 设备格线上的边宽不是 1/64 px 的整数倍，量化后内容会越过边线的内沿，按原值平分。
+        let half = |w: f64| {
+            if self.grid == 1. {
+                super::table_algo::px(super::table_algo::lu(w) / 2)
+            } else {
+                w * 0.5
+            }
+        };
         [
             half(along_block(row)),
             half(along_inline(column + span)),
@@ -206,6 +215,7 @@ impl LayoutContext<'_> {
             columns,
             block_lines: vec![None; (rows + 1) * columns],
             inline_lines: vec![None; (columns + 1) * rows],
+            grid: table_style.device_grid,
         };
         if rows == 0 || columns == 0 {
             return out;

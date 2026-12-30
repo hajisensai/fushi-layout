@@ -192,6 +192,7 @@ fn box_input(
         radii,
         trim,
         transformed,
+        grid: style.device_grid,
         viewport: Rect {
             x: 0.,
             y: 0.,
@@ -482,7 +483,7 @@ fn try_vector(
     let outer = if input.transformed {
         input.border_box
     } else {
-        crate::frame::snapped(input.border_box, 1.)
+        crate::frame::snapped(input.border_box, input.grid)
     };
     let middle = Rect {
         x: outer.x + input.trim[3],

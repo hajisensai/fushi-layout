@@ -149,13 +149,13 @@ impl<'a> LayoutContext<'a> {
                 ..part
             };
             let mut radii = scale.radii(style, ribbon);
-            crate::style::shadow::enqueue(scene, style, part, false);
+            crate::style::shadow::enqueue(scene, style, part, false, scale.active);
             let color = style.background_color;
             let snap = |r| {
                 if scale.active {
                     r
                 } else {
-                    crate::frame::snapped(r, 1.)
+                    crate::frame::snapped(r, style.device_grid)
                 }
             };
             if crate::style::gradient::has_image(style) || (color[3] != 0 && radii != [[0.; 2]; 4])
@@ -200,7 +200,7 @@ impl<'a> LayoutContext<'a> {
                 let source = style.background_paint_color().source;
                 scene.background_item_source(part, radii, color, source, scale.active);
             }
-            crate::style::shadow::enqueue(scene, style, part, true);
+            crate::style::shadow::enqueue(scene, style, part, true, scale.active);
             let first = i == 0;
             let last = i + 1 == parts.len();
             let (top, bottom) = if from_bottom {
@@ -271,7 +271,7 @@ impl<'a> LayoutContext<'a> {
                 ..part
             };
             let mut radii = scale.radii(style, ribbon);
-            crate::style::shadow::enqueue(scene, style, part, false);
+            crate::style::shadow::enqueue(scene, style, part, false, scale.active);
             let color = style.background_color;
             if crate::style::gradient::has_image(style) || (color[3] != 0 && radii != [[0.; 2]; 4])
             {
@@ -279,7 +279,7 @@ impl<'a> LayoutContext<'a> {
                     if scale.active {
                         r
                     } else {
-                        crate::frame::snapped(r, 1.)
+                        crate::frame::snapped(r, style.device_grid)
                     }
                 };
                 let clip = snap(part);
@@ -322,7 +322,7 @@ impl<'a> LayoutContext<'a> {
                 let source = style.background_paint_color().source;
                 scene.background_item_source(part, radii, color, source, scale.active);
             }
-            crate::style::shadow::enqueue(scene, style, part, true);
+            crate::style::shadow::enqueue(scene, style, part, true, scale.active);
             let first = i == 0;
             let last = i + 1 == parts.len();
             let (left, right) = if from_right {
@@ -389,7 +389,7 @@ impl<'a> LayoutContext<'a> {
                 include[start_side] = i == 0;
                 include[end_side] = i + 1 == parts.len();
             }
-            crate::style::shadow::enqueue_sides(scene, style, part, false, include);
+            crate::style::shadow::enqueue_sides(scene, style, part, false, include, scale.active);
             let painted = fill && color[3] != 0;
             if !clone
                 && (crate::style::gradient::has_image(style) || (painted && radii != [[0.; 2]; 4]))
@@ -398,7 +398,7 @@ impl<'a> LayoutContext<'a> {
                     if scale.active {
                         r
                     } else {
-                        crate::frame::snapped(r, 1.)
+                        crate::frame::snapped(r, style.device_grid)
                     }
                 };
                 let clip = snap(part);
@@ -436,7 +436,7 @@ impl<'a> LayoutContext<'a> {
                 }
                 crate::style::gradient::enqueue(scene, style, part, radii, scale.active, viewport);
             }
-            crate::style::shadow::enqueue_sides(scene, style, part, true, include);
+            crate::style::shadow::enqueue_sides(scene, style, part, true, include, scale.active);
             let mut widths = scale.widths(style.border_width);
             if !clone {
                 for (side, kept) in [(start_side, i == 0), (end_side, i + 1 == parts.len())] {
@@ -551,6 +551,8 @@ impl<'a> LayoutContext<'a> {
     fn exclude_legend(scene: &mut Scene, cutout: Rect, transformed: bool) {
         let clip = if transformed {
             cutout
+        } else if scene.grid() != 1. {
+            crate::frame::snapped(cutout, scene.grid())
         } else {
             let c = cutout;
             let [x, y, w, h] =
@@ -587,7 +589,7 @@ impl<'a> LayoutContext<'a> {
         let transformed = scale.active;
         let start = scene.command_count();
         let scaled_widths = scale.widths(style.border_width);
-        crate::style::shadow::enqueue(scene, style, rect, false);
+        crate::style::shadow::enqueue(scene, style, rect, false, transformed);
         let radii = scale.radii(style, rect);
         // 原生主题接手背景与边框的按钮和表单控件不再绘制 CSS 背景与边框。
         let native_button =
@@ -609,7 +611,7 @@ impl<'a> LayoutContext<'a> {
         if style.table.role == crate::style::TableRole::Table {
             self.paint_table_columns(id, scene, transformed);
         }
-        crate::style::shadow::enqueue(scene, style, rect, true);
+        crate::style::shadow::enqueue(scene, style, rect, true, transformed);
         let [t, r, b, l] = scaled_widths;
         // FieldsetPainter：`ClipOut(ToPixelSnappedRect(legend_cutout_rect))` 之后才画边框
         // （含 border-image），legend 处的边框被挖掉。变换后的盒不在局部像素网格上，不吸附。
@@ -667,7 +669,8 @@ impl<'a> LayoutContext<'a> {
                 paint_border: paints_border && !style.table.collapse,
                 radii,
                 edges: std::array::from_fn(|i| crate::paint_hints::BleedEdge {
-                    width: scaled_widths[i],
+                    // 有效线型按格线上的整数宽度判断。
+                    width: scaled_widths[i] * scene.grid(),
                     color: edges[i].color,
                     style: styles[i],
                 }),
@@ -940,7 +943,7 @@ impl<'a> LayoutContext<'a> {
                     height: (inner.height - pt - pb).max(0.),
                 };
                 if !transformed {
-                    content = crate::frame::snapped(content, 1.);
+                    content = crate::frame::snapped(content, style.device_grid);
                 }
                 let radii = crate::style::inset_radii(radii, [t + pt, r + pr, b + pb, l + pl]);
                 // 负缩放（镜像）的祖先变换同样作用在子文档上：子帧绕内容盒中心翻转。内容盒与内圆角
@@ -989,8 +992,8 @@ impl<'a> LayoutContext<'a> {
                 let mut dst = crate::inline_svg::content_box(rect, style);
                 if !transformed {
                     // 内联矢量容器仅对齐原点，保留 viewBox 的浮点比例。
-                    dst.x = (dst.x + 0.5).floor();
-                    dst.y = (dst.y + 0.5).floor();
+                    dst.x = crate::frame::snap_edge(dst.x, style.device_grid);
+                    dst.y = crate::frame::snap_edge(dst.y, style.device_grid);
                 }
                 scene.image(src, dst);
             }

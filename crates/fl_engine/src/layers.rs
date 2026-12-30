@@ -233,6 +233,11 @@ fn device_geometry(
     transformed: bool,
 ) -> (f64, Transform, Bounds, Radii, Option<[f64; 4]>) {
     let (bounds, radii, widths) = paint_hints::snapped_geometry(bounds, radii, widths, transformed);
+    if transformed {
+        if let Some((bounds, radii, widths)) = grid_geometry(dpr, xf, bounds, radii, widths) {
+            return (1., Transform::identity(), bounds, radii, widths);
+        }
+    }
     // 整设备像素的外框和边宽必须在转成 f32 前还原。先在 CSS 坐标里用 f32
     // 算描边中线再缩放，可能使右下角只有 254/255 的覆盖率，透出被遮住的底色。
     // 要求从设备坐标反算能精确回到输入，不能把变换产生的亚像素当作舍入误差。
@@ -259,6 +264,45 @@ fn device_geometry(
     (1., ctm(dpr, xf), bounds, radii, widths)
 }
 
+/// 设备格线上的几何（`frame::snap_edge`）还原成整数设备像素，矩阵的平移一并计入。圆角盒的半径
+/// 随比例换算。CSS px 坐标在 f32 里乘以分数比例会差末位，直边会多出一次部分覆盖。归档后端不作还原。
+fn grid_geometry(
+    dpr: f64,
+    xf: Transform,
+    [x, y, w, h]: Bounds,
+    radii: Radii,
+    widths: Option<[f64; 4]>,
+) -> Option<(Bounds, Radii, Option<[f64; 4]>)> {
+    if crate::frame::grid_scale(dpr) == 1. || !(xf.is_identity() || xf.is_translate()) {
+        return None;
+    }
+    let whole = |v: f64, slack: f64| {
+        let pixel = v.round();
+        ((v - pixel).abs() < slack).then_some(pixel)
+    };
+    let edge = |v: f64, origin: f32| whole(v * dpr + f64::from(origin), 1e-3);
+    let (l, t) = (edge(x, xf.tx)?, edge(y, xf.ty)?);
+    let (r, b) = (edge(x + w, xf.tx)?, edge(y + h, xf.ty)?);
+    let widths = match widths {
+        None => None,
+        Some(ws) => {
+            let mut device = [0.; 4];
+            for (out, w) in device.iter_mut().zip(ws) {
+                *out = whole(w * dpr, 1e-6)?;
+            }
+            Some(device)
+        }
+    };
+    let scaled = radii.map(|pair| pair.map(|v| (v * dpr) as f32));
+    // 半径按未对齐的尺寸求出，对齐后的盒可能短一个像素，超出时整体缩小。
+    let scaled = crate::pixel_snap::constrain_radii((r - l) as f32, (b - t) as f32, scaled);
+    Some((
+        [l, t, r - l, b - t],
+        scaled.map(|pair| pair.map(f64::from)),
+        widths,
+    ))
+}
+
 /// 宽度顺序为上、右、下、左。`widths` 为空时是背景（`BoxPainterBase` → `FillRect` /
 /// `FillRoundedRect` → `drawRect` / `drawRRect`），否则是同色实线边框，按
 /// `BoxBorderPainter::PaintBorderFastPath` 与复杂路径的分支绘制。背景与边框各是一次独立绘制，
@@ -281,6 +325,28 @@ pub(crate) fn round_rect(
     round_rect_with(surface, dpr, bounds, radii, widths, color, opts);
 }
 
+fn ring_geometry(
+    dpr: f64,
+    xf: Transform,
+    bounds: Bounds,
+    group: &crate::frame::border_bands::Group,
+) -> border_sides::Ring {
+    match grid_geometry(dpr, xf, bounds, group.radii, Some(group.widths)) {
+        Some((bounds, radii, Some(widths))) => border_sides::Ring {
+            xf: Transform::identity(),
+            bounds,
+            radii,
+            widths,
+        },
+        _ => border_sides::Ring {
+            xf: ctm(dpr, xf),
+            bounds,
+            radii: group.radii,
+            widths: group.widths,
+        },
+    }
+}
+
 /// 各边分色的圆角环共用一组内外轮廓和当前补片的原点。
 pub(crate) fn rounded_border_group(
     surface: &mut Pixmap,
@@ -290,14 +356,8 @@ pub(crate) fn rounded_border_group(
 ) {
     let r = group.rect;
     let (bounds, opts) = local_box([r.x, r.y, r.width, r.height], opts, dpr);
-    border_sides::paint_ring(
-        surface,
-        opts.device(surface),
-        ctm(dpr, opts.xf),
-        bounds,
-        group,
-        false,
-    );
+    let ring = ring_geometry(dpr, opts.xf, bounds, group);
+    border_sides::paint_ring(surface, opts.device(surface), ring, group.colors, false);
 }
 
 /// `round_rect` 带上 alpha 折叠与渗色规避（`kBackgroundBleedShrinkBackground` 时背景按半边宽
@@ -478,7 +538,8 @@ pub(crate) fn box_decoration_clip_layer(
     let borders = match borders {
         LayerBorders::Ring(group) => {
             // 外框在合层时只裁一次。内部仍需裁去内轮廓，并按相邻边颜色做斜接。
-            border_sides::paint_ring(&mut layer, open, cxf, cbounds, group, true);
+            let ring = ring_geometry(dpr, xf, bounds, group);
+            border_sides::paint_ring(&mut layer, open, ring, group.colors, true);
             restore_layer(surface, &layer, 1., &clip);
             return;
         }
@@ -782,6 +843,11 @@ fn clip_geometry(
     transformed: bool,
 ) -> (Transform, Bounds, Radii) {
     let (scale, clip_device) = clip_space(dpr, transform);
+    if transform.is_none() {
+        if let Some((b, r, _)) = grid_geometry(dpr, xf, bounds, radii, None) {
+            return (Transform::identity(), b, r);
+        }
+    }
     let device = xf.pre_concat(clip_device);
     let (bounds, radii) = if transform.is_none() {
         let (b, r, _) = paint_hints::snapped_geometry(bounds, radii, None, transformed);

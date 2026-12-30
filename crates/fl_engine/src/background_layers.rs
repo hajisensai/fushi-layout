@@ -574,6 +574,8 @@ pub(crate) struct BoxInput {
     pub(crate) radii: Radii,
     pub(crate) trim: [f64; 4],
     pub(crate) transformed: bool,
+    /// 盒边对齐所用格线的密度（`frame::grid_scale`）。
+    pub(crate) grid: f64,
     /// 视口（CSS px）：`background-attachment: fixed` 的定位区。
     pub(crate) viewport: Rect,
     /// 画布背景（根元素背景传播到画布，CSS Backgrounds 3 §2.11.2）：绘制区为整个画布、
@@ -659,7 +661,7 @@ pub(crate) fn color_box(input: &BoxInput, area: BoxArea) -> (Rect, Radii) {
         if input.transformed {
             p
         } else {
-            (p + 0.5).floor()
+            crate::frame::snap_edge(p, input.grid)
         }
     };
     clip_box(input, area, &snap)
@@ -677,7 +679,7 @@ pub(crate) fn layer(
         if input.transformed {
             p
         } else {
-            (p + 0.5).floor()
+            crate::frame::snap_edge(p, input.grid)
         }
     };
     let clip_area = *nth(&bg.clips, i);
@@ -908,6 +910,7 @@ mod tests {
             radii: [[0.; 2]; 4],
             trim: [0.; 4],
             transformed: false,
+            grid: 1.,
             viewport: Rect {
                 x: 0.,
                 y: 0.,

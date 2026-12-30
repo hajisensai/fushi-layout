@@ -448,7 +448,7 @@ impl Shadow {
             return Err("阴影参数或模糊半径超出支持范围".into());
         }
         let hole = Shape {
-            bounds: hole.bounds.map(|v| v * dpr),
+            bounds: hole.bounds.map(|v| device_edge(v, dpr)),
             radii: hole.radii.map(|rr| rr.map(|v| v * dpr)),
         };
         let cast = hole.source([ox, oy], if self.inset { -spread } else { spread });
@@ -509,23 +509,58 @@ impl Shadow {
     }
 }
 
-pub(crate) fn enqueue(scene: &mut Scene, style: &ComputedStyle, rect: Rect, inset: bool) {
-    if style.shadows.is_empty() || rect.width <= 0. || rect.height <= 0. {
-        return;
+/// 阴影的挖空或投射轮廓 `[左, 上, 右, 下]`：外阴影取边框盒，内阴影取内边距盒。与同一个盒的
+/// 边框和背景取同一条格线，两者之间才不会露出底色。设备格线下已经变换的盒不再对齐，阴影同样保留原坐标。
+fn outline(scene: &Scene, rect: Rect, widths: [f64; 4], transformed: bool) -> [f64; 4] {
+    let grid = scene.grid();
+    if grid == 1. {
+        let [t, r, b, l] = widths;
+        return [
+            rect.x + l,
+            rect.y + t,
+            rect.x + rect.width - r,
+            rect.y + rect.height - b,
+        ]
+        .map(|v| (v + 0.5).floor());
     }
-    let [t, r, b, l] = if inset { style.border_width } else { [0.; 4] };
-    let radii = if inset {
-        style.resolved_padding_radii(rect.width, rect.height)
-    } else {
-        style.resolved_border_radii(rect.width, rect.height)
-    };
-    let bounds = [
+    let (rect, [t, r, b, l]) = crate::frame::snapped_border(rect, widths, grid, transformed);
+    [
         rect.x + l,
         rect.y + t,
         rect.x + rect.width - r,
         rect.y + rect.height - b,
     ]
-    .map(|v| (v + 0.5).floor());
+}
+
+/// CSS px 换到设备像素。格线上的边写成 CSS px 再乘回来会差末位，还原成整数，
+/// 否则覆盖率与切带会多出一列。
+fn device_edge(v: f64, dpr: f64) -> f64 {
+    let device = v * dpr;
+    let whole = device.round();
+    if crate::frame::grid_scale(dpr) != 1. && (device - whole).abs() < 1e-6 {
+        whole
+    } else {
+        device
+    }
+}
+
+pub(crate) fn enqueue(
+    scene: &mut Scene,
+    style: &ComputedStyle,
+    rect: Rect,
+    inset: bool,
+    transformed: bool,
+) {
+    if style.shadows.is_empty() || rect.width <= 0. || rect.height <= 0. {
+        return;
+    }
+    let widths = if inset { style.border_width } else { [0.; 4] };
+    let radii = if inset {
+        style.resolved_padding_radii(rect.width, rect.height)
+    } else {
+        style.resolved_border_radii(rect.width, rect.height)
+    };
+    let bounds = outline(scene, rect, widths, transformed);
     let hole = Shape { bounds, radii };
     let bands: &[Band] = if inset {
         &[Band::Whole]
@@ -559,15 +594,16 @@ pub(crate) fn enqueue_sides(
     rect: Rect,
     inset: bool,
     include: [bool; 4],
+    transformed: bool,
 ) {
     if include == [true; 4] {
-        enqueue(scene, style, rect, inset);
+        enqueue(scene, style, rect, inset, transformed);
         return;
     }
     if style.shadows.is_empty() || rect.width <= 0. || rect.height <= 0. {
         return;
     }
-    let [t, r, b, l] = if inset { style.border_width } else { [0.; 4] };
+    let widths = if inset { style.border_width } else { [0.; 4] };
     let mut radii = if inset {
         style.resolved_padding_radii(rect.width, rect.height)
     } else {
@@ -581,13 +617,7 @@ pub(crate) fn enqueue_sides(
             }
         }
     }
-    let bounds = [
-        rect.x + l,
-        rect.y + t,
-        rect.x + rect.width - r,
-        rect.y + rect.height - b,
-    ]
-    .map(|v| (v + 0.5).floor());
+    let bounds = outline(scene, rect, widths, transformed);
     let bands: &[Band] = if inset {
         &[Band::Whole]
     } else {
@@ -624,6 +654,17 @@ pub(crate) fn enqueue_sides(
             // 「伪无穷」的外扩量：足以容下偏移、扩张与模糊。
             let reach = 2. * blur + ox.abs() + oy.abs() + spread.abs() + 1.;
             let out = |side: usize| if include[side] { reach } else { 0. };
+            let rect = if scene.grid() == 1. {
+                rect
+            } else {
+                let [x0, y0, x1, y1] = bounds;
+                Rect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                }
+            };
             Rect {
                 x: rect.x - out(3),
                 y: rect.y - out(0),

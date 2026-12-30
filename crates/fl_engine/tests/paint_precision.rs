@@ -27,24 +27,42 @@ fn options() -> RenderOptions {
 
 #[test]
 fn image_paint_snaps_both_css_edges_without_moving_the_layout_box() {
-    let dom = DomTree::parse(
-        r#"<!doctype html><style>body{margin:0}img{display:block;width:12.5px;height:10.5px;margin-left:2.75px;margin-top:3.125px}</style><body><img src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='12'%20height='10'/%3E">"#,
-    );
-    let (out, _, frame) = render_frame(dom, Path::new("."), &options(), &Axes::default()).unwrap();
-    let layout = out.layout_dump.root.children[1].children[0].rect;
-    assert_eq!((layout.x, layout.width), (2.75, 12.5));
-    let draw = frame
-        .commands
-        .iter()
-        .find_map(|c| match c {
-            Command::Image { rect, .. } => Some(rect),
-            _ => None,
-        })
+    let html = r#"<!doctype html><style>body{margin:0}img{display:block;width:12.5px;height:10.5px;margin-left:2.75px;margin-top:3.125px}</style><body><img src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='12'%20height='10'/%3E">"#;
+    let draw = |dpr: f64| {
+        let opts = RenderOptions {
+            device_pixel_ratio: dpr,
+            ..options()
+        };
+        let (out, _, frame) = render_frame(
+            DomTree::parse(html),
+            Path::new("."),
+            &opts,
+            &Axes::default(),
+        )
         .unwrap();
+        let layout = out.layout_dump.root.children[1].children[0].rect;
+        assert_eq!((layout.x, layout.width), (2.75, 12.5));
+        frame
+            .commands
+            .into_iter()
+            .find_map(|c| match c {
+                Command::Image { rect, .. } => Some(rect),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let rect = draw(2.);
     assert_eq!(
-        (draw.x, draw.y, draw.width, draw.height),
+        (rect.x, rect.y, rect.width, rect.height),
         (3., 3., 12., 11.)
     );
+    // DPR 1.5 与相邻边框取同一套设备格线：四边 2.75 / 3.125 / 15.25 / 13.625px 是
+    // 4.125 / 4.6875 / 22.875 / 20.4375 设备像素，各自对齐到 4 / 5 / 23 / 20。
+    let rect = draw(1.5);
+    let device = [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height].map(|v| v * 1.5);
+    for (actual, expected) in device.into_iter().zip([4., 5., 23., 20.]) {
+        assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+    }
 }
 
 #[test]

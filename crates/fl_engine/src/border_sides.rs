@@ -244,6 +244,8 @@ pub(crate) trait SideCanvas {
     fn layer(&mut self, opacity: f32, paint: impl FnOnce(&mut Self));
     fn clip_contoured(&mut self, r: &RoundedRect, op: ClipOp);
     fn clip_polygon(&mut self, pts: &[P], aa: bool);
+    /// 任意方向上不短于一个设备像素的局部长度。
+    fn pixel(&self) -> f32;
     fn fill_rect(&mut self, r: [f32; 4], color: [u8; 4]);
     fn fill_quad(&mut self, q: [P; 4], color: [u8; 4]);
 }
@@ -291,6 +293,11 @@ impl SideCanvas for Ctx<'_> {
         self.clip.clip_path(&path, self.ts, ClipOp::Intersect, aa);
     }
 
+    fn pixel(&self) -> f32 {
+        let t = self.ts;
+        local_pixel(t.sx, t.kx, t.ky, t.sy)
+    }
+
     /// `GraphicsContext::FillRect(gfx::Rect, color)`。
     fn fill_rect(&mut self, r: [f32; 4], color: [u8; 4]) {
         let paint = Paint::solid(color, None);
@@ -318,6 +325,17 @@ impl SideCanvas for Ctx<'_> {
     }
 }
 
+/// 线性变换的逆的 Frobenius 范数，不小于单位设备向量映回局部后的长度。
+pub(crate) fn local_pixel(sx: f32, kx: f32, ky: f32, sy: f32) -> f32 {
+    let det = (sx * sy - kx * ky).abs();
+    let pixel = (sx * sx + kx * kx + ky * ky + sy * sy).sqrt() / det;
+    if pixel.is_finite() {
+        pixel
+    } else {
+        0.
+    }
+}
+
 /// 一组实线边框。同一透明度组按上、下、右、左顺序绘制。
 struct Painter {
     outer: RoundedRect,
@@ -330,6 +348,9 @@ struct Painter {
     visible: u8,
     is_rounded: bool,
     colors: [[u8; 4]; 4],
+    /// 先画的边是否越过斜接线，由后画的边单独以抗锯齿斜接覆盖。两边各裁一次时，
+    /// 两个半覆盖只合成 3/4，斜接线上会透出底色。
+    overlap: bool,
 }
 
 impl Painter {
@@ -386,6 +407,7 @@ impl Painter {
             widths,
             visible,
             colors: [color; 4],
+            overlap: false,
         }
     }
 
@@ -474,7 +496,13 @@ impl Painter {
                 } else {
                     (ratio * 255.).round() as u8
                 };
-                self.paint_side(target, side, color, completed);
+                // 同组中还没画的边随后以同样的不透明度覆盖交界处。
+                let pending = if self.overlap && color[3] == 255 {
+                    group & !completed & !flag(side)
+                } else {
+                    0
+                };
+                self.paint_side(target, side, color, completed, pending);
                 completed |= flag(side);
             }
         };
@@ -486,7 +514,14 @@ impl Painter {
     }
 
     /// `PaintSide`。
-    fn paint_side(&self, ctx: &mut impl SideCanvas, side: Side, color: [u8; 4], completed: u8) {
+    fn paint_side(
+        &self,
+        ctx: &mut impl SideCanvas,
+        side: Side,
+        color: [u8; 4],
+        completed: u8,
+        pending: u8,
+    ) {
         let [x1, y1, x2, y2] = self.outer.rect.ltrb();
         let ir = &self.inner.radii;
         let arcs = |a: usize, b: usize| !corner_is_zero(ir[a]) || !corner_is_zero(ir[b]);
@@ -503,7 +538,9 @@ impl Painter {
             Side::Left => [x1, y1, x1 + w, y2],
             Side::Right => [x2 - w, y1, x2, y2],
         };
-        self.paint_one_side(ctx, side_rect, side, adj1, adj2, curved, color, completed);
+        self.paint_one_side(
+            ctx, side_rect, side, adj1, adj2, curved, color, completed, pending,
+        );
     }
 
     /// `PaintOneBorderSide`。
@@ -518,6 +555,7 @@ impl Painter {
         curved: bool,
         color: [u8; 4],
         completed: u8,
+        pending: u8,
     ) {
         if curved {
             let m1 = if self.colors_match_at_corner(side, adj1) {
@@ -531,7 +569,15 @@ impl Painter {
                 Miter::Soft
             };
             let saved = ctx.save();
-            self.clip_side_polygon(ctx, side, m1, m2);
+            let spread = |miter, adjacent| {
+                if miter == Miter::Soft && pending & flag(adjacent) != 0 {
+                    1.5 * ctx.pixel()
+                } else {
+                    0.
+                }
+            };
+            let spread = [spread(m1, adj1), spread(m2, adj2)];
+            self.clip_side_polygon(ctx, side, m1, m2, spread);
             if !self.inner_renderable {
                 let adjusted = adjusted_inner_border(&self.inner, side);
                 if !adjusted.rect.is_empty() {
@@ -551,7 +597,7 @@ impl Painter {
         let should_clip = m1 == Miter::Hard || m2 == Miter::Hard;
         let saved = should_clip.then(|| ctx.save());
         if should_clip {
-            self.clip_side_polygon(ctx, side, m1, m2);
+            self.clip_side_polygon(ctx, side, m1, m2, [0.; 2]);
             m1 = Miter::No;
             m2 = Miter::No;
         }
@@ -578,8 +624,10 @@ impl Painter {
         side: Side,
         first: Miter,
         second: Miter,
+        spread: [f32; 2],
     ) {
         let (mut first, mut second) = (first, second);
+        let mut spread = spread;
         let ir = &self.inner.rect;
         let or = &self.outer.rect;
         let inner_points = [
@@ -663,6 +711,7 @@ impl Painter {
             }
             Side::Left => {
                 std::mem::swap(&mut first, &mut second);
+                spread.swap(0, 1);
                 q = [
                     outer_points[3],
                     inner_points[3],
@@ -723,6 +772,7 @@ impl Painter {
             }
             Side::Bottom => {
                 std::mem::swap(&mut first, &mut second);
+                spread.swap(0, 1);
                 q = [
                     outer_points[2],
                     inner_points[2],
@@ -839,6 +889,36 @@ impl Painter {
                         pentagon = Some([q[0], q[1], p(q[2].x, q[1].y), q[2], q[3]]);
                     }
                 }
+            }
+        }
+        // 需要由相邻边覆盖的一端沿本边平移斜接线，使它在法线方向越过交界处的全部部分覆盖像素。
+        let shift = |spread: f32, a: P, b: P| {
+            let d = b.sub(a);
+            let across = if ext.x == 0. { d.x } else { d.y };
+            let length = spread * (d.x * d.x + d.y * d.y).sqrt() / across.abs();
+            if spread > 0. && length.is_finite() {
+                p(ext.x / EXT * length, ext.y / EXT * length)
+            } else {
+                p(0., 0.)
+            }
+        };
+        let start = shift(spread[0], q[0], q[1]);
+        let end = shift(spread[1], q[3], q[2]);
+        for (point, by) in q
+            .iter_mut()
+            .zip([start, start, p(0., 0.).sub(end), p(0., 0.).sub(end)])
+        {
+            *point = point.add(by);
+        }
+        if let Some(points) = &mut pentagon {
+            for (point, by) in points.iter_mut().zip([
+                start,
+                start,
+                p(0., 0.),
+                p(0., 0.).sub(end),
+                p(0., 0.).sub(end),
+            ]) {
+                *point = point.add(by);
             }
         }
         if first == second {
@@ -991,34 +1071,42 @@ pub(crate) fn paint_colored(
 ) {
     let mut painter = Painter::new(1., bounds, radii, widths, colors[0]);
     painter.colors = colors;
+    painter.overlap = crate::frame::exact_metrics();
     if painter.visible != 0 && !painter.outer.rect.is_empty() {
         painter.clip(ctx, outer_clipped);
         painter.paint_group(ctx, painter.visible, 255);
     }
 }
 
+/// 圆角分色边框的几何与到设备像素的矩阵。
+pub(crate) struct Ring {
+    pub xf: Transform,
+    pub bounds: Bounds,
+    pub radii: Radii,
+    pub widths: [f64; 4],
+}
+
 /// 画布原点与滚动补片的设备裁剪由上层提供。整圈边框只分解一次。
 pub(crate) fn paint_ring(
     target: &mut Pixmap,
     clip: RasterClip,
-    xf: Transform,
-    bounds: Bounds,
-    group: &crate::frame::border_bands::Group,
+    ring: Ring,
+    colors: [[u8; 4]; 4],
     outer_clipped: bool,
 ) {
-    let (bounds, [dx, dy]) = local_origin(bounds);
+    let (bounds, [dx, dy]) = local_origin(ring.bounds);
     let mut ctx = Ctx {
         target,
         device: &clip,
         clip: clip.clone(),
-        ts: xf.pre_translate(dx, dy),
+        ts: ring.xf.pre_translate(dx, dy),
     };
     paint_colored(
         &mut ctx,
         bounds,
-        group.radii,
-        group.widths,
-        group.colors,
+        ring.radii,
+        ring.widths,
+        colors,
         outer_clipped,
     );
 }

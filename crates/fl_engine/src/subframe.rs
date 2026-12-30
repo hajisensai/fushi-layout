@@ -247,7 +247,7 @@ pub(crate) fn viewport(
     }
     let content = crate::frame::snapped(
         crate::inline_svg::content_box_with_padding(rect, style, padding),
-        1.,
+        style.device_grid,
     );
     (content.width > 0. && content.height > 0.).then_some([content.width, content.height])
 }

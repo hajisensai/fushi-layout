@@ -409,7 +409,21 @@ pub(crate) struct Scene {
 }
 /// 边框外框与各边宽度按 CSS 像素吸附：外沿与内沿各自对齐，宽度取两者之差。
 /// 变换已作用在局部 CSS 像素网格上，不能将映射后的半像素边缘再次取整。
-fn snapped_border(rect: Rect, widths: [f64; 4], transformed: bool) -> (Rect, [f64; 4]) {
+///
+/// `grid` 不为 1 时（见 [`grid_scale`]）外框落在设备格线上，边宽只由自身长度按 CSS Values 4
+/// 「snap as a border width」决定，内沿由两者推出，所以同一边宽在任何位置都占同样多的像素。
+pub(crate) fn snapped_border(
+    rect: Rect,
+    widths: [f64; 4],
+    grid: f64,
+    transformed: bool,
+) -> (Rect, [f64; 4]) {
+    if grid != 1. && !transformed {
+        return (
+            snapped(rect, grid),
+            widths.map(|w| snap_line_width(w, grid)),
+        );
+    }
     let snap = |r| if transformed { r } else { snapped(r, 1.) };
     let [t, r, b, l] = widths;
     let inner = snap(Rect {
@@ -431,7 +445,7 @@ fn snapped_border(rect: Rect, widths: [f64; 4], transformed: bool) -> (Rect, [f6
 /// 分别对齐四条边，避免相邻盒出现缝隙。CSS 盒先对齐到 CSS 像素，
 /// 已经变换的盒保留映射后的精度，装饰线保留独立笔划坐标。
 pub(crate) fn snapped(rect: Rect, scale: f64) -> Rect {
-    let snap = |v: f64| (v * scale + 0.5).floor() / scale;
+    let snap = |v: f64| snap_edge(v, scale);
     let x = snap(rect.x);
     let y = snap(rect.y);
     Rect {
@@ -442,35 +456,81 @@ pub(crate) fn snapped(rect: Rect, scale: f64) -> Rect {
     }
 }
 
+/// 盒边对齐所用格线的密度：`Exact` 模式的非整数设备像素比取设备像素，其余情况取 CSS 像素。
+/// 边宽的计算值、布局、背景、边框、裁剪与阴影都从这里取同一个值。
+pub(crate) fn grid_scale(dpr: f64) -> f64 {
+    if uses_device_grid(dpr) {
+        dpr
+    } else {
+        1.
+    }
+}
+
+/// 把一条边对齐到每 CSS 像素 `scale` 条的格线。设备格线上的分数边宽不是 1/64 px 的整数倍，
+/// 经过布局量化后可能短缺至多 1/64 px，恰好在两条格线中间的边不能因此落到前一条。
+pub(crate) fn snap_edge(v: f64, scale: f64) -> f64 {
+    let slack = if uses_device_grid(scale) {
+        scale / 64. + 1e-6
+    } else {
+        0.
+    };
+    (v * scale + 0.5 + slack).floor() / scale
+}
+
+/// CSS Values 4 §6「snap as a border width」：大于 0 且不足 1 个设备像素时取 1 个，
+/// 否则向下取整到整数个设备像素。返回 CSS px。
+pub(crate) fn snap_line_width(width: f64, grid: f64) -> f64 {
+    let device = width * grid;
+    if device > 0. {
+        // 已取整的宽度换算回来可能差末位，不能再少一个像素。
+        (device + 1e-6).floor().max(1.) / grid
+    } else {
+        0.
+    }
+}
+
+/// 行框绘制原点或基线。整数 CSS 坐标保留字形原有的亚像素相位；分数坐标取最近的格线。
+pub(crate) fn snap_line_origin(v: f64, grid: f64) -> f64 {
+    let whole = (v + 0.5).floor();
+    if grid == 1. || (v - whole).abs() < 1. / 128. {
+        whole
+    } else {
+        snap_edge(v, grid)
+    }
+}
+
 /// 对齐的是共享边，而不是各盒的位移或尺寸。相邻两块即使宽度一奇一偶，
-/// 交界处也只会得到同一条设备格线。内外沿都从原坐标映射，避免二次取整。
+/// 交界处也只会得到同一条设备格线。边宽不随位置变化（见 [`snapped_border`]）。
+/// 四边已在设备格线上的几何只作标记，避免绘制端再按 CSS 像素取整。
 fn align_device_edges(rect: &mut Rect, widths: Option<&mut [f64; 4]>, dpr: f64) -> bool {
     let edges = [rect.y, rect.x + rect.width, rect.y + rect.height, rect.x];
-    if edges.iter().any(|v| v.fract() != 0.)
-        || widths
-            .as_ref()
-            .is_some_and(|w| w.iter().any(|v| v.fract() != 0.))
-    {
-        return false;
+    let whole = |v: &f64| v.fract() == 0.;
+    if !edges.iter().all(whole) || !widths.iter().flat_map(|w| w.iter()).all(whole) {
+        let on_grid = |v: &f64| (v * dpr - (v * dpr).round()).abs() < 1e-6;
+        return edges.iter().all(on_grid) && widths.iter().flat_map(|w| w.iter()).all(on_grid);
     }
-    let outer = snapped(*rect, dpr);
+    let (outer, inner) = snapped_border(
+        *rect,
+        widths.as_deref().copied().unwrap_or_default(),
+        dpr,
+        false,
+    );
     let mut changed = outer != *rect;
-    if let Some(widths) = widths {
-        let snap = |v: f64| (v * dpr + 0.5).floor();
-        for ((w, edge), direction) in widths.iter_mut().zip(edges).zip([1., -1., -1., 1.]) {
-            let width = (snap(edge + direction * *w) - snap(edge)) * direction / dpr;
-            changed |= width != *w;
-            *w = width;
-        }
-    }
     *rect = outer;
+    if let Some(widths) = widths {
+        changed |= *widths != inner;
+        *widths = inner;
+    }
     changed
 }
 
 fn uses_device_grid(dpr: f64) -> bool {
-    dpr >= 1.
-        && dpr.fract() != 0.
-        && crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
+    dpr >= 1. && dpr.fract() != 0. && exact_metrics()
+}
+
+/// 归档对照后端沿用原有画法，规范与精度上的修正只作用于 `Exact`。
+pub(crate) fn exact_metrics() -> bool {
+    crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact
 }
 
 /// 仅对引擎生成的直角盒和矩形裁剪使用设备网格。布局、字形和装饰线保留各自的精度。
@@ -553,6 +613,11 @@ impl Scene {
         self.dpr
     }
 
+    /// 盒边对齐所用格线的密度，见 [`grid_scale`]。
+    pub(crate) fn grid(&self) -> f64 {
+        grid_scale(self.dpr)
+    }
+
     pub fn new(dpr: f64, mode: RasterMode) -> Self {
         Self {
             dpr,
@@ -582,7 +647,7 @@ impl Scene {
         let value = match avoidance {
             BleedAvoidance::None => return,
             BleedAvoidance::ShrinkBackground { fraction } => BoxBleed::ShrinkBackground {
-                widths: snapped_border(rect, widths, transformed).1,
+                widths: snapped_border(rect, widths, self.grid(), transformed).1,
                 fraction,
             },
             BleedAvoidance::ClipLayer => {
@@ -711,11 +776,13 @@ impl Scene {
     }
 
     /// 网格线段已经按共同的中心线和交点分配了覆盖区。逐段再吸附两侧
-    /// 会改变线宽并把窄线移出所属网格。保留线段的原始覆盖率与交点归属。
+    /// 会改变线宽并把窄线移出所属网格。设备格线上的线段由调用方按整数设备像素给出。
     pub(crate) fn grid_segment(&mut self, rect: Rect, color: [u8; 4]) {
         let start = self.command_count();
-        self.box_item(snapped(rect, 1.), [[0.; 2]; 4], None, color);
-        if uses_device_grid(self.dpr) {
+        let device = uses_device_grid(self.dpr);
+        let rect = if device { rect } else { snapped(rect, 1.) };
+        self.box_item(rect, [[0.; 2]; 4], None, color);
+        if device {
             self.mark_transformed(start);
         }
     }
@@ -750,8 +817,17 @@ impl Scene {
         source: Option<[f32; 4]>,
         transformed: bool,
     ) {
-        let rect = if transformed { rect } else { snapped(rect, 1.) };
+        let start = self.command_count();
+        let grid = self.grid();
+        let rect = if transformed {
+            rect
+        } else {
+            snapped(rect, grid)
+        };
         self.box_item(rect, radii, None, color);
+        if grid != 1. {
+            self.mark_transformed(start);
+        }
         if let (Some(source), Some(Command::Box { source: slot, .. })) =
             (source, self.commands.last_mut())
         {
@@ -770,7 +846,23 @@ impl Scene {
         edges: [BorderEdge; 4],
         transformed: bool,
     ) {
-        let (rect, widths) = snapped_border(rect, widths, transformed);
+        let start = self.command_count();
+        let grid = self.grid();
+        let (rect, widths) = snapped_border(rect, widths, grid, transformed);
+        self.solid_or_styled_border(rect, radii, widths, edges);
+        // 分数设备像素比下边宽已是整数个设备像素，绘制端不能再按 CSS 像素截断。
+        if grid != 1. {
+            self.mark_transformed(start);
+        }
+    }
+
+    fn solid_or_styled_border(
+        &mut self,
+        rect: Rect,
+        radii: Radii,
+        widths: [f64; 4],
+        edges: [BorderEdge; 4],
+    ) {
         let Some(first) = widths.iter().position(|w| *w > 0.) else {
             return;
         };
@@ -794,11 +886,12 @@ impl Scene {
         // 与 skia_border::Ring::from_commands 的识别条件一致；不满足时仍走下面的分色带。
         let native = self.native_border_joins() && w > l + r && h > t + b;
         if radii != [[0.; 2]; 4] || native {
+            // 透明边与内容区为零时的左右边仍决定相邻边的斜接，也输出占位带。归档后端保留原来的命令。
+            let complete = exact_metrics();
             for (i, band) in border_bands::rects(rect, widths).into_iter().enumerate() {
                 // 直角原生路径要四条带齐全，skia_border 才能识别整圈边框并按边画斜接。
-                if (band.width <= 0. || band.height <= 0. || colors[i][3] == 0)
-                    && radii != [[0.; 2]; 4]
-                {
+                let blank = band.width <= 0. || band.height <= 0. || colors[i][3] == 0;
+                if blank && radii != [[0.; 2]; 4] && (widths[i] <= 0. || !complete) {
                     continue;
                 }
                 self.commands.push(Command::Push {
@@ -821,6 +914,9 @@ impl Scene {
                     source: None,
                 });
                 self.commands.push(Command::Pop);
+                if blank && radii != [[0.; 2]; 4] {
+                    continue;
+                }
                 self.legacy.push(DisplayItem::FillRect {
                     rect: band,
                     color: colors[i],
@@ -1286,7 +1382,7 @@ impl Scene {
                     self.commands.push(Command::Box {
                         rect: Rect {
                             x: if *linear == IDENTITY {
-                                (*x + 0.5).floor()
+                                snap_line_origin(*x, self.grid())
                             } else {
                                 *x
                             },
@@ -1324,7 +1420,7 @@ impl Scene {
                             // 实线矩形的 y 对齐独立于文字基线。不能把上标或
                             // vertical-align 产生的分数偏移继续带入装饰线。
                             y: if *linear == IDENTITY {
-                                (*y + 0.5).floor()
+                                snap_line_origin(*y, self.grid())
                             } else {
                                 *y
                             },
@@ -1668,7 +1764,8 @@ impl PaintRuns {
 
     /// 先完成折叠、弹性布局及分栏平移，再在 CSS 像素上对齐基线。
     /// 整段只平移一次，保留基字与附标、装饰线的相对位置，不动 L1 几何。
-    pub fn snap_line_origins(&mut self) {
+    pub fn snap_line_origins(&mut self, dpr: f64) {
+        let grid = grid_scale(dpr);
         // 与 Blink ComputePhysicalBoxGeometry 一致，横竖排都只对齐物理 y 轴上的行框原点。
         // 先还原最终列顶再平移整段，不单独吸附每个字形，也不改变选择范围的几何。
         let mut column_shift = BTreeMap::new();
@@ -1678,7 +1775,7 @@ impl PaintRuns {
             };
             // 平移后消去局部字形偏移，先回到行框的 1/64 px 网格，避免半像素因相消误差翻转。
             let top = crate::text::snap_layout_unit(glyphs[0].y - local_y);
-            let dy = (top + 0.5).floor() - top;
+            let dy = snap_line_origin(top, grid) - top;
             for g in glyphs {
                 g.y += dy;
             }
@@ -1706,7 +1803,10 @@ impl PaintRuns {
             // 只对齐行框绘制原点。上下标、vertical-align 及混排行内盒
             // 引入的相对偏移仍是 CSS 小数，最后由绘制器投到设备像素。
             let line_top = y - local_baseline;
-            let dy = (line_top + 0.5).floor() - line_top;
+            // 设备格线上行框顶与基线相距未必是整数个像素，整行按基线取整，标记据此与正文对齐。
+            let whole = (line_top - line_top.round()).abs() < 1. / 128.;
+            let origin = if grid == 1. || whole { line_top } else { y };
+            let dy = snap_line_origin(origin, grid) - origin;
             if dy != 0. {
                 // 虚线按未对齐的几何中线吸附，不能先移动基线再吸附一次。
                 for (_, path) in self.decoration_paths.range_mut(range.clone()) {

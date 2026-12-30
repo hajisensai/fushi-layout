@@ -222,34 +222,59 @@ fn affine_box_origin_obeys_nested_group_clip_and_restore() {
 
 #[test]
 fn nested_scale_maps_border_thickness_and_corner_axes_once() {
-    let frame=frame_for("<div style='transform:scale(2,1.5);transform-origin:0 0'><div style='width:80px;height:40px;transform:scale(-1.5,2);transform-origin:0 0;border:solid red;border-width:1px 2px 3px 4px;border-radius:4px 5px 6px 7px'></div></div>");
-    let (rect, radii, widths) = frame
-        .commands
-        .iter()
-        .find_map(|cmd| match cmd {
-            Command::Box {
-                rect,
-                radii,
-                widths: Some(w),
-                ..
-            } => Some((rect, radii, w)),
-            _ => None,
-        })
-        .unwrap();
+    let html="<div style='transform:scale(2,1.5);transform-origin:0 0'><div style='width:80px;height:40px;transform:scale(-1.5,2);transform-origin:0 0;border:solid red;border-width:1px 2px 3px 4px;border-radius:4px 5px 6px 7px'></div></div>";
+    let border = |dpr: f64| {
+        frame_for_view(html, [360., 640.], dpr)
+            .commands
+            .into_iter()
+            .find_map(|cmd| match cmd {
+                Command::Box {
+                    rect,
+                    radii,
+                    widths: Some(w),
+                    ..
+                } => Some((rect, radii, w)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (rect, radii, widths) = border(2.);
     assert_eq!((rect.x, rect.width, rect.height), (-258., 258., 132.));
-    assert_eq!(*widths, [3., 12., 9., 6.]);
-    assert_eq!(*radii, [[15., 15.], [12., 12.], [21., 21.], [18., 18.]]);
+    assert_eq!(widths, [3., 12., 9., 6.]);
+    assert_eq!(radii, [[15., 15.], [12., 12.], [21., 21.], [18., 18.]]);
+    // DPR 1.5 下 1 / 2 / 3 / 4px 取 1 / 3 / 4 / 6 个设备像素（CSS Values 4），即
+    // 2/3 / 2 / 8/3 / 4px，再各乘 3 倍缩放。边框盒高 40 + 10/3，缩放后为 130。
+    let (rect, radii, widths) = border(1.5);
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} != {b}");
+    near(rect.x, -258.);
+    near(rect.width, 258.);
+    near(rect.height, 130.);
+    for (a, b) in widths.into_iter().zip([2., 12., 8., 6.]) {
+        near(a, b);
+    }
+    assert_eq!(radii, [[15., 15.], [12., 12.], [21., 21.], [18., 18.]]);
 }
 
 #[test]
 fn fractional_box_edges_are_not_resnapped_after_scale() {
-    let frame=frame_for("<div style='width:33px;height:7px;transform:scale(1.5,2);transform-origin:0 0;border:1px solid;background:red'></div>");
+    let html="<div style='width:33px;height:7px;transform:scale(1.5,2);transform-origin:0 0;border:1px solid;background:red'></div>";
+    let frame = frame_for_view(html, [360., 640.], 2.);
     assert!(frame.commands.iter().any(|cmd| matches!(cmd,
         Command::Box{rect,widths:Some(widths),..}
         if (rect.width,rect.height)==(52.5,18.) && *widths==[2.,1.5,2.,1.5])));
     assert!(frame.commands.iter().any(|cmd| matches!(cmd,
         Command::Box{rect,widths:None,color:[255,0,0,255],..}
         if (rect.width,rect.height)==(52.5,18.))));
+    // DPR 1.5 下 1px 是 1 个设备像素。边框盒 (33 + 4/3) × (7 + 4/3)px 即 51.5 × 12.5 设备像素，
+    // 对齐到 52 × 13，换回 CSS px 再乘缩放。
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    let size = |r: &fl_engine::fragments::Rect| near(r.width, 52.) && near(r.height, 52. / 3.);
+    let frame = frame_for(html);
+    assert!(frame.commands.iter().any(|cmd| matches!(cmd,
+        Command::Box{rect,widths:Some(w),..}
+        if size(rect) && w.iter().zip([4. / 3., 1., 4. / 3., 1.]).all(|(a, b)| near(*a, b)))));
+    assert!(frame.commands.iter().any(|cmd| matches!(cmd,
+        Command::Box{rect,widths:None,color:[255,0,0,255],..} if size(rect))));
 }
 
 #[test]

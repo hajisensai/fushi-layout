@@ -172,7 +172,7 @@ pub(super) fn paint_margin_boxes(
         }
     }
     // 3. 绘制到页面内容之后。
-    ctx.display_items.snap_line_origins();
+    ctx.display_items.snap_line_origins(ctx.dpr);
     let mut runs = std::mem::take(&mut ctx.display_items);
     ctx.box_rects.insert(
         1,

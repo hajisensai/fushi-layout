@@ -1056,6 +1056,8 @@ pub struct ComputedStyle {
     pub margin_auto: [bool; 4], // top, right, bottom, left 是否为 auto
     pub padding: [f64; 4],      // top, right, bottom, left
     pub border_width: [f64; 4], // top, right, bottom, left（量化后的计算宽度）
+    /// 盒边对齐所用格线的密度（`frame::grid_scale`），继承，供合成样式与绘制取同一个值。
+    pub(crate) device_grid: f64,
     border_raw_width: [f64; 4], // 未受 border-style:none 归零前的声明宽度
     border_style_visible: [bool; 4],
     /// 各边 `border-style` 是否为 `hidden`（宽度同 `none` 归零，但 Blink `BorderEdge` 不把它算作
@@ -1291,6 +1293,7 @@ impl ComputedStyle {
             margin_auto: [false; 4],
             padding: [0.0; 4],
             border_width: [0.0; 4],
+            device_grid: 1.,
             border_raw_width: [3.0; 4],
             border_style_visible: [false; 4],
             border_hidden: [false; 4],
@@ -1491,6 +1494,7 @@ impl ComputedStyle {
             margin_auto: [false; 4],
             padding: [0.0; 4],
             border_width: [0.0; 4],
+            device_grid: parent.device_grid,
             border_raw_width: [3.0; 4],
             border_style_visible: [false; 4],
             border_hidden: [false; 4],
@@ -3075,6 +3079,7 @@ impl StyleEngine {
         if style.display == Display::Contents && pseudo.is_none() {
             style.display = contents_display(dom, id, is_root);
         }
+        style.device_grid = crate::frame::grid_scale(self.device_pixel_ratio);
         style.finish_box_values(parent_style);
         style.cascade_boundary(&boundary, parent_style);
         // LayoutTheme::AdjustStyle：控件的显示类型、内边距 / 边框重置与行高锁定。
@@ -4418,6 +4423,15 @@ impl ComputedStyle {
             *edge = quantize(*edge);
         }
         for i in 0..4 {
+            if self.device_grid != 1. {
+                // 分数设备像素比下按设备像素取整，结果不是 1/64 px 的整数倍，不能再量化。
+                self.border_width[i] = if self.border_style_visible[i] {
+                    crate::frame::snap_line_width(self.border_raw_width[i], self.device_grid)
+                } else {
+                    0.
+                };
+                continue;
+            }
             let w = if self.border_style_visible[i] {
                 clamp_line_width(self.border_raw_width[i])
             } else {

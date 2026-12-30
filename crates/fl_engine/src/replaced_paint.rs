@@ -131,11 +131,12 @@ pub(crate) fn paint_replaced_image(
     if !(object.width > 0. && object.height > 0.) {
         return false;
     }
+    let grid = scene.grid();
     let snap = |r: Rect| {
         if transformed {
             r
         } else {
-            crate::frame::snapped(r, 1.)
+            crate::frame::snapped(r, grid)
         }
     };
     if is_svg(src) {
