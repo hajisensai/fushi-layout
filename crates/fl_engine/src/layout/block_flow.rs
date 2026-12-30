@@ -359,7 +359,8 @@ impl<'a> LayoutContext<'a> {
                 && (!matches!(style.height, LengthOrAuto::Auto) || self.sized_column_line(id)))
             .then_some(explicit_height)
             .flatten()
-            .filter(|h| *h > 0.);
+            .filter(|h| *h > 0.)
+            .map(column_layout::fragmentainer_size);
             if has_block_child {
                 self.pending_column_height = column_height;
                 self.layout_block_children(

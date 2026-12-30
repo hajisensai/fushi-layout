@@ -634,3 +634,29 @@ fn all_break_inside_nested_auto_height_columns_keeps_a_finite_height() {
         }
     }
 }
+
+#[test]
+fn lines_taller_than_a_fractional_column_take_one_column_each() {
+    // 栏高 1.77% × 360 = 6.372px 不在 1/64 网格上，换栏后行的起点与栏顶只差舍入误差。
+    // CSS Fragmentation 3 §4.4：放不下的行留在栏顶溢出，不能在同一行之前反复断开。
+    // 块轴向左，10px 宽的列从右沿 6.372 起；栏宽 40px、栏距 10px，各栏向下错开 50px。
+    let section = ahem_columns(
+        "writing-mode:vertical-rl;width:1.77%;height:90px",
+        "<p><span>aaaa</span><span>bbbb</span><span>cccc</span></p>",
+    );
+    let spans = &section.children[0].children;
+    let at: Vec<_> = spans.iter().map(|s| s.rect.y).collect();
+    assert_eq!(at, vec![0., 50., 100.]);
+    for span in spans {
+        assert!((span.rect.x + 3.628).abs() < 1. / 32., "{:?}", span.rect);
+        assert_eq!((span.rect.width, span.rect.height), (10., 40.));
+    }
+}
+
+#[test]
+fn columns_shorter_than_one_pixel_still_consume_one_pixel_each() {
+    // CSS Fragmentation 3：碎片容器的块向尺寸至少按 1px 计。3px 高的块占三栏，栏距步长 50px。
+    let section = ahem_columns("height:0.25px", "<div style='height:3px'></div>");
+    let rect = section.children[0].rect;
+    assert_eq!((rect.x, rect.width, rect.height), (0., 140., 1.));
+}

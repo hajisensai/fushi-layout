@@ -153,7 +153,7 @@ impl LayoutContext<'_> {
                 s.position == Position::Relative
                     && !matches!(s.display, Display::None | Display::Contents)
             }) {
-                let [t, r, b, l] = offsets(self.style(c), self.content_box(parent));
+                let [t, r, b, l] = self.relative_offsets(c, parent);
                 let ps = self.style(parent);
                 let (rx, ry) = axis_start(ps.writing_mode, ps.direction);
                 let shift = |start: Option<f64>, end: Option<f64>, rev: bool| {
@@ -182,6 +182,42 @@ impl LayoutContext<'_> {
                 self.position_children(child, parent, absolute, fixed);
             }
         }
+    }
+
+    /// 相对定位的四边偏移。包含块的块向尺寸由内容决定时，该轴的百分比按 `auto` 处理
+    /// （CSS 2.2 §9.3.2）；有确定值时以它为基准，不取分页后跨越空档的外接矩形。
+    fn relative_offsets(&self, id: NodeId, parent: NodeId) -> [Option<f64>; 4] {
+        let style = self.style(id);
+        let mut cb = self.content_box(parent);
+        let vertical = self.style(parent).writing_mode.is_vertical();
+        let block = if vertical {
+            self.containing_block_definite_width(id)
+        } else {
+            self.containing_block_definite_height(id)
+        };
+        if let Some(size) = block {
+            *(if vertical {
+                &mut cb.width
+            } else {
+                &mut cb.height
+            }) = size;
+        }
+        let mut sides = offsets(style, cb);
+        // 弹性与网格项目拉伸后的尺寸也算确定，但排版结束后只留在盒矩形里。
+        let item = |n: NodeId| {
+            self.box_parent(n).is_some_and(|p| {
+                let s = self.style(p);
+                s.grid.active || matches!(s.display, Display::Flex | Display::InlineFlex)
+            })
+        };
+        if block.is_none() && !item(id) && !item(parent) {
+            for i in [usize::from(vertical), usize::from(vertical) + 2] {
+                if !matches!(style.inset[i], Some(crate::style::LengthPercentage::Px(_))) {
+                    sides[i] = None;
+                }
+            }
+        }
+        sides
     }
 
     fn static_origin(&self, id: NodeId, parent: NodeId, rect: Rect) -> (f64, f64) {
