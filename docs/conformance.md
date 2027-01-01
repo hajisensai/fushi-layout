@@ -155,7 +155,7 @@ CI 实测（`.github/workflows/ci.yml`）：
 
 **PR 的跨平台检查默认在维护者 fork 上跑**。Actions 的并发名额按仓库所有者计算，主仓库同时只能跑约 20 个 job（macOS 最多 5 个），所有 PR 都在那里排队。因此：
 
-- 主仓库普通 PR 默认执行七个工作单元，跨平台部分由维护者在 fork 运行。主仓库 main 的 push、同仓 `codex/full-ci-*` 的 PR 也会执行完整检查。未涉及引擎路径的 PR 在完整检查中仍需验证 WebKit，`determinism-compare` 会注明本次跳过引擎比较的原因。
+- 主仓库普通 PR 默认执行七个工作单元，跨平台部分由维护者在 fork 运行。主仓库 main 的 push、同仓 `codex/full-ci-*` 的 PR 也会执行完整检查。未涉及引擎路径的 PR 在完整检查中仍需验证 WebKit，`determinism-compare` 会注明本次跳过引擎比较的原因。main 的 push 与上一次整轮全绿的 main 提交比较改动路径，没碰引擎路径就不跑八路跨平台，少占与 Fushi 共用的托管名额；没有这样的提交时照跑。
 - 维护者在本机用 `node tools/ci_offload.mjs push <PR 号>` 把 PR 的 head 提交指向 fork（默认 `W1ght/fushi-layout`，可用 `FL_CI_FORK` 改）的 `pr-<PR 号>` 分支，fork 的 `ci.yml` 在 push 时跑全矩阵；`node tools/ci_offload.mjs status <PR 号>` 按 PR 当前 head SHA 找 fork 上的运行，给出 `determinism-compare` 与 `webkit-host` 的结论（退出码 0 通过、1 失败、3 未跑完）。脚本只调 GitHub REST API，令牌取自本机的 `GH_TOKEN`（如 `GH_TOKEN=$(gh auth token)`），主仓库的 CI 不持有 fork 的凭据。PR 有新提交时重新 `push`。
 - **合并条件**：主仓库的必需检查通过，且维护者 fork 或主仓库同仓 `codex/full-ci-*` PR 上**同一 SHA** 的 `determinism-compare` 与 `webkit-host` 通过（`status` 退出码 0）。
 - **CI 分流与本机门负载均衡（与 Fushi 同架构）**：
@@ -169,7 +169,7 @@ CI 实测（`.github/workflows/ci.yml`）：
   - **常驻自动认领进程**：`node tools/auto_gate.mjs --enable`（或在 `<git common dir>/fl-local-gate/auto-gate.json` 写 `{"enabled": true}`），定期轮询同仓非草稿、白名单作者（`tools/gate_policy.mjs`，一律从 base 分支读取）或带 `merge-approved` 的 PR 自动拉起本机门；**fork PR 在解析 / 跳过 / 计划 / 启动四层均强制拒绝，永不自动运行**。`node tools/auto_gate.mjs --status` 查看状态。
   - **检查互不遮挡**：`rust`、`script-engine-bench`、`windows-painter`、`reference-tests` 里每个检查步骤写 `!cancelled()` 加它真正依赖的准备步骤，前一项红了后面的照常运行，一次 CI 就能看到全部失败。登记 `fl-unit/*` 仍要求整个 job 成功。
 - **Actions 缓存（全仓上限 10 GB，超额按 LRU 淘汰）**：
-  - 缓存按 ref 分桶，`refs/pull/<N>/merge` 下的只有该 PR 自己读得到。`rust-cache` 因此在 PR 上一律只读，由 main 的 push 写入（main 每次 push 跑全部 job，每种缓存都有生产方），所有 PR 共用。新加 `rust-cache` 时照写 `save-if`。
+  - 缓存按 ref 分桶，`refs/pull/<N>/merge` 下的只有该 PR 自己读得到。`rust-cache` 因此在 PR 上一律只读，由 main 的 push 写入（跨平台各路的缓存只在 main 改到引擎路径时更新，其余每次 push 都写），所有 PR 共用。新加 `rust-cache` 时照写 `save-if`。
   - `determinism-full-*`（各平台全量暂存，每次运行约 1.6 GB）由 `determinism-compare` 用完即删，并顺带删除同一 ref 上更早运行留下的。
   - `.github/workflows/pr-cleanup.yml`（`tools/pr_cleanup.mjs`）在 main 的 push、同仓 PR 关闭和每日定时对账：取消已关闭 / 已合并 PR 还在排队或运行的 CI，删掉只属于它们的缓存。`codex/full-ci-*` 的运行合并后仍会被引用，不取消。本地 `node tools/pr_cleanup.mjs --dry-run` 只列不改。
 
