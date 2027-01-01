@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // CI 的 `changes` job：判断这次改动是否需要跑跨平台确定性矩阵（determinism / determinism-android）。
 // 只有可能改变引擎输出或其构建的路径才跑；纯文档、README、conformance/hosts 或其他 CI 辅助脚本跳过。
-// main 上的 push（以及任何非 pull_request 事件）始终跑全矩阵；拿不到差异时也按「要跑」处理。
+// main 上的 push 与上一次整轮全绿的 main 提交比较；其他事件、拿不到差异时按「要跑」处理。
 //
 //   git diff --name-only -z base...head | node crates/fl_engine/scripts/determinism_paths.mjs
 //   node crates/fl_engine/scripts/determinism_paths.mjs --all
-//   变更文件列表（NUL 分隔）从标准输入读，由 workflow 生成；非 pull_request 事件或拿不到差异时
+//   变更文件列表（NUL 分隔）从标准输入读，由 workflow 生成；没有可比的提交或拿不到差异时
 //   workflow 传 `--all`，跑全矩阵。脚本本身不调用外部命令、不按参数打开文件。
 //   输出：把 `engine=true|false` 追加到 $GITHUB_OUTPUT（未设置时打印到标准输出）。
 import { isEntryPoint } from '../../../tools/entry_point.mjs';
@@ -53,7 +53,7 @@ function main() {
   let engine;
   if (files === null) {
     engine = true;
-    console.log('拿不到本次改动的文件列表（非 pull_request 事件或 git diff 失败），跑全矩阵');
+    console.log('拿不到本次改动的文件列表（没有可比的提交或 git diff 失败），跑全矩阵');
   } else {
     engine = needsDeterminism(files);
     const hit = files.filter((f) => ENGINE_PATHS.some((re) => re.test(f)));

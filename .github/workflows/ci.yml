@@ -77,12 +77,16 @@ concurrency:
 # - fork PR、dependabot PR 与 main push 一律走 `--read-only`：既不跳过也不写 `fl-unit/*` 或 `gate`。
 jobs:
   # 是否需要跑跨平台确定性矩阵：只看本 PR 改了哪些路径（crates/fl_engine/scripts/determinism_paths.mjs）。
-  # main 上的 push 始终跑；拿不到差异也按「要跑」处理。
+  # main 上的 push 与上一次整轮全绿的 main 提交比，不与前一个提交比：中间被顶掉或红了的提交也算进来，不会漏跑；
+  # 找不到那个提交、它不是本提交的祖先、拿不到差异，都按「要跑」处理。
   # 主仓库同仓 full-ci 分支可按提交直接跑跨平台检查，其余 PR 走维护者 fork。
   # 维护者把 PR head 推到 fork 的 pr-<编号> 分支，在 fork 的名额里跑（tools/ci_offload.mjs、docs/conformance.md）。
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       engine: ${{ steps.paths.outputs.engine == 'true' && steps.route.outputs.full == 'true' }}
       full: ${{ steps.route.outputs.full }}
@@ -114,8 +118,14 @@ jobs:
         id: paths
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
-          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          MAIN_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          if [ "$MAIN_PUSH" = true ]; then
+            BASE=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty') || BASE=
+            if [ -n "$BASE" ] && ! git merge-base --is-ancestor "$BASE" "$HEAD"; then BASE=; fi
+          fi
           if [ -n "$BASE" ] && git diff --name-only -z "$BASE...$HEAD" > "$RUNNER_TEMP/changed.bin"; then
             node crates/fl_engine/scripts/determinism_paths.mjs < "$RUNNER_TEMP/changed.bin"
           else

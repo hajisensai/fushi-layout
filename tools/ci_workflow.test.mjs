@@ -252,3 +252,31 @@ test('PR 收尾清理只检出 main，不用 pull_request_target，也不跑在 
   assert.ok(PR_CLEANUP_YML.includes('github.event.pull_request.head.repo.full_name == github.repository'));
   assert.match(PR_CLEANUP_YML, /run: node tools\/pr_cleanup\.mjs\r?\n/);
 });
+
+test('main push 按上一次全绿的 main 提交判断跨平台，找不到就照跑', { skip: process.platform === 'win32' }, () => {
+  const script = job('changes').split('name: 判断改动路径')[1].split('run: |\n')[1].replace(/^ {10}/gm, '');
+  const dir = mkdtempSync(resolve(tmpdir(), 'fl-changes-'));
+  try {
+    /** @param {string} name @param {string} body @returns {void} */
+    const stub = (name, body) => writeFileSync(resolve(dir, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+    stub('gh', '[ -n "$GREEN" ] && echo "$GREEN"; exit "${GH_RC:-0}"');
+    stub('git', 'if [ "$1" = merge-base ]; then exit "${ANCESTOR_RC:-0}"; fi; echo "$*" >&2; printf "docs/a.md\\0"');
+    stub('node', 'echo "node $*"');
+    /** @param {Record<string, string>} env @returns {string} */
+    const run = (env) => {
+      const r = spawnSync('bash', ['-e', '-c', script], { encoding: 'utf8', env: {
+        PATH: `${dir}:/usr/bin:/bin`, RUNNER_TEMP: dir, GITHUB_REPOSITORY: 'o/r', HEAD: 'head', BASE: '', MAIN_PUSH: 'true', ...env,
+      } });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout + r.stderr;
+    };
+    const compared = run({ GREEN: 'green' });
+    assert.match(compared, /green\.\.\.head/);
+    assert.doesNotMatch(compared, /--all/);
+    for (const env of [{ GREEN: '' }, { GREEN: 'green', ANCESTOR_RC: '1' }, { GH_RC: '1' }, { GREEN: 'green', MAIN_PUSH: 'false' }]) {
+      assert.match(run(env), /--all/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
