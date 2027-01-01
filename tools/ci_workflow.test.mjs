@@ -12,6 +12,8 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CI_YML = readFileSync(resolve(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
 const CODEOWNERS = readFileSync(resolve(REPO_ROOT, '.github/CODEOWNERS'), 'utf8');
 const LOCAL_GATE = readFileSync(resolve(REPO_ROOT, 'tools/local_gate.mjs'), 'utf8');
+const DESKTOP_ACTION = readFileSync(resolve(REPO_ROOT, '.github/actions/desktop-determinism/action.yml'), 'utf8');
+const PR_CLEANUP_YML = readFileSync(resolve(REPO_ROOT, '.github/workflows/pr-cleanup.yml'), 'utf8');
 
 /** @param {string} name @returns {string} */
 function job(name) {
@@ -196,4 +198,57 @@ test('G7：CODEOWNERS 保护关键回归清单，ci.yml 接入清单校验与阻
   assert.ok(CI_YML.includes('critical validate conformance/critical_regressions.toml'), 'ci.yml rust job 缺少 critical validate');
   assert.ok(CI_YML.includes('critical check'), 'ci.yml reference job 缺少 critical check 阻断守卫');
   assert.ok(CI_YML.includes('conformance/critical_regressions.toml'), 'ci.yml 缺少关键清单路径');
+});
+
+/** 把 job 拆成步骤文本。 @param {string} text @returns {string[]} */
+const stepsOf = (text) => text.split(/\n(?= {6}- )/).slice(1);
+
+test('rust-cache 在 PR 上一律只读：PR 桶里的缓存别的 PR 读不到，只会挤掉 main 上共用的那份', () => {
+  let count = 0;
+  for (const source of [CI_YML, DESKTOP_ACTION]) {
+    for (const step of source.split(/\n(?=\s+- )/).filter((s) => s.includes('uses: Swatinem/rust-cache@'))) {
+      count += 1;
+      assert.match(step, /save-if: (?:false|\$\{\{ github\.event_name != 'pull_request' \}\})(?:\r?\n|$)/, step);
+    }
+  }
+  assert.ok(count >= 9, `预期至少 9 处 rust-cache，实际 ${count}`);
+});
+
+test('同一份锁定字体每个系统只存一个缓存键', () => {
+  const keys = new Set([...CI_YML.matchAll(/key: (fonts-.*)/g)].map((m) => m[1].trim()));
+  assert.deepEqual([...keys], ["fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}"]);
+});
+
+test('检查互不遮挡：前一项检查红了，后面的检查仍运行，登记绿单元仍要求全部成功', () => {
+  for (const name of ['rust', 'script-engine-bench', 'windows-painter', 'reference-tests']) {
+    const steps = stepsOf(job(name));
+    const ready = steps.findIndex((s) => /\n\s+id: ready\r?\n/.test(s));
+    const post = steps.findIndex((s) => s.includes('name: 登记工作单元已绿'));
+    assert.ok(ready > 0 && post > ready + 1, `${name} 缺少就绪标记或登记步骤`);
+    const seen = new Set(['ready']);
+    for (const step of steps.slice(ready + 1, post)) {
+      const cond = /if: \$\{\{ !cancelled\(\) && (.+) \}\}/.exec(step)?.[1];
+      assert.ok(cond, `${name} 的步骤会被前面的失败跳过：\n${step}`);
+      for (const part of cond.split(' && ')) {
+        const id = /^steps\.(\w+)\.outcome == 'success'$/.exec(part)?.[1];
+        assert.ok(id && seen.has(id), `${name} 的步骤依赖了不存在或排在后面的步骤：${part}`);
+      }
+      const id = /(?:^\s+- |\n\s+)id: (\w+)/.exec(step)?.[1];
+      if (id) seen.add(id);
+    }
+    assert.match(steps[post], /if: \$\{\{ success\(\) &&/);
+  }
+});
+
+test('每个 job 都有超时，挂住时不会占用托管名额到默认的 6 小时', () => {
+  const names = [...CI_YML.slice(CI_YML.indexOf('\njobs:')).matchAll(/\n {2}([\w-]+):\r?\n/g)].map((m) => m[1]);
+  assert.ok(names.length >= 15);
+  for (const name of names) assert.match(job(name), /\n {4}timeout-minutes: \d+/, `${name} 缺少 timeout-minutes`);
+});
+
+test('PR 收尾清理只检出 main，不用 pull_request_target，也不跑在 fork PR 的只读令牌上', () => {
+  assert.doesNotMatch(PR_CLEANUP_YML, /^\s+pull_request_target:/m);
+  assert.match(PR_CLEANUP_YML, /\n\s+ref: main\r?\n\s+persist-credentials: false/);
+  assert.ok(PR_CLEANUP_YML.includes('github.event.pull_request.head.repo.full_name == github.repository'));
+  assert.match(PR_CLEANUP_YML, /run: node tools\/pr_cleanup\.mjs\r?\n/);
 });

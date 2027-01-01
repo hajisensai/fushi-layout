@@ -66,3 +66,9 @@ usvg = { path = "third_party/usvg" }
 # 优化级别：浮点确定性由 build.rs 固定的 /fp:precise、-ffp-contract=off 等选项保证，与发布构建一致。
 [profile.dev.package.rquickjs-sys]
 opt-level = 3
+
+# `cargo test` 按 opt-level 1 编译：排版单测要跑大量整页布局，未优化时测试运行远慢于编译。
+# fl_engine 与 fl_host 的单测实测（i5-12600KF，2026-12-30）：运行 253 秒降到 30 秒，冷编 79 秒升到 151 秒。
+# 只改优化级别：debug 断言与溢出检查照旧开着；浮点结果不随优化级别变（见 docs/conformance.md「跨平台确定性」）。
+[profile.test]
+opt-level = 1

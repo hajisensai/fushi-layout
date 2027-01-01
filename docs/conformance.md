@@ -167,6 +167,11 @@ CI 实测（`.github/workflows/ci.yml`）：
     - 全部 7 个单元在 `HEAD^{tree}` 上全绿后，先观察到全绿的一侧写入统一门禁 `gate = success`（托管 `gate-status` 绝不检出 PR 代码）。若仓库 ruleset 切为单状态 `gate`（或传 `--cancel-hosted`），本机门写完 `gate = success` 后顺手取消同分支还在排队的托管 run 腾队列；在 ruleset 仍要求 `rust` / `reference` 期间默认不取消，托管读到 `fl-unit/*` 后数秒绿检。
   - **手动跑本机门**：`node tools/local_gate.mjs --pr=<PR 号>`（支持 `--only=...`、`--dry-run`、`--no-status`、`--wsl-distro=fl-local-ref`、`--jobs=4`）。
   - **常驻自动认领进程**：`node tools/auto_gate.mjs --enable`（或在 `<git common dir>/fl-local-gate/auto-gate.json` 写 `{"enabled": true}`），定期轮询同仓非草稿、白名单作者（`tools/gate_policy.mjs`，一律从 base 分支读取）或带 `merge-approved` 的 PR 自动拉起本机门；**fork PR 在解析 / 跳过 / 计划 / 启动四层均强制拒绝，永不自动运行**。`node tools/auto_gate.mjs --status` 查看状态。
+  - **检查互不遮挡**：`rust`、`script-engine-bench`、`windows-painter`、`reference-tests` 里每个检查步骤写 `!cancelled()` 加它真正依赖的准备步骤，前一项红了后面的照常运行，一次 CI 就能看到全部失败。登记 `fl-unit/*` 仍要求整个 job 成功。
+- **Actions 缓存（全仓上限 10 GB，超额按 LRU 淘汰）**：
+  - 缓存按 ref 分桶，`refs/pull/<N>/merge` 下的只有该 PR 自己读得到。`rust-cache` 因此在 PR 上一律只读，由 main 的 push 写入（main 每次 push 跑全部 job，每种缓存都有生产方），所有 PR 共用。新加 `rust-cache` 时照写 `save-if`。
+  - `determinism-full-*`（各平台全量暂存，每次运行约 1.6 GB）由 `determinism-compare` 用完即删，并顺带删除同一 ref 上更早运行留下的。
+  - `.github/workflows/pr-cleanup.yml`（`tools/pr_cleanup.mjs`）在 main 的 push、同仓 PR 关闭和每日定时对账：取消已关闭 / 已合并 PR 还在排队或运行的 CI，删掉只属于它们的缓存。`codex/full-ci-*` 的运行合并后仍会被引用，不取消。本地 `node tools/pr_cleanup.mjs --dry-run` 只列不改。
 
 每一路先跑 `cargo test -p fl_script --test script_tests math_functions_use_deterministic_libm -- --exact`（并检查确实执行了 1 个测试，避免过滤后 0 个也显示绿），再用默认后端与 `directwrite` 两种后端，对 `conformance/corpus` 与 `crates/fl_engine/tests/corpus` 的全部用例 × 核心矩阵三组组合输出上面四种产物（`crates/fl_engine/scripts/determinism_dump.mjs`，不提取参考端；请求里的路径相对仓库根，同一批请求可以转发到设备上执行）。各路只上传每个文件的 SHA-256 摘要，全量产物暂存在本次运行专用的缓存里；`determinism-compare` job（上游任何一路没成功也会运行并显式判红）先比较八份摘要，不一致时才取回全量产物逐字节比较，列出文件和首处差异、上传不一致的文件后判红。`crates/fl_engine/tests/corpus/determinism-*.html` 与 `conformance/corpus/dict/mdx/script-math-sizes.html`、`script-math-tanh.html` 专门覆盖超越函数会进入输出的路径：角度渐变、波浪线、`oblique` 角度、`hue-rotate`、`rotate` 变换、内联 SVG 的圆 / 椭圆 / 圆角矩形 / `A` 弧线 / `rotate` 与 `skew` 变换 / 曲线描边、SVG 图片里的 `feColorMatrix` / `feComponentTransfer` / 光照滤镜与 `color-dodge` / `color-burn` 混合，CSS `filter` 的模糊 / 投影 / 颜色矩阵、`backdrop-filter`、`mix-blend-mode` 与 `url()` 引用的 SVG 滤镜，以及词典脚本里平台 C 库与 fdlibm 系实现末位可能不同的 `Math` 输入。
 
