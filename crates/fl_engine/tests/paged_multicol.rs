@@ -91,6 +91,48 @@ fn only_remaining_space_on_first_page_and_following_sibling_uses_last_row() {
 }
 
 #[test]
+fn empty_prefix_does_not_split_the_first_avoid_block() {
+    let header = "<header style='height:80px'></header>";
+    for (before, prefix) in [
+        (header, "<aside style='height:0'></aside>"),
+        (header, "<aside></aside><article><aside></aside></article>"),
+        (
+            "",
+            "<article><h2 style='column-span:all;height:80px;margin:0'></h2></article>",
+        ),
+    ] {
+        let out = pages(
+            "p{margin:0;block-size:30px;break-inside:avoid}",
+            &format!("{before}<section>{prefix}<p></p></section>"),
+        );
+        let section = out.output.layout_dump.root.children[1]
+            .children
+            .last()
+            .unwrap();
+        let p = section.children.last().unwrap();
+        assert_eq!(
+            (p.rect.x, p.rect.y, p.rect.width, p.rect.height),
+            (200., 0., 100., 30.),
+            "{prefix} {:?}",
+            p.fragments
+        );
+        assert_eq!(out.pages.len(), 2);
+    }
+}
+
+#[test]
+fn empty_prefix_respects_a_forced_page_break() {
+    let out = pages(
+        "p{margin:0;block-size:30px;break-inside:avoid;break-before:page}",
+        "<header style='height:80px'></header><section><aside></aside><p></p></section>",
+    );
+    let children = &out.output.layout_dump.root.children[1].children[1].children;
+    assert_eq!((children[0].rect.x, children[0].rect.y), (0., 80.));
+    assert_eq!((children[1].rect.x, children[1].rect.y), (200., 0.));
+    assert_eq!(out.pages.len(), 2);
+}
+
+#[test]
 fn rtl_resets_to_inline_start_on_leftward_pages() {
     let out = pages("html{direction:rtl}section{column-fill:auto}", &blocks(12));
     assert_eq!(out.pages.len(), 2);

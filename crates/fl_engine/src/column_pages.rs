@@ -774,8 +774,9 @@ impl LayoutContext<'_> {
         }
     }
 
-    pub(super) fn first_column_extent(&self, id: NodeId, wm: WritingMode) -> f64 {
-        let flow = Flow::of(wm);
+    pub(super) fn first_column_extent(&self, id: NodeId, cols: Columns<'_>) -> f64 {
+        let flow = cols.flow;
+        let wm = cols.wm;
         let Some(&r) = self.box_rects.get(&id) else {
             return 0.;
         };
@@ -788,9 +789,26 @@ impl LayoutContext<'_> {
         {
             return flow.size(r);
         }
-        if let Some(first) = self.column_blocks(id).and_then(|v| v.first().copied()) {
-            if let Some(&child) = self.box_rects.get(&first) {
-                return flow.start(child) - flow.start(r) + self.first_column_extent(first, wm);
+        if let Some(blocks) = self.column_blocks(id) {
+            // §2.2：零块尺寸的空盒（包括跨栏祖先的空末片）没有占用首排。
+            // 沿流查找实际起排的内容，保留其原始偏移，遇强制分页则本排到此为止。
+            let mut previous = None;
+            for child in blocks {
+                let Some(&rect) = self.box_rects.get(&child) else {
+                    continue;
+                };
+                if let Some(prev) = previous.replace(child) {
+                    let at = self
+                        .break_after(prev, cols)
+                        .join(self.break_before(child, cols));
+                    if self.forces_page(prev, child, cols, at) || at == BreakBetween::All {
+                        break;
+                    }
+                }
+                let extent = self.first_column_extent(child, cols);
+                if flow.size(rect) > 0. || extent > 0. {
+                    return flow.start(rect) - flow.start(r) + extent;
+                }
             }
         }
         let first = self
