@@ -1413,7 +1413,7 @@ fn western_hyphenate_limit_lines_prevents_ladders_and_greek_uppercase_preserves_
     // 2. 希腊语 `lang="el"` + `text-transform: uppercase`：去除重音 tonos 并为二合元音补足分音符。
     let mapped = transform_text_node(
         &segment_graphemes("καλημέρα μαΐου άυλος"),
-        TextTransform::Uppercase,
+        TextTransform::UPPERCASE,
         Some("el"),
     )
     .concat();
@@ -2394,7 +2394,7 @@ fn western_language_case_mapping_and_optical_margin_hanging_punctuation() {
     assert_eq!(
         transform_text_node(
             &segment_graphemes("\u{00CC} \u{00CD} \u{0128} I\u{0301} J\u{0301} \u{012E}\u{0301}"),
-            TextTransform::Lowercase,
+            TextTransform::LOWERCASE,
             Some("lt"),
         )
         .concat(),
@@ -2403,7 +2403,7 @@ fn western_language_case_mapping_and_optical_margin_hanging_punctuation() {
     assert_eq!(
         transform_text_node(
             &segment_graphemes("i\u{0307} j\u{0307} i\u{0307}\u{0301}"),
-            TextTransform::Uppercase,
+            TextTransform::UPPERCASE,
             Some("lt"),
         )
         .concat(),
@@ -4813,6 +4813,112 @@ fn acceptable_hyphen_still_precludes_emergency_breaks() {
     );
     let css = "width:160px;overflow-wrap:anywhere;hyphenate-limit-last:always";
     assert_eq!(optimal_rows(&text, css), ["aaa", "a"]);
+}
+
+#[test]
+fn text_transform_multi_keyword_combinations_render_identically_to_literal() {
+    let Some(fonts) = conformance_fonts_dir() else {
+        return;
+    };
+    let render_ids = |html: &str| {
+        let out = render_html(
+            html,
+            &fonts,
+            &base_options("spec/text-transform-multi.html"),
+        )
+        .unwrap();
+        glyph_ids_with_color(&out.display_list, [0x11, 0x22, 0x33, 0xff])
+    };
+    let page = |lang: &str, style: &str, body: &str| {
+        format!(
+            r#"<!doctype html><html lang="{lang}"><link rel="stylesheet" href="fonts.css">
+            <style>
+                body {{ margin: 0; font: 20px/1.5 var(--fl-font-japanese); }}
+                p, li {{ margin: 0; color: #112233; }}
+                {style}
+            </style><body>{body}</body></html>"#
+        )
+    };
+
+    // #502 最小复现：uppercase full-width（及任意关键字顺序）产出全角大写。
+    let lit_upper_fw = render_ids(&page("ja", "", "<p>ＡＢＣ</p>"));
+    assert_eq!(lit_upper_fw.len(), 3);
+    assert_ne!(render_ids(&page("ja", "", "<p>abc</p>")), lit_upper_fw);
+    for decl in [
+        "uppercase full-width",
+        "full-width uppercase",
+        "uppercase -epub-fullwidth",
+    ] {
+        let got = render_ids(&page(
+            "ja",
+            &format!("p {{ text-transform: {decl}; }}"),
+            "<p>abc</p>",
+        ));
+        assert_eq!(got, lit_upper_fw, "text-transform: {decl}");
+    }
+
+    // lowercase full-width 与 capitalize full-width。
+    assert_eq!(
+        render_ids(&page(
+            "ja",
+            "p { text-transform: lowercase full-width; }",
+            "<p>AbC</p>"
+        )),
+        render_ids(&page("ja", "", "<p>ａｂｃ</p>")),
+        "lowercase full-width"
+    );
+    assert_eq!(
+        render_ids(&page(
+            "ja",
+            "p { text-transform: capitalize full-width; }",
+            "<p>hello world</p>"
+        )),
+        render_ids(&page("ja", "", "<p>Ｈｅｌｌｏ Ｗｏｒｌｄ</p>")),
+        "capitalize full-width"
+    );
+
+    // 三关键字组合：uppercase + full-width + full-size-kana（顺序无关）及 ::first-line。
+    let lit_triple = render_ids(&page("ja", "", "<p>ＡＢＣあツ</p>"));
+    assert_eq!(
+        render_ids(&page(
+            "ja",
+            "p { text-transform: full-size-kana full-width uppercase; }",
+            "<p>abcぁｯ</p>"
+        )),
+        lit_triple,
+        "triple combination"
+    );
+    assert_eq!(
+        render_ids(&page(
+            "ja",
+            "p::first-line { text-transform: uppercase full-width full-size-kana; }",
+            "<p>abcぁｯ</p>"
+        )),
+        lit_triple,
+        "::first-line multi-keyword"
+    );
+
+    // <ruby> 直接文本子节点同样支持多关键字组合（含 capitalize + full-width）。
+    assert_eq!(
+        render_ids(&page(
+            "ja",
+            "ruby { text-transform: capitalize full-width; }",
+            "<p><ruby>abc<rt>ぁ</rt></ruby></p>"
+        )),
+        render_ids(&page("ja", "", "<p><ruby>Ａｂｃ<rt>ぁ</rt></ruby></p>")),
+        "ruby direct text capitalize full-width"
+    );
+
+    // 非法多关键字组合整条丢弃，回退到先前合法声明。
+    assert_eq!(
+        render_ids(&page(
+            "ja",
+            "p { text-transform: uppercase; text-transform: uppercase lowercase; }",
+            "<p>abc</p>"
+        )),
+        render_ids(&page("ja", "", "<p>ABC</p>")),
+        "invalid combination must be ignored"
+    );
 }
 
 #[path = "typography_specs/line_solver.rs"]

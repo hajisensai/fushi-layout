@@ -39,7 +39,7 @@ use unicode_ccc::{get_canonical_combining_class, CanonicalCombiningClass};
 use crate::fonts::{
     EmojiPresentation, FontRegistry, HanKerningFontData, HanPunctClass, LoadedFont,
 };
-use crate::style::{Direction, LineBreak, TextTransform, WhiteSpace, WordBreak};
+use crate::style::{Direction, LineBreak, TextCaseTransform, TextTransform, WhiteSpace, WordBreak};
 use crate::vertical_orientation::{vertical_orientation, VerticalOrientation};
 
 /// 一个原始 DOM 文本节点切分出的单个扩展字素簇（对应 `fl_tree::Cluster`）。
@@ -312,30 +312,53 @@ fn is_emoji_unit_without_full_width(cluster: &str) -> bool {
         && sets::emoji().contains(base)
 }
 
-/// 按 CSS `text-transform` 与语言转换单个字素簇，含土耳其语/阿塞拜疆语、立陶宛语及日文全角/大字假名映射。
+/// 把字符串中的窄字符按 CSS Text 3 §2.1 `full-width` 映射为全角对应字符，
+/// 在 Exact 度量模式下保留无全角形式的表情/键帽排印单位不变。
+fn apply_full_width(text: &str) -> String {
+    let exact = crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
+    if text.is_ascii() || !exact {
+        return text.chars().map(to_full_width_char).collect();
+    }
+    let mut out = String::with_capacity(text.len());
+    for pair in grapheme_boundaries(text).windows(2) {
+        let cluster = &text[pair[0]..pair[1]];
+        if is_emoji_unit_without_full_width(cluster) {
+            out.push_str(cluster);
+        } else {
+            out.extend(cluster.chars().map(to_full_width_char));
+        }
+    }
+    out
+}
+
+/// 按 CSS Text 3 §2.1 `text-transform` 与语言依次应用大小写、全角与大字假名转换，
+/// 含土耳其语/阿塞拜疆语、立陶宛语及日文全角/大字假名映射。
+///
+/// 顺序为大小写映射（`uppercase` / `lowercase`）→ `full-width` → `full-size-kana`；
+/// `capitalize` 依赖跨簇词界，此处不改大小写，仍会叠加 `full-width` / `full-size-kana`。
 pub fn apply_text_transform(text: &str, transform: TextTransform, lang: Option<&str>) -> String {
     let is_turkic = primary_lang_is(lang, "tr") || primary_lang_is(lang, "az");
     let is_lithuanian = is_lithuanian_lang(lang);
-    match transform {
-        TextTransform::None => text.to_owned(),
-        TextTransform::Uppercase => {
+    let mut out = match transform.case {
+        TextCaseTransform::None | TextCaseTransform::Capitalize => text.to_owned(),
+        TextCaseTransform::Uppercase => {
             if is_turkic {
-                let mut out = String::with_capacity(text.len());
+                let mut mapped = String::with_capacity(text.len());
                 for ch in text.chars() {
                     if ch == 'i' {
-                        out.push('İ');
+                        mapped.push('İ');
                     } else {
-                        out.extend(ch.to_uppercase());
+                        mapped.extend(ch.to_uppercase());
                     }
                 }
-                out
+                mapped
             } else if is_lithuanian {
                 lithuanian_uppercase(text)
             } else {
                 text.to_uppercase()
             }
         }
-        TextTransform::Lowercase => {
+        TextCaseTransform::Lowercase => {
             if is_turkic {
                 turkic_lowercase(text)
             } else if is_lithuanian {
@@ -344,26 +367,14 @@ pub fn apply_text_transform(text: &str, transform: TextTransform, lang: Option<&
                 text.to_lowercase()
             }
         }
-        TextTransform::Capitalize => text.to_owned(),
-        TextTransform::FullWidth => {
-            let exact =
-                crate::glyph_metrics::backend() == crate::glyph_metrics::GlyphMetricsBackend::Exact;
-            if text.is_ascii() || !exact {
-                return text.chars().map(to_full_width_char).collect();
-            }
-            let mut out = String::with_capacity(text.len());
-            for pair in grapheme_boundaries(text).windows(2) {
-                let cluster = &text[pair[0]..pair[1]];
-                if is_emoji_unit_without_full_width(cluster) {
-                    out.push_str(cluster);
-                } else {
-                    out.extend(cluster.chars().map(to_full_width_char));
-                }
-            }
-            out
-        }
-        TextTransform::FullSizeKana => text.chars().map(to_full_size_kana_char).collect(),
+    };
+    if transform.full_width {
+        out = apply_full_width(&out);
     }
+    if transform.full_size_kana {
+        out = out.chars().map(to_full_size_kana_char).collect();
+    }
+    out
 }
 
 /// 按原文的 UTF-8 字节位置标记词界，避免大小写映射改变后续偏移。
@@ -399,7 +410,7 @@ pub fn capitalize_cluster(text: &str, continues_word: bool, lang: Option<&str>) 
     let Some(first) = chars.next() else {
         return String::new();
     };
-    let mut out = apply_text_transform(&first.to_string(), TextTransform::Uppercase, lang);
+    let mut out = apply_text_transform(&first.to_string(), TextTransform::UPPERCASE, lang);
     let rest = chars.as_str();
     if is_lithuanian_lang(lang) && sets::soft_dotted().contains(first) {
         let mut after_soft_dotted = true;
@@ -1713,8 +1724,8 @@ mod tests {
         use crate::style::TextTransform;
 
         for lang in ["lt", "lt-LT", "LT"] {
-            let lo = |s| apply_text_transform(s, TextTransform::Lowercase, Some(lang));
-            let up = |s| apply_text_transform(s, TextTransform::Uppercase, Some(lang));
+            let lo = |s| apply_text_transform(s, TextTransform::LOWERCASE, Some(lang));
+            let up = |s| apply_text_transform(s, TextTransform::UPPERCASE, Some(lang));
             assert_eq!(lo("\u{00CC}"), "i\u{0307}\u{0300}");
             assert_eq!(lo("\u{00CD}"), "i\u{0307}\u{0301}");
             assert_eq!(lo("\u{0128}"), "i\u{0307}\u{0303}");
@@ -1742,11 +1753,11 @@ mod tests {
         }
         // 非立陶宛语保持标准 Unicode 映射。
         assert_eq!(
-            apply_text_transform("\u{00CC}", TextTransform::Lowercase, Some("en")),
+            apply_text_transform("\u{00CC}", TextTransform::LOWERCASE, Some("en")),
             "\u{00EC}"
         );
         assert_eq!(
-            apply_text_transform("i\u{0307}", TextTransform::Uppercase, Some("en")),
+            apply_text_transform("i\u{0307}", TextTransform::UPPERCASE, Some("en")),
             "I\u{0307}"
         );
     }
@@ -1841,26 +1852,30 @@ mod tests {
 
         // ASCII 空格与可打印字符转全角（W3C css-epub-text-transform 竖排直立场景）。
         assert_eq!(
-            apply_text_transform("123456abcdef !~", TextTransform::FullWidth, Some("ja")),
+            apply_text_transform("123456abcdef !~", TextTransform::FULL_WIDTH, Some("ja")),
             "１２３４５６ａｂｃｄｅｆ\u{3000}！～"
         );
         // 半角标点、半角片假名、浊音半浊音记号。
         assert_eq!(
-            apply_text_transform("｡｢｣､･ｦｧｨｩｪｫｬｭｮｯｰｱｶﾀﾅﾊﾏﾔﾗﾜﾝﾞﾟ", TextTransform::FullWidth, None),
+            apply_text_transform(
+                "｡｢｣､･ｦｧｨｩｪｫｬｭｮｯｰｱｶﾀﾅﾊﾏﾔﾗﾜﾝﾞﾟ",
+                TextTransform::FULL_WIDTH,
+                None
+            ),
             "。「」、・ヲァィゥェォャュョッーアカタナハマヤラワン\u{3099}\u{309A}"
         );
         // 半角货币/符号与框线箭头图形。
         assert_eq!(
             apply_text_transform(
                 "¢£¬¯¦¥₩\u{FFE8}\u{FFE9}\u{FFEA}\u{FFEB}\u{FFEC}\u{FFED}\u{FFEE}",
-                TextTransform::FullWidth,
+                TextTransform::FULL_WIDTH,
                 None
             ),
             "￠￡￢￣￤￥￦│←↑→↓■○"
         );
         // 汉字及非映射字符保持原样。
         assert_eq!(
-            apply_text_transform("漢字あア", TextTransform::FullWidth, None),
+            apply_text_transform("漢字あア", TextTransform::FULL_WIDTH, None),
             "漢字あア"
         );
 
@@ -1877,7 +1892,7 @@ mod tests {
             ("ｶﾞ", "カ\u{3099}"),
         ] {
             assert_eq!(
-                apply_text_transform(text, TextTransform::FullWidth, None),
+                apply_text_transform(text, TextTransform::FULL_WIDTH, None),
                 wide,
                 "{text}"
             );
@@ -1887,7 +1902,7 @@ mod tests {
         assert_eq!(
             apply_text_transform(
                 "ぁぃぅぇぉっゃゅょゎゕゖ",
-                TextTransform::FullSizeKana,
+                TextTransform::FULL_SIZE_KANA,
                 Some("ja")
             ),
             "あいうえおつやゆよわかけ"
@@ -1895,7 +1910,7 @@ mod tests {
         assert_eq!(
             apply_text_transform(
                 "ァィゥェォッャュョヮヵヶ",
-                TextTransform::FullSizeKana,
+                TextTransform::FULL_SIZE_KANA,
                 Some("ja")
             ),
             "アイウエオツヤユヨワカケ"
@@ -1903,19 +1918,50 @@ mod tests {
         assert_eq!(
             apply_text_transform(
                 "ㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ",
-                TextTransform::FullSizeKana,
+                TextTransform::FULL_SIZE_KANA,
                 Some("ja")
             ),
             "クシストヌハヒフヘホムラリルレロ"
         );
         assert_eq!(
-            apply_text_transform("ｧｨｩｪｫｯｬｭｮ", TextTransform::FullSizeKana, Some("ja")),
+            apply_text_transform("ｧｨｩｪｫｯｬｭｮ", TextTransform::FULL_SIZE_KANA, Some("ja")),
             "ｱｲｳｴｵﾂﾔﾕﾖ"
         );
         // 大字假名与非假名字符保持不变。
         assert_eq!(
-            apply_text_transform("あアABC123", TextTransform::FullSizeKana, None),
+            apply_text_transform("あアABC123", TextTransform::FULL_SIZE_KANA, None),
             "あアABC123"
+        );
+
+        // CSS Text 3 §2.1 多关键字组合：大小写先于全角生效，全角与大字假名同时生效。
+        let upper_fw = TextTransform::parse("uppercase full-width").unwrap();
+        assert_eq!(apply_text_transform("abc", upper_fw, None), "ＡＢＣ");
+        assert_eq!(
+            apply_text_transform("ß ﬁ", upper_fw, None),
+            "ＳＳ\u{3000}ＦＩ"
+        );
+        assert_eq!(
+            apply_text_transform("istanbul", upper_fw, Some("tr")),
+            "İＳＴＡＮＢＵＬ"
+        );
+        assert_eq!(
+            apply_text_transform("i\u{0307}", upper_fw, Some("lt")),
+            "Ｉ"
+        );
+
+        let lower_fw = TextTransform::parse("full-width lowercase").unwrap();
+        assert_eq!(apply_text_transform("ABC!", lower_fw, None), "ａｂｃ！");
+
+        let fw_kana = TextTransform::parse("full-width full-size-kana").unwrap();
+        assert_eq!(
+            apply_text_transform("ｧｨｩｪｫｯｬｭｮ ぁっ", fw_kana, Some("ja")),
+            "アイウエオツヤユヨ\u{3000}あつ"
+        );
+
+        let all_three = TextTransform::parse("full-size-kana full-width uppercase").unwrap();
+        assert_eq!(
+            apply_text_transform("abc ｧぁ", all_three, Some("ja")),
+            "ＡＢＣ\u{3000}アあ"
         );
     }
 

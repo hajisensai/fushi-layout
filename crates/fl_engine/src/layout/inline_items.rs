@@ -217,7 +217,7 @@ impl<'a> LayoutContext<'a> {
                 s.hyphens,
             )
         };
-        let lang = (text_transform != TextTransform::None)
+        let lang = (!text_transform.is_none())
             .then(|| self.dom.effective_lang(elem_id))
             .flatten();
         for &child in children {
@@ -421,15 +421,16 @@ impl<'a> LayoutContext<'a> {
                         );
                         continue;
                     }
-                    let boundaries = (text_transform == TextTransform::Capitalize).then(|| {
-                        let previous = match items.last().map(|item| &item.payload) {
-                            Some(InlinePayload::Atomic { elem_id }) => {
-                                self.trailing_text_char(*elem_id)
-                            }
-                            _ => buf.chars().next_back(),
-                        };
-                        capitalize_boundaries(text, previous)
-                    });
+                    let boundaries =
+                        (text_transform.case == TextCaseTransform::Capitalize).then(|| {
+                            let previous = match items.last().map(|item| &item.payload) {
+                                Some(InlinePayload::Atomic { elem_id }) => {
+                                    self.trailing_text_char(*elem_id)
+                                }
+                                _ => buf.chars().next_back(),
+                            };
+                            capitalize_boundaries(text, previous)
+                        });
                     let Some(tc) = self.text_clusters.get_mut(&child) else {
                         continue;
                     };
@@ -438,12 +439,11 @@ impl<'a> LayoutContext<'a> {
                     let slices = &tc.slices;
                     // 大小写映射有跨字素簇的上下文（Final_Sigma、希腊语大写），按整个文本节点映射。
                     // 无大小写变换时直接借用原始字素文本，省去整节点 Vec<String> 分配。
-                    let mut mapped =
-                        if boundaries.is_some() || text_transform == TextTransform::None {
-                            Vec::new()
-                        } else {
-                            transform_text_node(slices, text_transform, lang.as_deref())
-                        };
+                    let mut mapped = if boundaries.is_some() || text_transform.is_none() {
+                        Vec::new()
+                    } else {
+                        transform_text_node(slices, text_transform, lang.as_deref())
+                    };
                     for (cluster_idx, slice) in slices.iter().enumerate() {
                         let is_ws = slice
                             .text
@@ -510,25 +510,29 @@ impl<'a> LayoutContext<'a> {
                         }
                         *prev_was_space = false;
                         let is_shy = slice.text == "\u{00AD}";
-                        let transformed: std::borrow::Cow<'_, str> =
-                            if let Some(starts) = &boundaries {
-                                let is_start = starts.contains(&slice.byte_start)
-                                    || crate::case_map::is_dutch_ij_second(
-                                        slices,
-                                        cluster_idx,
-                                        starts,
-                                        lang.as_deref(),
-                                    );
-                                std::borrow::Cow::Owned(capitalize_cluster(
-                                    &slice.text,
-                                    !is_start,
+                        let transformed: std::borrow::Cow<'_, str> = if let Some(starts) =
+                            &boundaries
+                        {
+                            let is_start = starts.contains(&slice.byte_start)
+                                || crate::case_map::is_dutch_ij_second(
+                                    slices,
+                                    cluster_idx,
+                                    starts,
                                     lang.as_deref(),
-                                ))
-                            } else if text_transform == TextTransform::None {
-                                std::borrow::Cow::Borrowed(slice.text.as_str())
-                            } else {
-                                std::borrow::Cow::Owned(std::mem::take(&mut mapped[cluster_idx]))
-                            };
+                                );
+                            let mut out =
+                                capitalize_cluster(&slice.text, !is_start, lang.as_deref());
+                            let post = text_transform.without_case();
+                            if !post.is_none() {
+                                out =
+                                    crate::text::apply_text_transform(&out, post, lang.as_deref());
+                            }
+                            std::borrow::Cow::Owned(out)
+                        } else if text_transform.is_none() {
+                            std::borrow::Cow::Borrowed(slice.text.as_str())
+                        } else {
+                            std::borrow::Cow::Owned(std::mem::take(&mut mapped[cluster_idx]))
+                        };
                         // break-all 下 SA 字素簇内每个标量前都是断行机会（Blink 类对表）。
                         // 拆成多个行内项，同一行上的片段仍合并整形；窄行里取用哪一个由
                         // `overflow_break_floor` 按字形簇判定。
@@ -1796,8 +1800,24 @@ impl<'a> LayoutContext<'a> {
                         }
                         None => continue,
                     };
-                    let mut mapped =
-                        transform_text_node(&slices, ruby_style.text_transform, lang.as_deref());
+                    let mut mapped = if ruby_style.text_transform.case
+                        == TextCaseTransform::Capitalize
+                    {
+                        let text = match &self.dom.node(child).kind {
+                            NodeKind::Text(t) => t.as_str(),
+                            _ => "",
+                        };
+                        let starts = capitalize_boundaries(text, base_buf.chars().next_back());
+                        let mut out = crate::case_map::capitalize_text_node(
+                            &slices,
+                            &starts,
+                            lang.as_deref(),
+                        );
+                        crate::case_map::apply_width_and_kana(&mut out, ruby_style.text_transform);
+                        out
+                    } else {
+                        transform_text_node(&slices, ruby_style.text_transform, lang.as_deref())
+                    };
                     for (cluster_idx, slice) in slices.iter().enumerate() {
                         let is_ws = slice
                             .text

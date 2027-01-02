@@ -15,7 +15,7 @@ use crate::text::ShapedRun;
 use crate::writing_modes::reorder_visual;
 
 use crate::{
-    style::{generated::Piece, image_style::ImageValue, TextTransform},
+    style::{generated::Piece, image_style::ImageValue, TextCaseTransform},
     writing_modes::{self, FontBaseline},
 };
 
@@ -88,14 +88,20 @@ struct Content<'a> {
 
 impl<'a> Content<'a> {
     fn push_text(&mut self, text: &str, style: &ComputedStyle, lang: Option<&str>) {
-        if style.text_transform == TextTransform::None {
+        if style.text_transform.is_none() {
             self.text.push_str(text);
         } else {
-            for part in crate::case_map::transform_text_node(
-                &crate::text::segment_graphemes(text),
-                style.text_transform,
-                lang,
-            ) {
+            let slices = crate::text::segment_graphemes(text);
+            let mapped = if style.text_transform.case == TextCaseTransform::Capitalize {
+                let starts =
+                    crate::text::capitalize_boundaries(text, self.text.chars().next_back());
+                let mut out = crate::case_map::capitalize_text_node(&slices, &starts, lang);
+                crate::case_map::apply_width_and_kana(&mut out, style.text_transform);
+                out
+            } else {
+                crate::case_map::transform_text_node(&slices, style.text_transform, lang)
+            };
+            for part in mapped {
                 self.text.push_str(&part);
             }
         }

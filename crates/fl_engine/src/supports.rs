@@ -181,16 +181,7 @@ fn claimed(name: &str, raw: &str, lower: &str) -> Option<bool> {
         "ruby-position" | "-epub-ruby-position" | "-webkit-ruby-position" => {
             super::parse_ruby_position(lower).is_some()
         }
-        "text-transform" => matches!(
-            lower,
-            "none"
-                | "uppercase"
-                | "lowercase"
-                | "capitalize"
-                | "full-width"
-                | "-epub-fullwidth"
-                | "full-size-kana"
-        ),
+        "text-transform" => super::TextTransform::parse(raw).is_some(),
         // CSS Text 4 中日文间距属性与 `text-spacing` 简写。
         "text-spacing" => super::parse_text_spacing_shorthand(lower).is_some(),
         "text-spacing-trim" => {
@@ -695,11 +686,21 @@ mod tests {
             assert!(!enabled(&format!("({prop}: 2)")));
         }
 
-        // text-transform 新取值
+        // text-transform 单值与多关键字组合
         assert!(enabled("(text-transform: full-width)"));
         assert!(enabled("(text-transform: -epub-fullwidth)"));
         assert!(enabled("(text-transform: full-size-kana)"));
         assert!(enabled("(text-transform: none)"));
+        assert!(enabled("(text-transform: uppercase full-width)"));
+        assert!(enabled("(text-transform: full-width lowercase)"));
+        assert!(enabled(
+            "(text-transform: full-size-kana full-width capitalize)"
+        ));
+        assert!(enabled("(text-transform: full-width full-size-kana)"));
+        assert!(!enabled("(text-transform: uppercase lowercase)"));
+        assert!(!enabled("(text-transform: none full-width)"));
+        assert!(!enabled("(text-transform: full-width full-width)"));
+        assert!(!enabled("(text-transform: full-width -epub-fullwidth)"));
         assert!(!enabled("(text-transform: bogus)"));
 
         // 四边百分比 margin / padding 与负 padding 校验
