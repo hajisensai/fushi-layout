@@ -914,14 +914,21 @@ impl LayoutContext<'_> {
         ))
     }
 
-    /// 由确定的内容区宽度换算的内容区高度（不含内容撑高），供列方向弹性项目的弹性基准尺寸
-    /// （Blink flex 的 `BlockSizeFunc(kContent)`）。
+    /// 由确定的内容区宽度换算的内容区高度（不含内容撑高），供横排列方向弹性项目的弹性基准尺寸：
+    /// 横排项目由行内尺寸求块尺寸（Blink `BlockSizeFunc(kContent)`）；正交竖排项目仅在交叉尺寸
+    /// 确定（显式宽度或单行拉伸）时由块尺寸反推行内尺寸（[`Self::aspect_inline_from_block`]）。
     pub(super) fn aspect_height_from_width(
         &self,
         id: NodeId,
         style: &ComputedStyle,
         content_width: f64,
+        cross_definite: bool,
     ) -> Option<f64> {
+        if style.writing_mode.is_vertical() {
+            return cross_definite
+                .then(|| self.aspect_inline_from_block(id, style, content_width))
+                .flatten();
+        }
         let asp = self.horizontal_aspect(id, style)?;
         Some((asp.block_from_inline(content_width + asp.ip) - asp.bp).max(0.))
     }
@@ -950,17 +957,18 @@ impl LayoutContext<'_> {
         Some((asp.inline_from_block(content_block + asp.bp) - asp.ip).max(0.))
     }
 
-    /// 列方向弹性项目主轴（块轴）自动最小尺寸的内容尺寸建议（内容区）：Blink
-    /// `ConstructAndAppendFlexItems` 中非替换比例盒取 `BlockSizeFunc(kContent)`（由交叉尺寸换算的
-    /// 比例高度）与 `BlockSizeFunc(kIntrinsic)`（内容高度）的较大者；无比例时就是内容高度。
+    /// 横排列方向弹性项目主轴自动最小尺寸的内容尺寸建议（内容区）：Blink
+    /// `ConstructAndAppendFlexItems` 中非替换比例盒取由交叉尺寸换算的比例高度（正交竖排项目仅在
+    /// 交叉尺寸确定时生效）与内容高度的较大者；无比例时就是内容高度。
     pub(super) fn aspect_flex_column_content_suggestion(
         &self,
         id: NodeId,
         style: &ComputedStyle,
         content_width: f64,
+        cross_definite: bool,
         content_height: f64,
     ) -> f64 {
-        self.aspect_height_from_width(id, style, content_width)
+        self.aspect_height_from_width(id, style, content_width, cross_definite)
             .map_or(content_height, |h| h.max(content_height))
     }
 

@@ -934,11 +934,16 @@ impl LayoutContext<'_> {
             aligns.push((align, safe));
             let avail = (inner_cross - m[1] - m[3] - hp).max(0.0);
             let fills = !multi && align == CrossAlign::Stretch;
+            let mut cross_definite = false;
             let content_w = match it.kind {
                 FlexItemKind::Element(c) => {
                     let s = self.item_sizing_style(c, Some(inner_cross), explicit_height);
-                    let raw = match self.resolve_length_raw(s.width, Some(inner_cross)) {
-                        Some(v) => Self::to_content_size(v, hp, s.box_sizing),
+                    let specified_w = self
+                        .resolve_length_raw(s.width, Some(inner_cross))
+                        .map(|v| Self::to_content_size(v, hp, s.box_sizing));
+                    cross_definite = specified_w.is_some() || fills;
+                    let raw = match specified_w {
+                        Some(v) => v,
                         None if fills => avail,
                         // aspect-ratio：不拉伸时由确定高度反推宽度，并受转移的 min/max 约束。
                         None => match self.aspect_auto_width(
@@ -1014,6 +1019,7 @@ impl LayoutContext<'_> {
                                     c,
                                     &s,
                                     content_w,
+                                    cross_definite,
                                     min_content,
                                 );
                                 specified
@@ -1027,7 +1033,7 @@ impl LayoutContext<'_> {
                     };
                     // 比例盒的内容基准尺寸是由交叉尺寸换算的高度，不含内容撑高。
                     let content_based = self
-                        .aspect_height_from_width(c, &s, content_w)
+                        .aspect_height_from_width(c, &s, content_w, cross_definite)
                         .unwrap_or(max_content);
                     it.base = self.flex_base_size(&s, s.height, main_base, vp, content_based);
                     it.min_main = min_h.max(0.0);
