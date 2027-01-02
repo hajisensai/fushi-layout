@@ -152,27 +152,37 @@ impl<'a> LayoutContext<'a> {
             ann_under = ann_under.max(under);
             match &it.payload {
                 InlinePayload::RubyColumn {
-                    ruby_elem: elem_id, ..
+                    ruby_elem: elem_id,
+                    base_items,
+                    ..
+                } => {
+                    let (o, u) = text_em_extent(self.style(*elem_id));
+                    nat_over = nat_over.max(o);
+                    nat_under = nat_under.max(u);
+                    for base in base_items {
+                        if let InlinePayload::Atomic { elem_id } = base.payload {
+                            if let Some((o, u)) = self.vertical_atomic_extent(
+                                elem_id,
+                                ifc_baseline,
+                                container_style.writing_mode,
+                            ) {
+                                nat_over = nat_over.max(o);
+                                nat_under = nat_under.max(u);
+                            }
+                        }
+                    }
                 }
-                | InlinePayload::TextCombine { elem_id, .. } => {
+                InlinePayload::TextCombine { elem_id, .. } => {
                     let (o, u) = text_em_extent(self.style(*elem_id));
                     nat_over = nat_over.max(o);
                     nat_under = nat_under.max(u);
                 }
                 InlinePayload::Atomic { elem_id } => {
-                    if let Some(atom) = self.atomic_boxes.get(elem_id) {
-                        let w = atom.margin_width;
-                        let (o, u) = match ifc_baseline {
-                            crate::writing_modes::FontBaseline::Central => {
-                                let o = self.vertical_atomic_over(
-                                    *elem_id,
-                                    w,
-                                    container_style.writing_mode,
-                                );
-                                (o, w - o)
-                            }
-                            crate::writing_modes::FontBaseline::Alphabetic => (w, 0.0),
-                        };
+                    if let Some((o, u)) = self.vertical_atomic_extent(
+                        *elem_id,
+                        ifc_baseline,
+                        container_style.writing_mode,
+                    ) {
                         nat_over = nat_over.max(o);
                         nat_under = nat_under.max(u);
                     }
@@ -229,6 +239,48 @@ impl<'a> LayoutContext<'a> {
         )
     }
 
+    /// 预先排版竖排行内项（含 `<ruby>` 基文与注音轨道）中的原子盒，记录外边距盒尺寸供断行与定位共用。
+    fn measure_vertical_atomics(&mut self, items: &[InlineItem], max_height: f64) {
+        // 原子行内盒建立独立格式化上下文，不得改写外层竖排列的注解留白状态。
+        let saved_annot_end = self.vertical_annotation_end;
+        for item in items {
+            match &item.payload {
+                InlinePayload::Atomic { elem_id } => {
+                    let mut style = self.style(*elem_id).clone();
+                    style.resolve_box_percentages(max_height);
+                    self.record_resolved_insets(*elem_id, &style);
+                    let [mt, mr, mb, ml] = style.margin;
+                    if style.writing_mode == WritingMode::HorizontalTb {
+                        self.layout_orthogonal_horizontal_block(*elem_id, 0., 0., &style);
+                    } else {
+                        self.layout_orthogonal_vertical_block(*elem_id, 0., 0., &style, false);
+                    }
+                    let rect = self.box_rects[elem_id];
+                    self.atomic_boxes.insert(
+                        *elem_id,
+                        AtomicBox {
+                            margin_width: ml + rect.width + mr,
+                            margin_height: mt + rect.height + mb,
+                            baseline: 0.,
+                        },
+                    );
+                }
+                InlinePayload::RubyColumn {
+                    base_items,
+                    rt_items,
+                    rtc_items,
+                    ..
+                } => {
+                    self.measure_vertical_atomics(base_items, max_height);
+                    self.measure_vertical_atomics(rt_items, max_height);
+                    self.measure_vertical_atomics(rtc_items, max_height);
+                }
+                _ => {}
+            }
+        }
+        self.vertical_annotation_end = saved_annot_end;
+    }
+
     /// 竖排行内格式化上下文：排版 `container_id` 的一组子节点（整个块容器或竖排弹性容器的一个匿名项目）。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn layout_inline_vertical_nodes(
@@ -283,32 +335,12 @@ impl<'a> LayoutContext<'a> {
             }
         }
 
-        // 实际布局前以确定的可用高度排版原子子树。断行和最终定位共享这次排版结果。
+        // 实际布局前以确定的可用高度排版原子子树（含 `<ruby>` 柱内的替换元素与行内块）。
+        // 断行和最终定位共享这次排版结果。
         let saved_hang_clearance = self
             .active_hang_clearance
             .replace(self.compute_hang_clearance(container_id, content_y, max_height, true));
-        for item in &items {
-            if let InlinePayload::Atomic { elem_id } = item.payload {
-                let mut style = self.style(elem_id).clone();
-                style.resolve_box_percentages(max_height);
-                self.record_resolved_insets(elem_id, &style);
-                let [mt, mr, mb, ml] = style.margin;
-                if style.writing_mode == WritingMode::HorizontalTb {
-                    self.layout_orthogonal_horizontal_block(elem_id, 0., 0., &style);
-                } else {
-                    self.layout_orthogonal_vertical_block(elem_id, 0., 0., &style, false);
-                }
-                let rect = self.box_rects[&elem_id];
-                self.atomic_boxes.insert(
-                    elem_id,
-                    AtomicBox {
-                        margin_width: ml + rect.width + mr,
-                        margin_height: mt + rect.height + mb,
-                        baseline: 0.,
-                    },
-                );
-            }
-        }
+        self.measure_vertical_atomics(&items, max_height);
 
         let line_height = self.resolve_line_height(&container_style);
         let first = first_line.as_ref();

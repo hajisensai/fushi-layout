@@ -236,6 +236,23 @@ impl LayoutContext<'_> {
         (snap_layout_unit(left), snap_layout_unit(own.0 + own.1))
     }
 
+    /// 竖排列内原子行内盒相对列主基线的 `(over, under)` 块轴伸展。
+    pub(super) fn vertical_atomic_extent(
+        &self,
+        elem_id: NodeId,
+        baseline: FontBaseline,
+        writing_mode: crate::style::WritingMode,
+    ) -> Option<(f64, f64)> {
+        let w = self.atomic_boxes.get(&elem_id)?.margin_width;
+        Some(match baseline {
+            FontBaseline::Central => {
+                let o = self.vertical_atomic_over(elem_id, w, writing_mode);
+                (o, w - o)
+            }
+            FontBaseline::Alphabetic => (w, 0.),
+        })
+    }
+
     /// 一列的行盒伸展。`strut` 为假时不放根盒支柱（行高 quirk）。
     pub(super) fn vertical_column_extent(
         &self,
@@ -300,12 +317,26 @@ impl LayoutContext<'_> {
                         ext.unite(self.vertical_box_height(self.style(*ruby_elem), baseline));
                     }
                     for b in base_items {
-                        if b.is_plain_text()
-                            && !b.is_space()
-                            && !b.shaped_text.is_empty()
-                            && boxes.insert(b.owner_elem)
-                        {
-                            ext.unite(self.vertical_box_height(self.style(b.owner_elem), baseline));
+                        match b.payload {
+                            InlinePayload::Atomic { elem_id } => {
+                                if let Some(span) = self.vertical_atomic_extent(
+                                    elem_id,
+                                    baseline,
+                                    container_style.writing_mode,
+                                ) {
+                                    ext.unite(span);
+                                }
+                            }
+                            _ if b.is_plain_text()
+                                && !b.is_space()
+                                && !b.shaped_text.is_empty()
+                                && boxes.insert(b.owner_elem) =>
+                            {
+                                ext.unite(
+                                    self.vertical_box_height(self.style(b.owner_elem), baseline),
+                                );
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -313,18 +344,13 @@ impl LayoutContext<'_> {
                     ext.unite(self.vertical_box_height(self.style(*elem_id), baseline));
                 }
                 InlinePayload::Atomic { elem_id } => {
-                    let w = self.atomic_boxes[elem_id].margin_width;
-                    ext.unite(match baseline {
-                        FontBaseline::Central => {
-                            let o = self.vertical_atomic_over(
-                                *elem_id,
-                                w,
-                                container_style.writing_mode,
-                            );
-                            (o, w - o)
-                        }
-                        FontBaseline::Alphabetic => (w, 0.),
-                    });
+                    if let Some(span) = self.vertical_atomic_extent(
+                        *elem_id,
+                        baseline,
+                        container_style.writing_mode,
+                    ) {
+                        ext.unite(span);
+                    }
                 }
                 _ => {}
             }

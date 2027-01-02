@@ -58,6 +58,7 @@ impl<'a> LayoutContext<'a> {
         &mut self,
         line_items: &[InlineItem],
         para: ParagraphContext<'_>,
+        next_item: Option<&InlineItem>,
         container_id: NodeId,
         container_style: &ComputedStyle,
         origin_x: f64,
@@ -85,7 +86,14 @@ impl<'a> LayoutContext<'a> {
             order.rtl_at(line_items.iter().rposition(|it| !it.is_forced_break()))
         });
         let tab_distances = self.line_tab_distances(line_items, para, trim_start);
-        let hyphen = hyphen_owner.map(|owner| (owner, self.shaped_hyphen(owner, hyphen_rtl)));
+        // 断字片段由断点决定。空连字符串没有字形，仍需向两侧范围暴露零宽矩形；
+        // 未找到字体的非空串不能据此伪造片段（与普通横排行保持一致）。
+        let hyphen = hyphen_owner
+            .map(|owner| (owner, self.shaped_hyphen(owner, hyphen_rtl)))
+            .filter(|(owner, runs)| {
+                !runs.is_empty() || self.hyphen_text(self.style(*owner)).0.is_empty()
+            });
+        let has_hyphen_glyph = hyphen.as_ref().is_some_and(|(_, runs)| !runs.is_empty());
         let hyphen_width = hyphen.as_ref().map_or(0., |(_, runs)| {
             ceil_layout_unit(runs.iter().map(|r| r.total_advance).sum::<f64>())
         });
@@ -140,7 +148,7 @@ impl<'a> LayoutContext<'a> {
             .compression_plan(line_items, container_style, line_width - max_width)
             .unwrap_or_else(|| {
                 let slots = if has_room {
-                    self.body_slots(line_items, body_start, body_end, hyphen.is_some())
+                    self.body_slots(line_items, body_start, body_end, has_hyphen_glyph)
                 } else {
                     Vec::new()
                 };
@@ -190,6 +198,7 @@ impl<'a> LayoutContext<'a> {
             self.record_caret_runs(line_items, order);
         }
         let mut cursor_x = start_x;
+        let mut hyphen_rect = None;
         for unit in units {
             let RubyLineUnit {
                 items,
@@ -198,7 +207,18 @@ impl<'a> LayoutContext<'a> {
                 hyphen,
             } = unit;
             if let Some((owner, runs)) = hyphen {
-                cursor_x = self.paint_ruby_line_hyphen(owner, runs, cursor_x, geom);
+                let (end_x, rect) = self.paint_ruby_line_hyphen(
+                    line_items,
+                    container_id,
+                    owner,
+                    runs,
+                    cursor_x,
+                    geom,
+                    inline_elem_bounds,
+                    &mut fragments,
+                );
+                hyphen_rect = Some(rect);
+                cursor_x = end_x;
                 continue;
             }
             let i = items.start;
@@ -374,6 +394,22 @@ impl<'a> LayoutContext<'a> {
                 | InlinePayload::TextCombine { .. } => {}
             }
         }
+        // 断点前后两个字素簇的 `Range.getClientRects()` 都包含断字符。它排在字素自身的矩形之后，
+        // 与摆放的先后无关（与普通横排行 `place_single_line` 保持一致）。
+        if let Some(rect) = hyphen_rect {
+            for it in [line_items.last(), next_item].into_iter().flatten() {
+                if let InlinePayload::Text {
+                    text_node_id,
+                    cluster_idx,
+                    ..
+                } = it.payload
+                {
+                    if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
+                        tc.rects[cluster_idx].push(rect);
+                    }
+                }
+            }
+        }
         if let Some(frags) = fragments {
             self.ruby_fragments
                 .extend(frags.boxes.into_iter().filter(|(_, parts)| parts.len() > 1));
@@ -381,51 +417,87 @@ impl<'a> LayoutContext<'a> {
         (start_x, cursor_x)
     }
 
-    /// 含注音行的断字符，返回其右端。
+    /// 含注音行的断字符：绘制字形、登记外层行内祖先边界，并返回其右端与命中矩形。
+    #[allow(clippy::too_many_arguments)]
     fn paint_ruby_line_hyphen(
         &mut self,
+        line_items: &[InlineItem],
+        container_id: NodeId,
         owner: NodeId,
         runs: Vec<crate::text::ShapedRun>,
-        mut cursor_x: f64,
+        cursor_x: f64,
         geom: LineGeom,
-    ) -> f64 {
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+        fragments: &mut Option<client_rects::LineFragments>,
+    ) -> (f64, Rect) {
+        let total_advance: f64 = runs.iter().map(|r| r.total_advance).sum();
+        let w = ceil_layout_unit(total_advance);
         let style = self.style(owner).clone();
+        let m = self.resolve_font_metrics(&style);
+        let baseline_y =
+            snap_layout_unit(geom.baseline - self.inline_shift(owner, container_id, Some(geom)));
+        let paint_owner = line_items.last().map_or(owner, InlineItem::paint_owner);
+        let paint_start = self.display_items.len();
+        let mut pen = cursor_x;
         for run in runs {
-            let mut pen = cursor_x;
             let mut glyphs = Vec::with_capacity(run.glyphs.len());
             for g in &run.glyphs {
                 glyphs.push(PositionedGlyph {
                     glyph_id: g.glyph_id,
                     x: pen + g.x_offset,
-                    y: geom.baseline - g.y_offset,
+                    y: baseline_y - g.y_offset,
                     x_advance: g.x_advance,
                     y_advance: g.y_advance,
                 });
                 pen += g.inline_advance(false);
             }
             if !glyphs.is_empty() {
-                let paint_start = self.display_items.len();
                 let eff_size = self.subrun_effective_font_size(&style, &run.font_family);
                 let linear = self.glyph_transform(&style, &run.font_family, IDENTITY);
                 self.display_items.push_linear(
-                    owner,
+                    paint_owner,
                     linear,
                     DisplayItem::GlyphRun {
                         font_family: run.font_family,
                         font_size: eff_size,
                         font_weight: style.font_weight,
                         color: style.glyph_color(),
-                        baseline_y: geom.baseline,
+                        baseline_y,
                         glyphs,
                         source: style.glyph_paint().source,
                     },
                 );
-                self.display_items
-                    .record_horizontal(paint_start, geom.baseline - geom.top);
             }
-            cursor_x = ceil_layout_unit(cursor_x + run.total_advance);
         }
-        cursor_x
+        if self.display_items.len() > paint_start {
+            let offset = self.horizontal_paint_offset(owner, container_id, geom, baseline_y);
+            self.display_items.record_horizontal(paint_start, offset);
+        }
+        let rect = Rect {
+            x: snap_layout_unit(cursor_x),
+            y: snap_layout_unit(baseline_y - m.ascent),
+            width: snap_layout_unit(total_advance),
+            height: snap_layout_unit(m.ascent + m.descent),
+        };
+        if let Some(frags) = fragments.as_mut() {
+            frags.enter_slot(&self.inline_chain(owner, container_id), false);
+        }
+        let mut boxes = BTreeMap::new();
+        self.record_inline_ancestors(
+            &mut boxes,
+            owner,
+            container_id,
+            [cursor_x, cursor_x + w],
+            geom,
+            &[],
+        );
+        for (id, part) in boxes {
+            record_inline_bound(inline_elem_bounds, id, part);
+            if let Some(frags) = fragments.as_mut() {
+                frags.record_box(id, part);
+            }
+        }
+        (ceil_layout_unit(cursor_x + total_advance), rect)
     }
 
     /// 把一行拆成按视觉顺序排列的单元。`order` 为 `None`（归档后端）时沿用逻辑顺序，
@@ -590,7 +662,9 @@ impl<'a> LayoutContext<'a> {
             let cs = self.style(child);
             match cs.display {
                 Display::None | Display::Contents => false,
-                Display::Inline | Display::Ruby | Display::RubyText => {
+                Display::Inline | Display::Ruby | Display::RubyText
+                    if !crate::images::is_replaced(self.dom.tag_name(child)) =>
+                {
                     let shifted = cs.baseline_shift != 0.0
                         || cs.align_middle
                         || cs.align_top
@@ -673,6 +747,22 @@ impl<'a> LayoutContext<'a> {
         self.place_ruby_track(items, run, start, baseline, None, vertical, bounds)
     }
 
+    /// 判断行内项所属元素是否位于注音轨道（`<rt>` / `<rtc>`）内部。
+    fn in_ruby_text(&self, elem: NodeId) -> bool {
+        let mut cur = Some(elem);
+        while let Some(id) = cur {
+            let style = self.style(id);
+            if style.display == Display::RubyText || self.dom.tag_name(id) == Some("rtc") {
+                return true;
+            }
+            if !matches!(style.display, Display::Inline | Display::Contents) {
+                break;
+            }
+            cur = self.dom.node(id).parent;
+        }
+        false
+    }
+
     /// 独立求解双向的一条轨：自行记录光标方向，并保留被重排隔开的行内盒片段。
     #[allow(clippy::too_many_arguments)]
     fn place_ruby_track(
@@ -741,24 +831,62 @@ impl<'a> LayoutContext<'a> {
             pen += run.advances[i];
             let width = ceil_layout_unit(pen) - a;
             if let InlinePayload::Atomic { elem_id } = it.payload {
-                // 基文里的原子盒：首项的对齐内缩在盒前（Blink `ApplyLeftAndRightExpansion`），
-                // 外边距盒的基线落在基文基线上；所属行内盒按字体高度覆盖该项的行内跨度。
-                if let Some(atom) = self.placing_atomic(&elem_id).filter(|_| !vertical) {
-                    self.shift_atomic(elem_id, origins[i], baseline - atom.baseline);
-                    let metrics = self.resolve_font_metrics(self.style(it.owner_elem));
-                    let rect = Rect {
-                        x: a,
-                        y: baseline - metrics.ascent,
-                        width,
-                        height: metrics.line_height_normal,
-                    };
-                    self.ruby_slot(it.owner_elem, rect, Some(baseline), bounds, fragments);
+                // 基文 / 注音轨里的原子盒：首项的对齐内缩在盒前（Blink `ApplyLeftAndRightExpansion`），
+                // 横排以外边距盒基线对齐基文基线，竖排按列主基线（central / alphabetic）对齐块轴位置、
+                // 沿行内轴落在 `origins[i]` 处；所属行内盒按字体高度覆盖该项的行内跨度。
+                if let Some(atom) = self.placing_atomic(&elem_id) {
+                    if vertical {
+                        if let Some(&r) = self.box_rects.get(&elem_id) {
+                            let margin = self.resolved_margin(elem_id);
+                            let owner_style = self.style(it.owner_elem);
+                            let over_is_right =
+                                crate::writing_modes::sideways_over_is_right(owner_style);
+                            let in_annotation = self.in_ruby_text(it.owner_elem);
+                            let alphabetic = (!in_annotation)
+                                .then_some(self.vertical_alphabetic_baseline)
+                                .flatten();
+                            let desired_x = match alphabetic {
+                                None => {
+                                    let over = self.vertical_atomic_over(
+                                        elem_id,
+                                        atom.margin_width,
+                                        owner_style.writing_mode,
+                                    );
+                                    baseline + over - atom.margin_width + margin[3]
+                                }
+                                Some(ab) if over_is_right => ab + margin[3],
+                                Some(ab) => ab - atom.margin_width + margin[3],
+                            };
+                            let desired_y = origins[i] + margin[0];
+                            self.shift_atomic(elem_id, desired_x - r.x, desired_y - r.y);
+                        }
+                        let metrics = self.resolve_font_metrics(self.style(it.owner_elem));
+                        let height = metrics.line_height_normal;
+                        let rect = Rect {
+                            x: baseline - height / 2.0,
+                            y: a,
+                            width: height,
+                            height: width,
+                        };
+                        self.ruby_slot(it.owner_elem, rect, None, bounds, fragments);
+                    } else {
+                        self.shift_atomic(elem_id, origins[i], baseline - atom.baseline);
+                        let metrics = self.resolve_font_metrics(self.style(it.owner_elem));
+                        let rect = Rect {
+                            x: a,
+                            y: baseline - metrics.ascent,
+                            width,
+                            height: metrics.line_height_normal,
+                        };
+                        self.ruby_slot(it.owner_elem, rect, Some(baseline), bounds, fragments);
+                    }
                 }
                 continue;
             }
             let InlinePayload::Text {
                 text_node_id,
                 cluster_idx,
+                is_soft_hyphen,
                 ..
             } = it.payload
             else {
@@ -766,6 +894,28 @@ impl<'a> LayoutContext<'a> {
             };
             let metrics = self.resolve_font_metrics(self.style(it.owner_elem));
             let height = metrics.line_height_normal;
+            if is_soft_hyphen {
+                // 软连字符自身始终占零行内宽度；若在此处断行，生成的断字符矩形由行末单独追加。
+                let rect = if vertical {
+                    Rect {
+                        x: baseline - height / 2.0,
+                        y: a,
+                        width: height,
+                        height: 0.0,
+                    }
+                } else {
+                    Rect {
+                        x: a,
+                        y: snap_layout_unit(baseline - metrics.ascent),
+                        width: 0.0,
+                        height: snap_layout_unit(metrics.ascent + metrics.descent),
+                    }
+                };
+                if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
+                    tc.rects[cluster_idx].push(rect);
+                }
+                continue;
+            }
             let rect = if vertical {
                 Rect {
                     x: baseline - height / 2.0,

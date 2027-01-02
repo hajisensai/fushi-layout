@@ -493,3 +493,285 @@ fn nested_annotations_do_not_borrow_the_previous_siblings_font_space() {
         }
     }
 }
+
+fn render_ahem_exact(css: &str, body: &str) -> fl_engine::layout::LayoutOutput {
+    let html = format!(
+        r#"<!doctype html><html lang="en"><style>
+        @font-face{{font-family:A;src:url(ahem.woff)}}
+        body,p{{margin:0}}
+        p{{font:16px/24px A;hyphenate-character:"-";{css}}}
+        </style><body>{body}</body></html>"#
+    );
+    fl_engine::glyph_metrics::with_backend(
+        fl_engine::glyph_metrics::GlyphMetricsBackend::Exact,
+        || {
+            render_html(
+                &html,
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/assets"),
+                &options(),
+            )
+            .unwrap()
+        },
+    )
+}
+
+/// Issue #500（1）：含注音的横排行在软连字符 / 自动断字处断开时，断字符必须生成与普通行
+/// 一致的命中矩形，并同时附加给断点前后两个字素簇与外层行内盒边界。
+#[test]
+fn horizontal_ruby_line_hyphen_has_hit_rect_and_expands_inline_bounds() {
+    let plain = render_ahem_exact("width:80px", "<p>aaaa&shy;bbb</p>");
+    let ruby = render_ahem_exact("width:80px", "<p><ruby>a<rt>x</rt></ruby>aaa&shy;bbb</p>");
+
+    let plain_clusters = &plain.layout_dump.root.children[1].children[0].texts[0].clusters;
+    let ruby_clusters = &ruby.layout_dump.root.children[1].children[0].texts[0].clusters;
+    // 普通行 `aaaa\u{00ad}bbb`（&shy; 在下标 4，b 在下标 5）与注音行 `aaa\u{00ad}bbb`（&shy; 在下标 3，b 在下标 4）。
+    let plain_shy = &plain_clusters[4];
+    let ruby_shy = &ruby_clusters[3];
+    let plain_b = &plain_clusters[5];
+    let ruby_b = &ruby_clusters[4];
+    assert_eq!(ruby_shy.text, "\u{00ad}");
+    assert_eq!(
+        ruby_shy.rects.len(),
+        2,
+        "软连字符应包含自身零宽矩形与生成的断字符矩形"
+    );
+    assert_eq!(ruby_shy.rects[0].width, 0.);
+    assert_eq!(ruby_shy.rects[1].width, 16.);
+    assert_eq!(ruby_shy.rects[1].x, 64.);
+    assert_eq!(ruby_shy.rects[1].width, plain_shy.rects[1].width);
+    assert_eq!(ruby_shy.rects[1].x, plain_shy.rects[1].x);
+    assert_eq!(ruby_shy.rects[1].height, plain_shy.rects[1].height);
+    assert_eq!(
+        ruby_b.rects.len(),
+        2,
+        "下一行首字素应包含行尾断字符矩形与自身矩形"
+    );
+    assert_eq!(ruby_b.rects[0], ruby_shy.rects[1]);
+    assert_eq!(ruby_b.rects[1].x, 0.);
+    assert!(ruby_b.rects[1].y > ruby_b.rects[0].y);
+    assert_eq!(ruby_b.rects[0].width, plain_b.rects[0].width);
+    // 生成的断字符字形在显示列表中只绘制一次，且 x 坐标与命中矩形一致。
+    let ruby_glyphs: Vec<_> = ruby
+        .display_list
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::GlyphRun { glyphs, .. } => Some(glyphs),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    // a(基文) + x(注音) + aaa + -(断字符) + bbb = 9 个字形。
+    assert_eq!(ruby_glyphs.len(), 9);
+    assert!(
+        ruby_glyphs
+            .iter()
+            .any(|g| (g.x - ruby_shy.rects[1].x).abs() < 1e-6),
+        "断字符字形起点应与命中矩形对齐"
+    );
+
+    // 含注音行中被 <span> 包裹的断字（分别测试被剔除与带背景的行内盒）：首行边界应涵盖断字符。
+    for span_style in ["", "background:#eee"] {
+        let wrapped = render_ahem_exact(
+            "width:80px",
+            &format!(
+                "<p><ruby>a<rt>x</rt></ruby><span style=\"{span_style}\">aaa&shy;bbb</span></p>"
+            ),
+        );
+        let span = &wrapped.layout_dump.root.children[1].children[0].children[1];
+        assert_eq!(span.tag, "span");
+        assert_eq!(span.fragments.len(), 2, "span_style={span_style}");
+        assert_eq!(
+            (span.fragments[0].x, span.fragments[0].width),
+            (16., 64.),
+            "span 首行片段应包含行尾 16px 断字符（span_style={span_style}）"
+        );
+        assert_eq!(
+            span.rect.x + span.rect.width,
+            80.,
+            "span_style={span_style}"
+        );
+    }
+
+    // RTL 词在含注音横排行中断字：断字符命中矩形位于词的左侧，且前后字素簇共享同一矩形。
+    let rtl = render_ahem_exact(
+        "width:80px;text-wrap:stable",
+        "<p>x <ruby>y<rt>r</rt></ruby><bdo dir=rtl>a&shy;defgh</bdo></p>",
+    );
+    let bdo = &rtl.layout_dump.root.children[1].children[0].children[1];
+    let bdo_clusters = &bdo.texts[0].clusters;
+    let rtl_shy = &bdo_clusters[1];
+    let rtl_d = &bdo_clusters[2];
+    assert_eq!(rtl_shy.text, "\u{00ad}");
+    assert_eq!(rtl_shy.rects.len(), 2);
+    assert_eq!(rtl_shy.rects[0].width, 0.);
+    assert_eq!((rtl_shy.rects[1].x, rtl_shy.rects[1].width), (48., 16.));
+    assert_eq!(rtl_d.rects.len(), 2);
+    assert_eq!(rtl_d.rects[0], rtl_shy.rects[1]);
+
+    // 空连字符串：仍向断点两侧暴露零宽矩形，不伪造可见宽度。
+    let empty = render_ahem_exact(
+        r#"width:64px;hyphenate-character:"""#,
+        "<p><ruby>a<rt>x</rt></ruby>aaa&shy;bbb</p>",
+    );
+    let empty_clusters = &empty.layout_dump.root.children[1].children[0].texts[0].clusters;
+    assert_eq!(empty_clusters[3].rects.len(), 2);
+    assert_eq!(empty_clusters[3].rects[1].width, 0.);
+    assert_eq!(empty_clusters[4].rects.len(), 2);
+    assert_eq!(empty_clusters[4].rects[0], empty_clusters[3].rects[1]);
+
+    // 自动断字（hyphens: auto，无 &shy;）与多字符连字符串（"=="）在含注音行下同样生成命中矩形。
+    let multi = render_ahem_exact(
+        r#"width:96px;hyphenate-character:"==""#,
+        "<p><ruby>a<rt>x</rt></ruby>aaa&shy;bbb</p>",
+    );
+    let multi_clusters = &multi.layout_dump.root.children[1].children[0].texts[0].clusters;
+    assert_eq!(multi_clusters[3].rects.len(), 2);
+    assert_eq!(
+        (
+            multi_clusters[3].rects[1].x,
+            multi_clusters[3].rects[1].width
+        ),
+        (64., 32.)
+    );
+    assert_eq!(multi_clusters[4].rects[0], multi_clusters[3].rects[1]);
+
+    let auto_hyp = render_ahem_exact(
+        "width:160px;hyphens:auto;text-wrap:stable",
+        "<p><ruby>a<rt>x</rt></ruby> internationalization end</p>",
+    );
+    let auto_clusters = &auto_hyp.layout_dump.root.children[1].children[0].texts[0].clusters;
+    let break_after = auto_clusters
+        .iter()
+        .position(|c| c.rects.len() == 2 && c.rects[1].width == 16.)
+        .expect("含注音行的自动断字应产出 16px 断字符命中矩形");
+    assert_eq!(
+        auto_clusters[break_after + 1].rects[0],
+        auto_clusters[break_after].rects[1]
+    );
+    assert!(
+        auto_clusters[break_after + 1].rects[1].y > auto_clusters[break_after].rects[1].y,
+        "断字后下一字素应在第二行"
+    );
+}
+
+/// Issue #500（2）：竖排注音基文里的替换元素（`<img>`）与行内块（`inline-block`）
+/// 必须正常排版、按行内轴前进并计入列宽与镜像坐标，不得退化为 0×0。
+#[test]
+fn vertical_ruby_base_keeps_replaced_and_inline_block_geometry() {
+    // 1. 复现用例：竖排注音基文含 <img>。
+    let img_out = render_ahem_exact(
+        "writing-mode:vertical-rl",
+        "<p><ruby>b<img width=16 height=16>c<rt>x</rt></ruby></p>",
+    );
+    let p = &img_out.layout_dump.root.children[1].children[0];
+    let ruby = &p.children[0];
+    let img = &ruby.children[0];
+    assert_eq!(img.tag, "img");
+    let b_rect = ruby.texts[0].clusters[0].rects[0];
+    let c_rect = ruby.texts[1].clusters[0].rects[0];
+    assert_eq!((img.rect.width, img.rect.height), (16., 16.));
+    assert_eq!(img.rect.x, b_rect.x);
+    assert_eq!(b_rect.y, 0.);
+    assert_eq!(img.rect.y, 16.);
+    assert_eq!(c_rect.y, 32.);
+    assert_eq!(ruby.rect.height, 48.);
+
+    // 2. 竖排注音基文含 inline-block（内部文字随原子盒整体平移到位）。
+    let ib_out = render_ahem_exact(
+        "writing-mode:vertical-rl",
+        r#"<p><ruby>b<span style="display:inline-block">de</span>c<rt>x</rt></ruby></p>"#,
+    );
+    let ib_ruby = &ib_out.layout_dump.root.children[1].children[0].children[0];
+    let ib = &ib_ruby.children[0];
+    let ib_b = ib_ruby.texts[0].clusters[0].rects[0];
+    let ib_c = ib_ruby.texts[1].clusters[0].rects[0];
+    let ib_d = ib.texts[0].clusters[0].rects[0];
+    let ib_e = ib.texts[0].clusters[1].rects[0];
+    assert_eq!(ib.rect.height, 32.);
+    assert_eq!(ib_b.y, 0.);
+    assert_eq!(ib.rect.y, 16.);
+    assert_eq!(ib_d.y, 16.);
+    assert_eq!(ib_e.y, 32.);
+    assert_eq!(ib_c.y, 48.);
+    assert_eq!(ib_ruby.rect.height, 64.);
+
+    // 3. 非正方形图片加外边距：行内轴前进取 margin_height，列块轴宽取 margin_width。
+    let rect_out = render_ahem_exact(
+        "writing-mode:vertical-rl",
+        r#"<p><ruby>b<img width=40 height=12 style="margin:2px 4px">c<rt>x</rt></ruby></p>"#,
+    );
+    let rect_p = &rect_out.layout_dump.root.children[1].children[0];
+    let rect_ruby = &rect_p.children[0];
+    let rect_img = &rect_ruby.children[0];
+    let rb = rect_ruby.texts[0].clusters[0].rects[0];
+    let rc = rect_ruby.texts[1].clusters[0].rects[0];
+    assert_eq!((rect_img.rect.width, rect_img.rect.height), (40., 12.));
+    assert_eq!(rb.y, 0.);
+    assert_eq!(rect_img.rect.y, 18.);
+    assert_eq!(rc.y, 32.);
+    assert!(
+        rect_p.rect.width >= 48.,
+        "列宽应容纳 40+8px 外边距盒：{}",
+        rect_p.rect.width
+    );
+    assert!(
+        rect_img.rect.x >= rect_p.rect.x + 4. - 0.5,
+        "图片左外边距不得溢出列左缘：img={:?} p={:?}",
+        rect_img.rect,
+        rect_p.rect
+    );
+
+    // 4. 注音长于基文时，原子盒随基文对齐内缩居中。
+    let center_out = render_ahem_exact(
+        "writing-mode:vertical-rl",
+        "<p><ruby><img width=16 height=16><rt>xxxxxx</rt></ruby></p>",
+    );
+    let center_ruby = &center_out.layout_dump.root.children[1].children[0].children[0];
+    let center_img = &center_ruby.children[0];
+    assert_eq!((center_img.rect.width, center_img.rect.height), (16., 16.));
+    assert_eq!(center_img.rect.y, 16.);
+    assert_eq!(center_ruby.rect.height, 48.);
+
+    // 5. vertical-lr、sideways-rl 与 sideways-lr（镜像）均保留 16×16 且位于 b、c 之间。
+    for wm in ["vertical-lr", "sideways-rl", "sideways-lr"] {
+        let out = render_ahem_exact(
+            &format!("writing-mode:{wm};height:80px"),
+            "<p><ruby>b<img width=16 height=16>c<rt>x</rt></ruby></p>",
+        );
+        let r = &out.layout_dump.root.children[1].children[0].children[0];
+        let im = &r.children[0];
+        let b = r.texts[0].clusters[0].rects[0];
+        let c = r.texts[1].clusters[0].rects[0];
+        assert_eq!((im.rect.width, im.rect.height), (16., 16.), "{wm}");
+        let lo = b.y.min(c.y);
+        let hi = b.y.max(c.y);
+        assert!(
+            im.rect.y > lo && im.rect.y < hi,
+            "{wm}: img 应位于 b 与 c 之间：b={b:?} img={:?} c={c:?}",
+            im.rect
+        );
+    }
+
+    // 6. 竖排收缩适应高度（inline-block 自动高度）正确计入注音基文里的图片高度。
+    let fit_out = render_ahem_exact(
+        "writing-mode:vertical-rl",
+        r#"<p><span style="display:inline-block"><ruby>b<img width=16 height=20>c<rt>x</rt></ruby></span></p>"#,
+    );
+    let fit_box = &fit_out.layout_dump.root.children[1].children[0].children[0];
+    assert_eq!(fit_box.rect.height, 52.);
+
+    // 7. 竖排注音基文内被 <span> 包裹的图片同样保留外层行内盒几何与占位。
+    let span_img_out = render_ahem_exact(
+        "writing-mode:vertical-rl",
+        "<p><ruby>b<span><img width=16 height=16></span>c<rt>x</rt></ruby></p>",
+    );
+    let span_ruby = &span_img_out.layout_dump.root.children[1].children[0].children[0];
+    let inner_span = &span_ruby.children[0];
+    let inner_img = &inner_span.children[0];
+    assert_eq!(inner_span.tag, "span");
+    assert_eq!(inner_img.tag, "img");
+    assert_eq!((inner_img.rect.width, inner_img.rect.height), (16., 16.));
+    assert_eq!(inner_img.rect.y, 16.);
+    assert_eq!((inner_span.rect.y, inner_span.rect.height), (16., 16.));
+}

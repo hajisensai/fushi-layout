@@ -689,24 +689,7 @@ impl<'a> LayoutContext<'a> {
 
     /// 基文、注音与同行普通文本复用整形结果，布局与绘制使用同一批字形。
     pub(super) fn shape_ruby_run(&self, items: &[InlineItem], vertical: bool) -> RubyRun {
-        let mut out = RubyRun {
-            advances: vec![0.0; items.len()],
-            ..Default::default()
-        };
-        if items.is_empty() {
-            return out;
-        }
-        // 原子盒不整形，按外边距盒宽度前进。
-        let mut indices: Vec<usize> = Vec::with_capacity(items.len());
-        for (i, it) in items.iter().enumerate() {
-            if let InlinePayload::Atomic { elem_id } = it.payload {
-                out.advances[i] = self.line_atomic(&elem_id).map_or(0.0, |a| a.margin_width);
-            } else {
-                indices.push(i);
-            }
-        }
-        let subruns = self.ruby_font_runs(items, &indices, vertical, &mut out);
-        self.shape_ruby_subruns(items, subruns, vertical, false, out)
+        self.shape_ruby_run_with_trim(items, vertical, false)
     }
 
     pub(super) fn shape_ruby_run_with_trim(
@@ -722,10 +705,17 @@ impl<'a> LayoutContext<'a> {
         if items.is_empty() {
             return out;
         }
+        // 原子盒不整形，按行内轴外边距盒尺寸前进（横排取宽，竖排取高）。
         let mut indices: Vec<usize> = Vec::with_capacity(items.len());
         for (i, it) in items.iter().enumerate() {
             if let InlinePayload::Atomic { elem_id } = it.payload {
-                out.advances[i] = self.line_atomic(&elem_id).map_or(0.0, |a| a.margin_width);
+                out.advances[i] = self.line_atomic(&elem_id).map_or(0.0, |a| {
+                    if vertical {
+                        a.margin_height
+                    } else {
+                        a.margin_width
+                    }
+                });
             } else {
                 indices.push(i);
             }
