@@ -735,8 +735,19 @@ impl<'a> LayoutContext<'a> {
                     .map(|w| Self::to_content_size(w, hp, style.box_sizing))
             })
             .map(constrain);
+        // CSS Sizing 4 §5.1：竖排行内尺寸确定且由 `aspect-ratio` 换算出的块尺寸（宽度，不含内容撑宽）
+        // 在子盒排版与相对定位百分比解析时都视为确定内容宽度。
+        let definite_ratio_w = if explicit_w.is_none() && !is_table_cell {
+            self.aspect_block_from_inline(id, &style, avail_content_h + scrollbar_inline)
+                .map(constrain)
+        } else {
+            None
+        };
+        let definite_w = explicit_w.or(definite_ratio_w);
         // 供后代解析百分比：使用已扣除边框和内边距的确定尺寸，不把 auto 块轴当作确定值。
-        let saved_width = explicit_w.and_then(|w| self.width_override.insert(id, w));
+        let saved_width = definite_w
+            .filter(|_| !self.tracks.part_sizes.contains_key(&id))
+            .map(|w| self.width_override.insert(id, w));
         let saved_height = self.height_override.insert(id, flow_h);
         let content_x = origin_x + bl + pl + scrollbar[3];
 
@@ -877,17 +888,27 @@ impl<'a> LayoutContext<'a> {
             (self.vertical_annotation_space, self.vertical_annotation_end) = prev;
         }
 
-        if explicit_w.is_some() {
-            if let Some(w) = saved_width {
+        match saved_width {
+            Some(Some(w)) => {
                 self.width_override.insert(id, w);
-            } else {
+            }
+            Some(None) => {
                 self.width_override.remove(&id);
             }
+            None => {}
         }
         if let Some(h) = saved_height {
             self.height_override.insert(id, h);
         } else {
             self.height_override.remove(&id);
+        }
+        if !is_table_cell {
+            let definite_block = if let Some(part) = self.tracks.part_sizes.get(&id) {
+                part.fixed
+            } else {
+                definite_w
+            };
+            self.set_definite_block_size(id, definite_block);
         }
         // auto 块轴在内容排完后才能应用上下限。竖排 rl 保持右侧块起点不变，lr 保持左侧。
         let constrained_w = constrain(resolved_content_w);

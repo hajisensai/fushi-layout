@@ -153,9 +153,7 @@ impl LayoutContext<'_> {
                 s.position == Position::Relative
                     && !matches!(s.display, Display::None | Display::Contents)
             }) {
-                let [t, r, b, l] = offsets(self.style(c), self.content_box(parent));
-                let ps = self.style(parent);
-                let (rx, ry) = axis_start(ps.writing_mode, ps.direction);
+                let ([t, r, b, l], (rx, ry)) = self.relative_offsets(c, parent);
                 let shift = |start: Option<f64>, end: Option<f64>, rev: bool| {
                     if rev && end.is_some() {
                         -end.unwrap_or(0.)
@@ -182,6 +180,54 @@ impl LayoutContext<'_> {
                 self.position_children(child, parent, absolute, fixed);
             }
         }
+    }
+
+    /// 相对定位元素的包含块：跳过 `display: contents` 与非替换行内盒（`display: inline`），
+    /// 取最近的块容器祖先（CSS 2.2 §10.1、CSS Display 3 §2.1）。
+    fn relative_containing_block(&self, id: NodeId, fallback: NodeId) -> NodeId {
+        let mut cur = self.box_parent(id);
+        while let Some(node) = cur {
+            let Some(style) = self.styles.get(&node) else {
+                break;
+            };
+            if !matches!(style.display, Display::Inline | Display::Contents) {
+                return node;
+            }
+            cur = self.box_parent(node);
+        }
+        fallback
+    }
+
+    /// 相对定位的四边偏移与包含块书写方向。
+    ///
+    /// CSS 2.2 §9.3.2 / CSS Position 3：包含块的块轴尺寸由内容决定（不确定）时，
+    /// 该轴上的百分比及含百分比表达式按 `auto` 处理；有确定块尺寸时以确定内容尺寸为基准，
+    /// 避免分页 / 多栏碎片化后的外接矩形污染基准。
+    /// CSS Grid 1 §6.1：网格项目的包含块是其定型后的网格区域。
+    fn relative_offsets(&self, id: NodeId, parent: NodeId) -> ([Option<f64>; 4], (bool, bool)) {
+        let style = self.style(id);
+        let cb_node = self.relative_containing_block(id, parent);
+        let cs = self.style(cb_node);
+        let rev = axis_start(cs.writing_mode, cs.direction);
+        let axes = if let Some(&(w, h)) = self.grid_item_cb_sizes.get(&id) {
+            [Some(h), Some(w)]
+        } else {
+            let content = self.content_box(cb_node);
+            let definite = self.definite_block_sizes.get(&cb_node).copied();
+            if cs.writing_mode.is_vertical() {
+                [Some(content.height), definite]
+            } else {
+                [definite, Some(content.width)]
+            }
+        };
+        let sides = std::array::from_fn(|i| {
+            let base = axes[i % 2];
+            match style.inset[i].as_ref()? {
+                crate::style::LengthPercentage::Px(v) => Some((v * 64.).trunc() / 64.),
+                v => base.map(|b| (v.resolve(Some(b)) * 64.).trunc() / 64.),
+            }
+        });
+        (sides, rev)
     }
 
     fn static_origin(&self, id: NodeId, parent: NodeId, rect: Rect) -> (f64, f64) {

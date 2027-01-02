@@ -1536,19 +1536,20 @@ impl LayoutContext<'_> {
             let a0 = row_start.get(r0).copied().unwrap_or(0.);
             let a1 = row_end.get(r1.saturating_sub(1)).copied().unwrap_or(a0);
             let area_h = (a1 - a0).max(0.);
+            let (c0, c1) = setup.placed.columns[k];
+            let ca0 = col_start.get(c0).copied().unwrap_or(0.);
+            let ca1 = col_end.get(c1.saturating_sub(1)).copied().unwrap_or(ca0);
+            let area_w = (ca1 - ca0).max(0.);
             // 正交项目先按最终行轨道确定行内尺寸，再按新的换行结果求块尺寸与对齐。
             let orthogonal = if let FlexItemKind::Element(c) = item.kind {
                 self.grid_area_heights.insert(c, area_h);
+                self.grid_item_cb_sizes.insert(c, (area_w, area_h));
                 self.style(c).writing_mode.is_vertical()
             } else {
                 false
             };
             let block = self.grid_item_ratio_block(style, item, area_h);
             if orthogonal || block.is_some() {
-                let (c0, c1) = setup.placed.columns[k];
-                let ca0 = col_start.get(c0).copied().unwrap_or(0.);
-                let ca1 = col_end.get(c1.saturating_sub(1)).copied().unwrap_or(ca0);
-                let area_w = (ca1 - ca0).max(0.);
                 let area_left = if rtl { x + available - ca1 } else { x + ca0 };
                 let (cw, left) = self.grid_item_inline(style, item, area_w, block);
                 let replaced = matches!(item.kind, FlexItemKind::Element(c)
@@ -1598,6 +1599,23 @@ impl LayoutContext<'_> {
                 // （Blink `GridLayoutAlgorithm` 给拉伸项目固定块尺寸，内容放不下时溢出，
                 // 不回退到内容高度），所以区域比内容矮时同样要收缩。
                 let fill = row_sub || stretch;
+                if orthogonal {
+                    let col_sub = map.columns.is_some();
+                    let inline_align = self.grid_self_align(style, item, true);
+                    let inline_stretch = !ma[1]
+                        && !ma[3]
+                        && Self::grid_item_stretches(
+                            inline_align,
+                            self.grid_item_ratio_parallel(style, c),
+                        );
+                    if !col_sub
+                        && !inline_stretch
+                        && matches!(cs.width, LengthOrAuto::Auto)
+                        && !self.aspect_applies(c, &cs)
+                    {
+                        self.set_definite_block_size(c, None);
+                    }
+                }
                 if row_sub || (stretch && rem.abs() > 1e-9) || pct {
                     let target = self.clamp_content_height(
                         (area_h - m[0] - m[2] - vp_item).max(0.),
@@ -1647,7 +1665,20 @@ impl LayoutContext<'_> {
                     if let Some(rect) = self.box_rects.get_mut(&c) {
                         rect.height = snap_layout_unit(target + vp_item);
                     }
+                    if fill && !orthogonal {
+                        let sb = self.scrollbar_strut(c, &cs);
+                        self.set_definite_block_size(c, Some((target - sb[0] - sb[2]).max(0.)));
+                    }
                     item.border_cross = snap_layout_unit(target + vp_item);
+                } else if fill && !orthogonal {
+                    let target = self.clamp_content_height(
+                        (area_h - m[0] - m[2] - vp_item).max(0.),
+                        &cs,
+                        Some(area_h),
+                        vp_item,
+                    );
+                    let sb = self.scrollbar_strut(c, &cs);
+                    self.set_definite_block_size(c, Some((target - sb[0] - sb[2]).max(0.)));
                 }
             }
             let shift = if align == AlignItems::Baseline && single_row {
@@ -2115,6 +2146,7 @@ impl LayoutContext<'_> {
                 FlexItemKind::Element(c) => *c,
             };
             self.grid_area_widths.insert(c, area_w);
+            self.grid_item_cb_sizes.insert(c, (area_w, area_hs[k]));
             let cs = self.item_sizing_style(c, Some(area_w), Some(area_hs[k]));
             let (m, ma, hp_item, _) = self.flex_item_mbp(item);
             let map = self.grid_subgrid_map(style, item);
@@ -2213,6 +2245,15 @@ impl LayoutContext<'_> {
                     self.shift_nodes_y(&[c], top - tops[k]);
                     tops[k] = top;
                 }
+            } else if (row_sub || stretch) && !orthogonal {
+                let target = self.clamp_content_width(
+                    (area_w - m[1] - m[3] - hp_item).max(0.),
+                    &cs,
+                    area_w,
+                    hp_item,
+                );
+                let sb = self.scrollbar_strut(c, &cs);
+                self.set_definite_block_size(c, Some((target - sb[1] - sb[3]).max(0.)));
             }
             let free = area_w - w - m[1] - m[3];
             let (start_auto, end_auto) = if lr { (ma[3], ma[1]) } else { (ma[1], ma[3]) };

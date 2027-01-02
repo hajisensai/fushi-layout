@@ -208,6 +208,15 @@ impl LayoutContext<'_> {
                     height: m.inline_size,
                 },
             );
+            let cs = self.style(m.cell.id);
+            let logical = plan.cell_border(&m.cell, cs);
+            let block_bp = logical[BLOCK_START]
+                + logical[BLOCK_END]
+                + cs.padding[side_bs]
+                + cs.padding[side_be];
+            let definite = (m.css_block.is_some() || (m.percent.is_some() && target.is_some()))
+                .then(|| (cell_block - block_bp).max(0.));
+            self.set_definite_block_size(m.cell.id, definite);
         }
         // 同横排：行组与行按 `BorderScrollbarPadding` 放置。
         let track_start = plan.content_edge(INLINE_START) + gi;
@@ -294,6 +303,7 @@ impl LayoutContext<'_> {
                 height,
             },
         );
+        self.set_definite_block_size(id, target);
         VerticalBlockResult {
             border_width: total,
             margin_right: style.margin[1],

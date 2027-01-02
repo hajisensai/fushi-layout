@@ -575,6 +575,23 @@ impl LayoutContext<'_> {
         (kind, safe)
     }
 
+    /// 弹性项目在主轴上是否拥有确定的 `flex-basis`（或 `flex-basis: auto` 时确定的主轴尺寸属性）。
+    fn flex_has_definite_basis(
+        &self,
+        s: &ComputedStyle,
+        main_size_prop: LengthOrAuto,
+        percent_base: Option<f64>,
+    ) -> bool {
+        if s.flex_ext.basis_content {
+            return false;
+        }
+        let basis = match s.flex_basis {
+            LengthOrAuto::Auto => main_size_prop,
+            b => b,
+        };
+        self.resolve_length_raw(basis, percent_base).is_some()
+    }
+
     /// `flex-basis` 的使用值（内容区）：`content` 与无法解析的百分比按内容尺寸，`auto` 取主轴
     /// 尺寸属性，二者都不确定时也按内容尺寸。
     fn flex_base_size(
@@ -827,6 +844,13 @@ impl LayoutContext<'_> {
                     } else {
                         if let Some(r) = self.box_rects.get_mut(&c) {
                             r.height = final_h;
+                        }
+                        if !cs.writing_mode.is_vertical() {
+                            let sb = self.scrollbar_strut(c, &cs);
+                            self.set_definite_block_size(
+                                c,
+                                Some((target_content_h - sb[0] - sb[2]).max(0.0)),
+                            );
                         }
                         h = final_h;
                     }
@@ -1115,8 +1139,9 @@ impl LayoutContext<'_> {
         // 5. 逐行放置。
         let justify = ContentAlign::justify(style, true);
         let mut final_pos: Vec<(f64, f64, f64)> = vec![(0.0, 0.0, 0.0); items.len()];
-        for (li, (range, _)) in lines.iter().enumerate() {
+        for (li, (range, sum)) in lines.iter().enumerate() {
             let cross = line_cross[li];
+            let flexed_main = explicit_height.is_some() || (inner_main - sum).abs() > 1e-9;
             let slots: Vec<MainSlot> = items[range.clone()]
                 .iter()
                 .map(|it| {
@@ -1136,17 +1161,18 @@ impl LayoutContext<'_> {
                 // 多行容器中的拉伸项目：以行交叉尺寸重新排版（主尺寸已定）。
                 if let FlexItemKind::Element(c) = items[idx].kind {
                     let s = self.item_sizing_style(c, Some(inner_cross), Some(inner_main));
-                    let final_w =
-                        if align == CrossAlign::Stretch && matches!(s.width, LengthOrAuto::Auto) {
-                            self.clamp_content_width(
-                                (cross - m[1] - m[3] - hp).max(0.0),
-                                &s,
-                                inner_cross,
-                                hp,
-                            )
-                        } else {
-                            items[idx].cross_content
-                        };
+                    let stretched_cross =
+                        align == CrossAlign::Stretch && matches!(s.width, LengthOrAuto::Auto);
+                    let final_w = if stretched_cross {
+                        self.clamp_content_width(
+                            (cross - m[1] - m[3] - hp).max(0.0),
+                            &s,
+                            inner_cross,
+                            hp,
+                        )
+                    } else {
+                        items[idx].cross_content
+                    };
                     let final_h = snap_layout_unit(items[idx].target + vp);
                     let vertical = s.writing_mode.is_vertical();
                     if (items[idx].cross_content - final_w).abs() > 1e-6
@@ -1174,6 +1200,21 @@ impl LayoutContext<'_> {
                     }
                     if let Some(r) = self.box_rects.get_mut(&c) {
                         r.height = final_h;
+                    }
+                    if !vertical {
+                        let main_base = self.flex_item_block_base(c, explicit_height, true);
+                        if flexed_main || self.flex_has_definite_basis(&s, s.height, main_base) {
+                            let sb = self.scrollbar_strut(c, &s);
+                            self.set_definite_block_size(
+                                c,
+                                Some((items[idx].target - sb[0] - sb[2]).max(0.0)),
+                            );
+                        }
+                    } else if !stretched_cross
+                        && matches!(s.width, LengthOrAuto::Auto)
+                        && !self.aspect_applies(c, &s)
+                    {
+                        self.set_definite_block_size(c, None);
                     }
                 } else if align == CrossAlign::Stretch {
                     // 匿名项目的交叉尺寸总是 auto（无外边距、边框），同样以行交叉尺寸重排。
@@ -2002,8 +2043,10 @@ impl LayoutContext<'_> {
         // 4. 逐行放置。`block_pos` 记录各项目边框盒块起点距容器内容块起点的逻辑距离。
         let justify = ContentAlign::justify(style, is_column);
         let mut block_pos: Vec<f64> = vec![0.0; items.len()];
-        for (li, (range, _)) in lines.iter().enumerate() {
+        for (li, (range, sum)) in lines.iter().enumerate() {
             let cross = line_cross[li];
+            let flexed_col_main =
+                is_column && (explicit_block.is_some() || (inner_main - sum).abs() > 1e-9);
             let slots: Vec<MainSlot> = range
                 .clone()
                 .map(|idx| {
@@ -2082,6 +2125,31 @@ impl LayoutContext<'_> {
                             sizes[idx] = (r.w, r.h);
                             vbase[idx] = (r.first, r.last);
                             items[idx].paint_range = paint_start..self.display_items.len();
+                        } else if let (&FlexItemKind::Element(c), Some(s)) = (&items[idx].kind, &s)
+                        {
+                            if s.writing_mode.is_vertical() {
+                                let sb = self.scrollbar_strut(c, s);
+                                self.set_definite_block_size(c, Some((w - sb[1] - sb[3]).max(0.0)));
+                            }
+                        }
+                    }
+                }
+                if is_column {
+                    if let FlexItemKind::Element(c) = items[idx].kind {
+                        let s = self.item_sizing_style(c, Some(content_cross), Some(inline_size));
+                        if s.writing_mode.is_vertical() {
+                            let block_base = self.flex_item_block_base(c, explicit_block, false);
+                            if flexed_col_main
+                                || self.flex_has_definite_basis(&s, s.width, block_base)
+                            {
+                                let sb = self.scrollbar_strut(c, &s);
+                                self.set_definite_block_size(
+                                    c,
+                                    Some((items[idx].target - sb[1] - sb[3]).max(0.0)),
+                                );
+                            } else if !self.aspect_applies(c, &s) {
+                                self.set_definite_block_size(c, None);
+                            }
                         }
                     }
                 }

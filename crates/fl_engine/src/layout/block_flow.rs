@@ -113,10 +113,12 @@ impl<'a> LayoutContext<'a> {
         self.record_resolved_insets(id, &style);
         if style.display == Display::None {
             self.box_rects.insert(id, zero_rect());
+            self.set_definite_block_size(id, None);
             return BlockResult::empty();
         }
         if style.display == Display::Contents {
             self.box_rects.insert(id, zero_rect());
+            self.set_definite_block_size(id, None);
             return BlockResult::empty();
         }
         if style.writing_mode == WritingMode::HorizontalTb {
@@ -213,14 +215,23 @@ impl<'a> LayoutContext<'a> {
         // `is_initial_block_size_indefinite` 使 `ComputeBlockSizeForFragment` 直接取内在块尺寸）。
         // 指定高度只经 `cell_block_size` 参与行高，内容按内在高度对齐。
         let is_table_cell = style.is_in_flow_table_cell();
+        let cb_h = self.containing_block_definite_height(id);
         let explicit_height = match self.height_override.get(&id).copied() {
             Some(ov) => Some(ov),
             None if is_table_cell => None,
             None => self
-                .resolve_length_raw(style.height, self.containing_block_definite_height(id))
+                .resolve_length_raw(style.height, cb_h)
                 .map(|v| Self::to_content_size(v, vp, style.box_sizing))
                 // 表单控件 height: auto 时取控件的默认内容高度。
                 .or_else(|| self.control_block_size(id, &style)),
+        };
+        // CSS Sizing 4 §5.1：宽度确定且由 `aspect-ratio` 换算出的块尺寸（不含自动最小尺寸的内容撑高）
+        // 在子盒排版与相对定位百分比解析时都视为确定内容高度。
+        let definite_ratio_h = if explicit_height.is_none() && !is_table_cell {
+            self.aspect_height_from_width(id, &style, border_width - (bl + br + pl + pr))
+                .map(|h| self.clamp_content_height(h, &style, cb_h, vp))
+        } else {
+            None
         };
         // CSS 2.1 §8.3.1：只有解析为正值的 min-height 才使盒子不能穿透、末子外边距不与本盒折叠；
         // `min-height: 0` 与不确定百分比都等同 auto。
@@ -315,6 +326,12 @@ impl<'a> LayoutContext<'a> {
         // 百分比以它为基准（CSS Writing Modes 4 §7.2、CSS Sizing 3 §5.2.1）。
         let saved_width = (!style.writing_mode.is_vertical())
             .then(|| self.width_override.insert(id, content_width));
+        let saved_height = definite_ratio_h
+            .filter(|_| !self.tracks.part_sizes.contains_key(&id))
+            .map(|h| {
+                self.height_override
+                    .insert(id, (h - scrollbar[0] - scrollbar[2]).max(0.))
+            });
         let flow = if is_fieldset {
             let frame = fieldset_layout::FieldsetFrame {
                 box_x,
@@ -414,6 +431,15 @@ impl<'a> LayoutContext<'a> {
             }
             Some(None) => {
                 self.width_override.remove(&id);
+            }
+            None => {}
+        }
+        match saved_height {
+            Some(Some(height)) => {
+                self.height_override.insert(id, height);
+            }
+            Some(None) => {
+                self.height_override.remove(&id);
             }
             None => {}
         }
@@ -545,6 +571,21 @@ impl<'a> LayoutContext<'a> {
             })
         {
             self.split_inlines.insert(id);
+        }
+        if !is_table_cell {
+            let definite_block = if style.display == Display::Inline {
+                None
+            } else if let Some(part) = self.tracks.part_sizes.get(&id) {
+                part.fixed
+            } else if let Some(h) = explicit_height {
+                Some(
+                    (self.clamp_content_height(h, &style, cb_h, vp) - scrollbar[0] - scrollbar[2])
+                        .max(0.),
+                )
+            } else {
+                definite_ratio_h.map(|h| (h - scrollbar[0] - scrollbar[2]).max(0.))
+            };
+            self.set_definite_block_size(id, definite_block);
         }
         self.box_rects.insert(id, rect);
         // 只包着块的行内盒（块包在行内）：Blink 在块前后各有一行放起始 / 结束标签，

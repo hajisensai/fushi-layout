@@ -139,7 +139,7 @@ impl LayoutContext<'_> {
         if !self.mode.in_quirks() || self.is_out_of_flow(id) {
             return cb_h;
         }
-        let Some(parent) = self.dom.node(id).parent else {
+        let Some(parent) = self.box_parent(id) else {
             return cb_h;
         };
         if self.dom.tag_name(parent).is_none()
