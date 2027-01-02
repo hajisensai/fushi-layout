@@ -1168,6 +1168,26 @@ impl Pass {
     }
 }
 
+/// CSS Break §2.1：浮动是平行流。强制断点会替换同一源坐标的分段，
+/// 因此要先锁定断点前的浮动。各断点共用展开 display:contents 后的兄弟迭代器，
+/// 每次只扫描到本次断点，返回此前的浮动和留给后续断点的部分。
+fn floats_before_break<'a>(
+    siblings: &mut impl Iterator<Item = NodeId>,
+    pending: &'a [NodeId],
+    child: NodeId,
+) -> (&'a [NodeId], &'a [NodeId]) {
+    let mut count = 0;
+    for sibling in siblings {
+        if sibling == child {
+            break;
+        }
+        if pending.get(count) == Some(&sibling) {
+            count += 1;
+        }
+    }
+    pending.split_at(count)
+}
+
 /// 碎片化根。
 #[derive(Clone, Copy)]
 enum Root {
@@ -2311,24 +2331,14 @@ impl LayoutContext<'_> {
             if !forced && index > 0 && cols.past_start(cols.flow.start(r) + pos.dy) {
                 pass.offer(BreakAt::Before(child), appeal, pos.column);
             }
-            // CSS Break §2.1：浮动是平行流。强制断点会替换同一源坐标的分段，
-            // 先锁定断点之前的浮动，按展开 display:contents 后的树序单向扫描。
             if forced && !pending.is_empty() {
                 let siblings = order.get_or_insert_with(|| {
                     self.flatten_display_contents_readonly(&self.dom.node(parent).children)
                         .into_iter()
                 });
-                let mut count = 0;
-                for sibling in siblings.by_ref() {
-                    if sibling == child {
-                        break;
-                    }
-                    if pending.get(count) == Some(&sibling) {
-                        count += 1;
-                    }
-                }
-                self.collect_floats(&pending[..count], float_cols, pass);
-                pending = &pending[count..];
+                let (before, rest) = floats_before_break(siblings, pending, child);
+                self.collect_floats(before, float_cols, pass);
+                pending = rest;
             }
             let target = forced.then(|| {
                 if page_break {
