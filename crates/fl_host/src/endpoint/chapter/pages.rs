@@ -173,9 +173,23 @@ impl Deck {
         let reverse = pages
             .get(1)
             .is_some_and(|p| p.page_box.x < pages[0].page_box.x);
-        let fragments = Fragments::build(&doc.parsed.dom, &model, &book.layout, |r| {
+        let mut fragments = Fragments::build(&doc.parsed.dom, &model, &book.layout, |r| {
             page_owner(pages, reverse, r)
         });
+        // 静态页无法滚动内层容器。连续阅读则在滚动到目标之后校验可见性。
+        fragments.clips = Some(Box::new([
+            fl_engine::scroll_context::collect(
+                &doc.parsed.dom,
+                &book.styles,
+                &book.layout,
+                &model.paths,
+            ),
+            fl_engine::scroll_context::collect_clip_bounds(
+                &book.styles,
+                &book.layout,
+                &model.paths,
+            ),
+        ]));
         let mut ranges = vec![Range::default(); pages.len()];
         let mut locations = vec![None; index.units.len()];
         let mut unplaced = 0;

@@ -172,6 +172,7 @@ impl<T: Copy> Landing<T> {
 }
 
 pub(super) struct Fragments<T> {
+    pub(super) clips: Option<Box<[fl_script::scroll_view::Context; 2]>>,
     names: HashMap<String, NodeId>,
     elements: HashMap<NodeId, Landing<T>>,
     hidden_contents: std::collections::HashSet<NodeId>,
@@ -204,6 +205,7 @@ impl<T: Copy> Fragments<T> {
             .map(|(&id, path)| (path.as_str(), id))
             .collect();
         let mut result = Self {
+            clips: None,
             names: HashMap::new(),
             elements: HashMap::new(),
             hidden_contents: Default::default(),
@@ -363,7 +365,7 @@ impl<T: Copy> Fragments<T> {
         }
         let mut marks = Markers::new(point.key);
         self.collect(source, model, &mut marks, own, position);
-        let mark = marks.choose(point.bias).or(direct).ok_or(INVALID)?;
+        let mark = marks.choose(point.bias).unwrap_or(direct).ok_or(INVALID)?;
         Ok(Hit::plain(mark))
     }
 
@@ -372,7 +374,7 @@ impl<T: Copy> Fragments<T> {
         &self,
         source: &Source<'_>,
         model: &Model,
-        marks: &mut Markers<T>,
+        marks: &mut Markers<Option<Mark<T>>>,
         own: Option<NodeId>,
         position: impl Fn(&Rect) -> Option<T>,
     ) {
@@ -407,9 +409,31 @@ impl<T: Copy> Fragments<T> {
             if !self.elements.contains_key(&id) || self.hidden_contents.contains(&id) {
                 continue;
             }
-            if let Some(n) = project(origin, track.reading_rects(span), &position) {
-                let pos = source.key(text, span.source.offset as usize);
-                marks.add(pos, span.range.len(), n);
+            let rects = track.reading_rects(span);
+            let pos = source.key(text, span.source.offset as usize);
+            let visible = project(origin, rects, &|r| {
+                let Some(clips) = &self.clips else {
+                    return position(r);
+                };
+                let mut part = crate::reveal::bounds(r);
+                for clip in clips.iter() {
+                    part = clip.within_ancestors(&span.source.path, part, clip.viewport.offset)?;
+                }
+                position(&Rect {
+                    x: part.x,
+                    y: part.y,
+                    width: part.width,
+                    height: part.height,
+                })
+            });
+            if visible.is_some() {
+                marks.add(pos, span.range.len(), visible);
+            } else if pos.0 == marks.needle.0
+                && self.clips.is_some()
+                && project(origin, rects, &position).is_some()
+            {
+                // 目标文本原本落在页内却被裁掉。保留源序占位，避免借用邻字或元素盒。
+                marks.add(pos, span.range.len(), None);
             }
         }
         // 相邻内容可能只有图，没有字素。不能把包含块本身误当成空锚点前的一段内容。
@@ -433,7 +457,7 @@ impl<T: Copy> Fragments<T> {
                             | "svg"
                     )
                 ) {
-                    marks.add(source.key(id, 0), 0, page);
+                    marks.add(source.key(id, 0), 0, Some(page));
                 }
             }
         }
@@ -473,9 +497,9 @@ impl Order {
 
 struct Markers<T> {
     needle: Key,
-    before: Option<(Key, Mark<T>)>,
-    after: Option<(Key, Mark<T>)>,
-    inside: Option<Mark<T>>,
+    before: Option<(Key, T)>,
+    after: Option<(Key, T)>,
+    inside: Option<T>,
 }
 
 impl<T: Copy> Markers<T> {
@@ -488,7 +512,7 @@ impl<T: Copy> Markers<T> {
         }
     }
 
-    fn add(&mut self, key: Key, len: usize, mark: Mark<T>) {
+    fn add(&mut self, key: Key, len: usize, mark: T) {
         let needle = self.needle;
         if key < needle {
             if key.0 == needle.0 && needle.1 - key.1 < len {
@@ -502,7 +526,7 @@ impl<T: Copy> Markers<T> {
         }
     }
 
-    fn choose(&self, bias: Bias) -> Option<Mark<T>> {
+    fn choose(&self, bias: Bias) -> Option<T> {
         let nearest = if bias == Bias::Before {
             self.before.or(self.after)
         } else {

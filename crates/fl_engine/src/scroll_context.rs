@@ -236,6 +236,64 @@ impl ViewportAxes {
     }
 }
 
+/// CSS Masking 1 §5：裁剪路径约束整棵子树，不随绝对定位的包含块链跳过。
+/// 单独收集矩形及圆角矩形的外界，复用滚动口的局部平面求交，不参与滚动。
+pub fn collect_clip_bounds(
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    layout: &LayoutOutput,
+    paths: &HashMap<NodeId, String>,
+) -> Context {
+    use crate::style::clip_path::Resolved;
+    let mut context = Context::default();
+    if !styles.values().any(ComputedStyle::has_clip_path) {
+        return context;
+    }
+    let mut planes = Planes::default();
+    for (&id, style) in styles {
+        let (Some(path), Some(b)) = (paths.get(&id), layout.script_geometry.layout_rects.get(&id))
+        else {
+            continue;
+        };
+        if let Some(transform) = scroll_plane::Transform::from_style(style) {
+            planes.record(
+                path,
+                &transform,
+                LayoutRect {
+                    x: b.x,
+                    y: b.y,
+                    width: b.width,
+                    height: b.height,
+                },
+            );
+        }
+        let Some(Resolved::RoundRect {
+            rect: [x, y, width, height],
+            ..
+        }) = style.resolved_clip_path(b.width, b.height)
+        else {
+            continue;
+        };
+        context.elements.insert(
+            path.clone(),
+            Element {
+                port: Some(Port {
+                    rect: LayoutRect {
+                        x: b.x + x,
+                        y: b.y + y,
+                        width,
+                        height,
+                    },
+                    clip: [true; 2],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+    }
+    planes.bind(&mut context);
+    context
+}
+
 /// 视口按传播后的主书写模式与正文方向计算。根元素的滚动内边距用于视口。
 pub fn collect(
     dom: &DomTree,
