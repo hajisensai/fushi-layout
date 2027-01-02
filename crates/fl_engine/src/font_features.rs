@@ -923,8 +923,8 @@ pub(crate) fn case_map_with_clusters(
             let table = text.char_indices().map(|(i, _)| (i, i)).collect();
             return (text.to_owned(), table);
         }
-        CaseMapIntend::Upper => TextTransform::Uppercase,
-        CaseMapIntend::Lower => TextTransform::Lowercase,
+        CaseMapIntend::Upper => TextTransform::UPPERCASE,
+        CaseMapIntend::Lower => TextTransform::LOWERCASE,
     };
     let whole = crate::text::apply_text_transform(text, transform, lang);
     if whole.encode_utf16().count() == text.encode_utf16().count() {

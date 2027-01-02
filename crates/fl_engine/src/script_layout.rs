@@ -27,8 +27,8 @@ use crate::style::{
     BoxSizing, ComputedStyle, Direction, Display, FlexDirection, HangingPunctuation, Hyphens,
     LengthOrAuto, LengthPercentage, LineBreak, LineGrid, LineHeight, LineSnap, ListStylePosition,
     ListStyleType, MaxSize, MinSize, Overflow, OverflowWrap, Position, PunctuationStyle,
-    RubyOverhang, TextAlign, TextAutospace, TextCombineUpright, TextSpacingTrim, TextTransform,
-    WhiteSpace, WordBreak, WritingMode,
+    RubyOverhang, TextAlign, TextAutospace, TextCombineUpright, TextSpacingTrim, WhiteSpace,
+    WordBreak, WritingMode,
 };
 use crate::RenderOptions;
 
@@ -986,18 +986,7 @@ fn resolved_style(
     put("max-height", max_size(s.max_height));
     put("text-indent", length_percentage(&s.text_indent));
     put("quotes", s.quotes.serialize());
-    put(
-        "text-transform",
-        match s.text_transform {
-            TextTransform::None => "none",
-            TextTransform::Uppercase => "uppercase",
-            TextTransform::Lowercase => "lowercase",
-            TextTransform::Capitalize => "capitalize",
-            TextTransform::FullWidth => "full-width",
-            TextTransform::FullSizeKana => "full-size-kana",
-        }
-        .to_owned(),
-    );
+    put("text-transform", s.text_transform.serialize());
     // 旧式 `word-break: break-word` 的计算值仍是 break-word；引擎为它把 overflow-wrap 改成
     // 使用值 anywhere，这时 overflow-wrap 的计算值无法还原，交给简化级联。
     put(
@@ -1486,6 +1475,18 @@ mod tests {
     fn hanging_punctuation_and_host_matrix_serialize_for_script_layout() {
         assert_eq!(hanging_punctuation(HangingPunctuation::NONE), "none");
         assert_eq!(
+            crate::style::TextTransform::parse("full-size-kana full-width uppercase")
+                .unwrap()
+                .serialize(),
+            "uppercase full-width full-size-kana"
+        );
+        assert_eq!(
+            crate::style::TextTransform::parse("full-width capitalize")
+                .unwrap()
+                .serialize(),
+            "capitalize full-width"
+        );
+        assert_eq!(
             hanging_punctuation(HangingPunctuation {
                 first: true,
                 allow_end: true,
@@ -1541,5 +1542,32 @@ mod tests {
         assert_eq!(p_author["text-autospace"], "no-autospace");
         assert_eq!(p_author["text-spacing-trim"], "trim-start");
         assert_eq!(p_author["-fl-punctuation-style"], "fullwidth");
+    }
+
+    #[test]
+    fn text_transform_multi_keyword_serializes_in_canonical_order() {
+        let layout = EngineLayout::new(PathBuf::from("."), typography_options());
+        let html = concat!(
+            "<!doctype html><body>",
+            "<p style='text-transform: full-width uppercase'>abc</p>",
+            "<p style='text-transform: full-size-kana full-width capitalize'>abc</p>",
+            "<p style='text-transform: uppercase; text-transform: uppercase lowercase'>abc</p>",
+            "<p style='text-transform: -epub-fullwidth full-size-kana'>abc</p>",
+            "</body>"
+        );
+        let snap = layout.layout(html).unwrap();
+        assert_eq!(
+            snap.elements["1/0"].style["text-transform"],
+            "uppercase full-width"
+        );
+        assert_eq!(
+            snap.elements["1/1"].style["text-transform"],
+            "capitalize full-width full-size-kana"
+        );
+        assert_eq!(snap.elements["1/2"].style["text-transform"], "uppercase");
+        assert_eq!(
+            snap.elements["1/3"].style["text-transform"],
+            "full-width full-size-kana"
+        );
     }
 }

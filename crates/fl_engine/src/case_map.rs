@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use icu_properties::{maps, sets, GeneralCategory};
 
 use crate::greek_upper_data::{ACCENT, DIALYTIKA, GREEK_LETTERS, VOWEL, YPOGEGRAMMENI};
-use crate::style::TextTransform;
+use crate::style::{TextCaseTransform, TextTransform};
 use crate::text::{apply_text_transform, capitalize_cluster, GraphemeSlice};
 
 /// 组合附标带来的分音符（区别于预组合的 [`DIALYTIKA`]：不改用预组合大写，只追加 U+0308）。
@@ -31,24 +31,39 @@ const AFTER_CASED: u8 = 0x04;
 
 /// 一个 DOM 文本节点的全部字素簇按 `text-transform` 整体映射，返回与输入一一对应的映射结果。
 ///
-/// `capitalize` 不在这里处理（它依赖词界，见 `text::capitalize_cluster`），按原样返回。
+/// `capitalize` 依赖跨簇词界（见 [`capitalize_text_node`]），此处不改大小写，
+/// 但仍会叠加 `full-width` 与 `full-size-kana`。
 pub fn transform_text_node(
     slices: &[GraphemeSlice],
     transform: TextTransform,
     lang: Option<&str>,
 ) -> Vec<String> {
-    match transform {
-        TextTransform::Uppercase if is_greek(lang) => greek_uppercase(slices),
-        TextTransform::Lowercase => {
-            let mut out = map_each(slices, transform, lang);
-            apply_final_sigma(slices, &mut out);
+    match transform.case {
+        TextCaseTransform::Uppercase if is_greek(lang) => {
+            let mut out = greek_uppercase(slices);
+            apply_width_and_kana(&mut out, transform);
             out
         }
-        TextTransform::None
-        | TextTransform::Uppercase
-        | TextTransform::Capitalize
-        | TextTransform::FullWidth
-        | TextTransform::FullSizeKana => map_each(slices, transform, lang),
+        TextCaseTransform::Lowercase => {
+            let mut out = map_each(slices, TextTransform::LOWERCASE, lang);
+            apply_final_sigma(slices, &mut out);
+            apply_width_and_kana(&mut out, transform);
+            out
+        }
+        TextCaseTransform::None | TextCaseTransform::Uppercase | TextCaseTransform::Capitalize => {
+            map_each(slices, transform, lang)
+        }
+    }
+}
+
+/// 在大小写映射之后，对整组字素簇叠加 `full-width` 与 `full-size-kana`。
+pub(crate) fn apply_width_and_kana(out: &mut [String], transform: TextTransform) {
+    let post = transform.without_case();
+    if post.is_none() {
+        return;
+    }
+    for cluster in out {
+        *cluster = apply_text_transform(cluster, post, None);
     }
 }
 
@@ -305,7 +320,7 @@ mod tests {
     /// 期望值均为 Chromium（chrome-headless-shell）`innerText` 的实测输出。
     #[test]
     fn greek_uppercase_matches_chromium() {
-        let up = |t| map(t, TextTransform::Uppercase, "el");
+        let up = |t| map(t, TextTransform::UPPERCASE, "el");
         assert_eq!(
             up("άνθρωπος, ελληνικά, Μαΐου, ρολόι, αύριο"),
             "ΑΝΘΡΩΠΟΣ, ΕΛΛΗΝΙΚΑ, ΜΑΪΟΥ, ΡΟΛΟΪ, ΑΥΡΙΟ"
@@ -327,16 +342,16 @@ mod tests {
     #[test]
     fn greek_rules_only_apply_to_el() {
         assert_eq!(
-            map("άνθρωπος ή", TextTransform::Uppercase, "en"),
+            map("άνθρωπος ή", TextTransform::UPPERCASE, "en"),
             "ΆΝΘΡΩΠΟΣ Ή"
         );
-        assert_eq!(map("ά", TextTransform::Uppercase, "el-GR"), "Α");
+        assert_eq!(map("ά", TextTransform::UPPERCASE, "el-GR"), "Α");
     }
 
     #[test]
     fn final_sigma_matches_chromium() {
         for lang in ["el", "en"] {
-            let lo = |t| map(t, TextTransform::Lowercase, lang);
+            let lo = |t| map(t, TextTransform::LOWERCASE, lang);
             // U+03C2 为词尾 ς，U+03C3 为词首 / 词中 / 孤立 σ。
             assert_eq!(
                 lo("ΟΔΟΣ ΠΑΝΕΠΙΣΤΗΜΙΟΥ, ΣΟΦΟΣ ΚΑΙ ΠΙΣΤΟΣ Σ ΑΣ. ΑΣ' ΑΣ-Β"),
@@ -350,13 +365,13 @@ mod tests {
             assert_eq!(lo("ΑΣ-Β"), "α\u{3C2}-β");
         }
         // 上下文止于文本节点：只有 `Σ` 的节点看不到前文。
-        assert_eq!(map("Σ", TextTransform::Lowercase, "el"), "\u{3C3}");
+        assert_eq!(map("Σ", TextTransform::LOWERCASE, "el"), "\u{3C3}");
     }
 
     #[test]
     fn output_stays_aligned_with_clusters() {
         let slices = segment_graphemes("ά\u{301}ι Σ");
-        let out = transform_text_node(&slices, TextTransform::Uppercase, Some("el"));
+        let out = transform_text_node(&slices, TextTransform::UPPERCASE, Some("el"));
         assert_eq!(out.len(), slices.len());
     }
 
@@ -387,13 +402,13 @@ mod tests {
     #[test]
     fn lithuanian_transform_text_node_preserves_and_strips_dot() {
         assert_eq!(
-            map("\u{00CC} \u{00CD} \u{0128} I\u{0301} J\u{0301} \u{012E}\u{0301}", TextTransform::Lowercase, "lt"),
+            map("\u{00CC} \u{00CD} \u{0128} I\u{0301} J\u{0301} \u{012E}\u{0301}", TextTransform::LOWERCASE, "lt"),
             "i\u{0307}\u{0300} i\u{0307}\u{0301} i\u{0307}\u{0303} i\u{0307}\u{0301} j\u{0307}\u{0301} \u{012F}\u{0307}\u{0301}"
         );
         assert_eq!(
             map(
                 "i\u{0307} j\u{0307} i\u{0307}\u{0301}",
-                TextTransform::Uppercase,
+                TextTransform::UPPERCASE,
                 "lt"
             ),
             "I J I\u{0301}"
@@ -403,13 +418,28 @@ mod tests {
     #[test]
     fn full_width_and_full_size_kana_preserve_cluster_alignment() {
         let slices = segment_graphemes("ab 12ｱﾞ");
-        let fw = transform_text_node(&slices, TextTransform::FullWidth, Some("ja"));
+        let fw = transform_text_node(&slices, TextTransform::FULL_WIDTH, Some("ja"));
         assert_eq!(fw.len(), slices.len());
         assert_eq!(fw.concat(), "ａｂ\u{3000}１２ア\u{3099}");
 
         let kana_slices = segment_graphemes("きょう・ショック・ｧｯ");
-        let fsk = transform_text_node(&kana_slices, TextTransform::FullSizeKana, Some("ja"));
+        let fsk = transform_text_node(&kana_slices, TextTransform::FULL_SIZE_KANA, Some("ja"));
         assert_eq!(fsk.len(), kana_slices.len());
         assert_eq!(fsk.concat(), "きよう・シヨツク・ｱﾂ");
+    }
+
+    #[test]
+    fn multi_keyword_text_transform_preserves_context_and_clusters() {
+        let upper_fw_kana = TextTransform::parse("uppercase full-width full-size-kana").unwrap();
+        let greek_slices = segment_graphemes("άι abc ｧぁ");
+        let out = transform_text_node(&greek_slices, upper_fw_kana, Some("el"));
+        assert_eq!(out.len(), greek_slices.len());
+        assert_eq!(out.concat(), "ΑΪ\u{3000}ＡＢＣ\u{3000}アあ");
+
+        let lower_fw = TextTransform::parse("lowercase full-width").unwrap();
+        let sigma_slices = segment_graphemes("ΟΔΟΣ ABC");
+        let out = transform_text_node(&sigma_slices, lower_fw, Some("el"));
+        assert_eq!(out.len(), sigma_slices.len());
+        assert_eq!(out.concat(), "οδο\u{3C2}\u{3000}ａｂｃ");
     }
 }

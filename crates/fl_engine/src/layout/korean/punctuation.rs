@@ -2,7 +2,6 @@
 //! 仅修改排版用缓冲区。源字素、文本节点、UTF-16 范围与空白折叠不变。
 use crate::glyph_metrics::{backend, GlyphMetricsBackend};
 use crate::layout::{next_line_char, prev_line_char, InlineItem, LayoutContext};
-use crate::style::TextTransform;
 use crate::writing_modes::TextOrientation;
 use icu_properties::{maps, Script};
 
@@ -60,7 +59,7 @@ impl LayoutContext<'_> {
         let style = self.style(item.owner_elem);
         if style.sideways
             || (vertical && style.text_orientation == TextOrientation::Sideways)
-            || style.text_transform == TextTransform::FullWidth
+            || style.text_transform.full_width
         {
             return None;
         }

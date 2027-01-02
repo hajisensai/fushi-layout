@@ -151,7 +151,7 @@ use crate::style::FloatSide;
 use crate::style::{
     AlignItems, BoxSizing, ComputedStyle, Direction, Display, FlexDirection, Hyphens,
     JustifyContent, LengthOrAuto, LineHeight, ListStylePosition, ListStyleType, MaxSize, MinSize,
-    OverflowWrap, RubyPosition, TextAlign, TextCombineUpright, TextTransform, TransformOp,
+    OverflowWrap, RubyPosition, TextAlign, TextCaseTransform, TextCombineUpright, TransformOp,
     WhiteSpace, WritingMode,
 };
 use crate::text::cjk_spacing::{should_trim_adjacent, should_trim_end};

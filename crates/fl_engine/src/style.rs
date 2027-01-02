@@ -254,14 +254,130 @@ pub enum TextAlign {
     Justify,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextTransform {
+/// CSS Text 3 §2.1 `text-transform` 中的互斥大小写变换子项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextCaseTransform {
+    #[default]
     None,
     Uppercase,
     Lowercase,
     Capitalize,
-    FullWidth,
-    FullSizeKana,
+}
+
+/// CSS Text 3 §2.1 `text-transform`（继承属性，初始值 `NONE`）。
+///
+/// 语法：`none | [ capitalize | uppercase | lowercase ] || full-width || full-size-kana`。
+/// 大小写变换三者互斥，可与 `full-width`（含 EPUB 前缀别名 `-epub-fullwidth`）、
+/// `full-size-kana` 任意无重复组合。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TextTransform {
+    pub case: TextCaseTransform,
+    pub full_width: bool,
+    pub full_size_kana: bool,
+}
+
+impl TextTransform {
+    pub const NONE: Self = Self {
+        case: TextCaseTransform::None,
+        full_width: false,
+        full_size_kana: false,
+    };
+    pub const UPPERCASE: Self = Self {
+        case: TextCaseTransform::Uppercase,
+        ..Self::NONE
+    };
+    pub const LOWERCASE: Self = Self {
+        case: TextCaseTransform::Lowercase,
+        ..Self::NONE
+    };
+    pub const CAPITALIZE: Self = Self {
+        case: TextCaseTransform::Capitalize,
+        ..Self::NONE
+    };
+    pub const FULL_WIDTH: Self = Self {
+        full_width: true,
+        ..Self::NONE
+    };
+    pub const FULL_SIZE_KANA: Self = Self {
+        full_size_kana: true,
+        ..Self::NONE
+    };
+
+    #[inline]
+    pub const fn is_none(self) -> bool {
+        matches!(self.case, TextCaseTransform::None) && !self.full_width && !self.full_size_kana
+    }
+
+    /// 去掉大小写变换，仅保留 `full-width` 与 `full-size-kana`。
+    #[inline]
+    pub const fn without_case(self) -> Self {
+        Self {
+            case: TextCaseTransform::None,
+            full_width: self.full_width,
+            full_size_kana: self.full_size_kana,
+        }
+    }
+
+    /// 解析 `text-transform` 的非全局关键字声明值。
+    ///
+    /// 仅接受单独的 `none`，或互斥大小写关键字、`full-width`（含 `-epub-fullwidth`）、
+    /// `full-size-kana` 的非空无重复组合；重复关键字、多个大小写关键字、`none` 与其他
+    /// 关键字混写、空串或未知记号均判无效返回 `None`。
+    pub fn parse(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_ascii_lowercase();
+        let tokens: Vec<&str> = lower.split_ascii_whitespace().collect();
+        if tokens.is_empty() {
+            return None;
+        }
+        if tokens.len() == 1 && tokens[0] == "none" {
+            return Some(Self::NONE);
+        }
+        let mut out = Self::NONE;
+        for tok in tokens {
+            match tok {
+                "uppercase" if out.case == TextCaseTransform::None => {
+                    out.case = TextCaseTransform::Uppercase;
+                }
+                "lowercase" if out.case == TextCaseTransform::None => {
+                    out.case = TextCaseTransform::Lowercase;
+                }
+                "capitalize" if out.case == TextCaseTransform::None => {
+                    out.case = TextCaseTransform::Capitalize;
+                }
+                "full-width" | "-epub-fullwidth" if !out.full_width => {
+                    out.full_width = true;
+                }
+                "full-size-kana" if !out.full_size_kana => {
+                    out.full_size_kana = true;
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// 按 CSS Text 3 规范文法顺序序列化计算值：
+    /// `none | [ capitalize | uppercase | lowercase ] || full-width || full-size-kana`。
+    pub fn serialize(self) -> String {
+        let mut parts = Vec::with_capacity(3);
+        match self.case {
+            TextCaseTransform::None => {}
+            TextCaseTransform::Capitalize => parts.push("capitalize"),
+            TextCaseTransform::Uppercase => parts.push("uppercase"),
+            TextCaseTransform::Lowercase => parts.push("lowercase"),
+        }
+        if self.full_width {
+            parts.push("full-width");
+        }
+        if self.full_size_kana {
+            parts.push("full-size-kana");
+        }
+        if parts.is_empty() {
+            "none".to_owned()
+        } else {
+            parts.join(" ")
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1239,7 +1355,7 @@ impl ComputedStyle {
             line_height: base_line_height,
             text_align: TextAlign::Start,
             text_align_last: None,
-            text_transform: TextTransform::None,
+            text_transform: TextTransform::NONE,
             word_break: WordBreak::Normal,
             overflow_wrap: OverflowWrap::Normal,
             line_break: LineBreak::Auto,
@@ -4047,16 +4163,15 @@ fn apply_text_declaration(
             }
         }
         "text-transform" => {
-            style.text_transform = match val.to_ascii_lowercase().as_str() {
-                "none" | "initial" => TextTransform::None,
-                "uppercase" => TextTransform::Uppercase,
-                "lowercase" => TextTransform::Lowercase,
-                "capitalize" => TextTransform::Capitalize,
-                "full-width" | "-epub-fullwidth" => TextTransform::FullWidth,
-                "full-size-kana" => TextTransform::FullSizeKana,
-                "inherit" | "unset" => parent.text_transform,
-                _ => style.text_transform,
+            let lower = val.trim().to_ascii_lowercase();
+            let parsed = match lower.as_str() {
+                "initial" => Some(TextTransform::NONE),
+                "inherit" | "unset" => Some(parent.text_transform),
+                _ => TextTransform::parse(val),
             };
+            if let Some(tt) = parsed {
+                style.text_transform = tt;
+            }
         }
         "word-break" | "-epub-word-break" | "-webkit-word-break" => {
             // CSS Text §5：旧 break-word 强制 anywhere，但不会改写 overflow-wrap 的继承值。
@@ -6655,6 +6770,101 @@ mod tests {
     }
 
     #[test]
+    fn text_transform_multi_keyword_grammar_and_cascade() {
+        assert!(TextTransform::NONE.is_none());
+        assert_eq!(TextTransform::parse("none"), Some(TextTransform::NONE));
+        assert_eq!(TextTransform::parse("  NONE  "), Some(TextTransform::NONE));
+
+        let upper_fw = TextTransform {
+            case: TextCaseTransform::Uppercase,
+            full_width: true,
+            full_size_kana: false,
+        };
+        assert_eq!(TextTransform::parse("uppercase full-width"), Some(upper_fw));
+        assert_eq!(
+            TextTransform::parse("  FULL-WIDTH   UpperCase "),
+            Some(upper_fw)
+        );
+        assert_eq!(
+            TextTransform::parse("uppercase -epub-fullwidth"),
+            Some(upper_fw)
+        );
+        assert_eq!(upper_fw.serialize(), "uppercase full-width");
+
+        let all_three = TextTransform {
+            case: TextCaseTransform::Capitalize,
+            full_width: true,
+            full_size_kana: true,
+        };
+        for raw in [
+            "capitalize full-width full-size-kana",
+            "full-size-kana full-width capitalize",
+            "full-width capitalize full-size-kana",
+        ] {
+            assert_eq!(TextTransform::parse(raw), Some(all_three), "{raw:?}");
+        }
+        assert_eq!(
+            all_three.serialize(),
+            "capitalize full-width full-size-kana"
+        );
+        assert_eq!(
+            TextTransform::parse("full-size-kana full-width")
+                .unwrap()
+                .serialize(),
+            "full-width full-size-kana"
+        );
+        assert_eq!(TextTransform::NONE.serialize(), "none");
+
+        // 互斥大小写、重复关键字、none 与其他词混写、逗号或未知词均无效。
+        for invalid in [
+            "",
+            "   ",
+            "uppercase lowercase",
+            "lowercase capitalize",
+            "capitalize uppercase",
+            "uppercase uppercase",
+            "full-width full-width",
+            "full-width -epub-fullwidth",
+            "full-size-kana full-size-kana",
+            "none full-width",
+            "uppercase none",
+            "none none",
+            "uppercase, full-width",
+            "uppercase bogus",
+            "initial full-width",
+        ] {
+            assert_eq!(TextTransform::parse(invalid), None, "{invalid:?}");
+        }
+
+        // 级联与继承：非法声明回退到先前合法声明；多关键字值整体继承并可被子类覆盖。
+        let dom = DomTree::parse(
+            r#"<!doctype html><style>
+                #p { text-transform: uppercase full-width; text-transform: uppercase lowercase; }
+                #c1 { text-transform: invalid-val; }
+                #c2 { text-transform: full-size-kana; }
+                #c3 { text-transform: initial; }
+            </style><body><div id="p"><span id="c1"></span><span id="c2"></span><span id="c3"></span></div></body>"#,
+        );
+        let mut fonts = FontRegistry::new();
+        let engine = load_document_styles(&dom, Path::new("."), None, &mut fonts).unwrap();
+        let styles = engine.compute_tree_with_viewport(&dom, 480.0, 640.0);
+        let by_id = |id: &str| {
+            dom.nodes
+                .iter()
+                .find(|n| dom.attr(n.id, "id") == Some(id))
+                .unwrap()
+                .id
+        };
+        assert_eq!(styles[&by_id("p")].text_transform, upper_fw);
+        assert_eq!(styles[&by_id("c1")].text_transform, upper_fw);
+        assert_eq!(
+            styles[&by_id("c2")].text_transform,
+            TextTransform::FULL_SIZE_KANA
+        );
+        assert_eq!(styles[&by_id("c3")].text_transform, TextTransform::NONE);
+    }
+
+    #[test]
     fn typography_text4_and_line_grid_inheritance_and_keywords() {
         let dom = DomTree::parse(
             r#"<!doctype html><style>
@@ -7005,7 +7215,7 @@ mod tests {
         assert!(body.emphasis_left);
         assert_eq!(body.ruby_position, RubyPosition::Under);
         assert_eq!(body.text_justify, TextJustify::Auto);
-        assert_eq!(body.text_transform, TextTransform::FullWidth);
+        assert_eq!(body.text_transform, TextTransform::FULL_WIDTH);
         assert!(!body.column_span_all);
 
         let w = &styles[&by_id("w")];
@@ -7027,7 +7237,7 @@ mod tests {
         assert!(!w.emphasis_left);
         assert_eq!(w.ruby_position, RubyPosition::Over);
         assert!(w.column_span_all);
-        assert_eq!(w.text_transform, TextTransform::FullSizeKana);
+        assert_eq!(w.text_transform, TextTransform::FULL_SIZE_KANA);
 
         assert_eq!(
             styles[&by_id("comb")].text_combine_upright,

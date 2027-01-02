@@ -191,11 +191,15 @@ fn full_width_source_and_explicit_width_transform_are_distinct() {
         let (wide, p) = render(mode, "ko", "", "한，글．");
         original(&p, "한，글．");
         assert_eq!(wide, vertical);
-        let css = "text-transform:full-width";
-        let (explicit, p) = render(mode, "ko", css, "한,글.");
-        original(&p, "한,글.");
-        assert_eq!(explicit, render(mode, "ko", css, "한，글．").0);
-        assert_ne!(explicit, vertical);
+        for css in [
+            "text-transform:full-width",
+            "text-transform:uppercase full-width",
+        ] {
+            let (explicit, p) = render(mode, "ko", css, "한,글.");
+            original(&p, "한,글.");
+            assert_eq!(explicit, render(mode, "ko", css, "한，글．").0, "{css}");
+            assert_ne!(explicit, vertical, "{css}");
+        }
     }
 }
 

@@ -81,7 +81,7 @@ fn empty_lang_blocks_inherited_text_transform_locale() {
             .expect("应存在要检查的元素");
         let lang = dom.effective_lang(element.id);
         assert_eq!(
-            apply_text_transform("I", TextTransform::Lowercase, lang.as_deref()),
+            apply_text_transform("I", TextTransform::LOWERCASE, lang.as_deref()),
             expected,
             "元素 #{id} 的小写结果"
         );
@@ -98,7 +98,7 @@ fn text_graphemes_utf16_turkish_transform_and_thai_dictionary_break() {
 
     // 土耳其语大小写规则：i -> İ
     assert_eq!(
-        apply_text_transform("istanbul ılık", TextTransform::Uppercase, Some("tr")),
+        apply_text_transform("istanbul ılık", TextTransform::UPPERCASE, Some("tr")),
         "İSTANBUL ILIK"
     );
 
@@ -2497,7 +2497,7 @@ fn matrix_layer_predeclaration_is_driven_by_injection() {
 #[test]
 fn turkic_case_mapping_respects_dot_context() {
     for lang in ["tr", "tr-TR", "az", "az-Latn"] {
-        let lower = |text| apply_text_transform(text, TextTransform::Lowercase, Some(lang));
+        let lower = |text| apply_text_transform(text, TextTransform::LOWERCASE, Some(lang));
         assert_eq!(lower("I\u{307}"), "i");
         assert_eq!(lower("İI"), "iı");
         // 下加点（CCC 220）可跨过，上加锐音（230）和新基字符（0）会阻断。
@@ -2506,13 +2506,13 @@ fn turkic_case_mapping_respects_dot_context() {
         assert_eq!(lower("IA\u{307}"), "ıa\u{307}");
         assert_eq!(lower("I\u{307}\u{307}"), "i\u{307}");
         assert_eq!(
-            apply_text_transform("iı", TextTransform::Uppercase, Some(lang)),
+            apply_text_transform("iı", TextTransform::UPPERCASE, Some(lang)),
             "İI"
         );
     }
     for lang in [None, Some("en"), Some("aze")] {
         assert_eq!(
-            apply_text_transform("I\u{307}", TextTransform::Lowercase, lang),
+            apply_text_transform("I\u{307}", TextTransform::LOWERCASE, lang),
             "i\u{307}"
         );
     }
@@ -2528,9 +2528,9 @@ fn turkic_dotted_i_corpus_uses_inherited_lang() {
         .filter(|n| dom.tag_name(n.id) == Some("div"))
         .collect();
     let expected = [
-        (Some("tr"), TextTransform::Lowercase, "i i ı"),
-        (Some("az-latn"), TextTransform::Lowercase, "i i ı"),
-        (Some("az"), TextTransform::Uppercase, "İ I"),
+        (Some("tr"), TextTransform::LOWERCASE, "i i ı"),
+        (Some("az-latn"), TextTransform::LOWERCASE, "i i ı"),
+        (Some("az"), TextTransform::UPPERCASE, "İ I"),
     ];
     assert_eq!(divs.len(), expected.len());
     for (div, (lang, transform, out)) in divs.iter().zip(expected) {
@@ -2765,10 +2765,10 @@ fn button_ua_resets_inherited_text_spacing_and_transform() {
         fl_engine::style::load_document_styles(&dom, Path::new("."), None, &mut fonts).unwrap();
     let styles = engine.compute_tree_with_viewport(&dom, 360.0, 640.0);
     for (id, expected) in [
-        ("p", (3.0, 10.0, TextTransform::Uppercase)),
-        ("reset", (0.0, 0.0, TextTransform::None)),
-        ("inh", (3.0, 10.0, TextTransform::Uppercase)),
-        ("custom", (2.0, 6.0, TextTransform::Capitalize)),
+        ("p", (3.0, 10.0, TextTransform::UPPERCASE)),
+        ("reset", (0.0, 0.0, TextTransform::NONE)),
+        ("inh", (3.0, 10.0, TextTransform::UPPERCASE)),
+        ("custom", (2.0, 6.0, TextTransform::CAPITALIZE)),
     ] {
         let el = dom
             .nodes
