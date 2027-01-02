@@ -22,6 +22,29 @@ fn paragraph(content: &str, style: &str) -> BoxNode {
 }
 
 #[test]
+fn first_line_with_deferred_float_keeps_overflowing_word_intact() {
+    let html = r#"<!doctype html><style>
+        @font-face{font-family:A;src:url("tests/corpus/assets/ahem.woff")}
+        p{margin:0;font:16px/24px A}p::first-line{color:red}
+        </style><div style="float:right"><p style="max-width:10%">ab<i style="float:right"></i> <wbr>c</p></div>"#;
+    let root = render_html(
+        html,
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &base_options("spec/first-line-float.html"),
+    )
+    .unwrap()
+    .layout_dump
+    .root;
+    let p = &root.children[1].children[0].children[0];
+    assert_eq!(p.rect.height, 48.);
+    let a = &p.texts[0].clusters[0].rects[0];
+    let b = &p.texts[0].clusters[1].rects[0];
+    let c = &p.texts.last().unwrap().clusters[0].rects[0];
+    assert_eq!((b.x - a.x, b.y - a.y), (16., 0.));
+    assert_eq!(c.y - a.y, 24.);
+}
+
+#[test]
 fn wbr_is_an_optional_break_in_all_line_solvers() {
     // CSS Text 3 §5.2 的 keep-all 示例。标记可以提供词界，但不能强制断行。
     for wrap in ["auto", "pretty", "balance", "stable"] {

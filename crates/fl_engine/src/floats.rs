@@ -446,14 +446,14 @@ impl ExclusionSpace {
         mut slots: Vec<LineSlot>,
         mut from: f64,
         size: f64,
-        inline: std::ops::Range<f64>,
+        (left, width): (f64, f64),
         capacity: usize,
         rounds: &SlotRounds,
     ) -> Vec<LineSlot> {
         let until = self.max_bottom().unwrap_or(from);
         while from < until && slots.len() < capacity {
             let skip = rounds.clearance(slots.len(), from, self);
-            let mut slot = self.line_slot(from + skip, size, inline.start, inline.end, None);
+            let mut slot = self.line_slot(from + skip, size, left, width, None);
             slot.skip += skip;
             from += slot.skip + size;
             slots.push(slot);
@@ -468,13 +468,22 @@ impl ExclusionSpace {
         top: f64,
         height: f64,
         left: f64,
-        right: f64,
+        width: f64,
         used: Option<f64>,
     ) -> LineSlot {
+        let right = left + width;
         let mut t = top;
         loop {
             let bottom = t + height.max(0.);
             let (l, r) = self.line_band(t, bottom, left, right);
+            // CSS 2.2 §9.5：未被浮动侵入的行保留原始行宽。绝对坐标相减会
+            // 引入舍入误差，使完整尾行无法与缺省区间相等，断行可能反复振荡。
+            if l == left && r == right {
+                return LineSlot {
+                    skip: t - top,
+                    ..LineSlot::whole(width)
+                };
+            }
             let narrowed = l > left + EPS || r < right - EPS;
             if narrowed && used.is_some_and(|u| u > r - l + 1. / 64.) {
                 if let Some(b) = self.next_line_bottom(t, bottom, left, right) {
@@ -780,7 +789,7 @@ impl LayoutContext<'_> {
         first_line: Option<&super::inline_lines::FirstLine>,
     ) -> (Vec<LineInfo>, Vec<LineSlot>) {
         let style = self.style(container).clone();
-        let (left, right) = (origin_x, origin_x + max_width);
+        let left = origin_x;
         let default_height = self.resolve_line_height(&style).max(1. / 64.);
         let base_items = items.clone();
         let base_collapsed = collapsed.clone();
@@ -797,7 +806,7 @@ impl LayoutContext<'_> {
             Vec::new(),
             origin_y,
             default_height,
-            left..right,
+            (left, max_width),
             capacity,
             &rounds,
         );
@@ -859,7 +868,7 @@ impl LayoutContext<'_> {
                 let skip = rounds.clearance(i, top, &self.exclusions);
                 let mut slot =
                     self.exclusions
-                        .line_slot(top + skip, height, left, right, Some(used));
+                        .line_slot(top + skip, height, left, max_width, Some(used));
                 slot.skip += skip;
                 let line_top = top + slot.skip;
                 let is_last = i + 1 == lines.len();
@@ -888,7 +897,7 @@ impl LayoutContext<'_> {
                         self.place_float_in_flow(f, left, max_width, line_top, &column_start);
                         let narrowed = self
                             .exclusions
-                            .line_slot(line_top, height, left, right, None);
+                            .line_slot(line_top, height, left, max_width, None);
                         slot = LineSlot {
                             skip: slot.skip,
                             ..narrowed
@@ -915,7 +924,7 @@ impl LayoutContext<'_> {
                 next,
                 tail_y,
                 default_height,
-                left..right,
+                (left, max_width),
                 capacity,
                 &rounds,
             );
@@ -1151,6 +1160,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_slot_preserves_fractional_width_after_clearance() {
+        let mut space = ExclusionSpace::default();
+        space.push_box(NodeId::default(), FloatSide::Left, (800., 803.), (0., 20.));
+        let slot = space.line_slot(0., 10., 800., 6.4, Some(5.));
+        assert_eq!((slot.offset, slot.width, slot.skip), (0., 6.4, 20.));
+        assert_eq!(
+            space.line_slot(20., 10., 800., 6.4, None),
+            LineSlot::whole(6.4)
+        );
+    }
+
+    #[test]
     fn tall_exclusion_uses_the_input_extent_not_a_fixed_number_of_slots() {
         let mut space = ExclusionSpace::default();
         space.push_box(
@@ -1160,12 +1181,12 @@ mod tests {
             (0., 100_000.),
         );
         let rounds = SlotRounds::default();
-        let slots = space.extrapolate_slots(Vec::new(), 0., 10., 0.0..100., 5073, &rounds);
+        let slots = space.extrapolate_slots(Vec::new(), 0., 10., (0., 100.), 5073, &rounds);
         assert_eq!(slots.len(), 5073);
         assert!(slots
             .iter()
             .all(|s| (s.offset, s.width, s.skip) == (20., 80., 0.)));
-        let slots = space.extrapolate_slots(Vec::new(), 99990., 10., 0.0..100., 5073, &rounds);
+        let slots = space.extrapolate_slots(Vec::new(), 99990., 10., (0., 100.), 5073, &rounds);
         assert_eq!(slots.len(), 1);
     }
 
@@ -1225,7 +1246,7 @@ mod tests {
         let mut space = ExclusionSpace::default();
         space.push_box(NodeId::default(), FloatSide::Right, (90., 100.), (0., 47.));
         assert_eq!(rounds.clearance(0, 25., &space), 22.);
-        let next = space.extrapolate_slots(Vec::new(), 25., 10., 0.0..100., 5, &rounds);
+        let next = space.extrapolate_slots(Vec::new(), 25., 10., (0., 100.), 5, &rounds);
         assert_eq!(
             next,
             [LineSlot {

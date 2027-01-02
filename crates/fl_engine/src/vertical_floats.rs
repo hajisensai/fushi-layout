@@ -378,7 +378,7 @@ impl LayoutContext<'_> {
             Vec::new(),
             base,
             column,
-            content_y..content_y + max_height,
+            (content_y, max_height),
             capacity,
             &rounds,
         );
@@ -428,7 +428,7 @@ impl LayoutContext<'_> {
                     b + skip,
                     width,
                     content_y,
-                    content_y + max_height,
+                    max_height,
                     Some(used),
                 );
                 slot.skip += skip;
@@ -455,13 +455,9 @@ impl LayoutContext<'_> {
                             .is_none_or(|c| c <= col_b + EPS);
                     if fits {
                         place(self, f, col_b, &mut placed);
-                        let narrowed = self.vertical_exclusions.line_slot(
-                            col_b,
-                            width,
-                            content_y,
-                            content_y + max_height,
-                            None,
-                        );
+                        let narrowed = self
+                            .vertical_exclusions
+                            .line_slot(col_b, width, content_y, max_height, None);
                         slot = LineSlot {
                             skip: slot.skip,
                             ..narrowed
@@ -483,7 +479,7 @@ impl LayoutContext<'_> {
                 next,
                 b,
                 column,
-                content_y..content_y + max_height,
+                (content_y, max_height),
                 capacity,
                 &rounds,
             );
