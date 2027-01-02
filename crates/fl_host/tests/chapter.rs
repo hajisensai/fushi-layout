@@ -2275,3 +2275,55 @@ fn cfi_text_overflowing_an_offpage_box_lands_on_its_own_visible_glyphs() {
         }
     }
 }
+
+#[test]
+fn paged_cfi_rejects_text_clipped_by_its_box_or_ancestor() {
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        let place = if mode == "horizontal-tb" {
+            "left:-40px;top:60px;width:30px"
+        } else {
+            "top:-40px;left:100px;height:30px"
+        };
+        for clip in [
+            "overflow:hidden",
+            "overflow:clip",
+            "clip-path:inset(0)",
+            "contain:paint",
+        ] {
+            let mut host = Endpoint::package(Arc::new(Pack));
+            let style = format!("position:absolute;white-space:nowrap;{place};{clip}");
+            let mut req = chapter(&format!(
+                "<div style='{style}'>abcdefgh</div><div style='{style}'><b>abcdefgh</b></div><p style='break-before:page'>tail</p>"
+            ), 3);
+            req["view"] = settings(mode, 16);
+            let page = call(&mut host, req).unwrap();
+            for fragment in ["epubcfi(/4/2/1:5)", "epubcfi(/4/4/2/1:5)"] {
+                assert!(
+                    matches!(
+                        cfi_fragment(&mut host, &page, fragment),
+                        Err(Error::InvalidRange)
+                    ),
+                    "{mode} {clip} {fragment}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn paged_cfi_keeps_partial_glyphs_without_borrowing_them_for_clipped_offsets() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    // Ahem 每字 16px，第二字只露出 2px，第三字完全不可见。
+    let req = chapter(
+        "<div style='white-space:nowrap;width:18px;overflow:clip'>abcdefgh</div>\
+         <p style='break-before:page'>tail</p>",
+        2,
+    );
+    let page = call(&mut host, req).unwrap();
+    let hit = cfi_fragment(&mut host, &page, "epubcfi(/4/2/1:1)").unwrap();
+    assert_eq!(hit.metadata["page"], 0);
+    assert!(matches!(
+        cfi_fragment(&mut host, &page, "epubcfi(/4/2/1:2)"),
+        Err(Error::InvalidRange)
+    ));
+}
