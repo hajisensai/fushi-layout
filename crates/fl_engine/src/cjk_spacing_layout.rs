@@ -561,6 +561,11 @@ impl LayoutContext<'_> {
             return false;
         }
         let root = self.autospace_root(left.owner_elem);
+        // 行内盒嵌套块级盒时，试排可能把不同格式化上下文的文字放进同一段。
+        // 两侧不共享行内轴，不能跨根插入间距，也不能沿另一侧的祖先链查找此根。
+        if left.owner_elem != right.owner_elem && self.autospace_root(right.owner_elem) != root {
+            return true;
+        }
         // 只包住断点的空行内盒也有盒边。如果该盒还包含某一侧的文字，需要等到下方
         // 按视觉方向取边，挂在断点上的逻辑起始边未必位于两字之间。
         if markers.iter().flat_map(|it| &it.edges).any(|edge| {
