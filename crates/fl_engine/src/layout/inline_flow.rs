@@ -357,6 +357,7 @@ impl<'a> LayoutContext<'a> {
                     ParagraphContext::around(&items, line.range.start, trim_end)
                         .with_tab_origin(tab_origin)
                         .with_bidi(&levels),
+                    items.get(line.range.end),
                     container_id,
                     container_style,
                     origin_x,

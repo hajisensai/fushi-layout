@@ -279,6 +279,35 @@ impl<'a> LayoutContext<'a> {
         )
     }
 
+    /// 收集竖排行内项（含 `<ruby>` 基文与注音轨道）内原子盒的 `(min-content, max-content)` 物理高度贡献。
+    fn collect_vertical_atomic_contributions(
+        &mut self,
+        items: &[InlineItem],
+        out: &mut Vec<(NodeId, (f64, f64))>,
+    ) {
+        for item in items {
+            match &item.payload {
+                InlinePayload::Atomic { elem_id } => {
+                    out.push((
+                        *elem_id,
+                        self.vertical_outer_intrinsic_contribution(*elem_id),
+                    ));
+                }
+                InlinePayload::RubyColumn {
+                    base_items,
+                    rt_items,
+                    rtc_items,
+                    ..
+                } => {
+                    self.collect_vertical_atomic_contributions(base_items, out);
+                    self.collect_vertical_atomic_contributions(rt_items, out);
+                    self.collect_vertical_atomic_contributions(rtc_items, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// 竖排行内内容的 `(min-content, max-content)` 行内尺寸（物理高度）：
     /// 分别在 0 高与无限高下断列取最长列。
     pub(super) fn vertical_inline_intrinsic(
@@ -306,29 +335,9 @@ impl<'a> LayoutContext<'a> {
         if items.is_empty() {
             return (0.0, 0.0);
         }
-        // 竖排原子行内盒（含 `<ruby>` 基文内原子盒）的行内贡献为外边距盒物理高度。
+        // 竖排原子行内盒（含 `<ruby>` 柱内原子盒）的行内贡献为外边距盒物理高度。
         let mut contributions: Vec<(NodeId, (f64, f64))> = Vec::new();
-        for item in &items {
-            match &item.payload {
-                InlinePayload::Atomic { elem_id } => {
-                    contributions.push((
-                        *elem_id,
-                        self.vertical_outer_intrinsic_contribution(*elem_id),
-                    ));
-                }
-                InlinePayload::RubyColumn { base_items, .. } => {
-                    for b in base_items {
-                        if let InlinePayload::Atomic { elem_id } = b.payload {
-                            contributions.push((
-                                elem_id,
-                                self.vertical_outer_intrinsic_contribution(elem_id),
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.collect_vertical_atomic_contributions(&items, &mut contributions);
         let clones = self.clone_widths(container_id, &items, true);
         let mut tallest = |use_min: bool| -> f64 {
             for &(id, (mn, mx)) in &contributions {

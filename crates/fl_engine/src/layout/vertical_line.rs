@@ -256,15 +256,32 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
+        self.mirror_atomic_items(items, sum);
+    }
+
+    fn mirror_atomic_items(&mut self, items: &[InlineItem], sum: f64) {
         for it in items {
-            if let InlinePayload::Atomic { elem_id } = it.payload {
-                let Some(r) = self.box_rects.get(&elem_id).copied() else {
-                    continue;
-                };
-                let [mt, _, mb, _] = self.resolved_margin(elem_id);
-                // 镜像外边距盒所占的槽位，物理外边距保持原侧。
-                let new_y = sum - (r.y - mt) - r.height - mb;
-                self.shift_subtree_y(elem_id, new_y - r.y);
+            match &it.payload {
+                InlinePayload::Atomic { elem_id } => {
+                    let Some(r) = self.box_rects.get(elem_id).copied() else {
+                        continue;
+                    };
+                    let [mt, _, mb, _] = self.resolved_margin(*elem_id);
+                    // 镜像外边距盒所占的槽位，物理外边距保持原侧。
+                    let new_y = sum - (r.y - mt) - r.height - mb;
+                    self.shift_subtree_y(*elem_id, new_y - r.y);
+                }
+                InlinePayload::RubyColumn {
+                    base_items,
+                    rt_items,
+                    rtc_items,
+                    ..
+                } => {
+                    self.mirror_atomic_items(base_items, sum);
+                    self.mirror_atomic_items(rt_items, sum);
+                    self.mirror_atomic_items(rtc_items, sum);
+                }
+                _ => {}
             }
         }
     }

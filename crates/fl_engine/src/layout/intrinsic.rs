@@ -568,13 +568,16 @@ impl<'a> LayoutContext<'a> {
         for it in items {
             match &it.payload {
                 InlinePayload::Atomic { elem_id } => self.layout_atomic(*elem_id, avail_width),
-                // ruby 基文里的原子盒（含按原子盒处理的块）。
-                InlinePayload::RubyColumn { base_items, .. } => {
-                    for base in base_items {
-                        if let InlinePayload::Atomic { elem_id } = base.payload {
-                            self.layout_atomic(elem_id, avail_width);
-                        }
-                    }
+                // ruby 柱内的原子盒（含基文里按原子盒处理的块及注音轨道内的替换元素 / 行内块）。
+                InlinePayload::RubyColumn {
+                    base_items,
+                    rt_items,
+                    rtc_items,
+                    ..
+                } => {
+                    self.measure_atomics(base_items, avail_width);
+                    self.measure_atomics(rt_items, avail_width);
+                    self.measure_atomics(rtc_items, avail_width);
                 }
                 _ => {}
             }
