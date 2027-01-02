@@ -34,19 +34,19 @@ impl<'a> LayoutContext<'a> {
     ) -> Scene {
         let mut runs = std::mem::take(&mut self.display_items);
         let mut scene = Scene::new(dpr, mode);
-        // CSS Backgrounds 3 §2.11.2：根元素的背景（底色与图片层）是画布背景；根的底色透明且
-        // 没有背景图片时，改用 body 的背景。
+        // CSS Backgrounds 3 §2.11.2、CSS Containment 2 §2：根元素的背景（底色与图片层）是画布
+        // 背景；根的底色透明且没有背景图片，且 html 与 body 均未建立包含时，改用 body 的背景。
         let root_style = self.style(root);
         let canvas = if root_style.background_color[3] == 0
             && !crate::style::gradient::has_image(root_style)
         {
-            self.dom
-                .node(root)
-                .children
-                .iter()
-                .copied()
-                .find(|&c| {
-                    self.dom.tag_name(c) == Some("body") && self.style(c).display != Display::None
+            self.boxes
+                .viewport
+                .body
+                .filter(|&c| {
+                    self.styles
+                        .get(&c)
+                        .is_some_and(|s| s.display != Display::None)
                 })
                 .unwrap_or(root)
         } else {
