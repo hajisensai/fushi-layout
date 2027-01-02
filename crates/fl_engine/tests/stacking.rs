@@ -258,3 +258,147 @@ fn fixed_descendant_escapes_clip_unless_transformed_ancestor_contains_it() {
     ));
     assert_eq!(fills(&frame), [(RED, 0), (BLUE, 1)]);
 }
+
+/// 统计帧内每条图片命令（渐变、盒阴影等延迟栅格产物）绘制时所处的裁剪图层深度。
+fn image_clip_depths(frame: &Frame) -> Vec<usize> {
+    let mut depth = 0usize;
+    let mut clips = Vec::new();
+    let mut out = Vec::new();
+    for cmd in &frame.commands {
+        match cmd {
+            Command::Push { clip, .. } => {
+                clips.push(clip.is_some());
+                depth += usize::from(clip.is_some());
+            }
+            Command::Pop => {
+                depth -= usize::from(clips.pop() == Some(true));
+            }
+            Command::Image { .. } | Command::ImageRect { .. } | Command::ImagePattern { .. } => {
+                out.push(depth);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// #488 回归：子盒仅含渐变或盒阴影（走延迟栅格，录制阶段不新增 Command）且溢出时，
+/// 祖先的 `overflow:hidden`（含定位包含块链、流内块、浮动与多层嵌套裁剪）必须保留裁剪命令。
+#[test]
+fn overflow_hidden_clips_deferred_raster_only_children() {
+    // 1. #488 最小复现（绝对定位子盒仅渐变背景且 inset:-9px 溢出），同时检查命令与光栅像素。
+    let html = "<!doctype html><body style='margin:0'>\
+        <div style='position:absolute;width:31px;height:29px;border:1px solid #000;overflow:hidden'>\
+        <div style='position:absolute;inset:-9px;background:linear-gradient(#00f,#00f)'></div>\
+        </div></body>";
+    let opts = RenderOptions {
+        case_id: "issue-488.html".into(),
+        viewport_width: 60.,
+        viewport_height: 60.,
+        device_pixel_ratio: 1.,
+        font_size_px: 16.,
+        line_height: "normal".to_owned(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
+    };
+    let (_, fonts, frame) = render_frame(
+        DomTree::parse(html),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &opts,
+        &Axes::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        image_clip_depths(&frame),
+        [1],
+        "绝对定位渐变子盒必须位于父盒 overflow:hidden 裁剪内"
+    );
+    let pixmap = fl_engine::rasterize(&frame, &fonts).unwrap();
+    let px = |x: u32, y: u32| {
+        let p = pixmap.pixel(x, y).unwrap();
+        [p.red(), p.green(), p.blue(), p.alpha()]
+    };
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    // 父盒边框盒 (0..33, 0..31)，内边距盒 (1..32, 1..30)。
+    assert_eq!(px(15, 15), BLUE, "内边距盒内应绘出蓝色渐变");
+    assert_eq!(px(0, 15), BLACK, "左边框不得被溢出渐变盖住");
+    assert_eq!(px(32, 15), BLACK, "右边框不得被溢出渐变盖住");
+    assert_eq!(px(15, 0), BLACK, "上边框不得被溢出渐变盖住");
+    assert_eq!(px(15, 30), BLACK, "下边框不得被溢出渐变盖住");
+    assert_eq!(px(35, 15), WHITE, "父盒右侧外部不得出现蓝色溢出");
+    assert_eq!(px(15, 35), WHITE, "父盒下侧外部不得出现蓝色溢出");
+
+    // 1b. 圆角 overflow:hidden 同样裁剪纯渐变绝对定位子盒，角外像素保持画布白底。
+    let rounded_html = "<!doctype html><body style='margin:0'>\
+        <div style='position:absolute;width:30px;height:30px;border-radius:10px;overflow:hidden'>\
+        <div style='position:absolute;inset:-9px;background:linear-gradient(#00f,#00f)'></div>\
+        </div></body>";
+    let (_, rounded_fonts, rounded_frame) = render_frame(
+        DomTree::parse(rounded_html),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &opts,
+        &Axes::default(),
+    )
+    .unwrap();
+    assert_eq!(image_clip_depths(&rounded_frame), [1]);
+    let rounded_pixmap = fl_engine::rasterize(&rounded_frame, &rounded_fonts).unwrap();
+    let rpx = |x: u32, y: u32| {
+        let p = rounded_pixmap.pixel(x, y).unwrap();
+        [p.red(), p.green(), p.blue(), p.alpha()]
+    };
+    assert_eq!(rpx(15, 15), BLUE, "圆角裁剪盒中心应绘出蓝色渐变");
+    assert_eq!(rpx(0, 0), WHITE, "圆角裁剪盒左上角外不得绘出蓝色");
+    assert_eq!(rpx(35, 15), WHITE, "圆角裁剪盒右侧外不得绘出蓝色");
+
+    // 2. 流内块子盒仅含渐变背景。
+    let inflow = frame_for(
+        "<div style='width:30px;height:30px;overflow:hidden'>\
+         <div style='width:50px;height:50px;background:linear-gradient(#00f,#00f)'></div></div>",
+    );
+    assert_eq!(image_clip_depths(&inflow), [1], "流内渐变块应被父盒裁剪");
+
+    // 3. 浮动子盒仅含渐变背景。
+    let floated = frame_for(
+        "<div style='width:30px;height:30px;overflow:hidden'>\
+         <div style='float:left;width:50px;height:50px;background:linear-gradient(#00f,#00f)'></div></div>",
+    );
+    assert_eq!(image_clip_depths(&floated), [1], "浮动渐变盒应被父盒裁剪");
+
+    // 4. 绝对定位子盒仅含 box-shadow（同样走延迟栅格，可能拆成多条边带图元）。
+    let shadow_only = frame_for(
+        "<div style='position:relative;width:30px;height:30px;overflow:hidden'>\
+         <div style='position:absolute;inset:5px;box-shadow:0 0 0 12px #00f'></div></div>",
+    );
+    let shadow_depths = image_clip_depths(&shadow_only);
+    assert!(
+        !shadow_depths.is_empty() && shadow_depths.iter().all(|&d| d == 1),
+        "仅含盒阴影的定位子盒的所有图元都应被父盒裁剪：{shadow_depths:?}"
+    );
+
+    // 5. 多层嵌套 overflow:hidden 均位于包含块链上时，每层裁剪都应保留。
+    let nested = frame_for(
+        "<div style='position:relative;width:40px;height:40px;overflow:hidden'>\
+         <div style='position:relative;width:30px;height:30px;overflow:hidden'>\
+         <div style='position:absolute;inset:-9px;background:linear-gradient(#00f,#00f)'></div>\
+         </div></div>",
+    );
+    assert_eq!(
+        image_clip_depths(&nested),
+        [2],
+        "多层嵌套 overflow:hidden 都不得被当作空层删掉"
+    );
+
+    // 6. 真正空的 overflow:hidden 盒仍然不输出冗余裁剪命令。
+    let empty = frame_for("<div style='width:30px;height:30px;overflow:hidden'></div>");
+    assert!(
+        !empty
+            .commands
+            .iter()
+            .any(|c| matches!(c, Command::Push { clip: Some(_), .. })),
+        "真正空的 overflow:hidden 盒不应输出冗余裁剪"
+    );
+}

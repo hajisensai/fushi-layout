@@ -953,6 +953,21 @@ impl Scene {
         self.rasters.push((self.commands.len(), Box::new(task)));
     }
 
+    /// 结束最近一次溢出裁剪的 `push`。若 `push` 之后既没有已录命令，也没有在当前末尾
+    /// 挂起的延迟栅格任务（渐变、盒阴影、栅格控件等），则连同该 `push` 一起撤回，不输出
+    /// 空图层；否则压入 `Pop` 保留裁剪包裹。
+    pub(crate) fn pop_clip(&mut self) {
+        let has_deferred = self
+            .rasters
+            .last()
+            .is_some_and(|&(index, _)| index >= self.commands.len());
+        if !has_deferred && matches!(self.commands.last(), Some(Command::Push { .. })) {
+            self.commands.pop();
+        } else {
+            self.commands.push(Command::Pop);
+        }
+    }
+
     fn materialize(
         &mut self,
         dpr: f64,
@@ -1904,5 +1919,65 @@ mod ink_tests {
             panic!("应保留裁剪处的首像素")
         };
         assert_eq!((rect.x, rect.y, rect.width), (19.96875, 14., 2. / 64.));
+    }
+
+    #[test]
+    fn pop_clip_keeps_clip_wrapping_deferred_rasters_and_elides_empty_clips() {
+        let clip = |x: f64| Clip {
+            rect: Rect {
+                x,
+                y: 0.,
+                width: 10.,
+                height: 10.,
+            },
+            radii: [[0.; 2]; 4],
+            transform: None,
+        };
+        let mut scene = Scene::new(1., RasterMode::Portable);
+        // 外层裁剪内挂入延迟栅格，随后再嵌套一层真正空的裁剪：
+        // 空内层应被消去，外层必须保留并包住延迟栅格生成的 Image 命令。
+        scene.commands.push(Command::Push {
+            opacity: 1.,
+            clip: Some(clip(1.)),
+            fold: false,
+            transformed: false,
+        });
+        scene.raster_with_mode(|_, _, _| {
+            let pixmap = tiny_skia::Pixmap::new(4, 4).unwrap();
+            Ok(Some((
+                Rect {
+                    x: 0.,
+                    y: 0.,
+                    width: 4.,
+                    height: 4.,
+                },
+                pixmap,
+            )))
+        });
+        scene.commands.push(Command::Push {
+            opacity: 1.,
+            clip: Some(clip(2.)),
+            fold: false,
+            transformed: false,
+        });
+        scene.pop_clip();
+        scene.pop_clip();
+
+        let frame = scene.frame([20., 20.], 1., &FontRegistry::new()).unwrap();
+        assert!(
+            matches!(
+                frame.commands.as_slice(),
+                [
+                    Command::Push {
+                        clip: Some(Clip { rect, .. }),
+                        ..
+                    },
+                    Command::Image { .. },
+                    Command::Pop,
+                ] if (rect.x - 1.).abs() < 1e-6
+            ),
+            "外层裁剪应包住延迟栅格，空内层应被消去：{:?}",
+            frame.commands
+        );
     }
 }
