@@ -174,10 +174,12 @@ impl<'a> LayoutContext<'a> {
             width_override: BTreeMap::new(),
             size_intrinsic: BTreeMap::new(),
             height_override: BTreeMap::new(),
+            definite_block_sizes: BTreeMap::new(),
             intrinsic_content_heights: BTreeMap::new(),
             grid_subgrid: BTreeMap::new(),
             grid_area_heights: BTreeMap::new(),
             grid_area_widths: BTreeMap::new(),
+            grid_item_cb_sizes: BTreeMap::new(),
             grid_oof_areas: BTreeMap::new(),
             collapse_log: None,
             oof_static: BTreeMap::new(),
@@ -638,6 +640,17 @@ impl<'a> LayoutContext<'a> {
                 .chars()
                 .any(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C')),
             _ => false,
+        }
+    }
+
+    pub(super) fn set_definite_block_size(&mut self, id: NodeId, size: Option<f64>) {
+        match size {
+            Some(v) => {
+                self.definite_block_sizes.insert(id, v);
+            }
+            None => {
+                self.definite_block_sizes.remove(&id);
+            }
         }
     }
 

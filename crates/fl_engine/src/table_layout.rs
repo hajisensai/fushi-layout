@@ -1015,6 +1015,12 @@ impl LayoutContext<'_> {
                     height: cell_block,
                 },
             );
+            let cs = self.style(m.cell.id);
+            let res = plan.to_physical(plan.cell_border(&m.cell, cs));
+            let block_bp = res[0] + res[2] + cs.padding[0] + cs.padding[2];
+            let definite = (m.css_block.is_some() || (m.percent.is_some() && target.is_some()))
+                .then(|| (cell_block - block_bp).max(0.));
+            self.set_definite_block_size(m.cell.id, definite);
             if m.cell.row == 0 && first_cell_baseline.is_none() {
                 first_cell_baseline = m.baseline.map(|b| cell_y - top + b + shift);
             }
@@ -1106,6 +1112,7 @@ impl LayoutContext<'_> {
                 height: y - top,
             },
         );
+        self.set_definite_block_size(id, target);
         BlockResult {
             border_height: y - top,
             margin_top: MarginStrut::from_margin(style.margin[0]),

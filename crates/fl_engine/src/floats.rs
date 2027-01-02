@@ -640,6 +640,12 @@ impl LayoutContext<'_> {
             } else {
                 self.width_override.remove(&id);
             }
+            if s.writing_mode.is_vertical()
+                && self.is_orthogonal_vertical_auto_width(id)
+                && !self.aspect_applies(id, &s)
+            {
+                self.set_definite_block_size(id, None);
+            }
             // 按实际边框盒登记高度。空宽浮动不占据行内空间，仍可由 clear 清除。
             let height = (mt + res.border_height + mb).max(0.);
             if !pushed && monolithic {

@@ -214,6 +214,20 @@ impl<'a> LayoutContext<'a> {
         self.container_inline_width = saved_container_w;
 
         let border_width = content_width + scrollbar_inline + pl + pr + bl + br;
+        // 记录本容器是否拥有确定内容块尺寸，供相对定位百分比偏移查询（CSS 2.2 §9.3.2）。
+        let definite_ratio_h = if outer_explicit_height.is_none() {
+            self.aspect_height_from_width(id, &style, content_width + scrollbar_inline)
+        } else {
+            None
+        };
+        let definite_block = if let Some(part) = self.tracks.part_sizes.get(&id) {
+            part.fixed
+        } else {
+            outer_explicit_height
+                .or(definite_ratio_h)
+                .map(|h| (self.clamp_content_height(h, &style, cb_h, vp) - scrollbar_block).max(0.))
+        };
+        self.set_definite_block_size(id, definite_block);
         // 自动高度把横向滚动条计入；min / max 约束作用在含滚动条的尺寸上。aspect-ratio 换算的
         // 是边框盒，减去边框与内边距后同样含滚动条。
         let raw_h = outer_explicit_height
@@ -409,7 +423,7 @@ impl<'a> LayoutContext<'a> {
 
     /// 查询包含块是否具有确定内容高度（CSS Writing Modes 3 §7.3.1）。
     pub(super) fn containing_block_definite_height(&self, id: NodeId) -> Option<f64> {
-        let parent = self.dom.node(id).parent?;
+        let parent = self.box_parent(id)?;
         if self.dom.tag_name(parent).is_none() {
             return Some(self.viewport_height);
         }
@@ -476,7 +490,7 @@ impl<'a> LayoutContext<'a> {
 
     /// 查询包含块是否具有确定内容宽度（CSS Writing Modes 3 §7.3.1）。
     pub(super) fn containing_block_definite_width(&self, id: NodeId) -> Option<f64> {
-        let parent = self.dom.node(id).parent?;
+        let parent = self.box_parent(id)?;
         if self.dom.tag_name(parent).is_none() {
             return Some(self.viewport_width);
         }
@@ -526,7 +540,7 @@ impl<'a> LayoutContext<'a> {
     /// 所以这里不适用 CSS 2.1 §10.5「包含块高度为 auto 时百分比按 auto」。网格区域尚未定下时
     /// 百分比是循环的，求轨道贡献时按 auto（CSS Sizing 3 §5.2.1），不取后备约束。
     pub(super) fn orthogonal_percent_base(&self, id: NodeId, vertical: bool) -> Option<f64> {
-        let in_grid = self.dom.node(id).parent.is_some_and(|p| {
+        let in_grid = self.box_parent(id).is_some_and(|p| {
             self.dom.tag_name(p).is_some() && self.style(p).grid.active && !self.is_out_of_flow(id)
         });
         if !in_grid {
@@ -570,7 +584,7 @@ impl<'a> LayoutContext<'a> {
         if let Some(size) = definite {
             return size;
         }
-        let Some(parent) = self.dom.node(id).parent else {
+        let Some(parent) = self.box_parent(id) else {
             return initial;
         };
         let ps = self.style(parent);

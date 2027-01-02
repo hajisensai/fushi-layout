@@ -456,6 +456,9 @@ struct LayoutContext<'a> {
     width_override: BTreeMap<NodeId, f64>,
     /// 由父级（flex 交叉轴拉伸 / 主轴尺寸）指定的内容区高度。
     height_override: BTreeMap<NodeId, f64>,
+    /// 排版阶段确定的盒内容区块轴尺寸（横排为内容高度，竖排为内容宽度）。
+    /// 未登记表示块轴由内容决定（不确定），供相对定位百分比偏移解析使用（CSS 2.2 §9.3.2）。
+    definite_block_sizes: BTreeMap<NodeId, f64>,
     /// 块盒最近一次排版的内在块尺寸（内容区，不受 `height` / min / max 影响；Blink
     /// `LayoutResult::IntrinsicBlockSize` 去掉边框内边距）。列方向 `flex-basis: content` 用它。
     intrinsic_content_heights: BTreeMap<NodeId, f64>,
@@ -465,6 +468,8 @@ struct LayoutContext<'a> {
     grid_area_heights: BTreeMap<NodeId, f64>,
     /// 正交横排项目以竖排网格分给本项目的区域宽度解析百分比，不能套用整个网格宽度。
     grid_area_widths: BTreeMap<NodeId, f64>,
+    /// 网格项目定型后的网格区域尺寸 `(宽, 高)`，供相对定位的网格项目解析百分比偏移（CSS Grid 1 §6.1）。
+    grid_item_cb_sizes: BTreeMap<NodeId, (f64, f64)>,
     /// 以网格容器为包含块的脱流子元素的网格区域（见 grid_oof.rs）。
     grid_oof_areas: BTreeMap<NodeId, grid::GridOofArea>,
     /// 行内轴 min / max 尺寸使用固有尺寸关键字的元素，其内容区 `(min-content, max-content)`
