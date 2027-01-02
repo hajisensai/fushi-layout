@@ -16,14 +16,10 @@ use crate::frame::{Clip, Command};
 use crate::style::{Display, FloatSide, Position};
 
 /// 结束最近一次溢出裁剪的 `push`。按包含块链重放裁剪时，某些阶段（块背景、浮动、流内内容）
-/// 在裁剪内什么也不画；空的裁剪图层合成结果为零，Blink 也不会为没有显示项的裁剪状态产生
-/// 绘制块，所以紧跟 `push` 的 `pop` 连同该 `push` 一起去掉，不输出空图层。
+/// 在裁剪内什么也不画；仅当 `push` 之后既无已录命令也无挂起的延迟栅格任务时才连同 `push`
+/// 一起去掉，不输出空图层。
 pub(super) fn pop_clip(scene: &mut Scene) {
-    if matches!(scene.commands.last(), Some(Command::Push { .. })) {
-        scene.commands.pop();
-    } else {
-        scene.commands.push(Command::Pop);
-    }
+    scene.pop_clip();
 }
 
 impl LayoutContext<'_> {
