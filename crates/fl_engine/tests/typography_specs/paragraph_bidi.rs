@@ -527,3 +527,356 @@ fn columns_of_one_ruby_stay_in_one_box_until_reordering_separates_them() {
         assert_eq!((node.rect.x, node.rect.width), (x, 32.), "{body}");
     }
 }
+
+#[test]
+fn vertical_plaintext_aligns_each_paragraph_by_its_base_direction() {
+    // CSS Writing Modes 4 §2.2 / §2.4 + UAX #9 P2–P3：
+    // 竖排 `unicode-bidi: plaintext` 按每段首个强字符决定基础方向，
+    // `text-align: start / end` 与 `text-indent` 随基础方向翻转。
+    for mode in ["vertical-rl", "vertical-lr", "sideways-rl"] {
+        let p = ahem(
+            "<p>אבג</p>",
+            &format!("writing-mode:{mode};height:200px;unicode-bidi:plaintext;text-align:start"),
+        );
+        // RTL 段落逻辑起点在底端（y=200），视觉顺序自上而下为 ג、ב、א。
+        assert_eq!(
+            (p.at("ג").1, p.at("ב").1, p.at("א").1),
+            (152., 168., 184.),
+            "{mode}"
+        );
+
+        let p = ahem(
+            "<p>אבג</p>",
+            &format!("writing-mode:{mode};height:200px;unicode-bidi:plaintext;text-align:end"),
+        );
+        assert_eq!(
+            (p.at("ג").1, p.at("ב").1, p.at("א").1),
+            (0., 16., 32.),
+            "{mode}"
+        );
+
+        // 物理行左（left → 顶端）与行右（right → 底端）不受基础方向翻转影响。
+        let p_left = ahem(
+            "<p>אבג</p>",
+            &format!("writing-mode:{mode};height:200px;unicode-bidi:plaintext;text-align:left"),
+        );
+        assert_eq!(p_left.at("ג").1, 0., "{mode}");
+        let p_right = ahem(
+            "<p>אבג</p>",
+            &format!("writing-mode:{mode};height:200px;unicode-bidi:plaintext;text-align:right"),
+        );
+        assert_eq!(p_right.at("א").1, 184., "{mode}");
+
+        // 强制换行分隔的各段独立决定基础方向：RTL 贴底，LTR 与纯数字（回退 LTR）贴顶。
+        let p = ahem(
+            "<p>אבג<br>abc<br>123</p>",
+            &format!("writing-mode:{mode};height:200px;unicode-bidi:plaintext;text-align:start"),
+        );
+        assert_eq!((p.at("ג").1, p.at("א").1), (152., 184.), "{mode}");
+        assert_eq!((p.at("a").1, p.at("c").1), (0., 32.), "{mode}");
+        assert_eq!((p.at("1").1, p.at("3").1), (0., 32.), "{mode}");
+
+        // `text-indent` 落在段落逻辑起始侧（RTL 段自底端向内缩进）。
+        let p = ahem(
+            "<p>אבג</p>",
+            &format!(
+                "writing-mode:{mode};height:200px;unicode-bidi:plaintext;text-align:start;text-indent:32px"
+            ),
+        );
+        assert_eq!(
+            (p.at("ג").1, p.at("ב").1, p.at("א").1),
+            (120., 136., 152.),
+            "{mode}"
+        );
+    }
+
+    // 同一 RTL 段落自动折成多列时，后续列沿用本段 RTL 方向；强制换行后的 LTR 段重新贴顶。
+    let p = ahem(
+        "<p>אבג דה<br>ab cd</p>",
+        "writing-mode:vertical-rl;height:64px;unicode-bidi:plaintext;text-align:start",
+    );
+    assert_eq!((p.at("ג").1, p.at("א").1), (16., 48.));
+    assert_eq!((p.at("ה").1, p.at("ד").1), (32., 48.));
+    assert_ne!(p.at("ד").0, p.at("א").0);
+    assert_eq!((p.at("a").1, p.at("c").1), (0., 0.));
+
+    // `sideways-lr` 行内方向自下而上，RTL 逻辑起点在顶端（y=0），视觉顺序自上而下为 א、ב、ג。
+    let p = ahem(
+        "<p>אבג</p>",
+        "writing-mode:sideways-lr;height:200px;unicode-bidi:plaintext;text-align:start",
+    );
+    assert_eq!((p.at("א").1, p.at("ב").1, p.at("ג").1), (0., 16., 32.));
+    let p = ahem(
+        "<p>אבג</p>",
+        "writing-mode:sideways-lr;height:200px;unicode-bidi:plaintext;text-align:end",
+    );
+    assert_eq!((p.at("א").1, p.at("ב").1, p.at("ג").1), (152., 168., 184.));
+}
+
+#[test]
+fn vertical_tabs_advance_to_tab_stops() {
+    // CSS Text 3 §4.2：竖排保留制表符同样按 `tab-size` 推进至下一制表位且不绘制字形。
+    let horiz = ahem("<p>a&#9;b</p>", "white-space:pre-wrap");
+    assert_eq!(
+        (horiz.at("a").0, horiz.at("\t").2, horiz.at("b").0),
+        (0., 112., 128.)
+    );
+
+    for mode in ["vertical-rl", "vertical-lr", "sideways-rl"] {
+        let p = ahem(
+            "<p>a&#9;b</p>",
+            &format!("writing-mode:{mode};white-space:pre-wrap"),
+        );
+        // 默认 `tab-size: 8`（128px）：a 占 0..16，制表符占 16..128，b 在 y=128，容器高 144。
+        assert_eq!(
+            (p.at("a").1, p.at("\t").1, p.at("\t").3, p.at("b").1),
+            (0., 16., 112., 128.),
+            "{mode}"
+        );
+        assert_eq!(p.glyphs().len(), 2, "{mode} 制表符不应产生字形");
+        assert_eq!(
+            p.paragraph.rect.height, 144.,
+            "{mode} 正交竖排块应计入制表符推进高度"
+        );
+
+        // 数字值与连续制表符。
+        let p = ahem(
+            "<p>a&#9;&#9;b</p>",
+            &format!("writing-mode:{mode};white-space:pre-wrap;tab-size:4"),
+        );
+        assert_eq!(p.at("b").1, 128., "{mode}");
+
+        // 长度值与不足半个空格宽时跳过一个制表位。
+        let p_fit = ahem(
+            "<p>aa&#9;b</p>",
+            &format!("writing-mode:{mode};white-space:pre-wrap;tab-size:40px"),
+        );
+        assert_eq!(p_fit.at("b").1, 40., "{mode}");
+        let p_skip = ahem(
+            "<p>aa&#9;b</p>",
+            &format!("writing-mode:{mode};white-space:pre-wrap;tab-size:38px"),
+        );
+        assert_eq!(p_skip.at("b").1, 76., "{mode}");
+
+        // 首行缩进与行内盒起始边距均计入制表位位置。
+        let p_indent = ahem(
+            "<p>a&#9;b</p>",
+            &format!("writing-mode:{mode};white-space:pre-wrap;tab-size:4;text-indent:16px"),
+        );
+        assert_eq!(
+            (p_indent.at("a").1, p_indent.at("b").1),
+            (16., 64.),
+            "{mode}"
+        );
+        let p_pad = ahem(
+            "<p><span style='padding-top:16px'>a&#9;b</span></p>",
+            &format!("writing-mode:{mode};white-space:pre-wrap;tab-size:4"),
+        );
+        assert_eq!((p_pad.at("a").1, p_pad.at("b").1), (16., 64.), "{mode}");
+
+        // 多列保留换行：每一列均从列首重新计算制表位。
+        let p_multi = ahem(
+            "<p>a&#9;b\na&#9;b</p>",
+            &format!("writing-mode:{mode};height:144px;white-space:pre-wrap;tab-size:4"),
+        );
+        let bs = p_multi.all("b");
+        assert_eq!(bs.len(), 2, "{mode}");
+        assert_eq!((bs[0].1, bs[1].1), (64., 64.), "{mode}");
+        assert_ne!(bs[0].0, bs[1].0, "{mode}");
+    }
+
+    // `sideways-lr` 行内轴自下而上：a 在 184..200，制表符占 72..184，b 在 56..72。
+    let p = ahem(
+        "<p>a&#9;b</p>",
+        "writing-mode:sideways-lr;height:200px;white-space:pre-wrap",
+    );
+    assert_eq!(
+        (p.at("a").1, p.at("\t").1, p.at("\t").3, p.at("b").1),
+        (184., 72., 112., 56.)
+    );
+
+    // 竖排直立（`text-orientation: upright`）与最优断行（`text-wrap-style: auto`）同样按制表位推进。
+    for extra in [
+        "text-orientation:upright",
+        "text-wrap-style:auto;height:200px",
+    ] {
+        let p = ahem(
+            "<p>a&#9;b</p>",
+            &format!("writing-mode:vertical-rl;white-space:pre-wrap;{extra}"),
+        );
+        assert_eq!(
+            (p.at("a").1, p.at("\t").3, p.at("b").1),
+            (0., 112., 128.),
+            "{extra}"
+        );
+    }
+
+    // 行尾条件悬挂的制表符：与横排一致，末列放不下时悬挂超出列底而不破坏对齐。
+    let p_end = ahem(
+        "<p>a&#9;</p>",
+        "writing-mode:vertical-rl;height:96px;white-space:pre-wrap;tab-size:4;text-align:end",
+    );
+    assert_eq!((p_end.at("a").1, p_end.at("\t").3), (32., 48.));
+    let p_hang = ahem(
+        "<p>a&#9;</p>",
+        "writing-mode:vertical-rl;height:28px;white-space:pre-wrap;tab-size:4;text-align:end",
+    );
+    assert_eq!((p_hang.at("a").1, p_hang.at("\t").3), (0., 48.));
+}
+
+#[test]
+fn vertical_hyphen_does_not_add_extra_letter_spacing() {
+    // CSS Text 3 §5.4 / §8.2：断字符作为断点处的生成片段，不附加 `letter-spacing`。
+    // Ahem 16px + letter-spacing: 4px → 每个 a 占 20px，断字符 `-` 占 16px，列总长 76px。
+    let horiz = ahem("<p>aaa&shy;bbb</p>", "width:76px;letter-spacing:4px");
+    let h_shy = horiz.all("\u{00ad}");
+    assert_eq!(h_shy.len(), 2);
+    assert_eq!((h_shy[0].0, h_shy[0].2), (60., 0.));
+    assert_eq!((h_shy[1].0, h_shy[1].2), (60., 16.));
+
+    for mode in ["vertical-rl", "vertical-lr", "sideways-rl"] {
+        let p = ahem(
+            "<p>aaa&shy;bbb</p>",
+            &format!("writing-mode:{mode};height:76px;letter-spacing:4px"),
+        );
+        let as_ = p.all("a");
+        assert_eq!(
+            as_.iter().map(|r| (r.1, r.3)).collect::<Vec<_>>(),
+            [(0., 20.), (20., 20.), (40., 20.)],
+            "{mode}"
+        );
+        let shy = p.all("\u{00ad}");
+        assert_eq!(shy.len(), 2, "{mode}");
+        assert_eq!((shy[0].1, shy[0].3), (60., 0.), "{mode}");
+        assert_eq!((shy[1].1, shy[1].3), (60., 16.), "{mode}");
+        // 断字符字形位于 y=60、前进 16px，首列总长精确为 76px（与横排完全一致）。
+        let marks: Vec<_> = p
+            .glyphs()
+            .into_iter()
+            .filter(|g| g.0 == AHEM_HYPHEN)
+            .collect();
+        assert_eq!(marks.len(), 1, "{mode}");
+        assert_eq!((marks[0].2, marks[0].3), (60., 16.), "{mode}");
+        // 断点后的 b 进入第二列，并按 Range 规则先携带首列断字符矩形、再带自身矩形。
+        let bs = p.all("b");
+        assert_eq!(bs.len(), 4, "{mode}");
+        assert_eq!((bs[0].1, bs[0].3), (60., 16.), "{mode}");
+        assert_eq!((bs[1].1, bs[2].1, bs[3].1), (0., 20., 40.), "{mode}");
+        assert_ne!(bs[1].0, as_[0].0, "{mode}");
+
+        // 末尾对齐时也按 76px（而非 80px）计算对齐起点。
+        let p_end = ahem(
+            "<p>aaa&shy;bbb</p>",
+            &format!("writing-mode:{mode};height:100px;letter-spacing:4px;text-align:end"),
+        );
+        let shy_end = p_end.all("\u{00ad}");
+        assert_eq!(
+            (p_end.all("a")[0].1, shy_end[1].1, shy_end[1].3),
+            (24., 84., 16.),
+            "{mode}"
+        );
+
+        // 负字距：3 * (16 - 2) + 16 = 58px。
+        let p_neg = ahem(
+            "<p>aaa&shy;bbb</p>",
+            &format!("writing-mode:{mode};height:58px;letter-spacing:-2px"),
+        );
+        let shy_neg = p_neg.all("\u{00ad}");
+        assert_eq!((shy_neg[1].1, shy_neg[1].3), (42., 16.), "{mode}");
+
+        // 空断字符串：无字形，60px 恰容纳 aaa。
+        let p_empty = ahem(
+            "<p>aaa&shy;bbb</p>",
+            &format!("writing-mode:{mode};height:60px;letter-spacing:4px;hyphenate-character:\"\""),
+        );
+        assert!(p_empty.hyphens().is_empty(), "{mode}");
+        assert_eq!(p_empty.all("\u{00ad}")[1].3, 0., "{mode}");
+        assert_ne!(
+            p_empty.all("b").last().unwrap().0,
+            p_empty.all("a")[0].0,
+            "{mode}"
+        );
+
+        // 被剔除的行内盒首列片段高度同样包含断字符且精确为 76px。
+        let p_span = ahem(
+            "<p><span>aaa&shy;bbb</span></p>",
+            &format!("writing-mode:{mode};height:76px;letter-spacing:4px"),
+        );
+        let span = &p_span.paragraph.children[0];
+        assert_eq!(span.fragments.len(), 2, "{mode}");
+        assert_eq!(
+            (span.fragments[0].y, span.fragments[0].height),
+            (0., 76.),
+            "{mode}"
+        );
+        assert_eq!(
+            (span.fragments[1].y, span.fragments[1].height),
+            (0., 60.),
+            "{mode}"
+        );
+    }
+
+    // RTL 词断字加字距：x(20) + 空格(20) + 断字符(16) + b(20) + a(20) = 96px。
+    let p_rtl = ahem(
+        "<p>x <bdo dir=rtl>ab&shy;defgh</bdo></p>",
+        "writing-mode:vertical-rl;height:96px;letter-spacing:4px",
+    );
+    assert_eq!((p_rtl.at("a").1, p_rtl.at("b").1), (76., 56.));
+    assert_eq!(
+        p_rtl.hyphens().iter().map(|m| m.1).collect::<Vec<_>>(),
+        [40.]
+    );
+
+    // `sideways-lr` 镜像后首列由底向上排满 0..76，断字符落于 0..16。
+    let p_slr = ahem(
+        "<p>aaa&shy;bbb</p>",
+        "writing-mode:sideways-lr;height:76px;letter-spacing:4px",
+    );
+    assert_eq!(
+        p_slr
+            .all("a")
+            .iter()
+            .map(|r| (r.1, r.3))
+            .collect::<Vec<_>>(),
+        [(56., 20.), (36., 20.), (16., 20.)]
+    );
+    let slr_shy = p_slr.all("\u{00ad}");
+    assert_eq!((slr_shy[1].1, slr_shy[1].3), (0., 16.));
+
+    // `hyphens: auto`（无软连字符）在竖排加字距下同样与横排列长一致。
+    let auto_h = ahem(
+        "<p lang=en>internationalization</p>",
+        "width:160px;hyphens:auto;letter-spacing:4px",
+    );
+    let auto_v = ahem(
+        "<p lang=en>internationalization</p>",
+        "writing-mode:vertical-rl;height:160px;hyphens:auto;letter-spacing:4px",
+    );
+    let h_marks: Vec<_> = auto_h
+        .glyphs()
+        .into_iter()
+        .filter(|g| g.0 == AHEM_HYPHEN)
+        .map(|g| (g.1, g.3))
+        .collect();
+    let v_marks: Vec<_> = auto_v
+        .glyphs()
+        .into_iter()
+        .filter(|g| g.0 == AHEM_HYPHEN)
+        .map(|g| (g.2, g.3))
+        .collect();
+    assert!(!v_marks.is_empty());
+    assert_eq!(v_marks, h_marks);
+    assert!(v_marks
+        .iter()
+        .all(|&(pos, adv)| adv == 16. && pos + adv <= 160.));
+
+    // 最优断行（`text-wrap-style: auto`）与直立朝向（`text-orientation: upright`）下断字符同样不多算字距。
+    for extra in ["text-wrap-style:auto", "text-orientation:upright"] {
+        let p = ahem(
+            "<p>aaa&shy;bbb</p>",
+            &format!("writing-mode:vertical-rl;height:76px;letter-spacing:4px;{extra}"),
+        );
+        let shy = p.all("\u{00ad}");
+        assert_eq!((shy[1].1, shy[1].3), (60., 16.), "{extra}");
+    }
+}

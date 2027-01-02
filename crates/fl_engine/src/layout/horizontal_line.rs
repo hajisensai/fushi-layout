@@ -754,7 +754,7 @@ impl<'a> LayoutContext<'a> {
         // 3. 按视觉段 × 样式/字体分段并整形，得到每个可见项的前进宽度与字形。
         let compress_end = self.end_trim(line_items, para, None, max_width, false, trim_start);
         // 制表符前进量随行内位置变化，整行一趟求齐。
-        let tab_distances = self.line_tab_distances(line_items, para, trim_start);
+        let tab_distances = self.line_tab_distances(line_items, false, para, trim_start);
         let mut pieces: Vec<VisualPiece> = Vec::new();
         let mut line_width: f64 = 0.0;
 

@@ -1,6 +1,20 @@
 //! 竖排字形、纵中横与注音定位。
 use super::*;
 
+/// 竖排列尾生成的断字符片段（独立于正文整形，不附加 `letter-spacing`）。
+pub(super) struct VerticalHyphen {
+    pub(super) owner: NodeId,
+    pub(super) rtl: bool,
+    pub(super) runs: Vec<(bool, std::ops::Range<usize>, crate::text::ShapedRun)>,
+}
+
+/// 排布单列竖排内容的几何结果。
+pub(super) struct VerticalColumnResult {
+    pub(super) end_y: f64,
+    pub(super) marker_slot: Option<(f64, f64)>,
+    pub(super) hyphen_rect: Option<Rect>,
+}
+
 /// 竖排同列文本切片的视觉顺序邻接信息，供 `Exact` 模式下为相邻同级专名号/书名号生成断口。
 struct VerticalDecorNeighbors<'b> {
     visual_items: &'b [usize],
@@ -49,8 +63,9 @@ impl<'a> LayoutContext<'a> {
         compress_end: bool,
         justify_space: &[(f64, f64)],
         visual: &LineVisualOrder,
+        hyphen: Option<VerticalHyphen>,
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
-    ) -> (f64, Option<(f64, f64)>) {
+    ) -> VerticalColumnResult {
         let mut marker_slot = None;
         let text_x = snap_layout_unit(col_x + half_leading);
         let justify_at = |i: usize| justify_space.get(i).copied().unwrap_or((0.0, 0.0));
@@ -73,15 +88,44 @@ impl<'a> LayoutContext<'a> {
         let saved_baseline =
             std::mem::replace(&mut self.vertical_alphabetic_baseline, alphabetic_baseline);
 
+        // 制表符前进量随列内位置变化，整列一趟求齐（与横排 `horizontal_pieces` 同一机制）。
+        let tab_distances = self.line_tab_distances(col_items, true, para, trim_start);
         let pass_sides = vertical_pass_sides(container_style);
         // 按 UAX #9 重排后的视觉顺序沿列方向（排版时自上而下，即行左到行右）摆放：
         // 视觉段依次排列，RTL 段内的项倒序（Blink `BidiReorder` 后的 `LogicalLineItems`）。
         let order = visual.visual_items();
+        // 断字符插在断开处所在视觉段的行尾侧：RTL 段在其上（前），LTR 段在其下（后）。
+        let mut hyphen_slot = hyphen.as_ref().map(|h| {
+            let last_logical = col_items.iter().rposition(|it| !it.is_forced_break());
+            match last_logical.and_then(|last| order.iter().position(|&(li, _)| li == last)) {
+                Some(at) => at + usize::from(!h.rtl),
+                None => order.len(),
+            }
+        });
+        let mut pending_hyphen = hyphen;
+        let mut hyphen_rect = None;
         let mut k: usize = 0;
         while k < order.len() {
+            if hyphen_slot == Some(k) {
+                hyphen_slot = None;
+                if let Some(h) = pending_hyphen.take() {
+                    let (next_y, rect) = self.place_vertical_hyphen(
+                        col_items,
+                        container_style,
+                        h,
+                        text_x,
+                        box_w,
+                        cursor_y,
+                        inline_elem_bounds,
+                    );
+                    cursor_y = next_y;
+                    hyphen_rect = Some(rect);
+                }
+            }
             let (i, run_idx) = order[k];
             let rtl = visual.runs[run_idx].rtl;
-            let single = (!col_items[i].is_shape_text()).then_some(i);
+            let is_tab = tab_stops::is_preserved_tab(&col_items[i]);
+            let single = (!col_items[i].is_shape_text() || is_tab).then_some(i);
             if let Some(si) = single {
                 cursor_y = self.vertical_inline_edges(
                     &col_items[si],
@@ -92,12 +136,79 @@ impl<'a> LayoutContext<'a> {
                 );
             }
             match &col_items[i].payload {
+                _ if is_tab => {
+                    // 保留的制表符按 `tab-size` 制表位推进，不绘制字形（CSS Text 3 §4.2）。
+                    let it = &col_items[i];
+                    let (before, after) = justify_at(i);
+                    let adv = before + ceil_layout_unit(tab_distances[i]) + after;
+                    let style = self.style(it.owner_elem).clone();
+                    let (tx, bw) = self.vertical_text_box(&style, container_style, text_x, box_w);
+                    if let InlinePayload::Text {
+                        text_node_id,
+                        cluster_idx,
+                        ..
+                    } = it.payload
+                    {
+                        let y0 = floor_layout_unit(cursor_y);
+                        let y1 = ceil_layout_unit(cursor_y + adv);
+                        let rect = Rect {
+                            x: tx,
+                            y: y0,
+                            width: bw,
+                            height: snap_layout_unit((y1 - y0).max(0.0)),
+                        };
+                        if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
+                            tc.rects[cluster_idx].push(rect);
+                        }
+                        let (caret_start, caret_end) = if rtl {
+                            (cursor_y + adv, cursor_y)
+                        } else {
+                            (cursor_y, cursor_y + adv)
+                        };
+                        self.vertical_caret_start
+                            .insert((text_node_id, cluster_idx), caret_start);
+                        self.cluster_caret_end
+                            .insert((text_node_id, cluster_idx), caret_end);
+                        self.record_vertical_inline_bounds(
+                            inline_elem_bounds,
+                            it.owner_elem,
+                            rect,
+                            container_style,
+                            text_x,
+                            box_w,
+                        );
+                        let primary_family = self
+                            .fonts
+                            .primary_font(&style.font_family)
+                            .map(|f| f.family.clone())
+                            .unwrap_or_default();
+                        let decorations =
+                            self.vertical_decorations(&vertical_decoration::VerticalSpan {
+                                owner: it.owner_elem,
+                                center_x: tx + bw / 2.0,
+                                top: cursor_y,
+                                bottom: cursor_y + adv,
+                                glyphs: &[],
+                                sideways: !crate::writing_modes::is_upright_in_vertical(
+                                    &style, ' ',
+                                ),
+                                font_family: &primary_family,
+                                size: style.font_size,
+                                weight: style.font_weight,
+                            });
+                        self.push_vertical_decorated(it.paint_owner(), decorations, Vec::new());
+                    }
+                    cursor_y += adv;
+                    k += 1;
+                }
                 InlinePayload::Text { .. } | InlinePayload::WordBreakOpportunity { .. } => {
                     // 同一视觉段内连续的文字项一起整形；RTL 段的整形输入仍按逻辑顺序。
                     let start = k;
                     while k < order.len()
+                        && Some(k) != hyphen_slot
                         && order[k].1 == run_idx
                         && col_items[order[k].0].is_shape_text()
+                        && !tab_stops::is_preserved_tab(&col_items[order[k].0])
                     {
                         k += 1;
                     }
@@ -229,9 +340,148 @@ impl<'a> LayoutContext<'a> {
                 );
             }
         }
+        if let Some(h) = pending_hyphen.take() {
+            let (next_y, rect) = self.place_vertical_hyphen(
+                col_items,
+                container_style,
+                h,
+                text_x,
+                box_w,
+                cursor_y,
+                inline_elem_bounds,
+            );
+            cursor_y = next_y;
+            hyphen_rect = Some(rect);
+        }
         self.vertical_alphabetic_baseline = saved_baseline;
         // 列内容在行内轴（y）上的结束位置，供 text-overflow 判断溢出。
-        (cursor_y, marker_slot)
+        VerticalColumnResult {
+            end_y: cursor_y,
+            marker_slot,
+            hyphen_rect,
+        }
+    }
+
+    /// 在竖排列断点处绘制独立整形的断字符，并返回新的 `cursor_y` 与断字符矩形。
+    #[allow(clippy::too_many_arguments)]
+    fn place_vertical_hyphen(
+        &mut self,
+        col_items: &[InlineItem],
+        container_style: &ComputedStyle,
+        hyphen: VerticalHyphen,
+        col_text_x: f64,
+        col_box_w: f64,
+        start_y: f64,
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+    ) -> (f64, Rect) {
+        let (style, hyphen_text) = {
+            let s = self.style(hyphen.owner);
+            (s.clone(), self.hyphen_text(s).0.to_owned())
+        };
+        let (hx, hw) = self.vertical_text_box(&style, container_style, col_text_x, col_box_w);
+        let center_x = hx + hw / 2.0;
+        let over_is_right = crate::writing_modes::sideways_over_is_right(&style);
+        let paint_owner = col_items
+            .last()
+            .map_or(hyphen.owner, InlineItem::paint_owner);
+        let mut gy = start_y;
+        for (upright, range, run) in hyphen.runs {
+            let Some(font) = self.fonts.get(&run.font_family) else {
+                continue;
+            };
+            let effective_font_size = self.subrun_effective_font_size(&style, &run.font_family);
+            let size = crate::fonts::cached_font_size(effective_font_size);
+            let baseline_x = if upright {
+                snap_layout_unit(center_x)
+            } else if let Some(x) = self.vertical_alphabetic_baseline {
+                snap_layout_unit(x)
+            } else {
+                let m = self.resolve_font_metrics(&style);
+                let half = (m.descent - m.ascent) / 2.0;
+                snap_layout_unit(if over_is_right {
+                    center_x + half
+                } else {
+                    center_x - half
+                })
+            };
+            let vertical_face = (upright && size > 0.0)
+                .then(|| font.ttf_face(style.font_weight))
+                .flatten()
+                .filter(|face| face.tables().vmtx.is_some() && face.tables().vorg.is_none());
+            let run_text = hyphen_text.get(range).unwrap_or("");
+            let run_start = gy;
+            let mut abs_glyphs: Vec<PositionedGlyph> = Vec::with_capacity(run.glyphs.len());
+            let mut abs_sizes: Vec<Option<f64>> = Vec::with_capacity(run.glyphs.len());
+            let mut ink_chars: Vec<char> = Vec::with_capacity(run.glyphs.len());
+            let mut units: Vec<(f64, f64, usize)> = Vec::with_capacity(run.glyphs.len());
+            for g in &run.glyphs {
+                let adv = g.inline_advance(upright);
+                let glyph_size = g.synthetic_size.unwrap_or(size);
+                let vertical_origin = g.vertical_origin(vertical_face.as_ref(), glyph_size);
+                abs_glyphs.push(PositionedGlyph {
+                    glyph_id: g.glyph_id,
+                    x: baseline_x
+                        + if upright {
+                            g.x_offset
+                        } else if over_is_right {
+                            g.y_offset
+                        } else {
+                            -g.y_offset
+                        },
+                    y: if upright {
+                        gy + vertical_origin
+                    } else {
+                        gy + g.x_offset
+                    },
+                    x_advance: g.x_advance,
+                    y_advance: g.y_advance,
+                });
+                abs_sizes.push(g.synthetic_size);
+                ink_chars.push(
+                    run_text
+                        .get(g.cluster_byte..)
+                        .and_then(|rest| rest.chars().next())
+                        .unwrap_or('-'),
+                );
+                units.push((gy, adv, g.cluster_byte));
+                gy += adv;
+            }
+            self.emit_vertical_glyphs(
+                VerticalOwner {
+                    owner_elem: hyphen.owner,
+                    paint_owner,
+                    decorated: true,
+                },
+                &run.font_family,
+                upright,
+                baseline_x,
+                VerticalFragment {
+                    center_x,
+                    top: run_start,
+                    bottom: vertical_fragment_end(run_start, gy),
+                    glyphs: abs_glyphs,
+                    sizes: abs_sizes,
+                    chars: ink_chars,
+                    units,
+                },
+                (0.0, 0.0),
+            );
+        }
+        let rect = Rect {
+            x: hx,
+            y: snap_layout_unit(start_y),
+            width: hw,
+            height: snap_layout_unit((gy - start_y).max(0.0)),
+        };
+        self.record_vertical_inline_bounds(
+            inline_elem_bounds,
+            hyphen.owner,
+            rect,
+            container_style,
+            col_text_x,
+            col_box_w,
+        );
+        (gy, rect)
     }
 
     /// `sideways-lr`：行内轴自下而上。整个行内格式化上下文按自上而下排完后，把本次产生的
@@ -398,6 +648,7 @@ impl<'a> LayoutContext<'a> {
                 if let InlinePayload::Text {
                     text_node_id,
                     cluster_idx,
+                    is_soft_hyphen,
                     ..
                 } = it.payload
                 {
@@ -408,6 +659,25 @@ impl<'a> LayoutContext<'a> {
                         (text_x, box_w),
                         inline_elem_bounds,
                     );
+                    if is_soft_hyphen {
+                        let rect = Rect {
+                            x: text_x,
+                            y: floor_layout_unit(local_y),
+                            width: box_w,
+                            height: 0.0,
+                        };
+                        if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
+                            tc.rects[cluster_idx].push(rect);
+                        }
+                        local_y = self.vertical_inline_edges(
+                            it,
+                            [pass_sides[1], 0],
+                            local_y,
+                            (text_x, box_w),
+                            inline_elem_bounds,
+                        );
+                        continue;
+                    }
                     let y0 = floor_layout_unit(local_y);
                     let y1 = ceil_layout_unit(local_y + adv);
                     let rect = Rect {

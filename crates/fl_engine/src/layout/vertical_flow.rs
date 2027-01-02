@@ -412,6 +412,8 @@ impl<'a> LayoutContext<'a> {
         let mut track = Vec::new();
         let mut track_starts = Vec::new();
         let levels = self.bidi_levels(&items, container_id, &container_style);
+        // `unicode-bidi: plaintext` 各段的基础方向：同一段的各列共用（见 plaintext_line_direction）。
+        let mut plaintext_paragraph = None;
         for (col_idx, line) in lines.iter().enumerate() {
             let range = &line.range;
             let width = column_widths[col_idx];
@@ -428,9 +430,26 @@ impl<'a> LayoutContext<'a> {
                 total_w - extra
             };
             let first_style = first.filter(|_| col_idx == 0);
-            let container_style = first_style
+            let base_style = first_style
                 .and_then(|f| f.overlay.get(&container_id))
                 .unwrap_or(&container_style);
+            // `unicode-bidi: plaintext`：每段按首个强字符决定本列的基础方向，
+            // text-align 的 start / end、缩进、浮动制表位偏移与溢出截断端随之翻转。
+            let line_style_owned;
+            let container_style = match self.plaintext_line_direction(
+                &items,
+                range.start,
+                base_style,
+                &mut plaintext_paragraph,
+            ) {
+                Some(dir) if dir != base_style.direction => {
+                    let mut flipped = base_style.clone();
+                    flipped.direction = dir;
+                    line_style_owned = flipped;
+                    &line_style_owned
+                }
+                _ => base_style,
+            };
             let (font_box_width, left_half_leading, root_over, root_under) =
                 if first_style.is_some() {
                     self.column_root_metrics(container_style)
@@ -445,7 +464,7 @@ impl<'a> LayoutContext<'a> {
                 content_x + col_offset + extent.over - root_over
             };
             let trim_end = trim_trailing_spaces(&items, range.start, range.end);
-            let mut merged = rejoin_cluster_fragments(&items[range.start..trim_end]);
+            let merged = rejoin_cluster_fragments(&items[range.start..trim_end]);
             if merged.is_empty() {
                 continue;
             }
@@ -456,19 +475,6 @@ impl<'a> LayoutContext<'a> {
                     paint,
                 )
             });
-            // 断字仅修改当前列的整形副本，保留原文、命中簇及续排位置。
-            if let Some(owner) = line.hyphen_owner {
-                let mark = self.hyphen_text(self.style(owner)).0;
-                if let Some(last) = merged.to_mut().last_mut() {
-                    if let InlinePayload::Text { is_soft_hyphen, .. } = &mut last.payload {
-                        if *is_soft_hyphen {
-                            last.shaped_text.clear();
-                            *is_soft_hyphen = false;
-                        }
-                        last.shaped_text.push_str(mark);
-                    }
-                }
-            }
             let cloned =
                 self.clone_line_edges(container_id, &items, range.clone(), merged.as_ref(), true);
             let col_items = cloned.as_deref().unwrap_or(merged.as_ref());
@@ -491,6 +497,15 @@ impl<'a> LayoutContext<'a> {
                 container_style.text_align
             };
             let indent = line_indent(container_style, max_height, col_idx == 0);
+            // 制表位原点：缩进 + 浮动让出的偏移（与断列和横排一致，见 `tab_stops`）。
+            let tab_origin = indent
+                + slot.map_or(0., |s| {
+                    if container_style.direction == Direction::Rtl {
+                        (max_height - s.offset - s.width).max(0.)
+                    } else {
+                        s.offset.max(0.)
+                    }
+                });
             // 浮动逐列排除区：本列在自己的可用高度内对齐。
             let (content_y, max_height) = match slot {
                 Some(s) => (content_y + s.offset, s.width),
@@ -520,8 +535,9 @@ impl<'a> LayoutContext<'a> {
             };
             let max_height = (max_height - indent).max(0.);
             // 列内各项按 UAX #9 重排后的视觉顺序沿列摆放（与横排 `place_single_line` 同一重排）。
-            let col_para =
-                ParagraphContext::around(&items, range.start, trim_end).with_bidi(&levels);
+            let col_para = ParagraphContext::around(&items, range.start, trim_end)
+                .with_tab_origin(tab_origin)
+                .with_bidi(&levels);
             let visual =
                 self.line_visual_runs(col_items, Some(col_para), container_id, container_style);
             let relocated = self.place_vertical_edges_visually(
@@ -532,20 +548,41 @@ impl<'a> LayoutContext<'a> {
             );
             self.record_caret_runs(col_items, &visual);
             let col_items = relocated.as_ref();
+            // 断字符作为独立生成片段，按 `shaped_hyphen_runs` 整形（不附加 `letter-spacing`），
+            // 与断行测量及横排 `prepare_horizontal_line` 遵循同一机制（CSS Text 3 §5.4 / §8.2）。
+            let last_logical = col_items.iter().rposition(|it| !it.is_forced_break());
+            let hyphen_rtl = visual.rtl_at(last_logical);
+            let hyphen = line
+                .hyphen_owner
+                .map(|owner| vertical_line::VerticalHyphen {
+                    owner,
+                    rtl: hyphen_rtl,
+                    runs: self.shaped_hyphen_runs(owner, hyphen_rtl, true),
+                })
+                .filter(|h| {
+                    !h.runs.is_empty() || self.hyphen_text(self.style(h.owner)).0.is_empty()
+                });
+            let has_hyphen = hyphen.is_some();
+            let has_hyphen_glyph = hyphen.as_ref().is_some_and(|h| !h.runs.is_empty());
+            let hyphen_advance: f64 = hyphen.as_ref().map_or(0.0, |h| {
+                h.runs.iter().map(|(_, _, r)| r.total_advance).sum()
+            });
             // 竖排同样两端对齐与悬挂标点：扩展机会与横排共用 `JustificationContext`，按逻辑顺序求出，
             // 与横排一样按视觉顺序领取余数；段首/列尾悬挂标点不计入有效列高。
             let should_justify = align == TextAlign::Justify
                 && (!is_last || container_style.text_align_last == Some(TextAlign::Justify));
             let col_height =
-                self.measure_line_inline_size_at(col_items, true, col_para, line.trim_start);
-            let compress_end = self.end_trim(
-                col_items,
-                col_para,
-                Some(col_height),
-                max_height,
-                true,
-                line.trim_start,
-            );
+                self.measure_line_inline_size_at(col_items, true, col_para, line.trim_start)
+                    + hyphen_advance;
+            let compress_end = !has_hyphen
+                && self.end_trim(
+                    col_items,
+                    col_para,
+                    Some(col_height),
+                    max_height,
+                    true,
+                    line.trim_start,
+                );
             let hang = container_style.hanging_punctuation;
             let is_para_start = col_para
                 .before
@@ -668,7 +705,7 @@ impl<'a> LayoutContext<'a> {
             );
             let mut hang_end = spaces.advance;
             let mut hang_end_idx: Option<usize> = None;
-            if hang.last || hang.force_end || hang.allow_end {
+            if !has_hyphen && (hang.last || hang.force_end || hang.allow_end) {
                 if let Some(last_li) = col_items[..spaces.end]
                     .iter()
                     .rposition(|it| !it.is_forced_break() && !cjk_spacing_layout::at_line_edge(it))
@@ -709,7 +746,7 @@ impl<'a> LayoutContext<'a> {
             }
             let effective_col_height = (col_height - hang_first - hang_end).max(0.0);
             let slots = if should_justify && body_start < body_end {
-                self.body_slots(col_items, body_start, body_end, false)
+                self.body_slots(col_items, body_start, body_end, has_hyphen_glyph)
             } else {
                 Vec::new()
             };
@@ -764,7 +801,11 @@ impl<'a> LayoutContext<'a> {
             let paint_start = self.display_items.len();
             let mut inline_elem_bounds: BTreeMap<NodeId, Rect> = BTreeMap::new();
             let before = self.cluster_rect_counts(col_items);
-            let (col_end, marker_slot) = self.place_single_vertical_column(
+            let vertical_line::VerticalColumnResult {
+                end_y: col_end,
+                marker_slot,
+                hyphen_rect,
+            } = self.place_single_vertical_column(
                 col_items,
                 col_para,
                 container_style,
@@ -776,8 +817,27 @@ impl<'a> LayoutContext<'a> {
                 compress_end,
                 &justify_space,
                 &visual,
+                hyphen,
                 &mut inline_elem_bounds,
             );
+            // 与横排一致：断点前后两个字素簇的 `Range.getClientRects()` 都包含断字符。
+            if let Some(rect) = hyphen_rect {
+                for it in [col_items.last(), items.get(range.end)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let InlinePayload::Text {
+                        text_node_id,
+                        cluster_idx,
+                        ..
+                    } = it.payload
+                    {
+                        if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
+                            tc.rects[cluster_idx].push(rect);
+                        }
+                    }
+                }
+            }
             // 占位与正文一起经历缩进、对齐、双向重排和自下而上的镜像。
             // 记录相对内容盒的物理上缘和距块起点的列中线，后续移动父盒时不积累误差。
             if let Some((y, advance)) = marker_slot {

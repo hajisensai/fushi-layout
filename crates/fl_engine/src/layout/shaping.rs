@@ -80,11 +80,12 @@ impl<'a> LayoutContext<'a> {
         self.measure_line_with_tabs(line_items, vertical, para, trim_start, None)
     }
 
-    /// 横排一行内各制表符的字形前进量（未取整，见 [`Self::tab_distance`]），按 `line_items`
-    /// 下标对齐，非制表符为 0。与 [`Self::measure_line_inline_size_at`] 同一趟从左到右累加。
+    /// 一行（或一列）内各制表符的字形前进量（未取整，见 [`Self::tab_distance`]），按 `line_items`
+    /// 下标对齐，非制表符为 0。与 [`Self::measure_line_inline_size_at`] 同一趟沿行内方向累加。
     pub(super) fn line_tab_distances(
         &self,
         line_items: &[InlineItem],
+        vertical: bool,
         para: ParagraphContext<'_>,
         trim_start: bool,
     ) -> Vec<f64> {
@@ -92,11 +93,11 @@ impl<'a> LayoutContext<'a> {
         if !line_items.iter().any(tab_stops::is_preserved_tab) {
             return tabs;
         }
-        self.measure_line_with_tabs(line_items, false, para, trim_start, Some(&mut tabs));
+        self.measure_line_with_tabs(line_items, vertical, para, trim_start, Some(&mut tabs));
         tabs
     }
 
-    /// 测量的实现。制表符的位置对齐 Blink 断行器的 `position_`：从左到右累加此前各项的
+    /// 测量的实现。制表符的位置对齐 Blink 断行器的 `position_`：沿行内方向累加此前各项的
     /// 行内尺寸（含盒边），起点为 `para.tab_origin`；每个制表符只求一次，整行线性。
     /// `tabs` 给出时记下各制表符未取整的前进量。
     pub(super) fn measure_line_with_tabs(
@@ -115,28 +116,27 @@ impl<'a> LayoutContext<'a> {
         // `total` 只累加内容尺寸；`edge_prefix` 为 `line_items[..edge_upto]` 的盒边之和。
         let mut total = 0.0;
         let (mut edge_prefix, mut edge_upto) = (0.0, 0_usize);
-        // 各项之后的下一个制表符下标（横排且行内有制表符时才需要）。
-        let next_tab: Vec<Option<usize>> =
-            if vertical || !line_items.iter().any(tab_stops::is_preserved_tab) {
-                Vec::new()
-            } else {
-                let mut next = vec![None; line_items.len()];
-                let mut upcoming = None;
-                for k in (0..line_items.len()).rev() {
-                    next[k] = upcoming;
-                    if tab_stops::is_preserved_tab(&line_items[k]) {
-                        upcoming = Some(k);
-                    }
+        // 各项之后的下一个制表符下标（行内有保留制表符时才需要）。
+        let next_tab: Vec<Option<usize>> = if !line_items.iter().any(tab_stops::is_preserved_tab) {
+            Vec::new()
+        } else {
+            let mut next = vec![None; line_items.len()];
+            let mut upcoming = None;
+            for k in (0..line_items.len()).rev() {
+                next[k] = upcoming;
+                if tab_stops::is_preserved_tab(&line_items[k]) {
+                    upcoming = Some(k);
                 }
-                next
-            };
+            }
+            next
+        };
         // 制表符位置不计其前 ruby 探入该制表符（及其后）的末端探出：Blink 断行器量到制表符
         // 时，前面 ruby 的末端探出尚未提交。记下「只看到下一个制表符之前」与「看到整行」
         // 两种量法之差，加到下一个制表符的位置上；整行尺寸仍按后者累加。
         let mut tab_overhang = 0.0;
         let mut i: usize = 0;
         while i < line_items.len() {
-            if !vertical && tab_stops::is_preserved_tab(&line_items[i]) {
+            if tab_stops::is_preserved_tab(&line_items[i]) {
                 while edge_upto < i {
                     edge_prefix += edges_of(&line_items[edge_upto]);
                     edge_upto += 1;
@@ -145,7 +145,7 @@ impl<'a> LayoutContext<'a> {
                     + edge_prefix
                     + total
                     + std::mem::take(&mut tab_overhang)
-                    + line_items[i].edge_width(3);
+                    + tab_stops::tab_start_edge(&line_items[i], vertical);
                 let distance = self.tab_distance(&line_items[i], position);
                 if let Some(tabs) = tabs.as_deref_mut() {
                     tabs[i] = distance;
@@ -159,7 +159,7 @@ impl<'a> LayoutContext<'a> {
                     let start = i;
                     while i < line_items.len()
                         && line_items[i].is_shape_text()
-                        && (vertical || !tab_stops::is_preserved_tab(&line_items[i]))
+                        && !tab_stops::is_preserved_tab(&line_items[i])
                     {
                         i += 1;
                     }

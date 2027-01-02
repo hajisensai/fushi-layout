@@ -363,11 +363,11 @@ impl<'a> LayoutContext<'a> {
                 let indent = line_indent(&container_style, limit, line.range.start == 0) + opening;
                 let para = if use_min {
                     ParagraphContext {
-                        tab_origin: opening,
+                        tab_origin: indent,
                         ..ParagraphContext::default()
                     }
                 } else {
-                    ParagraphContext::around(&items, line.range.start, end).with_tab_origin(opening)
+                    ParagraphContext::around(&items, line.range.start, end).with_tab_origin(indent)
                 };
                 let mut lh = self.measure_line_inline_size_at(
                     &items[line.range.start..end],
@@ -377,7 +377,7 @@ impl<'a> LayoutContext<'a> {
                 );
                 lh += indent + edges;
                 if let Some(o) = line.hyphen_owner {
-                    lh += self.hyphen_advance(o);
+                    lh += self.hyphen_advance(o, true);
                 }
                 h = h.max(ceil_layout_unit(lh));
             }

@@ -297,8 +297,8 @@ impl LayoutContext<'_> {
             while let Some(end) = cursor {
                 let it = &items[end];
                 if is_control(it) {
-                    let width = if !q.vertical && is_preserved_tab(it) {
-                        self.tab_advance_in_line(items, end)
+                    let width = if is_preserved_tab(it) {
+                        self.tab_advance_in_line(items, end, q.vertical)
                     } else {
                         ceil_layout_unit(
                             self.shape_ruby_run(std::slice::from_ref(it), q.vertical)
@@ -722,9 +722,9 @@ impl LayoutContext<'_> {
                 // 制表符的宽度取决于它在行内的位置：本行内按 `tab_stops` 求，折到下一行的按行首求。
                 // `after[k - 1]`（`k` 已前进）即 `line_items[idx + k]`。
                 let line_index = q.idx + k;
-                let advance = if !q.vertical && is_preserved_tab(it) {
+                let advance = if is_preserved_tab(it) {
                     if line_index < q.line_items.len() {
-                        self.tab_distance_in_line(q.line_items, line_index)
+                        self.tab_distance_in_line(q.line_items, line_index, q.vertical)
                     } else {
                         self.tab_distance(it, 0.0)
                     }
