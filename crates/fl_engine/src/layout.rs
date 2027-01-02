@@ -1390,6 +1390,7 @@ mod inline_flow;
 mod inline_items;
 mod intrinsic;
 mod korean;
+mod ligature_split;
 mod optimal;
 mod orthogonal_flow;
 mod paint;
@@ -1985,7 +1986,7 @@ fn next_line_char(items: &[InlineItem], next_idx: usize) -> Option<char> {
 }
 
 // HarfBuzz 缓冲区前后文各最多保留的字符数，与整形缓存键的截断共用一个上限。
-use crate::text::SHAPE_CONTEXT_CHARS;
+use crate::text::{cjk_spacing::JustifySlot, SHAPE_CONTEXT_CHARS};
 
 /// 非文本项上下文与断行缓冲区一致。显式机会与强制换行分别处理。
 fn context_placeholder(item: &InlineItem) -> char {
@@ -2012,6 +2013,8 @@ struct ParagraphContext<'a> {
     tab_origin: f64,
     /// 整段的双向层级。只在排布与按视觉顺序取空隙时需要。
     bidi: Option<&'a paragraph_bidi::BidiLevels>,
+    /// 与本行的项对齐：字间已加扩展、不得再用可选连字的项。空切片表示没有。
+    unligated: &'a [bool],
 }
 
 impl<'a> ParagraphContext<'a> {

@@ -915,6 +915,27 @@ impl<'a> LayoutContext<'a> {
         pieces.insert(at, (starts_run, false, hyphen));
     }
 
+    /// 字形为空、文字并入前一项连字的行内项。
+    fn covered_items(line_items: &[InlineItem], pieces: &[VisualPiece]) -> Vec<bool> {
+        let mut covered = vec![false; line_items.len()];
+        for (_, _, piece) in pieces {
+            for &(li, _) in &piece.cluster_advances {
+                let it = &line_items[li];
+                covered[li] = it.is_plain_text()
+                    && !it.shaped_text.is_empty()
+                    && !tab_stops::is_preserved_tab(it);
+            }
+        }
+        for (_, _, piece) in pieces {
+            if let PieceKind::Text { glyph_items, .. } = &piece.kind {
+                for &li in glyph_items {
+                    covered[li] = false;
+                }
+            }
+        }
+        covered
+    }
+
     /// 候选行与最终绘制共享双向重排、整形、标点悬挂及 Kashida 分配。
     #[allow(clippy::too_many_arguments)]
     fn prepare_horizontal_line(
@@ -934,6 +955,63 @@ impl<'a> LayoutContext<'a> {
         // 行内盒的 line-left / line-right 盒边挂到该盒在视觉顺序里最左 / 最右的项上。
         let relocated = self.edges_at_visual_extremes(line_items, &order, container_id);
         let line_items: &[InlineItem] = relocated.as_deref().unwrap_or(line_items);
+        let has_rtl = order.has_rtl;
+        let mut ligatures = ligature_split::LigatureSplit::default();
+        loop {
+            let unligated = std::mem::take(&mut ligatures.unligated);
+            let (mut line, covered, spacing) = self.prepare_line_pass(
+                line_items,
+                ParagraphContext {
+                    unligated: &unligated,
+                    ..para
+                },
+                container_id,
+                container_style,
+                origin_x,
+                max_width,
+                is_last_line,
+                trim_start,
+                hyphen_owner,
+                &order,
+                &ligatures,
+            );
+            ligatures.unligated = unligated;
+            if is_exact()
+                && ligatures.refine(
+                    line_items,
+                    &covered,
+                    &spacing,
+                    line.total_justify_extra > 0.,
+                )
+            {
+                if self.placing_horizontal_line {
+                    // 上一趟记下的合字可能已拆开，清掉后由下一趟重记。
+                    self.record_caret_runs(line_items, &order);
+                }
+                continue;
+            }
+            line.has_rtl = has_rtl;
+            line.relocated = relocated;
+            return line;
+        }
+    }
+
+    /// 一次整形与间距分配。另返回无字形的项和按逻辑前后给出的间距，供拆分连字。
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_line_pass(
+        &self,
+        line_items: &[InlineItem],
+        para: ParagraphContext<'_>,
+        container_id: NodeId,
+        container_style: &ComputedStyle,
+        origin_x: f64,
+        max_width: f64,
+        is_last_line: bool,
+        trim_start: bool,
+        hyphen_owner: Option<NodeId>,
+        order: &LineVisualOrder,
+        ligatures: &ligature_split::LigatureSplit,
+    ) -> (PreparedLine, Vec<bool>, Vec<(f64, f64)>) {
         let has_rtl = order.has_rtl;
         let (mut pieces, mut line_width) =
             self.horizontal_pieces(line_items, para, max_width, trim_start, &order.runs);
@@ -1001,11 +1079,12 @@ impl<'a> LayoutContext<'a> {
             && (!is_last_line || container_style.text_align_last == Some(TextAlign::Justify));
         // 扩展机会按 `text-justify` 与 Blink `JustificationContext` 求出（auto 时空白与 CJK
         // 表意文字 / 符号前后都有机会）。悬挂标点本身排除在两端对齐区间之外，避免标点与正文脱节。
-        let justify_slots = if should_justify && body_start < body_end {
+        let mut justify_slots = if should_justify && body_start < body_end {
             self.body_slots(line_items, body_start, body_end, has_hyphen_glyph)
         } else {
             Vec::new()
         };
+        ligatures.drop_kept(&mut justify_slots);
         let total_extra =
             if should_justify && max_width.is_finite() && max_width > effective_line_width {
                 max_width - effective_line_width
@@ -1056,7 +1135,13 @@ impl<'a> LayoutContext<'a> {
         } else {
             kashida_total + extra
         };
-        let justify_space = order.physical_spacing(&plan.unwrap_or(justify_space));
+        let logical = plan.unwrap_or(justify_space);
+        let justify_space = order.physical_spacing(&logical);
+        let covered = if is_exact() && total_justify_extra > 0. {
+            Self::covered_items(line_items, &pieces)
+        } else {
+            Vec::new()
+        };
         let aligned_width = effective_line_width + total_justify_extra;
         let effective_align = alignment_after_justification(
             container_style,
@@ -1077,8 +1162,8 @@ impl<'a> LayoutContext<'a> {
             container_style.direction,
         ) - visual_hang_left;
 
-        PreparedLine {
-            relocated,
+        let line = PreparedLine {
+            relocated: None,
             pieces,
             has_rtl,
             hung,
@@ -1087,7 +1172,8 @@ impl<'a> LayoutContext<'a> {
             total_justify_extra,
             justify_space,
             kashida_before,
-        }
+        };
+        (line, covered, logical)
     }
 
     #[allow(clippy::too_many_arguments)]

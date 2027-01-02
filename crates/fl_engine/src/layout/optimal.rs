@@ -1412,7 +1412,7 @@ impl LayoutContext<'_> {
         {
             return None;
         }
-        let advances = para
+        let (advances, safe_before) = para
             .positions?
             .simple_advances(start, start + slice.len())?;
         let owner = self.style(slice[0].owner_elem);
@@ -1441,6 +1441,15 @@ impl LayoutContext<'_> {
             style.font_size,
             &|i| i,
         );
+        // 连字内部没有独立起始字形。若恰在这样的边界扩展，整段前进量
+        // 无法预知拆字后的宽度或强制连字的间距重分配，交给实际行整形。
+        if spread
+            .windows(2)
+            .zip(&safe_before[1..])
+            .any(|(pair, safe)| !safe && pair[0].1 + pair[1].0 > 0.)
+        {
+            return None;
+        }
         let mut row = Vec::new();
         let mut x = origin;
         for (i, (&adv, (before, after))) in advances.iter().zip(spread).enumerate() {
