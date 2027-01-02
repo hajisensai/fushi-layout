@@ -1,4 +1,4 @@
-//! 保留的制表符按制表位前进，对齐 Blink：
+//! 保留的制表符按制表位前进，对齐 CSS Text 3 §4.2 与 Blink：
 //! - `LineBreaker::HandleControlItem` 以制表符所在的行内位置（断行器的 `position_`，此时还没有
 //!   提交前一 ruby 柱的末端探出）调用 `ShapeResult::CreateForTabulationCharacters`；
 //! - `Font::TabWidth`：制表位间距为 `tab-size` 的像素值（`TabSize::GetPixelSize`，以空格宽度
@@ -7,8 +7,8 @@
 //!   自身的样式；
 //! - 文本项宽度按 `SnappedWidth()` 向上取整到 LayoutUnit。
 //!
-//! 制表符不整形（Blink 用空格字形占位），独立成项，横排行内的测量、排布与 ruby 探出都用这里的
-//! 前进量。
+//! 制表符不整形（Blink 用空格字形占位），独立成项，横排与竖排行内的测量、排布与 ruby 探出
+//! 共用这里的推进逻辑。
 
 use super::{ceil_layout_unit, InlineItem, InlinePayload, LayoutContext, NodeId, ParagraphContext};
 use crate::style::Display;
@@ -17,6 +17,20 @@ use crate::text::{shape_run, ShapeOptions};
 /// 保留下来的制表符项（折叠空白时制表符已转为空格）。
 pub(super) fn is_preserved_tab(it: &InlineItem) -> bool {
     matches!(it.payload, InlinePayload::Text { .. }) && it.shaped_text == "\t"
+}
+
+/// 制表符项自身在行内起始侧的盒边宽度：竖排取逻辑起始边（独立于 `sideways-lr` 镜像与重排），
+/// 横排取物理左边（对齐 Blink 左到右累加）。
+pub(super) fn tab_start_edge(item: &InlineItem, vertical: bool) -> f64 {
+    if vertical {
+        item.edges
+            .iter()
+            .filter(|e| e.start)
+            .map(|e| e.advance)
+            .sum()
+    } else {
+        item.edge_width(3)
+    }
 }
 
 impl LayoutContext<'_> {
@@ -40,6 +54,8 @@ impl LayoutContext<'_> {
     pub(super) fn tab_distance(&self, tab: &InlineItem, position: f64) -> f64 {
         let root = self.style(self.tab_font_root(tab.owner_elem));
         let tab_size = self.style(tab.owner_elem).tab_size;
+        let space_vertical = root.writing_mode.is_vertical()
+            && crate::writing_modes::is_upright_in_vertical(root, ' ');
         let space_width = self
             .fonts
             .primary_font(&root.font_family)
@@ -51,7 +67,7 @@ impl LayoutContext<'_> {
                         font_size: root.font_size,
                         font_weight: root.font_weight,
                         rtl: false,
-                        vertical: false,
+                        vertical: space_vertical,
                         lang: None,
                         letter_spacing: 0.0,
                         word_spacing: 0.0,
@@ -77,26 +93,39 @@ impl LayoutContext<'_> {
         (distance * 65536.0).round() / 65536.0
     }
 
-    /// 横排行内 `line_items[k]`（制表符）的字形前进量（未取整，见 [`Self::tab_distance`]）。
-    /// 位置为 `line_items[..k]` 一趟从左到右累加的行内尺寸（见 `measure_line_with_tabs`，
+    /// 行内 `line_items[k]`（制表符）的字形前进量（未取整，见 [`Self::tab_distance`]）。
+    /// 位置为 `line_items[..k]` 一趟沿行内方向累加的行内尺寸（见 `measure_line_with_tabs`，
     /// 其中的制表符就地求出、不再回调本函数），再加本项起始侧的盒边；行首为制表位原点。
     /// 只测到 `k` 之前：前缀里的 ruby 看不到这个制表符，不提交其后才出现的末端探出，
     /// 也就不会从 ruby 探出回到同一个制表符形成无穷递归。
     /// 需要整行各制表符时用 `line_tab_distances` 一次求齐。
-    pub(super) fn tab_distance_in_line(&self, line_items: &[InlineItem], k: usize) -> f64 {
+    pub(super) fn tab_distance_in_line(
+        &self,
+        line_items: &[InlineItem],
+        k: usize,
+        vertical: bool,
+    ) -> f64 {
         let before = &line_items[..k];
         let prefix = self.measure_line_with_tabs(
             before,
-            false,
+            vertical,
             ParagraphContext::around(before, 0, k),
             false,
             None,
         );
-        self.tab_distance(&line_items[k], prefix + line_items[k].edge_width(3))
+        self.tab_distance(
+            &line_items[k],
+            prefix + tab_start_edge(&line_items[k], vertical),
+        )
     }
 
-    /// 横排行内 `line_items[k]`（制表符）作为文本项的行内尺寸（`SnappedWidth()`）。
-    pub(super) fn tab_advance_in_line(&self, line_items: &[InlineItem], k: usize) -> f64 {
-        ceil_layout_unit(self.tab_distance_in_line(line_items, k))
+    /// 行内 `line_items[k]`（制表符）作为文本项的行内尺寸（`SnappedWidth()`）。
+    pub(super) fn tab_advance_in_line(
+        &self,
+        line_items: &[InlineItem],
+        k: usize,
+        vertical: bool,
+    ) -> f64 {
+        ceil_layout_unit(self.tab_distance_in_line(line_items, k, vertical))
     }
 }

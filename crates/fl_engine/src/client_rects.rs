@@ -429,7 +429,6 @@ impl LayoutContext<'_> {
             if now <= count {
                 continue;
             }
-            let id = (cluster_idx, count);
             match current.as_mut() {
                 // 一个源节点可跨越多个视觉段。跨段合并会把中间其他节点的
                 // 可见文字纳入该节点的命中区域。
@@ -437,11 +436,16 @@ impl LayoutContext<'_> {
                     if *node == text_node_id
                         && !runs.starts.contains(&(text_node_id, cluster_idx)) =>
                 {
-                    ids.push(id)
+                    ids.extend((count..now).map(|rect_idx| (cluster_idx, rect_idx)));
                 }
                 _ => {
                     done.extend(current.take());
-                    current = Some((text_node_id, vec![id]));
+                    current = Some((
+                        text_node_id,
+                        (count..now)
+                            .map(|rect_idx| (cluster_idx, rect_idx))
+                            .collect(),
+                    ));
                 }
             }
         }

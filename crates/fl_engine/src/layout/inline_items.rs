@@ -624,11 +624,7 @@ impl<'a> LayoutContext<'a> {
             let opening = clones.opening(line.start, false);
             let tab_origin = indent
                 + opening
-                + if vertical {
-                    0.
-                } else {
-                    self.line_float_offset(i, width, style.direction == Direction::Rtl)
-                };
+                + self.line_float_offset(i, width, style.direction == Direction::Rtl);
             let available = (self.line_width_at(i, width) - indent - opening).max(0.0) + 1.0 / 64.0;
             // 柱内断点保留柱前的原始起始边，并在柱的内部补上祖先的结束边。
             // 柱后的原始结束边只属于最后一片。

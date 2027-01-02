@@ -84,7 +84,7 @@ impl<'a> LayoutContext<'a> {
         let hyphen_rtl = order.as_ref().is_some_and(|order| {
             order.rtl_at(line_items.iter().rposition(|it| !it.is_forced_break()))
         });
-        let tab_distances = self.line_tab_distances(line_items, para, trim_start);
+        let tab_distances = self.line_tab_distances(line_items, false, para, trim_start);
         let hyphen = hyphen_owner.map(|owner| (owner, self.shaped_hyphen(owner, hyphen_rtl)));
         let hyphen_width = hyphen.as_ref().map_or(0., |(_, runs)| {
             ceil_layout_unit(runs.iter().map(|r| r.total_advance).sum::<f64>())

@@ -1000,7 +1000,7 @@ impl<'a> LayoutContext<'a> {
                 );
                 lw += indent + edges;
                 if let Some(o) = line.hyphen_owner {
-                    lw += ctx.hyphen_advance(o);
+                    lw += ctx.hyphen_advance(o, false);
                 }
                 // 与行内定位采用同一 LayoutUnit 精度。若按最近值取整，收缩包裹的盒子
                 // 会比实际行宽窄一个单位，居中起点发生负偏移并传给后续 flex 项。

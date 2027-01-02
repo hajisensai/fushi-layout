@@ -218,16 +218,12 @@ impl<'a> LayoutContext<'a> {
                     }
                     // 后续元素可换字号、字距，不能用断字处的字号推算剩余行数。
                     let cloned = clones.opening(next_start, false);
-                    let origin = if vertical {
-                        cloned
-                    } else {
-                        cloned
-                            + self.line_float_offset(
-                                next_line,
-                                max_inline_size,
-                                container_style.direction == Direction::Rtl,
-                            )
-                    };
+                    let origin = cloned
+                        + self.line_float_offset(
+                            next_line,
+                            max_inline_size,
+                            container_style.direction == Direction::Rtl,
+                        );
                     let avail = (self.line_width_at(next_line, max_inline_size) - cloned).max(0.)
                         - clones.ending(items, tail_end, para_end, false);
                     let trim = self.line_start_trim(items, next_start);
@@ -422,7 +418,7 @@ impl<'a> LayoutContext<'a> {
                 self.line_width_at(lines.len(), max_inline_size)
             };
             // 制表位原点：缩进 + 浮动让出的偏移（Blink `position_` 从缩进起算，见 `tab_stops`）。
-            let float_offset = if for_min_content || vertical {
+            let float_offset = if for_min_content {
                 0.
             } else {
                 self.line_float_offset(
@@ -523,7 +519,7 @@ impl<'a> LayoutContext<'a> {
                         trim_start,
                     );
                     if let Some(owner) = hyphen {
-                        w += self.hyphen_advance(owner);
+                        w += self.hyphen_advance(owner, vertical);
                     }
                     let mut candidate_fits = w <= max_inline_size + 1. / 64.;
                     // 对齐 Blink `ShapingLineBreaker::ShapeLine` 的不安全行尾重整形校验：
@@ -1101,7 +1097,7 @@ impl<'a> LayoutContext<'a> {
             if style_i.letter_spacing < 0.0 || style_i.word_spacing < 0.0 {
                 has_negative = true;
             }
-            if !vertical && tab_stops::is_preserved_tab(&items[i]) {
+            if tab_stops::is_preserved_tab(&items[i]) {
                 has_tab = true;
                 flush_positions(&mut open, &mut runs);
                 i += 1;
@@ -1122,7 +1118,7 @@ impl<'a> LayoutContext<'a> {
             let start = i;
             while i < items.len()
                 && items[i].is_shape_text()
-                && (vertical || !tab_stops::is_preserved_tab(&items[i]))
+                && !tab_stops::is_preserved_tab(&items[i])
             {
                 let st = self.style(items[i].owner_elem);
                 max_font_size = max_font_size.max(st.font_size);
@@ -2447,45 +2443,98 @@ impl<'a> LayoutContext<'a> {
         }
     }
 
-    /// 行尾连字符的行进宽度。
-    pub(super) fn hyphen_advance(&self, owner: NodeId) -> f64 {
-        self.shaped_hyphen(owner, false)
+    /// 行尾连字符的行进尺寸（横排为宽，竖排为高；不附加 `letter-spacing`）。
+    pub(super) fn hyphen_advance(&self, owner: NodeId, vertical: bool) -> f64 {
+        self.shaped_hyphen_runs(owner, false, vertical)
             .iter()
-            .map(|run| run.total_advance)
+            .map(|(_, _, run)| run.total_advance)
             .sum()
     }
 
     /// Blink `HyphenResult::Shape`：按元素字体整形连字符串。相邻字素簇命中同一字体时合并
     /// （默认的 U+2010 / U+002D 走这条）；否则按字素簇沿 font-family 回退栈分段整形，
     /// 对应 HarfBuzzShaper 的逐段字体回退。空串（`hyphenate-character: ""`）返回空。
-    /// 连字符延续断开的词，`rtl` 取该词的嵌入方向。各段按从左到右的顺序返回。
+    /// 连字符延续断开的词，`rtl` 取该词的嵌入方向。各段按视觉顺序返回。
     pub(super) fn shaped_hyphen(&self, owner: NodeId, rtl: bool) -> Vec<crate::text::ShapedRun> {
+        self.shaped_hyphen_runs(owner, rtl, false)
+            .into_iter()
+            .map(|(_, _, run)| run)
+            .collect()
+    }
+
+    /// 按书写轴（横排 / 竖排）整形行尾连字符串，返回 `(直立与否, 原串字节区间, 整形结果)`。
+    /// 断字符作为断点处的生成片段，遵循 CSS Text 3 §5.4 / §8.2，不施加 `letter-spacing`
+    /// 与 `word-spacing`；竖排按字符 UAX #50 朝向与 `text-orientation` 区分直立与侧转。
+    pub(super) fn shaped_hyphen_runs(
+        &self,
+        owner: NodeId,
+        rtl: bool,
+        vertical: bool,
+    ) -> Vec<(bool, std::ops::Range<usize>, crate::text::ShapedRun)> {
         let style = self.style(owner);
         let (text, primary) = self.hyphen_text(style);
         let lang = self.dom.effective_lang(owner);
-        let opts = ShapeOptions {
-            font_size: style.font_size,
-            font_weight: style.font_weight,
-            rtl,
-            vertical: false,
-            lang: lang.as_deref(),
-            letter_spacing: 0.0,
-            word_spacing: 0.0,
-            han_kerning: false,
-            prev_char: None,
-            next_char: None,
-            extra_features: &[],
-            font: crate::font_features::FontContext::new(style, self.fonts),
-        };
         let segments = style.cluster_fonts(self.fonts, text, Some(&self.face_pool), primary);
-        let mut runs: Vec<_> = segments
-            .into_iter()
-            .map(|(range, font)| {
-                style
-                    .font_emoji
-                    .shape_pooled(&text[range], font, opts, &self.face_pool)
-            })
-            .collect();
+        let mut runs: Vec<(bool, std::ops::Range<usize>, crate::text::ShapedRun)> = Vec::new();
+        for (range, font) in segments {
+            let font_size = if vertical {
+                self.subrun_effective_font_size(style, &font.family)
+            } else {
+                style.font_size
+            };
+            let shape_part = |part: std::ops::Range<usize>, upright: bool| {
+                let mut shaped = style.font_emoji.shape_pooled(
+                    &text[part.clone()],
+                    font,
+                    ShapeOptions {
+                        font_size,
+                        font_weight: style.font_weight,
+                        rtl: rtl && !upright,
+                        vertical: upright,
+                        lang: lang.as_deref(),
+                        letter_spacing: 0.0,
+                        word_spacing: 0.0,
+                        han_kerning: false,
+                        prev_char: None,
+                        next_char: None,
+                        extra_features: &[],
+                        font: crate::font_features::FontContext::new(style, self.fonts),
+                    },
+                    &self.face_pool,
+                );
+                if rtl && upright {
+                    shaped.glyphs.reverse();
+                }
+                (upright, part, shaped)
+            };
+            if !vertical {
+                runs.push(shape_part(range, false));
+                continue;
+            }
+            // 竖排多字符连字符串可能混含直立与侧转字符，按字素簇朝向切分。
+            let mut cur: Option<(usize, usize, bool)> = None;
+            let seg = &text[range.clone()];
+            let mut offset = range.start;
+            for grapheme in unicode_segmentation::UnicodeSegmentation::graphemes(seg, true) {
+                let end = offset + grapheme.len();
+                let upright = grapheme
+                    .chars()
+                    .find(|c| !c.is_control())
+                    .is_some_and(|c| crate::writing_modes::is_upright_in_vertical(style, c));
+                match cur {
+                    Some((s, _, u)) if u == upright => cur = Some((s, end, u)),
+                    Some((s, e, u)) => {
+                        runs.push(shape_part(s..e, u));
+                        cur = Some((offset, end, upright));
+                    }
+                    None => cur = Some((offset, end, upright)),
+                }
+                offset = end;
+            }
+            if let Some((s, e, u)) = cur {
+                runs.push(shape_part(s..e, u));
+            }
+        }
         if rtl {
             runs.reverse();
         }

@@ -1121,11 +1121,7 @@ impl LayoutContext<'_> {
     fn line_box(&self, para: Paragraph<'_>, line: usize, cloned: f64) -> (f64, f64) {
         let style = self.style(para.container);
         let indent = line_indent(style, para.width, line == 0);
-        let offset = if para.vertical {
-            0.
-        } else {
-            self.line_float_offset(line, para.width, style.direction == Direction::Rtl)
-        };
+        let offset = self.line_float_offset(line, para.width, style.direction == Direction::Rtl);
         (
             indent + cloned + offset,
             (self.line_width_at(line, para.width) - indent - cloned).max(0.),
@@ -1370,7 +1366,7 @@ impl LayoutContext<'_> {
         } else {
             measure()
         };
-        let used = natural + hyphen.map_or(0., |h| self.hyphen_advance(h));
+        let used = natural + hyphen.map_or(0., |h| self.hyphen_advance(h, vertical));
         let closing = para
             .clones
             .ending(items, fit, edge.boundary, until.is_some());
@@ -2112,8 +2108,7 @@ impl LayoutContext<'_> {
                         let actual = self.measure_line_inline_size_at(
                             &items[first..end],
                             vertical,
-                            ParagraphContext::around(items, first, end)
-                                .with_tab_origin(if vertical { 0. } else { indent }),
+                            ParagraphContext::around(items, first, end).with_tab_origin(indent),
                             part[0].trim_start,
                         );
                         actual + indent <= width + 1. / 64.

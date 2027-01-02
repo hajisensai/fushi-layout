@@ -85,14 +85,14 @@ impl<'a> LayoutContext<'a> {
         vertical: bool,
     ) -> Vec<StyledFontSubrun> {
         let mut out: Vec<StyledFontSubrun> = Vec::new();
-        // 横排保留的制表符不整形（见 `tab_stops`），前后的文本也不跨它合并整形。
+        // 保留的制表符不整形（见 `tab_stops`），前后的文本也不跨它合并整形。
         let mut barrier = false;
         // 按 owner 缓存回退栈首个无 `unicode-range` 限制的字体面，单标量直接走无锁 BMP cmap 检查。
         let mut cached_owner: Option<(NodeId, Option<&'a LoadedFont>)> = None;
         for &li in indices {
             let it = &line_items[li];
             let is_shy = it.is_soft_hyphen();
-            if !vertical && tab_stops::is_preserved_tab(it) {
+            if tab_stops::is_preserved_tab(it) {
                 barrier = true;
                 continue;
             }
