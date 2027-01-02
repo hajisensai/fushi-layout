@@ -20,10 +20,10 @@
 
 use super::shapes::ShapeExclusion;
 use super::{
-    rejoin_cluster_fragments, trim_trailing_spaces, BlockResult, CollapsedMark, InlineItem,
-    InlinePayload, InlineSpace, LayoutContext, LineInfo, NodeId,
+    rejoin_cluster_fragments, trim_trailing_spaces, BlockResult, CollapsedMark,
+    HorizontalInlineSpace, InlineItem, InlinePayload, InlineSpace, LayoutContext, LineInfo, NodeId,
 };
-use crate::style::{ComputedStyle, FloatSide, WritingMode};
+use crate::style::{ComputedStyle, Direction, FloatSide, WritingMode};
 use crate::text::floor_layout_unit;
 use std::collections::HashMap;
 
@@ -683,8 +683,9 @@ impl LayoutContext<'_> {
     /// 其边框盒不能与本 BFC 中浮动的外边距盒重叠。自 `top`（边框盒顶的假设位置）起逐个
     /// 机会试排：在机会内排版，若排出的边框盒在整个块向高度内都不碰到浮动就采用。
     ///
-    /// 返回（子盒排版起点 x、可用宽度、被浮动推下后的边框盒顶）。正的相邻外边距可以与浮动
-    /// 区域重叠，百分比宽度仍相对原包含块。
+    /// 返回（子盒排版起点 x、可用区间宽度、被浮动推下后的边框盒顶）。百分比尺寸与四边百分比
+    /// 边距仍相对原包含块，自动宽度、自动外边距与 RTL 对齐只使用机会内的空间；正的相邻外边距
+    /// 可以与浮动区域重叠。
     pub(super) fn place_beside_floats(
         &mut self,
         child: NodeId,
@@ -692,8 +693,11 @@ impl LayoutContext<'_> {
         content_width: f64,
         top: f64,
     ) -> (f64, f64, Option<f64>) {
-        let style = self.style(child).clone();
-        let [mt, mr, _, ml] = style.margin;
+        let mut style = self.style(child).clone();
+        style.resolve_box_percentages(content_width);
+        let mt = style.resolved_margin(0, content_width);
+        let mr = style.resolved_margin(1, content_width);
+        let ml = style.resolved_margin(3, content_width);
         let hp =
             style.padding[1] + style.padding[3] + style.border_width[1] + style.border_width[3];
         let fixed = self.resolve_length_raw(style.width, Some(content_width));
@@ -701,26 +705,34 @@ impl LayoutContext<'_> {
         let border_width = self.clamp_content_width(required, &style, content_width, hp) + hp;
         let right_limit = content_x + content_width;
         let mut min_width = border_width.max(1. / 64.);
+        let rtl = self
+            .dom
+            .node(child)
+            .parent
+            .and_then(|p| self.styles.get(&p))
+            .unwrap_or(&style)
+            .direction
+            == Direction::Rtl;
         let geometry = |opp: Opportunity| {
             let inset_left = (opp.left - content_x - ml.max(0.)).max(0.);
             let inset_right = (right_limit - opp.right - mr.max(0.)).max(0.);
-            let width = if fixed.is_none() {
-                (content_width - inset_left - inset_right).max(0.)
-            } else {
-                content_width
-            };
-            (content_x + inset_left, width)
+            let available = (content_width - inset_left - inset_right).max(0.);
+            (content_x + inset_left, available, inset_left, inset_right)
         };
         let mut opp = self
             .exclusions
             .find_opportunity(top, content_x, right_limit, min_width, 0.);
         let mut chosen = None;
         for _ in 0..=2 * self.exclusions.len() + 1 {
-            let (x, width) = geometry(opp);
-            chosen = Some((x, width, opp.top));
+            let (x, available, inset_left, inset_right) = geometry(opp);
+            chosen = Some((x, available, opp.top));
             // 试排得到实际边框盒，再检查整个块向高度。
             let cp = self.flow_checkpoint();
-            let res = self.layout_block(child, x, opp.top - mt, width, false);
+            let space = HorizontalInlineSpace {
+                available,
+                containing: content_width,
+            };
+            let res = self.layout_block_in_space(child, x, opp.top - mt, space, false);
             let rect = self.box_rects.get(&child).copied();
             self.restore_flow(cp);
             let Some(rect) = rect else { break };
@@ -728,7 +740,17 @@ impl LayoutContext<'_> {
             let (l, r) = self
                 .exclusions
                 .band(opp.top, opp.top + h, content_x, right_limit);
-            if l <= rect.x + EPS && r + EPS >= rect.x + rect.width {
+            // 边框盒按 1/64 px 取整，允许同样大小的误差。
+            let slack = 1. / 64.;
+            let opp_narrowed = l > opp.left + EPS || r < opp.right - EPS;
+            let left_blocked = l > content_x + EPS;
+            let right_blocked = r < right_limit - EPS;
+            let overlaps_left = left_blocked && rect.x + slack < l;
+            let overlaps_right = right_blocked && rect.x + rect.width > r + slack;
+            let pushed_left = rtl && right_blocked && inset_right > EPS && rect.x + slack < l;
+            let pushed_right =
+                !rtl && left_blocked && inset_left > EPS && rect.x + rect.width > r + slack;
+            if !opp_narrowed && !overlaps_left && !overlaps_right && !pushed_left && !pushed_right {
                 break;
             }
             // 放不下：至少要在整个高度内容下这次的边框盒宽度。同一顶边处更窄的区间
@@ -737,14 +759,25 @@ impl LayoutContext<'_> {
             let next =
                 self.exclusions
                     .find_opportunity(opp.top, content_x, right_limit, min_width, h);
-            if next == opp {
-                // 已没有浮动可以让开：就地放下（溢出）。
-                break;
-            }
+            let next = if next == opp {
+                // 区间宽度本身不小于边框盒，但外边距仍把边框盒推到浮动上：越过挡路的浮动。
+                match self
+                    .exclusions
+                    .next_bottom(opp.top, opp.top + h, content_x, right_limit)
+                {
+                    Some(b) => {
+                        self.exclusions
+                            .find_opportunity(b, content_x, right_limit, min_width, h)
+                    }
+                    None => break,
+                }
+            } else {
+                next
+            };
             opp = next;
         }
-        let (x, width, placed_top) = chosen.unwrap_or((content_x, content_width, top));
-        (x, width, (placed_top > top + EPS).then_some(placed_top))
+        let (x, available, placed_top) = chosen.unwrap_or((content_x, content_width, top));
+        (x, available, (placed_top > top + EPS).then_some(placed_top))
     }
 
     /// 与浮动相交的一段行内内容：逐行求可用区间，再按区间宽度断行。行高决定下一行的

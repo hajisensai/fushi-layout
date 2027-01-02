@@ -25,9 +25,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use super::{
-    snap_layout_unit, BlockResult, DisplayItem, InlineItem, InlinePayload, LayoutContext, LineGeom,
-    MarginStrut, NodeId, PositionedGlyph, Rect, StyledFontSubrun, VerticalBlockResult,
-    VerticalInlineSpace, IDENTITY,
+    snap_layout_unit, BlockResult, DisplayItem, HorizontalInlineSpace, InlineItem, InlinePayload,
+    LayoutContext, LineGeom, MarginStrut, NodeId, PositionedGlyph, Rect, StyledFontSubrun,
+    VerticalBlockResult, VerticalInlineSpace, IDENTITY,
 };
 use crate::style::overflow_style::{ClipBox, ContentVisibility, ScrollbarWidth, TextOverflow};
 use crate::style::{ComputedStyle, Direction, LengthOrAuto, Overflow, WritingMode};
@@ -352,7 +352,7 @@ impl LayoutContext<'_> {
         id: NodeId,
         avail_x: f64,
         avail_y: f64,
-        containing_width: f64,
+        space: HorizontalInlineSpace,
         is_bfc_root: bool,
     ) -> BlockResult {
         let style = self.style(id);
@@ -380,8 +380,7 @@ impl LayoutContext<'_> {
         let paint_start = self.display_items.len();
         let locked = self.enter_display_lock(id);
 
-        let mut result =
-            self.layout_block_box_flow(id, avail_x, avail_y, containing_width, is_bfc_root);
+        let mut result = self.layout_block_box_flow(id, avail_x, avail_y, space, is_bfc_root);
         if self.wants_auto_scrollbar(id) {
             // 经典主题：auto 溢出后出现竖向滚动条，按缩窄后的内容宽度重排一次。
             self.tracks.rollback(paint_start);
@@ -393,8 +392,7 @@ impl LayoutContext<'_> {
                     c.baseline = None;
                 }
             }
-            result =
-                self.layout_block_box_flow(id, avail_x, avail_y, containing_width, is_bfc_root);
+            result = self.layout_block_box_flow(id, avail_x, avail_y, space, is_bfc_root);
         }
         if locked {
             self.overflow.lock_depth -= 1;

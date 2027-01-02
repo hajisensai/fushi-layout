@@ -879,16 +879,19 @@ impl<'a> LayoutContext<'a> {
 
     /// CSS 2.2 §10.3.3–4：按最终边框盒分配行内轴外边距，不能把替换元素的 auto 当作拉伸。
     /// 两侧均为定值或剩余空间不足时，按包含块方向贴行内起始边。
+    /// `available` 是可用来对齐的区间宽度（避让浮动时为浮动旁的剩余区间），
+    /// `percent_base` 是百分比外边距的基准（包含块行内尺寸）。
     pub(super) fn flow_inline_offset(
         style: &ComputedStyle,
         [first, last]: [usize; 2],
-        containing: f64,
+        available: f64,
+        percent_base: f64,
         border: f64,
         rtl: bool,
     ) -> f64 {
-        let before = style.resolved_margin(first, containing);
-        let after = style.resolved_margin(last, containing);
-        let free = containing - border - before - after;
+        let before = style.resolved_margin(first, percent_base);
+        let after = style.resolved_margin(last, percent_base);
+        let free = available - border - before - after;
         if free > 0. {
             match (style.margin_auto[first], style.margin_auto[last]) {
                 (true, true) => return free / 2.,
@@ -898,7 +901,7 @@ impl<'a> LayoutContext<'a> {
             }
         }
         if rtl {
-            containing - border - after
+            available - border - after
         } else {
             before
         }
@@ -908,7 +911,7 @@ impl<'a> LayoutContext<'a> {
         &self,
         id: NodeId,
         style: &ComputedStyle,
-        containing: f64,
+        space: HorizontalInlineSpace,
         border: f64,
     ) -> f64 {
         let parent = self
@@ -920,7 +923,8 @@ impl<'a> LayoutContext<'a> {
         Self::flow_inline_offset(
             style,
             [3, 1],
-            containing,
+            space.available,
+            space.containing,
             border,
             parent.direction == Direction::Rtl,
         )
@@ -931,7 +935,7 @@ impl<'a> LayoutContext<'a> {
         &self,
         id: NodeId,
         style: &ComputedStyle,
-        containing: f64,
+        space: HorizontalInlineSpace,
         is_bfc_root: bool,
     ) -> (f64, f64) {
         let hp =
@@ -939,13 +943,13 @@ impl<'a> LayoutContext<'a> {
         if let Some(&w) = self.width_override.get(&id) {
             return (w, style.margin[3]);
         }
-        let ml = style.resolved_margin(3, containing);
-        let mr = style.resolved_margin(1, containing);
+        let ml = style.resolved_margin(3, space.containing);
+        let mr = style.resolved_margin(1, space.containing);
         let intrinsic = self.size_intrinsic.get(&id).copied();
-        let raw_w = match self.resolve_length_raw(style.width, Some(containing)) {
+        let raw_w = match self.resolve_length_raw(style.width, Some(space.containing)) {
             Some(v) => Self::to_content_size(v, hp, style.box_sizing),
             None => {
-                let stretch = (containing - ml - mr - hp).max(0.0);
+                let stretch = (space.available - ml - mr - hp).max(0.0);
                 // Blink `ShouldBlockContainerChildStretchAutoInlineSize`：表单控件不拉伸，
                 // 取 fit-content = min(max-content, max(min-content, 可用宽度))。
                 match intrinsic.filter(|_| self.control_fits_content(id)) {
@@ -954,13 +958,21 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         };
-        let content_w = self.clamp_content_width_with(raw_w, style, containing, hp, intrinsic);
+        let content_w =
+            self.clamp_content_width_with(raw_w, style, space.containing, hp, intrinsic);
         let border_w = content_w + hp;
 
         let offset = if is_bfc_root {
-            Self::flow_inline_offset(style, [3, 1], containing, border_w, false)
+            Self::flow_inline_offset(
+                style,
+                [3, 1],
+                space.available,
+                space.containing,
+                border_w,
+                false,
+            )
         } else {
-            self.horizontal_flow_offset(id, style, containing, border_w)
+            self.horizontal_flow_offset(id, style, space, border_w)
         };
         (content_w, offset)
     }

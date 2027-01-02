@@ -116,19 +116,18 @@ impl<'a> LayoutContext<'a> {
         id: NodeId,
         avail_x: f64,
         avail_y: f64,
-        containing_width: f64,
+        space: HorizontalInlineSpace,
         is_bfc_root: bool,
     ) -> BlockResult {
         let mut style = self.style(id).clone();
-        style.resolve_box_percentages(containing_width);
-        self.resolve_inline_keywords(id, &mut style, Some(containing_width));
-        self.aspect_resolve_block_width(id, &mut style, containing_width);
+        style.resolve_box_percentages(space.containing);
+        self.resolve_inline_keywords(id, &mut style, Some(space.available));
+        self.aspect_resolve_block_width(id, &mut style, space);
         let [mt, _, mb, _] = style.margin;
         let [pt, pr, pb, pl] = style.padding;
         let [bt, br, bb, bl] = style.border_width;
         let vp = pt + pb + bt + bb;
-        let (content_width, offset) =
-            self.block_width_and_offset(id, &style, containing_width, is_bfc_root);
+        let (content_width, offset) = self.block_width_and_offset(id, &style, space, is_bfc_root);
         // Blink `BorderScrollbarPadding`：滚动条与 `scrollbar-gutter` 位于边框与内边距之间，
         // 弹性 / 网格容器同块容器一样从内容盒中扣除（物理上、右、下、左）。
         let scrollbar = self.scrollbar_strut(id, &style);
