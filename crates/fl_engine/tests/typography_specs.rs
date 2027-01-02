@@ -187,6 +187,26 @@ fn jlreq_ruby_overhang_allows_kana_but_forbids_adjacent_han_and_respects_none() 
     );
 }
 
+/// #493：跨格式化上下文检查自动间距时，保留弹性盒内外的文字。
+#[test]
+fn autospace_across_nested_flex_preserves_text() {
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let html = r#"<!doctype html><link rel="stylesheet" href="fonts.css">
+        <body style="font-family:var(--fl-font-japanese)">
+        <div><a style="position:relative;padding:2px">text <b><i style="display:flex">中</i>c</b></a></div>"#;
+    let dump = render_html(html, &fonts, &base_options("spec/autospace-flex.html"))
+        .unwrap()
+        .layout_dump;
+    let link = &dump.root.children[1].children[0].children[0];
+    let bold = &link.children[0];
+    let flex = &bold.children[0];
+    for (node, text) in [(link, "t"), (flex, "中"), (bold, "c")] {
+        let cluster = &node.texts[0].clusters[0];
+        assert_eq!(cluster.text, text);
+        assert!(cluster.rects.iter().any(|r| r.width > 0.), "{cluster:?}");
+    }
+}
+
 /// CSS Text 4 §8.4.1：仅字符之间的非零行内盒边取消自动间距。
 #[test]
 fn autospace_respects_intervening_inline_edges() {
@@ -217,6 +237,9 @@ fn autospace_respects_intervening_inline_edges() {
         ),
         ("", "雪<span style='padding-left:8px'></span>A", 0.0),
         ("", "雪<wbr><span style='padding-left:8px'>A</span>", 0.0),
+        // 块级盒打断行内上下文，前后均不加间距，盒内仍按正常规则处理。
+        ("", "<span>A<i style='display:flex'>雪</i>B</span>", 0.0),
+        ("", "<span>A<i style='display:flex'>雪B</i>山</span>", 1.0),
         ("", "雪<span style='padding-right:8px'><wbr>A</span>", 1.0),
         ("", "雪<span style='padding-right:8px'><wbr></span>A", 0.0),
         (
