@@ -186,6 +186,7 @@ impl<'a> LayoutContext<'a> {
                             &line_items[sub.item_indices[0]],
                             (before.as_str(), after.as_str()),
                             trim_start && cjk_spacing_layout::is_line_head(line_items, first),
+                            para.unligated,
                         );
                         let sub_style = self.style(sub.owner_elem);
                         self.apply_text_autospace(
@@ -418,6 +419,7 @@ impl<'a> LayoutContext<'a> {
                 &slice[first],
                 (&before, &after),
                 trim_start && cjk_spacing_layout::is_line_head(slice, first),
+                para.unligated,
             );
             self.apply_text_autospace(
                 &mut shaped,
@@ -442,6 +444,7 @@ impl<'a> LayoutContext<'a> {
         first: &InlineItem,
         context: (&str, &str),
         trim_line_start: bool,
+        unligated: &[bool],
     ) -> crate::text::ShapedRun {
         #[cfg(test)]
         super::optimal::width_tests::count(0, sub.text.chars().count());
@@ -467,6 +470,7 @@ impl<'a> LayoutContext<'a> {
             (!vertical || sub.upright) && cjk_spacing_layout::should_trim_adjacent_for_style(style);
         let outer = (prev_char, next_char);
         self.push_word_break_kerning(sub, font, shape_vert, kern, outer, &mut extra);
+        ligature_split::push_unligated(style, sub, unligated, &mut extra);
         let script = if vertical {
             None
         } else {
@@ -648,6 +652,7 @@ impl<'a> LayoutContext<'a> {
             next_line_char(items, last + 1),
         );
         self.push_word_break_kerning(sub, font, upright, kern, outer, &mut features);
+        ligature_split::push_unligated(style, sub, para.unligated, &mut features);
         // 子段只是整形单位；不能合并的边界两侧和行首尾仍靠段外前后文维持连写。
         let (before, after) = line_shape_context(items, first, last + 1, para);
         let script = if vertical {

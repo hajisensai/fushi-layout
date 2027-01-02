@@ -1145,6 +1145,7 @@ impl<'a> LayoutContext<'a> {
                     (&before, &after),
                     cjk_spacing_layout::is_line_head(items, first)
                         && self.line_start_trim(items, 0),
+                    &[],
                 );
                 let is_rtl = !vertical && self.style(sub.owner_elem).direction == Direction::Rtl;
                 has_rtl_or_complex |= is_rtl;
@@ -1373,7 +1374,7 @@ impl ParagraphShapeData {
     }
 
     /// 同元素的单向文字按字簇推进。保留原始前进量，避免前缀差的浮点消减影响词距交集。
-    pub(super) fn simple_advances(&self, start: usize, end: usize) -> Option<&[f64]> {
+    pub(super) fn simple_advances(&self, start: usize, end: usize) -> Option<(&[f64], &[bool])> {
         if self.has_negative
             || self.owner_change_prefix[end] != self.owner_change_prefix[start + 1]
             || self.autospace_after[end - 1] != 0.
@@ -1381,7 +1382,7 @@ impl ParagraphShapeData {
             return None;
         }
         self.candidate_width(start, end, false)?;
-        Some(&self.item_adv[start..end])
+        Some((&self.item_adv[start..end], &self.safe_before[start..end]))
     }
 
     /// 同一行内的前进量既要在整形边界上安全，也要与逐元素取整的次序一致。
@@ -2133,6 +2134,7 @@ impl<'a> LayoutContext<'a> {
                 &items[first_idx],
                 (before.as_str(), after.as_str()),
                 false,
+                &[],
             );
             let starts: Vec<usize> = sub.text.char_indices().map(|(at, _)| at).collect();
             let mut xs = vec![0.0_f64; starts.len()];
