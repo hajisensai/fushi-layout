@@ -57,6 +57,25 @@ impl<'a> LayoutContext<'a> {
         containing_width: f64,
         is_bfc_root: bool,
     ) -> BlockResult {
+        self.layout_block_in_space(
+            id,
+            avail_x,
+            avail_y,
+            HorizontalInlineSpace::definite(containing_width),
+            is_bfc_root,
+        )
+    }
+
+    /// 按给定的横排行内约束布局块级元素：避让浮动时 `space.available` 为浮动旁的可用宽度，
+    /// `space.containing` 保持为包含块宽度。
+    pub(super) fn layout_block_in_space(
+        &mut self,
+        id: NodeId,
+        avail_x: f64,
+        avail_y: f64,
+        space: HorizontalInlineSpace,
+        is_bfc_root: bool,
+    ) -> BlockResult {
         // 建立新块格式化上下文的盒子使用自己的浮动排除区，外层浮动不进入、内部浮动不外泄。
         let outer_space = (is_bfc_root || self.establishes_independent_fc(id))
             .then(|| std::mem::take(&mut self.exclusions));
@@ -66,7 +85,7 @@ impl<'a> LayoutContext<'a> {
         .then(|| self.fragmentainer.take())
         .flatten();
         let result = if !is_bfc_root {
-            self.layout_block_box(id, avail_x, avail_y, containing_width, false)
+            self.layout_block_box(id, avail_x, avail_y, space, false)
         } else {
             // 独立格式化上下文（浮动、弹性项目、原子行内盒等）内部的注解空白自成一体，
             // 排完后恢复外层兄弟之间正在传递的值。
@@ -74,7 +93,7 @@ impl<'a> LayoutContext<'a> {
                 std::mem::take(&mut self.horizontal_annotation_space),
                 std::mem::take(&mut self.horizontal_annotation_end),
             );
-            let result = self.layout_block_box(id, avail_x, avail_y, containing_width, true);
+            let result = self.layout_block_box(id, avail_x, avail_y, space, true);
             (
                 self.horizontal_annotation_space,
                 self.horizontal_annotation_end,
@@ -105,11 +124,11 @@ impl<'a> LayoutContext<'a> {
         id: NodeId,
         avail_x: f64,
         avail_y: f64,
-        containing_width: f64,
+        space: HorizontalInlineSpace,
         is_bfc_root: bool,
     ) -> BlockResult {
         let mut style = self.style(id).clone();
-        style.resolve_box_percentages(containing_width);
+        style.resolve_box_percentages(space.containing);
         self.record_resolved_insets(id, &style);
         if style.display == Display::None {
             self.box_rects.insert(id, zero_rect());
@@ -120,8 +139,8 @@ impl<'a> LayoutContext<'a> {
             return BlockResult::empty();
         }
         if style.writing_mode == WritingMode::HorizontalTb {
-            self.resolve_inline_keywords(id, &mut style, Some(containing_width));
-            self.size_column_part(id, &mut style, containing_width);
+            self.resolve_inline_keywords(id, &mut style, Some(space.available));
+            self.size_column_part(id, &mut style, space.containing);
         }
 
         // 若本块建立了正交竖排流（水平父级中的 vertical-rl / vertical-lr 容器），建立独立竖排 BFC 排版。
@@ -131,9 +150,7 @@ impl<'a> LayoutContext<'a> {
             // 正交子盒按父级行内轴分配外边距（包括竖排的替换元素）。
             if !is_bfc_root {
                 let r = self.box_rects[&id];
-                let dx = avail_x
-                    + self.horizontal_flow_offset(id, &style, containing_width, r.width)
-                    - r.x;
+                let dx = avail_x + self.horizontal_flow_offset(id, &style, space, r.width) - r.x;
                 if dx != 0. {
                     self.shift_subtree_x(id, dx);
                 }
@@ -143,7 +160,7 @@ impl<'a> LayoutContext<'a> {
         if style.table.role == crate::style::TableRole::Table {
             // 表格单元格按默认基线算法排版（kInlineBlock 不传进单元格）。
             let inline_block = std::mem::replace(&mut self.inline_block_baseline, false);
-            let result = self.layout_table(id, avail_x, avail_y, containing_width, is_bfc_root);
+            let result = self.layout_table(id, avail_x, avail_y, space, is_bfc_root);
             self.inline_block_baseline = inline_block;
             return result;
         }
@@ -153,8 +170,7 @@ impl<'a> LayoutContext<'a> {
             // 弹性 / 网格容器取首基线（`PhysicalBoxFragment::UseLastBaselineForInlineBaseline`
             // 只对块容器为真）。项目按默认基线算法排版。
             let inline_block = std::mem::replace(&mut self.inline_block_baseline, false);
-            let mut result =
-                self.layout_flex_container(id, avail_x, avail_y, containing_width, is_bfc_root);
+            let mut result = self.layout_flex_container(id, avail_x, avail_y, space, is_bfc_root);
             self.inline_block_baseline = inline_block;
             if inline_block {
                 result.last_baseline = result.first_baseline;
@@ -169,14 +185,15 @@ impl<'a> LayoutContext<'a> {
 
         // `<svg>` 等替换元素按固有/指定尺寸排版，不对内部图形子元素做 HTML 流排版。
         if crate::images::is_replaced(self.dom.tag_name(id)) {
-            let (content_w, content_h) = self.replaced_content_size(id, &style, containing_width);
+            let (content_w, content_h) =
+                self.replaced_content_size_in(id, &style, space.available, space.containing);
             let border_w = content_w + bl + br + pl + pr;
             let border_h = snap_layout_unit(content_h + vp);
             let box_x = avail_x
                 + if is_bfc_root {
                     style.margin[3]
                 } else {
-                    self.horizontal_flow_offset(id, &style, containing_width, border_w)
+                    self.horizontal_flow_offset(id, &style, space, border_w)
                 };
             let box_y = if is_bfc_root { avail_y } else { avail_y + mt };
             let rect = Rect {
@@ -198,9 +215,8 @@ impl<'a> LayoutContext<'a> {
         }
 
         // aspect-ratio：width 为 auto 时可由确定高度反推，或被转移的 min/max 约束。
-        self.aspect_resolve_block_width(id, &mut style, containing_width);
-        let (content_width, offset) =
-            self.block_width_and_offset(id, &style, containing_width, is_bfc_root);
+        self.aspect_resolve_block_width(id, &mut style, space);
+        let (content_width, offset) = self.block_width_and_offset(id, &style, space, is_bfc_root);
         let border_width = content_width + bl + br + pl + pr;
         // 滚动条与 scrollbar-gutter 占用边框与内边距之间的空间，从内容盒中扣除。
         let scrollbar = self.scrollbar_strut(id, &style);

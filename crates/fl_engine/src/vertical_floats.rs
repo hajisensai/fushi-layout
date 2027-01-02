@@ -235,7 +235,8 @@ impl LayoutContext<'_> {
             });
             let pushed = (opp.top > top + EPS).then_some(opp.top);
             let size = self.box_rects.get(&child).map_or(0., |r| r.height);
-            let start = band.0 + Self::flow_inline_offset(&style, [0, 2], band.1, size, rtl);
+            let start =
+                band.0 + Self::flow_inline_offset(&style, [0, 2], band.1, inline_size, size, rtl);
             let extent = res.border_width;
             let (l, r) = self
                 .vertical_exclusions

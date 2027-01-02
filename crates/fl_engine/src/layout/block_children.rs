@@ -152,7 +152,8 @@ impl<'a> LayoutContext<'a> {
             if self.reflow_cuts(container_id, &entry) {
                 break;
             }
-            let (mut child_x, mut child_width) = (content_x, content_width);
+            let mut child_x = content_x;
+            let mut child_space = HorizontalInlineSpace::definite(content_width);
             // 清除间隙或浮动避让把边框盒顶固定在的位置（相对临时原点）。此时上方的外边距
             // 不再与该子盒折叠。
             let mut forced_rel: Option<f64> = None;
@@ -235,10 +236,10 @@ impl<'a> LayoutContext<'a> {
                         None if outer_floats > 0 => hyp_outer,
                         None => hyp_inner,
                     };
-                    let (x, width, pushed) =
+                    let (x, available, pushed) =
                         self.place_beside_floats(child, content_x, content_width, top);
                     child_x = x;
-                    child_width = width;
+                    child_space.available = available;
                     if let Some(t) = pushed {
                         forced_rel = Some(t - temp_origin_y - frame);
                     }
@@ -303,7 +304,7 @@ impl<'a> LayoutContext<'a> {
                                         .value()
                                         .min(0.)
                         }));
-                self.reflow_slot(container_id, &entry, child_width, floats_above)
+                self.reflow_slot(container_id, &entry, child_space.available, floats_above)
             } else {
                 None
             };
@@ -339,7 +340,7 @@ impl<'a> LayoutContext<'a> {
                     &entry,
                     child_x,
                     start_guess,
-                    child_width,
+                    child_space,
                     (marker, letter),
                 );
                 let mut rel_y = entry_rel_y(
@@ -362,7 +363,7 @@ impl<'a> LayoutContext<'a> {
                         &entry,
                         child_x,
                         start_guess + dy,
-                        child_width,
+                        child_space,
                         (marker, letter),
                     );
                     rel_y = entry_rel_y(
@@ -546,12 +547,12 @@ impl<'a> LayoutContext<'a> {
         entry: &FlowEntry,
         x: f64,
         y: f64,
-        width: f64,
+        space: HorizontalInlineSpace,
         (marker, letter): (Option<f64>, Option<f64>),
     ) -> (BlockResult, f64) {
         match entry {
             FlowEntry::Block(child) => {
-                let r = self.layout_block(*child, x, y, width, false);
+                let r = self.layout_block_in_space(*child, x, y, space, false);
                 let top = self.box_rects[child].y;
                 (r, top)
             }
@@ -562,7 +563,7 @@ impl<'a> LayoutContext<'a> {
                     nodes,
                     x,
                     y,
-                    width,
+                    space.containing,
                     marker,
                 );
                 // 行内内容为空时规划没有取走：作废，不留给后面的条目。

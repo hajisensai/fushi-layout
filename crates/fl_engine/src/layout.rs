@@ -791,6 +791,27 @@ struct LineInfo {
     hyphen_owner: Option<NodeId>,
 }
 
+/// 横排盒行内轴（物理宽度）的约束：避开浮动时，可用区间比包含块更窄，
+/// 但百分比尺寸与四边百分比边距仍以包含块宽度为基准，自动宽度、`fit-content`、
+/// 自动外边距与 RTL 对齐只使用可用区间。
+#[derive(Clone, Copy)]
+struct HorizontalInlineSpace {
+    /// 外边距盒的可用宽度（避让浮动时为机会区间宽度，否则等于 `containing`）。
+    available: f64,
+    /// 包含块内容宽度（百分比 `width` / `min-width` / `max-width` / `padding` / `margin` 的基准）。
+    containing: f64,
+}
+
+impl HorizontalInlineSpace {
+    /// 包含块宽度同时作可用空间与百分比基准。
+    fn definite(containing: f64) -> Self {
+        Self {
+            available: containing,
+            containing,
+        }
+    }
+}
+
 /// 竖排盒行内轴（物理高度）的约束。三个量各有来源，不能互相推算：父级给定的内容尺寸
 /// 既不是 `fit-content` 的可用空间，也不是百分比的基准。
 #[derive(Clone, Copy)]

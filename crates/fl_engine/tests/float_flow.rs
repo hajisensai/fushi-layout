@@ -399,13 +399,14 @@ fn float_avoidance_uses_the_settled_position_of_nested_blocks() {
 }
 
 #[test]
-fn vertical_auto_margins_and_rtl_align_inside_the_space_beside_the_float() {
+fn auto_margins_and_rtl_align_inside_the_space_beside_the_float() {
     // 可用区间是 40–200：自动外边距居中得 40 + (160 − 60) / 2 = 90，RTL 靠 200 − 60 = 140；
-    // 右浮动时可用区间是 0–160，RTL 靠 160 − 60 = 100。
-    for mode in ["vertical-rl", "vertical-lr"] {
+    // 右浮动时可用区间是 0–160：居中得 50，起侧自动外边距与 RTL 都靠 160 − 60 = 100。
+    for mode in WRITING_MODES {
         for (side, style, start) in [
             ("left", "margin-inline:auto", 90.),
             ("right", "margin-inline:auto", 50.),
+            ("right", "margin-inline-start:auto", 100.),
             ("left;direction:rtl", "", 140.),
             ("right;direction:rtl", "", 100.),
         ] {
@@ -422,7 +423,142 @@ fn vertical_auto_margins_and_rtl_align_inside_the_space_beside_the_float() {
                 "{mode} {side} {style}"
             );
         }
+        // 两侧浮动留出 40–140（宽 100）：60px 的盒居中得 40 + 20 = 60，RTL 靠 140 − 60 = 80。
+        for (rtl, style, start) in [("", "margin-inline:auto", 60.), ("direction:rtl", "", 80.)] {
+            let (boxes, _) = logical(
+                mode,
+                &format!(
+                    r#"<div style="{rtl}"><i style="float:left;inline-size:40px;block-size:30px"></i><i style="float:right;inline-size:60px;block-size:30px"></i><b style="display:flow-root;inline-size:60px;block-size:10px;{style}"></b></div>"#
+                ),
+            );
+            assert_eq!(
+                find(&boxes, "b"),
+                (start, 0., 60., 10.),
+                "{mode} {rtl} {style}"
+            );
+        }
     }
+}
+
+#[test]
+fn horizontal_formatting_contexts_align_inside_float_slot() {
+    // 各类建立独立格式化上下文的定宽块在右浮动旁按可用区间对齐，不与浮动重叠。
+    for (tag, elem) in [
+        (
+            "b",
+            r#"<b style="display:flow-root;width:60px;height:10px;{extra}"></b>"#,
+        ),
+        (
+            "b",
+            r#"<b style="display:block;overflow:hidden;width:60px;height:10px;{extra}"></b>"#,
+        ),
+        (
+            "b",
+            r#"<b style="display:flex;width:60px;height:10px;{extra}"></b>"#,
+        ),
+        (
+            "b",
+            r#"<b style="display:grid;width:60px;height:10px;{extra}"></b>"#,
+        ),
+        (
+            "table",
+            r#"<table style="width:60px;height:10px;{extra}"><tr><td></td></tr></table>"#,
+        ),
+        (
+            "svg",
+            r#"<svg width="60" height="10" style="display:block;{extra}"></svg>"#,
+        ),
+        (
+            "b",
+            r#"<b style="display:block;writing-mode:vertical-rl;width:60px;height:10px;{extra}"></b>"#,
+        ),
+    ] {
+        for (dir, extra, expected_x) in [
+            ("direction:rtl", "", 100.),
+            ("", "margin:0 auto", 50.),
+            ("", "margin-left:auto", 100.),
+        ] {
+            let block = elem.replace("{extra}", extra);
+            let (boxes, _) = logical(
+                "horizontal-tb",
+                &format!(
+                    r#"<div style="{dir}"><i style="float:right;width:40px;height:30px"></i>{block}</div>"#
+                ),
+            );
+            assert_eq!(
+                find(&boxes, tag),
+                (expected_x, 0., 60., 10.),
+                "{tag} {dir} {extra}"
+            );
+        }
+    }
+
+    // 百分比宽度与边距仍按 200px 原包含块解析，对齐则落在 0–160 区间内。
+    let (boxes, _) = logical(
+        "horizontal-tb",
+        r#"<div style="direction:rtl"><i style="float:right;width:40px;height:30px"></i><b style="display:flow-root;width:30%;padding-left:5%;height:10px"></b></div>"#,
+    );
+    assert_eq!(find(&boxes, "b"), (90., 0., 70., 10.));
+    let (boxes, _) = logical(
+        "horizontal-tb",
+        r#"<i style="float:right;width:40px;height:30px"></i><b style="display:flow-root;padding-left:10%"><p style="height:10px"></p></b>"#,
+    );
+    assert_eq!(find(&boxes, "b"), (0., 0., 160., 10.));
+    assert_eq!(find(&boxes, "p"), (20., 0., 140., 10.));
+
+    // 正外边距可与浮动区域重叠：右外边距 5%（10px）< 浮动 40px 时边框盒紧贴 160；
+    // 右外边距 50px > 浮动 40px 时与右缘保持 50px 间距（边框盒在 90–150）。
+    let (boxes, _) = logical(
+        "horizontal-tb",
+        r#"<div style="direction:rtl"><i style="float:right;width:40px;height:30px"></i><b style="display:flow-root;width:60px;margin-right:5%;height:10px"></b></div>"#,
+    );
+    assert_eq!(find(&boxes, "b"), (100., 0., 60., 10.));
+    let (boxes, _) = logical(
+        "horizontal-tb",
+        r#"<div style="direction:rtl"><i style="float:right;width:40px;height:30px"></i><b style="display:flow-root;width:60px;margin-right:50px;height:10px"></b></div>"#,
+    );
+    assert_eq!(find(&boxes, "b"), (90., 0., 60., 10.));
+
+    // 放不进浮动旁时移到浮动之下，并按完整 200px 包含块对齐。
+    for (dir, extra, expected_x) in [("direction:rtl", "", 30.), ("", "margin-inline:auto", 15.)] {
+        let (boxes, _) = logical(
+            "horizontal-tb",
+            &format!(
+                r#"<div style="{dir}"><i style="float:right;width:40px;height:30px"></i><b style="display:flow-root;width:170px;height:10px;{extra}"></b></div>"#
+            ),
+        );
+        assert_eq!(find(&boxes, "b"), (expected_x, 30., 170., 10.));
+    }
+
+    // 虽比机会窄，但对侧外边距把边框盒推到浮动上时，同样移到浮动之下避免重叠。
+    let (boxes, _) = logical(
+        "horizontal-tb",
+        r#"<i style="float:right;width:40px;height:30px"></i><b style="display:flow-root;margin-left:50px;width:150px;height:10px"></b>"#,
+    );
+    assert_eq!(find(&boxes, "b"), (50., 30., 150., 10.));
+    let (boxes, _) = logical(
+        "horizontal-tb",
+        r#"<div style="direction:rtl"><i style="float:left;width:40px;height:30px"></i><b style="display:flow-root;margin-right:50px;width:150px;height:10px"></b></div>"#,
+    );
+    assert_eq!(find(&boxes, "b"), (0., 30., 150., 10.));
+
+    // 下方有更宽的右浮动从侧面伸入时，按整个块向高度对应的更窄区间（0–120）对齐。
+    for (dir, extra, expected_x) in [("direction:rtl", "", 60.), ("", "margin-inline:auto", 30.)] {
+        let (boxes, _) = logical(
+            "horizontal-tb",
+            &format!(
+                r#"<div style="{dir}"><i style="float:right;width:40px;height:10px"></i><i style="float:right;clear:right;width:80px;height:20px"></i><b style="display:flow-root;width:60px;height:20px;{extra}"></b></div>"#
+            ),
+        );
+        assert_eq!(find(&boxes, "b"), (expected_x, 0., 60., 20.));
+    }
+
+    // 仅有右浮动时，负左外边距不碰到任何浮动，留在浮动旁边。
+    let (boxes, _) = logical(
+        "horizontal-tb",
+        r#"<i style="float:right;width:40px;height:30px"></i><b style="display:flow-root;margin-left:-10px;width:60px;height:10px"></b>"#,
+    );
+    assert_eq!(find(&boxes, "b"), (-10., 0., 60., 10.));
 }
 
 #[test]

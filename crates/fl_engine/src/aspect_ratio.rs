@@ -22,7 +22,7 @@
 //! 尺寸约定：模块内部按 Blink 用边框盒、逻辑轴计算，对外接口返回引擎通用的物理内容区尺寸。
 //! 表格部件与非原子行内盒不适用比例。
 
-use super::{LayoutContext, NodeId};
+use super::{HorizontalInlineSpace, LayoutContext, NodeId};
 use crate::style::{
     AlignItems, BoxSizing, ComputedStyle, Display, FlexDirection, LengthOrAuto, MaxSize, MinSize,
     Overflow, TableRole,
@@ -857,16 +857,18 @@ impl LayoutContext<'_> {
         &mut self,
         id: NodeId,
         style: &mut ComputedStyle,
-        containing: f64,
+        space: HorizontalInlineSpace,
     ) {
         if self.width_override.contains_key(&id) {
             return;
         }
-        let space = InlineSpace {
+        let inline_space = InlineSpace {
+            containing: Some(space.containing),
+            available: space.available,
             inline: AutoSize::StretchImplicit,
-            ..InlineSpace::fit_content(containing)
+            ..InlineSpace::fit_content(space.containing)
         };
-        if let Some(w) = self.aspect_auto_width(id, style, space) {
+        if let Some(w) = self.aspect_auto_width(id, style, inline_space) {
             let hp = Axes::of(style).hp();
             let specified = if style.box_sizing == BoxSizing::BorderBox {
                 w + hp
@@ -1195,6 +1197,18 @@ impl LayoutContext<'_> {
         style: &ComputedStyle,
         containing: f64,
     ) -> (f64, f64) {
+        self.replaced_content_size_in(id, style, containing, containing)
+    }
+
+    /// 同 [`Self::replaced_content_size`]，但允许拉伸所用的可用空间 `available` 与百分比基准
+    /// `containing` 分离（例如避让浮动时区间变窄、百分比仍按原包含块解析）。
+    pub(super) fn replaced_content_size_in(
+        &self,
+        id: NodeId,
+        style: &ComputedStyle,
+        available: f64,
+        containing: f64,
+    ) -> (f64, f64) {
         let ax = Axes::of(style);
         let (ip, bp) = (ax.ip(), ax.bp());
         let natural = if self.dom.tag_name(id) == Some("svg") {
@@ -1293,7 +1307,7 @@ impl LayoutContext<'_> {
             max_inline: limit_max(ax.max_inline(), Some(containing), ip),
             min_block: limit_min(ax.min_block(), min_max_block_base, bp),
             max_block: limit_max(ax.max_block(), min_max_block_base, bp),
-            stretch_inline: (containing - inline_margins).max(ip),
+            stretch_inline: (available - inline_margins).max(ip),
         };
         let (i, b) = Self::replaced_size(&input, ReplacedMode::Normal);
         let (w, h) = if ax.vertical { (b, i) } else { (i, b) };

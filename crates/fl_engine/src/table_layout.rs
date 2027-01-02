@@ -23,7 +23,10 @@ use super::table_grid::{GridCell, GridColumn, TableGrid};
 use super::table_rows::{
     distribute_excess, distribute_sections, sort_rowspans, RowSize, RowspanCell, SectionSize,
 };
-use super::{snap_layout_unit, BlockResult, Direction, LayoutContext, MarginStrut, NodeId, Rect};
+use super::{
+    snap_layout_unit, BlockResult, Direction, HorizontalInlineSpace, LayoutContext, MarginStrut,
+    NodeId, Rect,
+};
 use crate::style::{
     BoxSizing, CellAlign, ComputedStyle, LengthOrAuto, MaxSize, MinSize, TableRole as Role,
     WritingMode,
@@ -868,17 +871,18 @@ impl LayoutContext<'_> {
         id: NodeId,
         ax: f64,
         ay: f64,
-        available: f64,
+        space: HorizontalInlineSpace,
         bfc: bool,
     ) -> BlockResult {
-        let style = self.style(id).clone();
+        let mut style = self.style(id).clone();
+        style.resolve_box_percentages(space.containing);
         let plan = self.table_plan(id);
         let caption_min = self.caption_min(&plan);
         let overridden = self.width_override.get(&id).copied();
         let assigned = self.table_inline_size(
             &plan,
             &style,
-            (available, Some(available)),
+            (space.available, Some(space.containing)),
             overridden,
             caption_min,
         );
@@ -897,19 +901,19 @@ impl LayoutContext<'_> {
             assigned
         };
         let rtl = style.direction == Direction::Rtl;
-        let extra = (available - width - style.margin[1] - style.margin[3]).max(0.);
-        let x = snap_layout_unit(
-            ax + style.margin[3]
-                + if style.margin_auto[3] {
-                    if style.margin_auto[1] {
-                        extra / 2.
-                    } else {
-                        extra
-                    }
-                } else {
-                    0.
-                },
-        );
+        let offset = if bfc {
+            Self::flow_inline_offset(
+                &style,
+                [3, 1],
+                space.available,
+                space.containing,
+                width,
+                false,
+            )
+        } else {
+            self.horizontal_flow_offset(id, &style, space, width)
+        };
+        let x = snap_layout_unit(ax + offset);
         // 逻辑行内偏移换成物理横坐标。
         let physical_x = |offset: f64, size: f64| {
             if rtl {

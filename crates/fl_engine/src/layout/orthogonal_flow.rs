@@ -1262,7 +1262,8 @@ impl<'a> LayoutContext<'a> {
                 .copied()
                 .unwrap_or((content_y, content_height));
             let rect = self.box_rects[&child];
-            let offset = Self::flow_inline_offset(&style, [0, 2], size, rect.height, rtl);
+            let offset =
+                Self::flow_inline_offset(&style, [0, 2], size, content_height, rect.height, rtl);
             let dy = start + offset - rect.y;
             if dy.abs() > 1e-6 {
                 self.shift_subtree_y(child, dy);
