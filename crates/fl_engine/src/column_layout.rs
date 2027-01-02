@@ -1872,7 +1872,7 @@ impl LayoutContext<'_> {
         let size = flow.size(r);
         let style = self.style(id);
         if self.needs_page_columns(id, cols) && !cols.avoid_inside(style, column) {
-            return !cols.fits(column, y + self.first_column_extent(id, cols.wm) - EPSILON);
+            return !cols.fits(column, y + self.first_column_extent(id, cols) - EPSILON);
         }
         if self.is_monolithic(id, cols.wm) || cols.avoid_inside(style, column) {
             return !cols.fits(column, y + size);
