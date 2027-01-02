@@ -576,6 +576,94 @@ fn orthogonal_column_flex_items_keep_their_transferred_size() {
     }
 }
 
+/// #501 回归：横排 column 弹性容器里的正交竖排比例项目，交叉尺寸（物理宽度）确定时
+/// 按比例换算主尺寸（物理高度），并作为自动最小尺寸的转移尺寸建议。
+#[test]
+fn horizontal_column_flex_orthogonal_vertical_ratio_items() {
+    let column = |h: u32| format!("width:120px;height:{h}px;display:flex;flex-direction:column");
+    let item = |rule: &str, text: &str| {
+        format!("<div style='writing-mode:vertical-rl;{rule}'>{text}</div>")
+    };
+    let ratio = "aspect-ratio:1/2;width:75px";
+    let cases = [
+        // #501 最小复现：75×150。
+        (column(200), item(ratio, ""), [75., 150.]),
+        // vertical-lr 对称、容器高度 auto 时随项目撑高到 150。
+        (
+            "width:120px;display:flex;flex-direction:column".to_owned(),
+            "<div style='writing-mode:vertical-lr;aspect-ratio:1/2;width:75px'></div>".to_owned(),
+            [75., 150.],
+        ),
+        // 含文本且容器偏矮：转移尺寸 150 作为自动最小尺寸，不收缩到 64。
+        (column(64), item(ratio, "aa bbb"), [75., 150.]),
+        // 单行拉伸：交叉尺寸 120 确定，换算主尺寸 240；min-height:0 时收缩到 200。
+        (column(200), item("aspect-ratio:1/2", ""), [120., 240.]),
+        (
+            column(200),
+            item("aspect-ratio:1/2;min-height:0", ""),
+            [120., 200.],
+        ),
+        // 指定尺寸建议 96 小于换算值 150；min-height:0 时无自动最小尺寸，收缩到 64。
+        (
+            column(64),
+            item("aspect-ratio:1/2;width:75px;height:96px", ""),
+            [75., 96.],
+        ),
+        (
+            column(64),
+            item("aspect-ratio:1/2;width:75px;min-height:0", ""),
+            [75., 64.],
+        ),
+        // 百分比交叉宽度与 max-width 约束后的拉伸交叉尺寸。
+        (column(200), item("aspect-ratio:1/2;width:50%", ""), [60., 120.]),
+        (
+            column(200),
+            item("aspect-ratio:1/2;max-width:50px", ""),
+            [50., 100.],
+        ),
+        // border-box 与 content-box 比例换算。
+        (
+            column(200),
+            item(
+                "aspect-ratio:1/2;width:75px;padding:10px 5px;border:2px solid;box-sizing:border-box",
+                "",
+            ),
+            [75., 150.],
+        ),
+        (
+            column(200),
+            item(
+                "aspect-ratio:1/2;width:75px;padding:10px 5px;border:2px solid",
+                "",
+            ),
+            [89., 174.],
+        ),
+        // 多行显式宽度仍确定；不拉伸且宽度 auto 时交叉尺寸不确定，空盒为 0×0，
+        // 仅给确定高度时按比例反推宽度 75×150。
+        (
+            "width:120px;height:200px;display:flex;flex-direction:column;flex-wrap:wrap".to_owned(),
+            item(ratio, ""),
+            [75., 150.],
+        ),
+        (
+            "width:120px;height:200px;display:flex;flex-direction:column;align-items:flex-start"
+                .to_owned(),
+            item("aspect-ratio:1/2", ""),
+            [0., 0.],
+        ),
+        (
+            "width:120px;height:200px;display:flex;flex-direction:column;align-items:flex-start"
+                .to_owned(),
+            item("aspect-ratio:1/2;height:150px", ""),
+            [75., 150.],
+        ),
+    ];
+    for (parent, html, expected) in cases {
+        let r = children(&[(&parent, html.clone())])[0][0];
+        assert_eq!([r[2], r[3]], expected, "{parent} :: {html}");
+    }
+}
+
 /// 自动最小主尺寸只在需要时才求，结果与逐项求值相同。
 #[test]
 fn orthogonal_column_flex_items_honor_the_automatic_minimum_when_needed() {
