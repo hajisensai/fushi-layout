@@ -1597,16 +1597,20 @@ impl LayoutContext<'_> {
         match root {
             Root::Children(id) => {
                 if let Some(blocks) = self.column_blocks(id) {
-                    self.fragment_siblings(&blocks, cols, &mut pos, Appeal::Perfect, &mut pass);
-                }
-                if !pass.aborted() {
-                    self.collect_floats(id, cols, &mut pass);
+                    self.fragment_siblings(
+                        (id, &blocks),
+                        cols,
+                        cols,
+                        &mut pos,
+                        Appeal::Perfect,
+                        &mut pass,
+                    );
                 }
             }
             Root::Lines(id) => {
                 self.fragment_lines(id, cols.top, cols, &mut pos, Appeal::Perfect, &mut pass);
                 if !pass.aborted() {
-                    self.collect_floats(id, cols, &mut pass);
+                    self.collect_floats(&self.float_children(id), cols, &mut pass);
                 }
             }
             Root::Block(id) => {
@@ -2269,13 +2273,17 @@ impl LayoutContext<'_> {
     /// `entry` 是首个兄弟之前断点的吸引力：在首个子盒之前断开等于在父盒之前断开。
     fn fragment_siblings(
         &mut self,
-        children: &[NodeId],
+        (parent, children): (NodeId, &[NodeId]),
         cols: Columns<'_>,
+        float_cols: Columns<'_>,
         pos: &mut Offset,
         entry: Appeal,
         pass: &mut Pass,
     ) {
         let mut prev: Option<NodeId> = None;
+        let floats = self.float_children(parent);
+        let mut pending = floats.as_slice();
+        let mut order = None;
         for (index, &child) in children.iter().enumerate() {
             if pass.aborted() {
                 return;
@@ -2303,6 +2311,25 @@ impl LayoutContext<'_> {
             if !forced && index > 0 && cols.past_start(cols.flow.start(r) + pos.dy) {
                 pass.offer(BreakAt::Before(child), appeal, pos.column);
             }
+            // CSS Break §2.1：浮动是平行流。强制断点会替换同一源坐标的分段，
+            // 先锁定断点之前的浮动，按展开 display:contents 后的树序单向扫描。
+            if forced && !pending.is_empty() {
+                let siblings = order.get_or_insert_with(|| {
+                    self.flatten_display_contents_readonly(&self.dom.node(parent).children)
+                        .into_iter()
+                });
+                let mut count = 0;
+                for sibling in siblings.by_ref() {
+                    if sibling == child {
+                        break;
+                    }
+                    if pending.get(count) == Some(&sibling) {
+                        count += 1;
+                    }
+                }
+                self.collect_floats(&pending[..count], float_cols, pass);
+                pending = &pending[count..];
+            }
             let target = forced.then(|| {
                 if page_break {
                     if let Some(last) = pass.parallel_last {
@@ -2313,6 +2340,9 @@ impl LayoutContext<'_> {
                 pos.column + 1
             });
             self.fragment_block(child, cols, pos, target, appeal, pass);
+        }
+        if !pass.aborted() {
+            self.collect_floats(pending, float_cols, pass);
         }
     }
 
@@ -2482,7 +2512,7 @@ impl LayoutContext<'_> {
         let mut first = *pos;
         pass.enter(avoid);
         if !children.is_empty() {
-            self.fragment_siblings(&children, inner, pos, entry, pass);
+            self.fragment_siblings((id, &children), inner, cols, pos, entry, pass);
         } else if has_lines {
             let text_top = start + start_inset;
             first = self.fragment_lines(id, text_top, inner, pos, entry, pass);
@@ -2605,7 +2635,9 @@ impl LayoutContext<'_> {
             }
         }
         pass.note_extent(box_end_pos.column, bottom);
-        self.collect_floats(id, cols, pass);
+        if children.is_empty() {
+            self.collect_floats(&self.float_children(id), cols, pass);
+        }
         if overflowed_fixed || part.is_some() {
             pass.relocate(pos, start + size, box_end_pos);
         }
@@ -2671,9 +2703,9 @@ impl LayoutContext<'_> {
         }
     }
 
-    /// 以 `id` 为包含块、在本次碎片化里还没随祖先整体移动的浮动：按块起点查到所在的碎片容器。
-    fn collect_floats(&self, id: NodeId, cols: Columns<'_>, pass: &mut Pass) {
-        for float in self.float_children(id) {
+    /// 尚未随祖先整体移动的浮动：按块起点查到所在的碎片容器。
+    fn collect_floats(&self, floats: &[NodeId], cols: Columns<'_>, pass: &mut Pass) {
+        for &float in floats {
             let Some(&r) = self.box_rects.get(&float) else {
                 continue;
             };

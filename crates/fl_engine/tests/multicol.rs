@@ -1174,3 +1174,17 @@ fn columns_shorter_than_one_pixel_still_consume_one_pixel_each() {
     let rect = section.children[0].rect;
     assert_eq!((rect.x, rect.width, rect.height), (0., 140., 1.));
 }
+
+#[test]
+fn floats_before_successive_column_breaks_stay_in_their_columns() {
+    let section = layout(
+        "columns:3; column-gap:10px",
+        "<div style='height:30px'></div><i style='float:left;width:20px;height:20px'></i>\
+         <div style='height:30px;break-before:column'></div><i style='float:left;width:20px;height:20px'></i>\
+         <div style='height:30px;break-before:column'></div>",
+    );
+    for (index, x) in [(1, 0.), (3, 110.), (4, 220.)] {
+        let r = section.children[index].rect;
+        assert_eq!((r.x, r.y), (x, if index == 4 { 0. } else { 30. }));
+    }
+}

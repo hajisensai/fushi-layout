@@ -946,3 +946,29 @@ fn a_box_resumed_on_a_narrower_page_keeps_finite_geometry() {
         boxed.rect
     );
 }
+
+#[test]
+fn floats_follow_tree_order_at_forced_page_breaks() {
+    for (mode, expected) in [
+        ("horizontal-tb", (0., 30.)),
+        ("vertical-rl", (150., 0.)),
+        ("vertical-lr", (30., 0.)),
+    ] {
+        let out = paged(
+            &format!("html{{writing-mode:{mode}}} p{{margin:0;block-size:30px;break-inside:avoid}} i{{float:left;width:20px;height:20px}}"),
+            "<p></p><i></i><p style='break-before:page'></p><i></i>",
+            &PageOptions::default(),
+        );
+        assert_eq!(out.pages.len(), 2, "{mode}");
+        let children = &out.output.layout_dump.root.children[1].children;
+        for (page, index) in [(0, 1), (1, 3)] {
+            let area = out.pages[page].page_area;
+            let r = children[index].rect;
+            assert_eq!(
+                (r.x - area.x, r.y - area.y),
+                expected,
+                "{mode} 第 {page} 页"
+            );
+        }
+    }
+}
