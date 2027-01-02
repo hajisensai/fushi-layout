@@ -116,8 +116,8 @@ impl Rule {
     }
 }
 
-/// CSS Containment 2 §2。html 或 body 上有任何包含时，body 的属性不再向初始包含块和视口传播。
-/// 书写模式、方向与 overflow 共用此判断。
+/// CSS Containment 2 §2。html 或 body 上有任何包含时，body 的属性不再向初始包含块、视口与画布传播。
+/// 书写模式、方向、overflow 与画布背景共用此判断。
 fn propagates_from(styles: &BTreeMap<NodeId, ComputedStyle>, root: NodeId, body: NodeId) -> bool {
     [root, body].iter().all(|id| {
         styles
@@ -179,7 +179,7 @@ pub(crate) fn viewport_body(
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ViewportBoxes {
     pub root: NodeId,
-    /// 向视口传播书写模式与方向的正文，被包含阻断时为 `None`（见 [`flow_body`]）。
+    /// 向视口和画布传播书写模式、方向与背景的正文，被包含阻断时为 `None`（见 [`flow_body`]）。
     pub body: Option<NodeId>,
     pub overflow: NodeId,
 }

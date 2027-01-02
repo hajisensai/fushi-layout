@@ -311,7 +311,7 @@ Flutter 应用从 `package:fushi_layout/rendition.dart` 导入接口。对每个
 | 行内尺寸不同的页逐页重排（断点记号、前导区、续排窗口、拼接） | 已实现 | `page_reflow.rs`、`column_layout.rs::Resume`、`frame.rs::Scene::append_clipped` |
 | 行内盒的 `box-decoration-break: clone` | 已实现 | `inline_clone.rs`、`layout/breaking.rs`、`layout/optimal.rs`、`paint_inline_surface` |
 | 页边距盒（16 个位置） | 已实现 | `page_margins.rs`、`page_margin_layout.rs` |
-| 根元素与 body 书写模式不同：主书写模式传播并整体分页 | 已实现 | `column_layout.rs::principal_writing_mode`、`fragment_pages` |
+| 根元素与 body 书写模式不同：主书写模式传播并整体分页 | 已实现 | `scroll_context.rs::principal_flow`、`fragment_pages` |
 | 只有高度的空块按块向尺寸拆开 | 已实现 | `column_layout.rs::fragment_block` |
 | 竖排行内盒逐列片段 | 已实现 | `layout/vertical_flow.rs::layout_inline_vertical`、`layout/paint.rs::paint_vertical_inline_surface` |
 | `slice` 盒阴影按断开的边裁切 | 已实现 | `shadow.rs::enqueue_sides` |

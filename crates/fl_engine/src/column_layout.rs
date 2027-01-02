@@ -195,24 +195,6 @@ impl Tracks {
     }
 }
 
-/// 文档的主书写模式与方向。根元素的使用值决定分页和脚本滚动的逻辑轴，
-/// 不改变子元素继承的计算值（CSS Writing Modes §8）。
-pub(crate) fn principal_writing_mode(
-    dom: &DomTree,
-    styles: &BTreeMap<NodeId, ComputedStyle>,
-    root: NodeId,
-) -> (WritingMode, Direction) {
-    // HTML 从第一个 body 传播书写模式和方向（CSS Writing Modes 4 §8）。
-    let style = dom
-        .node(root)
-        .children
-        .iter()
-        .find(|&&id| dom.tag_name(id) == Some("body"))
-        .and_then(|id| styles.get(id))
-        .unwrap_or(&styles[&root]);
-    (style.writing_mode, style.direction)
-}
-
 fn progresses_left(wm: WritingMode, direction: Direction) -> bool {
     match Flow::of(wm) {
         Flow::Down => direction == Direction::Rtl,
@@ -256,7 +238,17 @@ pub(crate) fn first_page_key(
     styles: &BTreeMap<NodeId, ComputedStyle>,
     root: NodeId,
 ) -> PageKey {
-    let (wm, direction) = principal_writing_mode(dom, styles, root);
+    let (wm, direction) = crate::scroll_context::principal_flow(dom, styles, root);
+    first_page_key_with_flow(dom, styles, root, wm, direction)
+}
+
+fn first_page_key_with_flow(
+    dom: &DomTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    root: NodeId,
+    wm: WritingMode,
+    direction: Direction,
+) -> PageKey {
     let rtl = progresses_left(wm, direction);
     let mut id = root;
     let mut name = styles[&root].columns.page.clone();
@@ -1479,7 +1471,7 @@ impl LayoutContext<'_> {
             model,
             flow,
             rtl,
-            first_left: first_page_key(self.dom, self.styles, root).left,
+            first_left: first_page_key_with_flow(self.dom, self.styles, root, wm, direction).left,
             inline_rtl: direction == Direction::Rtl,
             layout_area: [area.width, area.height],
             base: resume.map_or(0, |r| r.first - 1),
